@@ -8,3 +8,7 @@ roster.jsonl
 .claude/.roster-cache.json
 
 .DS_Store
+
+# Vercel
+.vercel/
+.npm-cache/

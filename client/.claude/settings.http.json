@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/pre-edit",
+            "url": "__BASE__/hooks/pre-edit",
             "timeout": 3,
             "statusMessage": "Checking scope"
           },
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/post-edit",
+            "url": "__BASE__/hooks/post-edit",
             "timeout": 3
           },
           {
@@ -57,7 +57,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/post-bash",
+            "url": "__BASE__/hooks/post-bash",
             "timeout": 3
           }
         ]
@@ -68,7 +68,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/prompt",
+            "url": "__BASE__/hooks/prompt",
             "timeout": 3
           }
         ]
@@ -79,7 +79,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/turn-end",
+            "url": "__BASE__/hooks/turn-end",
             "timeout": 3
           }
         ]
@@ -90,7 +90,7 @@
         "hooks": [
           {
             "type": "http",
-            "url": "http://__HUB__:8787/hooks/session-end",
+            "url": "__BASE__/hooks/session-end",
             "timeout": 3
           }
         ]
