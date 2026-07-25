@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.local
+*.log
+
+# Hub run artifacts
+roster.jsonl
+.claude/.roster-cache.json
+
+.DS_Store
