@@ -31,6 +31,9 @@ type Config = {
 
 const CONFIG_PATH = path.join(homedir(), ".roster-runner.json");
 
+/** Keep in lockstep with web/lib/contracts.ts PROTOCOL_VERSION. */
+const PROTOCOL_VERSION = 1;
+
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
 const green = (s: string) => `\x1b[32m${s}\x1b[0m`;
@@ -77,6 +80,7 @@ async function hub<T>(cfg: Config, method: string, pathName: string, body?: unkn
       method,
       headers: {
         Authorization: `Bearer ${cfg.token}`,
+        "X-Roster-Runner-Version": String(PROTOCOL_VERSION),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -84,6 +88,10 @@ async function hub<T>(cfg: Config, method: string, pathName: string, body?: unkn
     });
     if (res.status === 401) {
       console.log(red("hub rejected the runner token (401) — check --token"));
+      process.exit(1);
+    }
+    if (res.status === 426) {
+      console.log(red("this runner is too old for the hub — update roster-runner and restart"));
       process.exit(1);
     }
     if (!res.ok) {
