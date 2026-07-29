@@ -1,0 +1,71 @@
+# switchboard (CLI)
+
+The agent-side half of Switchboard: installs the hook tiers into a target repo and
+runs them. The hub half lives in `hub/`.
+
+## Install into a repo (once, by whoever sets Switchboard up)
+
+```sh
+cd ~/work/your-repo            # the repo your team's agents work in
+switchboard init --hub http://<hub-host>:7420 [--base main] [--build "npm run build"] [--test "npm test"]
+git add .claude/settings.json .switchboard/config.json .switchboard/hook.mjs .gitignore
+git commit -m "switchboard: install hooks"
+```
+
+Teammate onboarding after that is: clone → `claude` → accept the workspace trust
+dialog. Everything per-clone (registration, work branch, pre-commit guard,
+heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
+
+## What init writes
+
+| File | Committed | Contents |
+| --- | --- | --- |
+| `.claude/settings.json` | yes | Hook config (merged into any existing settings): PreToolUse = hub HTTP fast path + local L1 cache guard in parallel; PostToolUse / SessionStart / Stop / SessionEnd = `node .switchboard/hook.mjs <mode>`; UserPromptSubmit = hub HTTP intent capture. All with explicit short timeouts. |
+| `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. |
+| `.switchboard/hook.mjs` | yes | Self-contained node bundle (zero deps) executing every hook mode. |
+| `.gitignore` | yes | Adds `.switchboard/local.json`, `.switchboard/*.pid`, `.switchboard/cache.json`. |
+| `.switchboard/local.json` | no (ignored) | Per-clone `cloneId` + machine token + last session id. Created by the SessionStart hook. |
+| `.switchboard/cache.json` | no (ignored) | L1 lease snapshot `{fetchedAt, leases}`; refreshed by every hub hook response. |
+
+## Hook modes (`node .switchboard/hook.mjs <mode>`)
+
+- `pre-l1` — L1 guard: denies an edit to a path the ≤90s-old local snapshot shows
+  leased to another session; otherwise silent. Never grants; a stale snapshot fails open.
+- `session-start` — auto-join: ensures `local.json`, creates/switches to the
+  `switchboard/<sid8>` work branch when on the base branch, records the live
+  merge-base, installs the L2 git pre-commit guard, starts the heartbeat daemon,
+  registers the hub MCP server once per clone, registers the session with the hub,
+  seeds the L1 cache, and injects the hub's board-state context.
+- `post-tool-use` — micro-commit: stages + commits the edited file
+  (`[switchboard] session=<sid> <tool>: <path>`), reports the commit / Bash exit
+  code / renames to the hub, refreshes the L1 cache, then spawns `bg-sync` detached.
+- `bg-sync` — detached: pushes the session branch to origin and fetches
+  `switchboard/live`. The blocking hooks never touch the git network themselves.
+- `stop` — reports to the hub; when the hub advises a pull, fetches + rebases
+  `origin/switchboard/live` inline (a safe point). A failed rebase is aborted and
+  reported with `pullFailed: true`.
+- `session-end` — notifies the hub and stops the heartbeat daemon.
+- `heartbeat` — detached daemon; posts liveness every 20s; exits when its pidfile
+  disappears or after 20 consecutive failures.
+- `pre-commit` — L2 guard for human `git commit`: refuses a commit whose staged
+  files include a path leased to another session (fresh snapshot only).
+
+Every mode is fail-open: hub calls carry a 2.5s timeout and any error exits 0
+silently — the hub being down can never brick an agent (spec §21).
+
+## Other commands
+
+```sh
+switchboard profile "frontend, owns the design system, prefers small PRs"
+switchboard status
+switchboard uninstall
+```
+
+## Development
+
+```sh
+npm install
+npm run typecheck
+npm run build       # dist/switchboard.mjs + dist/hook.mjs
+npm test            # builds, then node:test suite (spawns the real bundles)
+```

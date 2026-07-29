@@ -1,0 +1,27 @@
+{
+  "name": "switchboard",
+  "version": "2.0.0",
+  "description": "Switchboard agent-side CLI — installs the hook tiers (L0 http, L1 cache guard, L2 pre-commit) into a repo and runs them.",
+  "type": "module",
+  "bin": {
+    "switchboard": "dist/switchboard.mjs"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && tsx --test test/cli.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.2",
+    "esbuild": "^0.28.1",
+    "tsx": "^4.20.7",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

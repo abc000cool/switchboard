@@ -1,0 +1,367 @@
+// Core hub semantics: state/WAL, leases, fast path, notices, routing, tasks,
+// sessions, and the §16 tone lint over every agent-facing string module.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { emptyState, Store } from '../src/state.ts'
+import { Wal, replayWal } from '../src/wal.ts'
+import {
+  ensureLease,
+  expireLeases,
+  findBlockingLease,
+  freeSiblings,
+  LEASE_TTL_MS,
+  releaseLease,
+} from '../src/leases.ts'
+import { decidePreToolUse, tasksCoupled } from '../src/fastpath.ts'
+import { drainForSession, pendingFor, PUSH_BUDGET, queueNotice } from '../src/notices.ts'
+import { dependentSessionIds, toRoom } from '../src/routing.ts'
+import { claimTask, createTask } from '../src/tasks.ts'
+import { GONE_AFTER_MS, livenessSweep, registerSession, STALE_AFTER_MS, touchSession } from '../src/sessions.ts'
+import type { Contract, Notice, Session } from '../src/types.ts'
+
+const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
+const T0 = 1_000_000_000_000
+
+let idCounter = 0
+const newId = () => `id-${++idCounter}`
+
+function freshStore(): Store {
+  return new Store(emptyState({ ...REPO }), null)
+}
+
+function addSession(store: Store, id: string, humanName: string, at = T0): Session {
+  return registerSession(
+    store,
+    {
+      sessionId: id,
+      cloneId: `clone-${id}`,
+      machine: `${humanName}-mbp`,
+      humanName,
+      cwd: '/repo',
+      workBranch: `switchboard/${id.slice(0, 8)}`,
+      baseSha: 'base0',
+      agentKind: 'claude-code',
+      at,
+    },
+    at,
+  )
+}
+
+// ---- state + WAL ----
+
+test('mutations bump rev and replay rebuilds identical state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+
+  addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['api/cart.ts'] }, T0)
+  assert.ok(store.state.rev > 0)
+  wal.close()
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  assert.equal(replayed.state.rev, store.state.rev)
+  assert.deepEqual(Object.keys(replayed.state.sessions), ['sess-a'])
+  assert.equal(replayed.state.tasks['T-01']?.title, 'Cart API')
+})
+
+test('volatile kinds mutate state but stay out of the WAL', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-wal2-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  addSession(store, 'sess-a', 'Maya')
+  const before = fs.readFileSync(walPath, 'utf8').split('\n').filter(Boolean).length
+  store.mutate('session.touch', { sessionId: 'sess-a', at: T0 + 5 }, T0 + 5)
+  const after = fs.readFileSync(walPath, 'utf8').split('\n').filter(Boolean).length
+  assert.equal(after, before)
+  assert.equal(store.state.sessions['sess-a']?.lastSeen, T0 + 5)
+  wal.close()
+})
+
+// ---- leases ----
+
+test('ensureLease creates then refreshes with TTL reset and path accretion', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  ensureLease(store, session, ['a.ts'], 'work', T0, newId())
+  const lease = Object.values(store.state.leases)[0]!
+  assert.equal(lease.expiresAt, T0 + LEASE_TTL_MS)
+
+  ensureLease(store, session, ['b.ts'], 'work', T0 + 1000, newId())
+  assert.equal(Object.keys(store.state.leases).length, 1)
+  assert.deepEqual(lease.paths, ['a.ts', 'b.ts'])
+  assert.equal(lease.expiresAt, T0 + 1000 + LEASE_TTL_MS)
+  assert.equal(lease.editCount, 2)
+})
+
+test('expireLeases frees paths and returns the claimed task to the pool', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'Cart', area: 'backend', suggestedPaths: ['a.ts'] }, T0)
+  claimTask(store, session.id, 'T-01', T0, newId)
+  const expired = expireLeases(store, T0 + LEASE_TTL_MS + 1)
+  assert.equal(expired.length, 1)
+  assert.equal(store.state.tasks['T-01']?.status, 'open')
+  assert.equal(findBlockingLease(store.state, 'a.ts', 'other', T0 + LEASE_TTL_MS + 2), null)
+})
+
+test('releaseLease drains deferred edits', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  const leaseId = ensureLease(store, session, ['a.ts'], 'work', T0, newId())
+  store.mutate('lease.defer', { leaseId, edit: { sessionId: 'sess-b', path: 'a.ts', toolName: 'Edit', at: T0 } }, T0)
+  const { deferredEdits } = releaseLease(store, leaseId, T0 + 1)
+  assert.equal(deferredEdits.length, 1)
+  assert.equal(store.state.leases[leaseId]?.status, 'released')
+})
+
+test('freeSiblings lists same-directory unleased files only', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  ensureLease(store, session, ['src/a.ts'], 'work', T0, newId())
+  const tree = ['src/a.ts', 'src/b.ts', 'src/c.ts', 'other/d.ts']
+  assert.deepEqual(freeSiblings(store.state, tree, 'src/a.ts', T0), ['src/b.ts', 'src/c.ts'])
+})
+
+// ---- fast path ----
+
+test('fast path: silent grant creates a lease; same-session edits refresh it', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  const r1 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0, newId })
+  assert.equal(r1.decision, 'allow')
+  const r2 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0 + 1, newId })
+  assert.equal(r2.decision, 'allow')
+  assert.equal(Object.keys(store.state.leases).length, 1)
+})
+
+test('fast path: independent overlap denies with the §16 facts', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-09', title: 'Free work', area: 'frontend' }, T0)
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, ['src/cart.ts', 'src/other.ts'], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  assert.match(r.reason!, /leased by Maya's session on Maya-mbp until/)
+  assert.match(r.reason!, /src\/other\.ts/)
+  assert.match(r.reason!, /T-09/)
+  assert.doesNotMatch(r.reason!, /\byou\b/i)
+  assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
+})
+
+test('fast path: coupled tasks defer instead of deny, and the deferred edit is recorded', () => {
+  const store = freshStore()
+  const a = addSession(store, 'sess-a', 'Maya')
+  const b = addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api.ts'] }, T0)
+  createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'in_progress', claimedBy: a.id } }, T0)
+  store.mutate('session.task', { sessionId: a.id, taskId: 'T-01' }, T0)
+  store.mutate('task.update', { taskId: 'T-02', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
+  store.mutate('session.task', { sessionId: b.id, taskId: 'T-02' }, T0)
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['api.ts'], now: T0, newId })
+
+  const r = decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['api.ts'], now: T0 + 5, newId })
+  assert.equal(r.decision, 'defer')
+  assert.match(r.reason!, /T-02 depends on T-01/)
+  const lease = Object.values(store.state.leases)[0]!
+  assert.equal(lease.deferredEdits.length, 1)
+  assert.equal(lease.deferredEdits[0]?.sessionId, 'sess-b')
+})
+
+test('tasksCoupled links tasks through a shared contract', () => {
+  const store = freshStore()
+  const contract: Contract = {
+    id: 'http_route:POST /api/cart',
+    kind: 'http_route',
+    name: 'POST /api/cart',
+    definedIn: 'api/cart.ts',
+    consumedBy: ['ui/cart.tsx'],
+    version: 1,
+    lastChangedBy: null,
+    lifecycle: 'implemented',
+    parties: [],
+  }
+  store.mutate('contract.upsert', { contract }, T0)
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api/cart.ts'] }, T0)
+  createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', suggestedPaths: ['ui/cart.tsx'] }, T0)
+  assert.equal(tasksCoupled(store.state, store.state.tasks['T-01']!, store.state.tasks['T-02']!), true)
+})
+
+test('fast path: unknown session fails open with a board flag', () => {
+  const store = freshStore()
+  const r = decidePreToolUse(store, [], { sessionId: 'ghost', toolName: 'Edit', paths: ['a.ts'], now: T0, newId })
+  assert.equal(r.decision, 'allow')
+  assert.match(store.state.activity.at(-1)!.text, /unregistered session/)
+})
+
+// ---- notices ----
+
+function notice(over: Partial<Notice>): Notice {
+  return {
+    id: newId(),
+    toSessionId: 'sess-a',
+    kind: 'info',
+    severity: 'info',
+    message: 'A fact.',
+    at: T0,
+    delivered: false,
+    ...over,
+  }
+}
+
+test('notices dedup by (kind, relatedSessionId, contractName): newest wins', () => {
+  const store = freshStore()
+  queueNotice(store, notice({ kind: 'contract_changed', contractName: 'POST /api/cart', message: 'Old shape.' }), T0)
+  queueNotice(store, notice({ kind: 'contract_changed', contractName: 'POST /api/cart', message: 'New shape.' }), T0 + 1)
+  const pending = pendingFor(store.state, 'sess-a')
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0]?.message, 'New shape.')
+})
+
+test('drain fills by priority within the hard budget, drops whole, logs, and appends the pointer', () => {
+  const store = freshStore()
+  const big = 'F'.repeat(1500) + '.'
+  queueNotice(store, notice({ kind: 'progress', message: `p ${big}` }), T0)
+  queueNotice(store, notice({ kind: 'sync_event', message: `s ${big}` }), T0 + 1)
+  queueNotice(store, notice({ kind: 'overlap_denied', severity: 'block', message: `b ${big}` }), T0 + 2)
+  queueNotice(store, notice({ kind: 'semantic_conflict', message: `c ${big}` }), T0 + 3)
+  const { context } = drainForSession(store, 'sess-a', T0 + 10)
+  assert.ok(context!.length <= PUSH_BUDGET)
+  assert.match(context!, /^b F/) // blocking notice always gets through, first
+  assert.match(context!, /c F/) // then semantic conflict
+  assert.match(context!, /additional notice(s)? pending\. hub_get_notices/)
+  assert.doesNotMatch(context!, /p F/) // lowest priority dropped whole
+  assert.match(store.state.activity.at(-1)!.text, /deferred to hub_get_notices/)
+  // Dropped notices stay pullable.
+  assert.ok(pendingFor(store.state, 'sess-a').length >= 1)
+})
+
+// ---- routing ----
+
+test('room notices expand per live session plus a dashboard copy', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  toRoom(store, { id: newId(), kind: 'finding', severity: 'info', message: 'A fact for the room.', at: T0 }, T0)
+  assert.equal(pendingFor(store.state, 'sess-a').length, 1)
+  assert.equal(pendingFor(store.state, 'sess-b').length, 1)
+  assert.equal(pendingFor(store.state, 'dashboard').length, 1)
+})
+
+test('dependentSessionIds follows dependsOn edges and contract links', () => {
+  const store = freshStore()
+  const a = addSession(store, 'sess-a', 'Maya')
+  const b = addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend' }, T0)
+  createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+  store.mutate('session.task', { sessionId: a.id, taskId: 'T-01' }, T0)
+  store.mutate('session.task', { sessionId: b.id, taskId: 'T-02' }, T0)
+  assert.deepEqual(dependentSessionIds(store.state, 'sess-a'), ['sess-b'])
+  assert.deepEqual(dependentSessionIds(store.state, 'sess-b'), [])
+})
+
+// ---- tasks ----
+
+test('claiming pre-leases suggested paths and refuses when a dependency is open', () => {
+  const store = freshStore()
+  const a = addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api.ts'] }, T0)
+  createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+
+  const refused = claimTask(store, a.id, 'T-02', T0, newId)
+  assert.equal(refused.ok, false)
+  assert.equal((refused as { state: string }).state, 'blocked_by_dependencies')
+
+  const claimed = claimTask(store, a.id, 'T-01', T0, newId)
+  assert.equal(claimed.ok, true)
+  assert.equal(findBlockingLease(store.state, 'api.ts', 'someone-else', T0 + 1)?.sessionId, a.id)
+})
+
+test('claiming a task delivers stored handoff packets from done dependencies', () => {
+  const store = freshStore()
+  const a = addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend' }, T0)
+  createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done', handoffPacket: 'T-01 done: the route accepts variantId.' } }, T0)
+  const res = claimTask(store, a.id, 'T-02', T0 + 1, newId)
+  assert.equal(res.ok, true)
+  assert.equal((res as { handoffPacket?: string }).handoffPacket, 'T-01 done: the route accepts variantId.')
+  assert.ok(pendingFor(store.state, 'sess-a').some((n) => n.kind === 'sequencing'))
+})
+
+// ---- sessions ----
+
+test('liveness walks active→idle→stale→gone; gone frees leases and returns tasks', () => {
+  const store = freshStore()
+  const a = addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api.ts'] }, T0)
+  claimTask(store, a.id, 'T-01', T0, newId)
+
+  livenessSweep(store, T0 + STALE_AFTER_MS + 1, newId)
+  assert.equal(store.state.sessions['sess-a']?.status, 'stale')
+
+  livenessSweep(store, T0 + STALE_AFTER_MS + GONE_AFTER_MS + 2, newId)
+  assert.equal(store.state.sessions['sess-a']?.status, 'gone')
+  assert.equal(store.state.tasks['T-01']?.status, 'open')
+  assert.equal(Object.values(store.state.leases)[0]?.status, 'expired')
+})
+
+test('a quiet session touching again becomes active with a reconnect notice', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  livenessSweep(store, T0 + STALE_AFTER_MS + 1, newId)
+  touchSession(store, 'sess-a', T0 + STALE_AFTER_MS + 2)
+  assert.equal(store.state.sessions['sess-a']?.status, 'active')
+  assert.ok(pendingFor(store.state, 'dashboard').some((n) => n.kind === 'peer_reconnected'))
+})
+
+// ---- §16 tone lint ----
+
+test('agent-facing string modules contain no imperatives, no second person, no policy language', () => {
+  const srcDir = path.join(import.meta.dirname, '..', 'src')
+  const stringFiles: string[] = []
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.name === 'messages.ts' || entry.name === 'strings.ts' || entry.name === 'mcp-strings.ts') {
+        stringFiles.push(full)
+      }
+    }
+  }
+  walk(srcDir)
+  assert.ok(stringFiles.length >= 1, 'expected at least messages.ts')
+
+  const forbidden = [
+    /\byou must\b/i,
+    /\bdo not\b/i,
+    /\bdon['’]t\b/i,
+    /\bplease\b/i,
+    /\byou should\b/i,
+    /\byou need\b/i,
+    /\bclaim scope first\b/i,
+    /\btake task\b/i,
+    /\bwait for\b/i,
+  ]
+  for (const file of stringFiles) {
+    const content = fs.readFileSync(file, 'utf8')
+    for (const pattern of forbidden) {
+      assert.doesNotMatch(content, pattern, `${path.basename(file)} violates §16: ${pattern}`)
+    }
+  }
+})

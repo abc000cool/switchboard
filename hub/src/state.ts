@@ -1,0 +1,225 @@
+// HubState container. All writes go through Store.mutate(kind, payload): a named,
+// deterministic mutator applies the payload, rev increments, the entry lands in the WAL,
+// and subscribers (board SSE) are notified. Replay = re-applying mutators without
+// re-appending — so mutators must never read clocks or generate ids; callers pass them in.
+
+import type {
+  ActivityEntry,
+  Contract,
+  DeferredEdit,
+  HubState,
+  MachineToken,
+  Notice,
+  ScopeLease,
+  Session,
+  SyncEvent,
+  Task,
+  TeamMemberProfile,
+  WalEntry,
+} from './types.ts'
+import type { Wal } from './wal.ts'
+
+const ACTIVITY_CAP = 500
+const NOTICE_CAP = 800
+const SYNC_LOG_CAP = 500
+
+export function emptyState(repo: HubState['repo']): HubState {
+  return {
+    rev: 0,
+    repo,
+    sessions: {},
+    leases: {},
+    tasks: {},
+    contracts: {},
+    notices: [],
+    syncLog: [],
+    profiles: {},
+    repoContext: '',
+    activity: [],
+    buildStatus: 'unknown',
+    hubHealth: { lastAdjudicationMs: 0, degradedSessions: [] },
+    machineTokens: {},
+    caches: { adjudication: {}, semantic: {}, integration: {} },
+  }
+}
+
+type Mutator = (s: HubState, p: never) => void
+
+// Volatile kinds mutate state but skip the WAL: they are high-frequency liveness noise
+// (heartbeats, divergence counters) that is rebuilt from reality after a restart anyway.
+const VOLATILE_KINDS = new Set(['session.touch', 'session.divergence'])
+
+const mutators = {
+  'session.register': (s: HubState, p: { session: Session }) => {
+    s.sessions[p.session.id] = p.session
+  },
+  'session.touch': (s: HubState, p: { sessionId: string; at: number }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.lastSeen = p.at
+  },
+  'session.status': (s: HubState, p: { sessionId: string; status: Session['status'] }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.status = p.status
+  },
+  'session.health': (s: HubState, p: { sessionId: string; state: Session['health']['state']; lastError?: string }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.health = { state: p.state, lastError: p.lastError }
+  },
+  'session.prompt': (s: HubState, p: { sessionId: string; prompt: string }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.lastPrompt = p.prompt
+  },
+  'session.task': (s: HubState, p: { sessionId: string; taskId: string | null }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.currentTaskId = p.taskId
+  },
+  'session.divergence': (
+    s: HubState,
+    p: { sessionId: string; baseSha?: string; behindLive?: number; lastPullAt?: number; lastPullOk?: boolean },
+  ) => {
+    const sess = s.sessions[p.sessionId]
+    if (!sess) return
+    if (p.baseSha !== undefined) sess.sync.baseSha = p.baseSha
+    if (p.behindLive !== undefined) sess.sync.behindLive = p.behindLive
+    if (p.lastPullAt !== undefined) sess.sync.lastPullAt = p.lastPullAt
+    if (p.lastPullOk !== undefined) sess.sync.lastPullOk = p.lastPullOk
+  },
+
+  'lease.create': (s: HubState, p: { lease: ScopeLease }) => {
+    s.leases[p.lease.id] = p.lease
+  },
+  'lease.refresh': (s: HubState, p: { leaseId: string; expiresAt: number; editCount?: number }) => {
+    const l = s.leases[p.leaseId]
+    if (!l) return
+    l.expiresAt = p.expiresAt
+    if (p.editCount !== undefined) l.editCount = p.editCount
+  },
+  'lease.addPaths': (s: HubState, p: { leaseId: string; paths: string[] }) => {
+    const l = s.leases[p.leaseId]
+    if (!l) return
+    for (const path of p.paths) if (!l.paths.includes(path)) l.paths.push(path)
+  },
+  'lease.status': (s: HubState, p: { leaseId: string; status: ScopeLease['status'] }) => {
+    const l = s.leases[p.leaseId]
+    if (l) l.status = p.status
+  },
+  'lease.defer': (s: HubState, p: { leaseId: string; edit: DeferredEdit }) => {
+    const l = s.leases[p.leaseId]
+    if (l) l.deferredEdits.push(p.edit)
+  },
+  'lease.commitRange': (s: HubState, p: { leaseId: string; commitRange: { from: string; to: string } }) => {
+    const l = s.leases[p.leaseId]
+    if (l) l.commitRange = p.commitRange
+  },
+
+  'task.create': (s: HubState, p: { task: Task }) => {
+    s.tasks[p.task.id] = p.task
+  },
+  'task.update': (s: HubState, p: { taskId: string; patch: Partial<Task> }) => {
+    const t = s.tasks[p.taskId]
+    if (t) Object.assign(t, p.patch)
+  },
+
+  'contract.upsert': (s: HubState, p: { contract: Contract }) => {
+    s.contracts[p.contract.id] = p.contract
+  },
+  'contract.update': (s: HubState, p: { contractId: string; patch: Partial<Contract> }) => {
+    const c = s.contracts[p.contractId]
+    if (c) Object.assign(c, p.patch)
+  },
+  'contract.replaceAll': (s: HubState, p: { contracts: Record<string, Contract> }) => {
+    s.contracts = p.contracts
+  },
+
+  'notice.queue': (s: HubState, p: { notice: Notice }) => {
+    s.notices.push(p.notice)
+    if (s.notices.length > NOTICE_CAP) {
+      // Never drop undelivered notices; trim oldest delivered first.
+      const delivered = s.notices.filter((n) => n.delivered)
+      const excess = s.notices.length - NOTICE_CAP
+      const dropIds = new Set(delivered.slice(0, excess).map((n) => n.id))
+      s.notices = s.notices.filter((n) => !dropIds.has(n.id))
+    }
+  },
+  'notice.delivered': (s: HubState, p: { ids: string[] }) => {
+    const ids = new Set(p.ids)
+    for (const n of s.notices) if (ids.has(n.id)) n.delivered = true
+  },
+  'notice.replace': (s: HubState, p: { removeIds: string[]; notice: Notice }) => {
+    const ids = new Set(p.removeIds)
+    s.notices = s.notices.filter((n) => !ids.has(n.id))
+    s.notices.push(p.notice)
+  },
+
+  'sync.record': (s: HubState, p: { event: SyncEvent }) => {
+    s.syncLog.push(p.event)
+    if (s.syncLog.length > SYNC_LOG_CAP) s.syncLog = s.syncLog.slice(-SYNC_LOG_CAP)
+  },
+  'build.status': (s: HubState, p: { status: HubState['buildStatus'] }) => {
+    s.buildStatus = p.status
+  },
+
+  'profile.upsert': (s: HubState, p: { profile: TeamMemberProfile }) => {
+    s.profiles[p.profile.humanId] = p.profile
+  },
+  'repoContext.set': (s: HubState, p: { text: string }) => {
+    s.repoContext = p.text
+  },
+
+  'activity.add': (s: HubState, p: { entry: ActivityEntry }) => {
+    s.activity.push(p.entry)
+    if (s.activity.length > ACTIVITY_CAP) s.activity = s.activity.slice(-ACTIVITY_CAP)
+  },
+
+  'machineToken.add': (s: HubState, p: { token: MachineToken }) => {
+    s.machineTokens[p.token.token] = p.token
+  },
+
+  'cache.set': (s: HubState, p: { cache: keyof HubState['caches']; key: string; value: string }) => {
+    s.caches[p.cache][p.key] = p.value
+  },
+
+  'hubHealth.adjudicationMs': (s: HubState, p: { ms: number }) => {
+    s.hubHealth.lastAdjudicationMs = p.ms
+  },
+  'hubHealth.degraded': (s: HubState, p: { sessionIds: string[] }) => {
+    s.hubHealth.degradedSessions = p.sessionIds
+  },
+} satisfies Record<string, (s: HubState, p: any) => void>
+
+export type MutationKind = keyof typeof mutators
+export type MutationPayload<K extends MutationKind> = Parameters<(typeof mutators)[K]>[1]
+
+export class Store {
+  state: HubState
+  private wal: Wal | null
+  private subscribers = new Set<(rev: number) => void>()
+
+  constructor(initial: HubState, wal: Wal | null) {
+    this.state = initial
+    this.wal = wal
+  }
+
+  mutate<K extends MutationKind>(kind: K, payload: MutationPayload<K>, at: number): void {
+    const fn = mutators[kind] as (s: HubState, p: MutationPayload<K>) => void
+    fn(this.state, payload)
+    this.state.rev += 1
+    if (this.wal && !VOLATILE_KINDS.has(kind)) {
+      this.wal.append({ rev: this.state.rev, at, kind, payload })
+    }
+    for (const sub of this.subscribers) sub(this.state.rev)
+  }
+
+  /** Replay path: apply a WAL entry without re-appending or notifying. */
+  applyReplay(entry: WalEntry): void {
+    const fn = (mutators as Record<string, Mutator>)[entry.kind]
+    if (!fn) return // unknown kind from a future/older version: skip, state stays consistent
+    ;(fn as (s: HubState, p: unknown) => void)(this.state, entry.payload)
+    this.state.rev = entry.rev
+  }
+
+  subscribe(fn: (rev: number) => void): () => void {
+    this.subscribers.add(fn)
+    return () => this.subscribers.delete(fn)
+  }
+}

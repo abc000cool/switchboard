@@ -1,0 +1,178 @@
+// Every agent-facing string in the product is built here, and only here (spec §16):
+// factual statements of state — no commands, no policy language, no second person.
+// The tone-lint unit test scans this module; new agent-facing text belongs in it.
+
+import type { Contract, ScopeLease, Session, SyncEvent, Task } from './types.ts'
+
+export function clock(at: number): string {
+  const d = new Date(at)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+function list(items: string[]): string {
+  return items.join(', ')
+}
+
+export function denialReason(args: {
+  path: string
+  holder: Session
+  lease: ScopeLease
+  freeSiblings: string[]
+  openTasks: Task[]
+}): string {
+  const { path, holder, lease, freeSiblings, openTasks } = args
+  const parts = [
+    `${path} is leased by ${holder.humanName}'s session on ${holder.machine} until ${clock(lease.expiresAt)}.`,
+  ]
+  if (lease.intent) parts.push(`Recorded intent for that lease: ${lease.intent}.`)
+  if (freeSiblings.length > 0) parts.push(`Currently unleased in the same directory: ${list(freeSiblings)}.`)
+  if (openTasks.length > 0) {
+    parts.push(`Open and unassigned: ${list(openTasks.map((t) => `${t.id} (${t.title})`))}.`)
+  }
+  return parts.join(' ')
+}
+
+export function deferReason(args: {
+  path: string
+  holder: Session
+  lease: ScopeLease
+  holderTask: Task | null
+  requesterTask: Task | null
+}): string {
+  const { path, holder, lease, holderTask, requesterTask } = args
+  const parts = [
+    `${path} is leased by ${holder.humanName}'s session on ${holder.machine} until ${clock(lease.expiresAt)}.`,
+  ]
+  if (holderTask && requesterTask) {
+    parts.push(`${requesterTask.id} depends on ${holderTask.id}, which is in progress.`)
+  }
+  parts.push(`This edit is queued behind that lease; a sequencing notice reports when the paths free.`)
+  return parts.join(' ')
+}
+
+export function sequencingFreed(args: {
+  path: string
+  releasedBy: Session
+  task: Task | null
+  handoffPacket?: string
+}): string {
+  const { path, releasedBy, task, handoffPacket } = args
+  const parts = [`The lease on ${path} held by ${releasedBy.humanName}'s session has been released.`]
+  if (task) parts.push(`${task.id} (${task.title}) is ${task.status}.`)
+  if (handoffPacket) parts.push(handoffPacket)
+  return parts.join(' ')
+}
+
+export function leaseExpired(args: { lease: ScopeLease; holder: Session | null; task: Task | null }): string {
+  const { lease, holder, task } = args
+  const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
+  const parts = [`The lease on ${list(lease.paths)} held by ${who} expired at ${clock(lease.expiresAt)}.`]
+  if (task) parts.push(`${task.id} returned to the open pool.`)
+  return parts.join(' ')
+}
+
+export function syncEventLine(args: { event: SyncEvent; bySession: Session | null; task: Task | null }): string {
+  const { event, bySession, task } = args
+  const who = bySession ? `${bySession.humanName}'s session` : `session ${event.sessionId.slice(0, 8)}`
+  const what = event.kind === 'revert' ? 'reverted' : 'synced to switchboard/live'
+  const parts = [
+    `${task ? `${task.id} (${task.title})` : `Task ${event.taskId}`} from ${who} ${what}: ${event.files.length} file${event.files.length === 1 ? '' : 's'} (${list(event.files.slice(0, 6))}${event.files.length > 6 ? ', …' : ''}).`,
+  ]
+  if (event.contractsTouched.length > 0) parts.push(`Contracts touched: ${list(event.contractsTouched)}.`)
+  return parts.join(' ')
+}
+
+export function buildGateRed(args: { taskId: string; output: string }): string {
+  return `Build failed at sync point for ${args.taskId}: ${args.output} The task remains in progress and its lease is retained.`
+}
+
+export function buildGateTimeout(args: { taskId: string }): string {
+  return `The build at sync point for ${args.taskId} timed out once and again on retry. The merge is held; the task remains in progress and its lease is retained.`
+}
+
+export function contractProposed(args: { contract: Contract; proposer: Session; settleSeconds: number }): string {
+  const { contract, proposer, settleSeconds } = args
+  return `Contract ${contract.name} v${contract.version} proposed by ${proposer.humanName}'s session: ${contract.proposedShape ?? '(shape unspecified)'}. Settling window closes in ${settleSeconds} seconds.`
+}
+
+export function contractAgreed(args: { contract: Contract }): string {
+  return `Contract ${args.contract.name} v${args.contract.version} is agreed: ${args.contract.proposedShape ?? '(shape as proposed)'}.`
+}
+
+export function contractImplemented(args: { contract: Contract }): string {
+  return `Contract ${args.contract.name} v${args.contract.version} is implemented and pinned to the latest sync.`
+}
+
+export function contractDrift(args: {
+  definerPath: string
+  editor: Session
+  contract: Contract
+  consumerPath: string
+  minutesAgo: number
+}): string {
+  const { definerPath, editor, contract, consumerPath, minutesAgo } = args
+  const ago = minutesAgo < 1 ? 'under a minute ago' : `${Math.round(minutesAgo)} minute${Math.round(minutesAgo) === 1 ? '' : 's'} ago`
+  return `${definerPath} was modified by ${editor.humanName}'s session ${ago}. It defines ${contract.name}, which ${consumerPath} consumes.`
+}
+
+export function staleContext(args: { changedFile: string; contract: Contract; detail: string; secondsAgo: number }): string {
+  const { changedFile, contract, detail, secondsAgo } = args
+  return `Files synced ${secondsAgo} seconds ago include ${changedFile}. The recorded intent for this session references ${contract.name}. ${detail} The shape the current work assumes is no longer current.`
+}
+
+export function peerDisconnected(args: {
+  peer: Session
+  sinceSeconds: number
+  task: Task | null
+  leasePaths: string[]
+  leaseFreesInSeconds: number | null
+}): string {
+  const { peer, sinceSeconds, task, leasePaths, leaseFreesInSeconds } = args
+  const parts = [`${peer.humanName}'s session on ${peer.machine} went stale ${sinceSeconds}s ago.`]
+  if (task) parts.push(`${task.id} is paused.`)
+  if (leasePaths.length > 0 && leaseFreesInSeconds !== null) {
+    parts.push(`Its lease on ${list(leasePaths)} frees in ${leaseFreesInSeconds}s.`)
+  }
+  return parts.join(' ')
+}
+
+export function peerReconnected(args: { peer: Session }): string {
+  return `${args.peer.humanName}'s session on ${args.peer.machine} is active again.`
+}
+
+export function agentErrorLine(args: { session: Session; detail: string }): string {
+  return `${args.session.humanName}'s session reported repeated tool failures: ${args.detail}.`
+}
+
+export function noteRelay(args: { from: Session; text: string }): string {
+  return `Note from ${args.from.humanName}'s session: ${args.text}`
+}
+
+export function findingRelay(args: { from: Session; text: string; relatedPath?: string; contractName?: string }): string {
+  const parts = [`Finding from ${args.from.humanName}'s session: ${args.text}`]
+  if (args.relatedPath) parts.push(`Related path: ${args.relatedPath}.`)
+  if (args.contractName) parts.push(`Related contract: ${args.contractName}.`)
+  return parts.join(' ')
+}
+
+export function helpWanted(args: { from: Session; text: string }): string {
+  return `${args.from.humanName}'s session reports itself blocked: ${args.text}`
+}
+
+export function overflowPointer(count: number): string {
+  return `Switchboard: ${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
+}
+
+export function revertLanded(args: { task: Task; by: string; reason: string }): string {
+  return `${args.task.id} (${args.task.title}) was reverted by ${args.by}. Reason given: ${args.reason}. The task returned to the open pool and its paths are free.`
+}
+
+export function taskReturnedToPool(args: { task: Task; commitsPreserved: boolean }): string {
+  return `${args.task.id} (${args.task.title}) returned to the open pool.${args.commitsPreserved ? ' Its micro-commits are preserved on the session branch for the next claimant.' : ''}`
+}
+
+export function noLeaseForPath(path: string, sessionId: string): string {
+  return `No lease exists for ${path} under session ${sessionId.slice(0, 8)}.`
+}

@@ -1,0 +1,136 @@
+// Session-level revert (spec §7): one call undoes a task's landed squash commit on
+// the live branch, through the SAME build gate as any sync — a revert that breaks
+// the build is held exactly like a red merge. On green the task returns to the open
+// pool, the claimant's lease frees, the room hears a finding, and stale-context
+// detection is queued for dependents.
+
+import type { SyncEvent } from '../types.ts'
+import { releaseLease } from '../leases.ts'
+import { returnTaskToPool } from '../tasks.ts'
+import { toDashboard, toRoom, toSession } from '../routing.ts'
+import { revertLanded } from '../messages.ts'
+import { revertHeldRed, revertHeldTimeout } from './strings.ts'
+import { emitSequencingNotices, touchedContracts, type SyncDeps, type SyncResult } from './engine.ts'
+
+export async function performRevert(
+  deps: SyncDeps,
+  args: { taskId: string; invoker: string; reason: string },
+): Promise<SyncResult> {
+  const { store, repo } = deps
+  const task = store.state.tasks[args.taskId]
+  if (!task) return { result: 'error', reason: `no task ${args.taskId}` }
+  // Only a green-synced (done) task has commits on live to revert. After a revert the
+  // task is open again, so this guard also prevents double-reverting the same sync.
+  if (task.status !== 'done' || !task.liveSha) {
+    return { result: 'error', reason: `${task.id} has no synced commits on ${repo.liveBranch}` }
+  }
+  const claimant = task.claimedBy
+  const claimantSession = claimant ? (store.state.sessions[claimant] ?? null) : null
+
+  if (!(await repo.fetch())) return { result: 'error', reason: 'fetch failed' }
+
+  const revert = await repo.revertShas({
+    shas: [task.liveSha],
+    message: `[switchboard] revert task=${task.id} by=${args.invoker}: ${args.reason}`,
+  })
+  if (!revert.ok) {
+    const at = deps.now()
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at,
+          text: `Revert of ${task.id}: git revert failed (${revert.reason}). The clone was reset clean; ${repo.liveBranch} is unchanged.`,
+          severity: 'warn',
+        },
+      },
+      at,
+    )
+    return { result: 'error', reason: revert.reason }
+  }
+
+  const gate = await deps.gate({
+    cwd: repo.dir,
+    buildCmd: deps.config.buildCmd,
+    testCmd: deps.config.testCmd,
+    timeoutMs: deps.config.gateTimeoutMs,
+  })
+
+  if (gate.result !== 'green') {
+    await repo.resetToRemote(repo.liveBranch)
+    const at = deps.now()
+    const message =
+      gate.result === 'timeout'
+        ? revertHeldTimeout({ taskId: task.id, liveBranch: repo.liveBranch })
+        : revertHeldRed({ taskId: task.id, liveBranch: repo.liveBranch, output: gate.output.trim() })
+    const draft = {
+      id: deps.newId(),
+      kind: 'sync_event' as const,
+      severity: 'block' as const,
+      message,
+      relatedSessionId: claimant ?? undefined,
+      relatedPaths: revert.files,
+      at,
+    }
+    if (claimantSession) toSession(store, claimantSession.id, draft, at)
+    else toDashboard(store, draft, at)
+    store.mutate('build.status', { status: 'failing' }, at)
+    store.mutate(
+      'activity.add',
+      { entry: { at, text: `Build gate ${gate.result} for the revert of ${task.id}: the revert is held.`, severity: 'block' } },
+      at,
+    )
+    return { result: 'red' }
+  }
+
+  if (!(await repo.push(repo.liveBranch))) {
+    await repo.resetToRemote(repo.liveBranch)
+    return { result: 'error', reason: 'push failed' }
+  }
+
+  const at = deps.now()
+  const event: SyncEvent = {
+    id: deps.newId(),
+    rev: store.state.rev,
+    sessionId: claimant ?? '',
+    taskId: task.id,
+    files: revert.files,
+    contractsTouched: touchedContracts(store.state, revert.files),
+    buildResult: 'green',
+    kind: 'revert',
+    sha: revert.sha,
+    at,
+  }
+  store.mutate('sync.record', { event }, at)
+
+  // Free any lease still held for this task, draining deferred edits (mid-task
+  // reverts; a lease released at sync time is already gone and this is a no-op).
+  for (const lease of Object.values(store.state.leases)) {
+    if (lease.taskId !== task.id || lease.status !== 'held') continue
+    const { deferredEdits } = releaseLease(store, lease.id, at)
+    if (claimantSession) {
+      emitSequencingNotices(store, deps.newId, claimantSession, store.state.tasks[task.id] ?? null, deferredEdits, at)
+    }
+  }
+
+  returnTaskToPool(store, task.id, at, true)
+
+  toRoom(
+    store,
+    {
+      id: deps.newId(),
+      kind: 'finding',
+      severity: 'warn',
+      message: revertLanded({ task, by: args.invoker, reason: args.reason }),
+      relatedSessionId: claimant ?? undefined,
+      relatedPaths: revert.files,
+      at,
+    },
+    at,
+  )
+
+  store.mutate('build.status', { status: 'passing' }, at)
+  deps.enqueue({ kind: 'stale_context', payload: { syncEventId: event.id } })
+
+  return { result: 'green', sha: revert.sha }
+}
