@@ -1,0 +1,286 @@
+// Switchboard v2 domain model — spec Part VII with the deltas in ARCHITECTURE.md §7.
+// Everything the hub knows lives in HubState; every mutation bumps `rev` and lands in the WAL.
+
+export type LeaseStatus = 'held' | 'released' | 'expired' | 'deferred'
+
+export type DeferredEdit = {
+  sessionId: string
+  path: string
+  toolName: string
+  at: number
+}
+
+export type ScopeLease = {
+  id: string
+  sessionId: string
+  humanId: string
+  taskId: string | null
+  paths: string[]
+  status: LeaseStatus
+  grantedAt: number
+  expiresAt: number
+  intent: string
+  editCount: number
+  commitRange?: { from: string; to: string }
+  /** Edits queued behind this lease (defer-over-deny); drained into sequencing notices on release. */
+  deferredEdits: DeferredEdit[]
+}
+
+export type SessionStatus = 'active' | 'idle' | 'stale' | 'gone'
+export type AgentKind = 'claude-code' | 'codex' | 'other'
+export type HealthState = 'working' | 'blocked' | 'waiting_sync' | 'erroring' | 'replanning'
+
+export type Session = {
+  id: string
+  humanId: string
+  humanName: string
+  machine: string
+  /** Which repo clone this session runs in; MCP identity binds machine token → clone → active session. */
+  cloneId: string
+  agentKind: AgentKind
+  status: SessionStatus
+  lastSeen: number
+  lastPrompt: string
+  currentTaskId: string | null
+  color: string
+  sync: {
+    workBranch: string
+    /** Tip of switchboard/live this clone last successfully based itself on. */
+    baseSha: string
+    behindLive: number
+    lastPullAt: number
+    lastPullOk: boolean
+  }
+  health: {
+    state: HealthState
+    lastError?: string
+  }
+}
+
+export type TaskArea = 'frontend' | 'backend' | 'infra' | 'tests'
+export type TaskStatus = 'open' | 'in_progress' | 'blocked' | 'done'
+
+export type Task = {
+  id: string
+  title: string
+  area: TaskArea
+  suggestedPaths: string[]
+  dependsOn: string[]
+  status: TaskStatus
+  claimedBy: string | null
+  /** Stored briefing for dependents; also delivered at claim time (§14). */
+  handoffPacket?: string
+  /** Set on completion; enables session-level revert (§7). */
+  commitRange?: { from: string; to: string }
+  summary?: string
+  /** Squash commit this task landed as on the live branch (set on green sync); the §7 revert target. */
+  liveSha?: string
+}
+
+export type ContractKind = 'http_route' | 'type' | 'component_prop' | 'env_var'
+export type ContractLifecycle = 'proposed' | 'agreed' | 'implemented' | 'changed'
+
+export type Contract = {
+  id: string
+  kind: ContractKind
+  name: string
+  definedIn: string
+  consumedBy: string[]
+  version: number
+  lastChangedBy: string | null
+  lifecycle: ContractLifecycle
+  proposedShape?: string
+  settlesAt?: number
+  /** Session ids party to the open negotiation (§10–11). */
+  parties: string[]
+}
+
+export const NOTICE_KINDS = [
+  'overlap_denied',
+  'semantic_conflict',
+  'contract_proposed',
+  'contract_changed',
+  'sequencing',
+  'sync_event',
+  'stale_context',
+  'peer_disconnected',
+  'peer_reconnected',
+  'agent_error',
+  'finding',
+  'help_wanted',
+  'progress',
+  'info',
+] as const
+export type NoticeKind = (typeof NOTICE_KINDS)[number]
+
+export type NoticeSeverity = 'block' | 'warn' | 'info'
+
+export type Notice = {
+  id: string
+  toSessionId: string | 'dashboard' | 'room'
+  kind: NoticeKind
+  severity: NoticeSeverity
+  /** Factual statement of state — never imperative (§16). Enforced by the tone lint test. */
+  message: string
+  relatedSessionId?: string
+  contractName?: string
+  relatedPaths?: string[]
+  at: number
+  delivered: boolean
+  /** Ids of notices collapsed into this one by slow-path compaction. */
+  compactedFrom?: string[]
+}
+
+export type SyncEvent = {
+  id: string
+  rev: number
+  sessionId: string
+  taskId: string
+  files: string[]
+  contractsTouched: string[]
+  buildResult: 'green' | 'red' | 'timeout'
+  kind: 'merge' | 'revert'
+  /** Resulting live-branch commit for this event (green merges and reverts). */
+  sha?: string
+  at: number
+}
+
+export type TeamMemberProfile = {
+  humanId: string
+  name: string
+  role: string
+  strengths: string[]
+  /** Areas/paths this human owns — powers help routing and adjudication (§26). */
+  owns: string[]
+  raw: string
+}
+
+export type ActivityEntry = {
+  at: number
+  text: string
+  sessionId?: string
+  severity: NoticeSeverity
+}
+
+export type MachineToken = {
+  token: string
+  cloneId: string
+  machine: string
+  createdAt: number
+}
+
+export type HubState = {
+  rev: number
+  repo: { name: string; remote: string; baseBranch: string; liveBranch: string }
+  sessions: Record<string, Session>
+  leases: Record<string, ScopeLease>
+  tasks: Record<string, Task>
+  contracts: Record<string, Contract>
+  notices: Notice[]
+  syncLog: SyncEvent[]
+  profiles: Record<string, TeamMemberProfile>
+  repoContext: string
+  activity: ActivityEntry[]
+  buildStatus: 'unknown' | 'passing' | 'failing'
+  hubHealth: { lastAdjudicationMs: number; degradedSessions: string[] }
+  machineTokens: Record<string, MachineToken>
+  /** Slow-path result caches (spec §2/§15): key → stringified result. WAL-logged like all state. */
+  caches: {
+    adjudication: Record<string, string>
+    semantic: Record<string, string>
+    integration: Record<string, string>
+  }
+}
+
+/** One WAL line: the mutation kind + payload that, replayed in order, rebuilds HubState. */
+export type WalEntry = {
+  rev: number
+  at: number
+  kind: string
+  payload: unknown
+}
+
+// ---- Fast path (§2, §3) ----
+
+export type FastPathRequest = {
+  sessionId: string
+  toolName: string
+  /** Repo-relative paths the tool call would modify; empty for non-edit tools. */
+  paths: string[]
+}
+
+export type FastPathDecision = {
+  decision: 'allow' | 'deny' | 'defer'
+  /** Factual §16 reason; present iff decision is deny or defer. */
+  reason?: string
+  /** Notices drained for this session, already budget-trimmed (§17). */
+  attachContext: string[]
+}
+
+// ---- Hook wire types (hub ⇄ cli) ----
+
+export type HookEventName =
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'UserPromptSubmit'
+  | 'SessionStart'
+  | 'Stop'
+
+export type HookCommon = {
+  sessionId: string
+  cloneId: string
+  machine: string
+  at: number
+}
+
+export type PreToolUseBody = HookCommon & {
+  toolName: string
+  paths: string[]
+}
+
+export type PostToolUseBody = HookCommon & {
+  toolName: string
+  paths: string[]
+  /** Micro-commit made for this edit, when the tool changed files. */
+  commit?: { sha: string; files: string[]; branch: string }
+  /** Renames/deletes detected via git status: old and new paths both count (§5 edge rules). */
+  renames?: { from: string; to: string }[]
+  /** Bash exit code when toolName is Bash — the §2 integration signal. */
+  exitCode?: number
+  command?: string
+  /** Clone's current live-base sha, for divergence bookkeeping. */
+  baseSha?: string
+}
+
+export type SessionStartBody = HookCommon & {
+  humanName: string
+  cwd: string
+  workBranch: string
+  baseSha: string
+  agentKind: AgentKind
+}
+
+export type UserPromptSubmitBody = HookCommon & {
+  prompt: string
+}
+
+export type StopBody = HookCommon & {
+  baseSha?: string
+  /** Set on the follow-up POST after a safe-point pull failed (rebase aborted). */
+  pullFailed?: boolean
+}
+
+/** What the hub returns to every hook call; cli/hook.ts translates this to Claude Code stdout JSON. */
+export type HookResponse = {
+  decision?: 'allow' | 'deny'
+  reason?: string
+  /** Text to inject into the agent's context, already §17-budgeted. */
+  context?: string
+  /** L1 lease-snapshot refresh: repo-relative path → {sessionId, humanName, expiresAt}. */
+  leaseSnapshot?: Record<string, { sessionId: string; humanName: string; expiresAt: number }>
+  /** Set when the clone should fetch+rebase switchboard/live at its next safe point. */
+  pullAdvised?: boolean
+  liveTip?: string
+}
+
+export const PROTOCOL_VERSION = 2

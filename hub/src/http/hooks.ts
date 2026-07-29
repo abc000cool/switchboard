@@ -1,0 +1,334 @@
+// Hub-side hook endpoints. Two wire dialects arrive here:
+//  - Native `http` hooks (PreToolUse, UserPromptSubmit) POST Claude Code's own stdin
+//    JSON (session_id, tool_name, tool_input, cwd, ...) and expect hookSpecificOutput.
+//  - Command hooks (hook.mjs) POST our wire types from types.ts and get HookResponse.
+// The PreToolUse handler is the fast path: in-memory work only, nothing awaited.
+
+import path from 'node:path'
+import type { Store } from '../state.ts'
+import type {
+  HookResponse,
+  PostToolUseBody,
+  ScopeLease,
+  SessionStartBody,
+  StopBody,
+} from '../types.ts'
+import { decidePreToolUse } from '../fastpath.ts'
+import { drainForSession, needsCompaction } from '../notices.ts'
+import { activeLeases, ownLease } from '../leases.ts'
+import { capturePrompt, registerSession, touchSession } from '../sessions.ts'
+import { toDashboard } from '../routing.ts'
+import { agentErrorLine } from '../messages.ts'
+
+export type HookDeps = {
+  store: Store
+  newId: () => string
+  now: () => number
+  /** In-memory repo file list, refreshed by the sync engine after each sync. */
+  repoTree: () => string[]
+  liveTip: () => string | null
+  enqueue: (job: { kind: string; payload: unknown }) => void
+  /** Contract drift check on lease grant (§12); wired at integration. */
+  onLeaseActivity?: (args: { lease: ScopeLease; now: number }) => void
+}
+
+// Platform stdin JSON for native http hooks (fields we consume).
+type PlatformHookBody = {
+  session_id?: string
+  cwd?: string
+  tool_name?: string
+  tool_input?: { file_path?: string; notebook_path?: string; command?: string }
+  prompt?: string
+}
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
+/** Consecutive tool-failure counts per session (agent_error inference §18). Ephemeral by design. */
+const failureStreaks = new Map<string, number>()
+
+function repoRelative(cwd: string | undefined, filePath: string | undefined): string | null {
+  if (!filePath) return null
+  if (!cwd) return filePath
+  const rel = path.relative(cwd, filePath)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null // outside the repo: not ours to gate
+  return rel.split(path.sep).join('/')
+}
+
+function leaseSnapshot(store: Store, now: number): NonNullable<HookResponse['leaseSnapshot']> {
+  const out: NonNullable<HookResponse['leaseSnapshot']> = {}
+  for (const lease of activeLeases(store.state, now)) {
+    const holder = store.state.sessions[lease.sessionId]
+    for (const p of lease.paths) {
+      out[p] = {
+        sessionId: lease.sessionId,
+        humanName: holder?.humanName ?? lease.humanId,
+        expiresAt: lease.expiresAt,
+      }
+    }
+  }
+  return out
+}
+
+function drainWithCompaction(deps: HookDeps, sessionId: string): string | undefined {
+  if (needsCompaction(deps.store.state, sessionId)) {
+    deps.enqueue({ kind: 'compact', payload: { sessionId } })
+  }
+  return drainForSession(deps.store, sessionId, deps.now()).context
+}
+
+function pullAdvice(deps: HookDeps, sessionId: string): { pullAdvised?: boolean; liveTip?: string } {
+  const tip = deps.liveTip()
+  const session = deps.store.state.sessions[sessionId]
+  if (!tip || !session) return {}
+  if (session.sync.baseSha && session.sync.baseSha !== tip) return { pullAdvised: true, liveTip: tip }
+  return {}
+}
+
+export function createHookHandlers(deps: HookDeps) {
+  const { store, newId, now } = deps
+
+  return {
+    /** Fast path. Returns the platform hookSpecificOutput JSON. */
+    preToolUse(body: PlatformHookBody): Record<string, unknown> {
+      const at = now()
+      const sessionId = body.session_id ?? ''
+      touchSession(store, sessionId, at)
+
+      const rel = EDIT_TOOLS.has(body.tool_name ?? '')
+        ? repoRelative(body.cwd, body.tool_input?.file_path ?? body.tool_input?.notebook_path)
+        : null
+      const before = ownLease(store.state, sessionId, at)
+      const beforePaths = before ? before.paths.length : -1
+      const result = decidePreToolUse(store, deps.repoTree(), {
+        sessionId,
+        toolName: body.tool_name ?? '',
+        paths: rel ? [rel] : [],
+        now: at,
+        newId,
+      })
+
+      if (result.decision === 'allow' && rel) {
+        const lease = ownLease(store.state, sessionId, at)
+        // Drift + Tier-3 fire on lease GRANT (creation or path accretion), never on a
+        // plain TTL refresh — otherwise consumers hear drift on every keystroke (§12).
+        if (lease && lease.paths.length !== beforePaths) {
+          deps.onLeaseActivity?.({ lease, now: at })
+          deps.enqueue({ kind: 'semantic_sweep', payload: {} })
+        }
+      }
+
+      const additionalContext = drainWithCompaction(deps, sessionId)
+      const out: Record<string, unknown> = { hookEventName: 'PreToolUse' }
+      if (result.decision !== 'allow') {
+        // Spec-defer ships as deny with the queue-behind-lease facts (ARCHITECTURE §3b).
+        out.permissionDecision = 'deny'
+        out.permissionDecisionReason = result.reason
+      }
+      if (additionalContext) out.additionalContext = additionalContext
+      return Object.keys(out).length > 1 ? { hookSpecificOutput: out } : {}
+    },
+
+    /** Native http hook: intent capture. */
+    userPromptSubmit(body: PlatformHookBody): Record<string, unknown> {
+      const at = now()
+      const sessionId = body.session_id ?? ''
+      touchSession(store, sessionId, at)
+      if (body.prompt) capturePrompt(store, sessionId, body.prompt, at)
+      const additionalContext = drainWithCompaction(deps, sessionId)
+      return additionalContext
+        ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
+        : {}
+    },
+
+    sessionStart(body: SessionStartBody): HookResponse {
+      const at = now()
+      const session = registerSession(store, body, at)
+      const context = [buildSessionSeed(deps), drainForSession(store, session.id, at).context]
+        .filter(Boolean)
+        .join('\n\n')
+      return {
+        context: context || undefined,
+        leaseSnapshot: leaseSnapshot(store, at),
+        ...pullAdvice(deps, session.id),
+      }
+    },
+
+    postToolUse(body: PostToolUseBody): HookResponse {
+      const at = now()
+      touchSession(store, body.sessionId, at)
+
+      if (body.commit) {
+        const lease = ownLease(store.state, body.sessionId, at)
+        if (lease) {
+          store.mutate(
+            'lease.commitRange',
+            {
+              leaseId: lease.id,
+              commitRange: {
+                from: lease.commitRange?.from ?? body.commit.sha,
+                to: body.commit.sha,
+              },
+            },
+            at,
+          )
+        }
+      }
+      // Renames/deletes count as edits to both old and new paths (§5 edge rules).
+      if (body.renames?.length) {
+        const lease = ownLease(store.state, body.sessionId, at)
+        if (lease) {
+          store.mutate(
+            'lease.addPaths',
+            { leaseId: lease.id, paths: body.renames.flatMap((r) => [r.from, r.to]) },
+            at,
+          )
+        }
+      }
+      if (body.baseSha) {
+        store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
+      }
+
+      // Integration signal (§2): Bash exit codes feed build status + agent_error inference.
+      if (body.toolName === 'Bash' && typeof body.exitCode === 'number') {
+        const buildish = /\b(test|build|tsc|typecheck|lint|vitest|jest|pytest)\b/.test(body.command ?? '')
+        if (buildish) {
+          store.mutate('build.status', { status: body.exitCode === 0 ? 'passing' : 'failing' }, at)
+        }
+        const streak = body.exitCode === 0 ? 0 : (failureStreaks.get(body.sessionId) ?? 0) + 1
+        failureStreaks.set(body.sessionId, streak)
+        if (streak === 3) {
+          const session = store.state.sessions[body.sessionId]
+          if (session) {
+            store.mutate('session.health', { sessionId: body.sessionId, state: 'erroring', lastError: body.command?.slice(0, 120) }, at)
+            toDashboard(
+              store,
+              {
+                id: newId(),
+                kind: 'agent_error',
+                severity: 'warn',
+                message: agentErrorLine({ session, detail: `3 consecutive non-zero exits, latest: ${body.command?.slice(0, 120) ?? 'command unavailable'}` }),
+                relatedSessionId: body.sessionId,
+                at,
+              },
+              at,
+            )
+          }
+        }
+      }
+
+      return {
+        context: drainWithCompaction(deps, body.sessionId),
+        leaseSnapshot: leaseSnapshot(store, at),
+        ...pullAdvice(deps, body.sessionId),
+      }
+    },
+
+    stop(body: StopBody): HookResponse {
+      const at = now()
+      touchSession(store, body.sessionId, at)
+      if (body.baseSha) {
+        store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
+      }
+      if (body.pullFailed) {
+        // Safe-point pull failed on the clone (§5 edge rules): degraded sync badge, human notified.
+        store.mutate('session.divergence', { sessionId: body.sessionId, lastPullOk: false, lastPullAt: at }, at)
+        const session = store.state.sessions[body.sessionId]
+        if (session) {
+          store.mutate(
+            'activity.add',
+            {
+              entry: {
+                at,
+                text: `${session.humanName}'s clone could not rebase onto ${store.state.repo.liveBranch}; the rebase was aborted. The session keeps working on its held paths.`,
+                sessionId: body.sessionId,
+                severity: 'warn',
+              },
+            },
+            at,
+          )
+        }
+      }
+      deps.enqueue({ kind: 'semantic_sweep', payload: {} }) // §3 Tier 3 fires on Stop
+      return {
+        context: drainWithCompaction(deps, body.sessionId),
+        leaseSnapshot: leaseSnapshot(store, at),
+        ...pullAdvice(deps, body.sessionId),
+      }
+    },
+
+    heartbeat(body: { sessionId: string }): HookResponse {
+      touchSession(store, body.sessionId, now())
+      return {}
+    },
+
+    sessionEnd(body: { sessionId: string }): HookResponse {
+      const at = now()
+      const session = store.state.sessions[body.sessionId]
+      if (session) {
+        store.mutate('session.status', { sessionId: body.sessionId, status: 'idle' }, at)
+        store.mutate(
+          'activity.add',
+          { entry: { at, text: `${session.humanName}'s session on ${session.machine} ended.`, sessionId: session.id, severity: 'info' } },
+          at,
+        )
+      }
+      return {}
+    },
+
+    profile(body: { humanName: string; raw: string }): HookResponse {
+      deps.enqueue({
+        kind: 'context_pack',
+        payload: { humanId: body.humanName.toLowerCase(), name: body.humanName, raw: body.raw },
+      })
+      return {}
+    },
+  }
+}
+
+/** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text. */
+export function buildSessionSeed(deps: HookDeps): string {
+  const state = deps.store.state
+  const at = deps.now()
+  const lines: string[] = ['Switchboard board state at session start:']
+
+  const open = Object.values(state.tasks).filter((t) => t.status === 'open')
+  const inProgress = Object.values(state.tasks).filter((t) => t.status === 'in_progress')
+  if (open.length > 0) {
+    lines.push(`Open tasks: ${open.map((t) => `${t.id} (${t.title})`).join(', ')}.`)
+  }
+  for (const t of inProgress) {
+    const who = t.claimedBy ? state.sessions[t.claimedBy]?.humanName : null
+    lines.push(`${t.id} (${t.title}) is in progress${who ? ` with ${who}'s session` : ''}.`)
+  }
+
+  for (const session of Object.values(state.sessions)) {
+    if (session.status === 'gone') continue
+    const held = activeLeases(state, at).filter((l) => l.sessionId === session.id)
+    const paths = held.flatMap((l) => l.paths)
+    if (paths.length > 0 || session.lastPrompt) {
+      lines.push(
+        `${session.humanName}'s session on ${session.machine} is ${session.status}${paths.length ? `, holding ${paths.join(', ')}` : ''}${session.lastPrompt ? `; recorded intent: ${session.lastPrompt.slice(0, 140)}` : ''}.`,
+      )
+    }
+  }
+
+  const contracts = Object.values(state.contracts)
+  const settled = contracts.filter((c) => c.lifecycle === 'agreed' || c.lifecycle === 'implemented')
+  const openProposals = contracts.filter((c) => c.lifecycle === 'proposed')
+  if (settled.length > 0) {
+    lines.push(
+      `Settled contracts: ${settled
+        .slice(0, 20)
+        .map((c) => `${c.name} v${c.version} (${c.lifecycle}${c.proposedShape ? `: ${c.proposedShape.slice(0, 80)}` : ''})`)
+        .join('; ')}.`,
+    )
+  }
+  for (const c of openProposals) {
+    lines.push(
+      `Contract ${c.name} v${c.version} is proposed${c.proposedShape ? `: ${c.proposedShape.slice(0, 120)}` : ''}${c.settlesAt ? `; settling window closes at ${new Date(c.settlesAt).toISOString().slice(11, 16)}` : ''}.`,
+    )
+  }
+
+  lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')
+  return lines.join('\n')
+}

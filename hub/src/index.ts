@@ -1,0 +1,265 @@
+// switchboard-hub entrypoint: assemble state, WAL replay, git clone, contracts,
+// slow path, MCP, board, hook endpoints, and the timers — then listen.
+
+import crypto from 'node:crypto'
+import { loadConfig } from './config.ts'
+import { emptyState, Store } from './state.ts'
+import { Wal, replayWal } from './wal.ts'
+import { createHookHandlers } from './http/hooks.ts'
+import { createServer } from './http/server.ts'
+import { expireLeases } from './leases.ts'
+import { livenessSweep } from './sessions.ts'
+import { leaseExpired, syncEventLine } from './messages.ts'
+import { queueNotice } from './notices.ts'
+import { toRoom, toSession } from './routing.ts'
+import { HubRepo } from './sync/git.ts'
+import { runGate } from './sync/buildgate.ts'
+import { performSync } from './sync/engine.ts'
+import { performRevert } from './sync/revert.ts'
+import { updateDivergence } from './sync/divergence.ts'
+import { refreshContracts, contractsTouchedBy } from './contracts/registry.ts'
+import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts/lifecycle.ts'
+import { createSlowPath } from './slowpath/queue.ts'
+import { runStaleCheck } from './slowpath/stale.ts'
+import { ask, askJson } from './model/ask.ts'
+import { createMcp } from './mcp.ts'
+import { createBoardRoutes } from './http/board.ts'
+
+async function start(): Promise<void> {
+  const config = loadConfig(process.argv.slice(2))
+  const newId = () => crypto.randomUUID()
+  const now = () => Date.now()
+
+  const wal = new Wal(config.walPath)
+  const store = new Store(
+    emptyState({
+      name: config.repoKey,
+      remote: config.remote,
+      baseBranch: config.baseBranch,
+      liveBranch: config.liveBranch,
+    }),
+    wal,
+  )
+  const replayed = await replayWal(config.walPath, (e) => store.applyReplay(e))
+  if (replayed > 0) console.log(`[hub] replayed ${replayed} WAL entries (rev ${store.state.rev})`)
+
+  const repo = new HubRepo({
+    remote: config.remote,
+    dataDir: config.clonePath,
+    baseBranch: config.baseBranch,
+    liveBranch: config.liveBranch,
+  })
+  await repo.ensureClone()
+  await repo.ensureLiveBranch()
+  let repoTree = await repo.listTree()
+  let liveTip = await repo.tipOf(config.liveBranch)
+  refreshContracts(store, config.clonePath, repoTree, now())
+  console.log(`[hub] clone ready at ${config.clonePath}; ${repoTree.length} files; ${Object.keys(store.state.contracts).length} contracts derived`)
+
+  const slowDeps = { store, newId, now, ask, askJson, repoDir: config.clonePath }
+  const slowpath = createSlowPath(slowDeps)
+
+  const syncDeps = {
+    store,
+    repo,
+    gate: runGate,
+    config: { buildCmd: config.buildCmd, testCmd: config.testCmd, gateTimeoutMs: config.gateTimeoutMs },
+    enqueue: slowpath.enqueue,
+    newId,
+    now,
+  }
+
+  async function doSync(args: { sessionId: string; taskId: string | null; trigger: string }) {
+    const result = await performSync(syncDeps, args as never)
+    if (result.result === 'green') {
+      repoTree = await repo.listTree()
+      liveTip = await repo.tipOf(config.liveBranch)
+      refreshContracts(store, config.clonePath, repoTree, now())
+      const latest = store.state.syncLog[store.state.syncLog.length - 1]
+      if (latest?.contractsTouched.length) markImplemented(store, latest.contractsTouched, now(), newId)
+      // §13 severity scaling: a heavily-invalidated session gets pause-and-resync advised,
+      // not just a warning — runStaleCheck queues the notices and reports who scored high.
+      if (latest) {
+        const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
+        for (const sid of flaggedSessions) {
+          store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+        }
+      }
+    }
+    return result
+  }
+
+  async function doRevert(args: { taskId: string; invoker: string; reason: string }) {
+    const result = await performRevert({ ...syncDeps }, args as never)
+    if (result.result === 'green') {
+      repoTree = await repo.listTree()
+      liveTip = await repo.tipOf(config.liveBranch)
+      refreshContracts(store, config.clonePath, repoTree, now())
+    }
+    return result
+  }
+
+  /** Compacted change summary for hub_resync (§9): deterministic, model-free. */
+  async function resyncSummary(sessionId: string): Promise<string> {
+    const session = store.state.sessions[sessionId]
+    const tip = liveTip
+    if (!session || !tip) return 'The live branch has no recorded tip yet; nothing to summarize.'
+    const files = session.sync.baseSha ? await repo.changedFiles(session.sync.baseSha, tip) : []
+    const recent = store.state.syncLog.slice(-8)
+    const lines: string[] = []
+    lines.push(
+      files.length > 0
+        ? `Since this session's base, ${files.length} file(s) changed on ${config.liveBranch}: ${files.slice(0, 20).join(', ')}${files.length > 20 ? ', …' : ''}.`
+        : `No files have changed on ${config.liveBranch} since this session's base.`,
+    )
+    for (const ev of recent) {
+      const t = store.state.tasks[ev.taskId] ?? null
+      lines.push(syncEventLine({ event: ev, bySession: store.state.sessions[ev.sessionId] ?? null, task: t }))
+    }
+    const touched = contractsTouchedBy(store.state, files)
+    if (touched.length > 0) {
+      lines.push(
+        `Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`,
+      )
+    }
+    return lines.slice(0, 12).join('\n')
+  }
+
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now,
+    repoTree: () => repoTree,
+    liveTip: () => liveTip,
+    enqueue: slowpath.enqueue,
+    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+  })
+
+  const mcp = createMcp({
+    store,
+    newId,
+    now,
+    performSync: doSync,
+    performRevert: doRevert,
+    resyncSummary,
+    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    boardSnapshot: () => ({
+      rev: store.state.rev,
+      repo: store.state.repo,
+      buildStatus: store.state.buildStatus,
+      tasks: Object.values(store.state.tasks),
+      sessions: Object.values(store.state.sessions).map((s) => ({
+        humanName: s.humanName,
+        machine: s.machine,
+        status: s.status,
+        intent: s.lastPrompt,
+        currentTaskId: s.currentTaskId,
+        behindLive: s.sync.behindLive,
+      })),
+      heldScopes: Object.values(store.state.leases)
+        .filter((l) => l.status === 'held')
+        .map((l) => ({ paths: l.paths, sessionId: l.sessionId, expiresAt: l.expiresAt })),
+      contracts: Object.values(store.state.contracts).map((c) => ({
+        name: c.name,
+        kind: c.kind,
+        lifecycle: c.lifecycle,
+        version: c.version,
+      })),
+    }),
+  })
+
+  const board = createBoardRoutes({
+    store,
+    boardKey: config.boardKey,
+    actions: {
+      resync: async (sessionId: string) => {
+        const at = now()
+        store.mutate('session.health', { sessionId, state: 'waiting_sync' }, at)
+        toSession(
+          store,
+          sessionId,
+          {
+            id: newId(),
+            kind: 'sync_event',
+            severity: 'info',
+            message: `A pause-and-resync was requested for this session from the board. The hub_resync tool returns the compacted change summary.`,
+            at,
+          },
+          at,
+        )
+      },
+      revert: async (taskId: string, reason: string) => {
+        await doRevert({ taskId, invoker: 'the board', reason })
+      },
+      note: (text: string, toSessionId?: string) => {
+        const at = now()
+        const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }
+        if (toSessionId) toSession(store, toSessionId, draft, at)
+        else toRoom(store, draft, at)
+      },
+    },
+  })
+
+  const server = createServer({
+    hooks,
+    mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
+    boardHandle: (req, res, url) => board.handle(req, res, url),
+  })
+
+  const timers = [
+    setInterval(() => {
+      const at = now()
+      for (const lease of expireLeases(store, at)) {
+        const holder = store.state.sessions[lease.sessionId] ?? null
+        const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+        queueNotice(
+          store,
+          {
+            id: newId(),
+            toSessionId: 'dashboard',
+            kind: 'info',
+            severity: 'info',
+            message: leaseExpired({ lease, holder, task }),
+            relatedSessionId: lease.sessionId,
+            relatedPaths: lease.paths,
+            at,
+            delivered: false,
+          },
+          at,
+        )
+      }
+      livenessSweep(store, at, newId)
+    }, 5_000),
+    setInterval(() => settleSweep(store, now(), newId), 1_000),
+    setInterval(() => void updateDivergence(store, repo, now()), 30_000),
+  ]
+  for (const t of timers) t.unref()
+
+  server.listen(config.port, () => {
+    console.log(`[hub] switchboard-hub listening on :${config.port}`)
+    console.log(`[hub] repo: ${config.remote} (base ${config.baseBranch} → ${config.liveBranch})`)
+    console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
+    console.log(`[hub] agents join with: switchboard init --hub http://<this-host>:${config.port}`)
+  })
+
+  const shutdown = () => {
+    console.log('[hub] shutting down')
+    server.close()
+    slowpath.stop()
+    wal.close()
+    process.exit(0)
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+}
+
+const cmd = process.argv[2]
+if (cmd === 'start') {
+  start().catch((err) => {
+    console.error('[hub] fatal:', err)
+    process.exit(1)
+  })
+} else {
+  console.log('Usage: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>]')
+  process.exit(cmd ? 1 : 0)
+}

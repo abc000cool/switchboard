@@ -1,0 +1,426 @@
+// Contract handshake (spec §§10–12): proposed → agreed → implemented → changed, settling
+// windows, silence-is-consent, and drift fold-back. Every timestamp and id comes from the
+// caller so all mutations replay deterministically from the WAL.
+
+import type { Contract, ContractKind, HubState, ScopeLease, Session } from '../types.ts'
+import type { Store } from '../state.ts'
+import type { NoticeDraft } from '../routing.ts'
+import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toSession } from '../routing.ts'
+import { contractAgreed, contractDrift, contractImplemented, contractProposed } from '../messages.ts'
+import {
+  contractAccepted,
+  contractAmended,
+  contractImplicitProposal,
+  noContractNamed,
+  noOpenProposal,
+} from './strings.ts'
+import { contractId } from './parser.ts'
+import { contractsTouchedBy } from './registry.ts'
+
+export const DEFAULT_SETTLE_SECONDS = 90
+
+// Contract has no proposedAt field (spec Part VII), so the proposal/amendment time is
+// derived from the newest contract_proposed notice for the name — notices are WAL-logged
+// state, so this replays. If the notice was trimmed by the cap, settling falls back to
+// window expiry alone.
+function proposalTime(state: HubState, contractName: string): number | null {
+  let t: number | null = null
+  for (const n of state.notices) {
+    if (n.kind === 'contract_proposed' && n.contractName === contractName) {
+      t = t === null ? n.at : Math.max(t, n.at)
+    }
+  }
+  return t
+}
+
+// Builders in messages.ts take a Session; a contract action can outlive its session
+// (WAL replay, expired registration), so a stub stands in rather than crashing.
+function sessionRef(state: HubState, sessionId: string): Session {
+  const s = state.sessions[sessionId]
+  if (s) return s
+  return {
+    id: sessionId,
+    humanId: sessionId,
+    humanName: `session ${sessionId.slice(0, 8)}`,
+    machine: 'unknown',
+    cloneId: '',
+    agentKind: 'other',
+    status: 'gone',
+    lastSeen: 0,
+    lastPrompt: '',
+    currentTaskId: null,
+    color: '#888888',
+    sync: { workBranch: '', baseSha: '', behindLive: 0, lastPullAt: 0, lastPullOk: false },
+    health: { state: 'working' },
+  }
+}
+
+function broadcast(
+  store: Store,
+  recipients: string[],
+  base: Omit<NoticeDraft, 'id'>,
+  now: number,
+  newId: () => string,
+): void {
+  let sent = 0
+  for (const sid of new Set(recipients)) {
+    if (!store.state.sessions[sid]) continue
+    toSession(store, sid, { ...base, id: newId() }, now)
+    sent += 1
+  }
+  // Zero session recipients still leaves the dashboard record (§19: it gets everything),
+  // and the contract_proposed dashboard copy is what proposalTime() reads.
+  if (sent === 0) toDashboard(store, { ...base, id: newId() }, now)
+}
+
+function addActivity(store: Store, text: string, sessionId: string | undefined, severity: 'block' | 'warn' | 'info', now: number): void {
+  store.mutate('activity.add', { entry: { at: now, text, sessionId, severity } }, now)
+}
+
+export type ProposeContractArgs = {
+  sessionId: string
+  kind: ContractKind
+  name: string
+  shape: string
+  settleSeconds?: number
+  now: number
+  newId: () => string
+}
+
+/**
+ * Open (or re-open) a negotiation (§10.1–10.2). An existing contract re-enters at
+ * `proposed` with a version bump — the `changed` re-entry of §11 and §10's lifecycle
+ * are the same code path. Parties are the sessions whose work touches the definer or
+ * a consumer, plus the proposer; every party is notified.
+ */
+export function proposeContract(store: Store, args: ProposeContractArgs): Contract {
+  const { sessionId, kind, name, shape, now, newId } = args
+  const settleSeconds = args.settleSeconds ?? DEFAULT_SETTLE_SECONDS
+  const id = contractId(kind, name)
+  const existing = store.state.contracts[id]
+  const contract: Contract = existing
+    ? {
+        ...existing,
+        version: existing.version + 1,
+        lifecycle: 'proposed',
+        proposedShape: shape,
+        settlesAt: now + settleSeconds * 1000,
+        lastChangedBy: sessionId,
+      }
+    : {
+        id,
+        kind,
+        name,
+        definedIn: '', // proposal ahead of code: the definer file does not exist yet
+        consumedBy: [],
+        version: 1,
+        lastChangedBy: sessionId,
+        lifecycle: 'proposed',
+        proposedShape: shape,
+        settlesAt: now + settleSeconds * 1000,
+        parties: [],
+      }
+  store.mutate('contract.upsert', { contract }, now)
+  const parties = [...new Set([...sessionsOnContract(store.state, id), sessionId])]
+  store.mutate('contract.update', { contractId: id, patch: { parties } }, now)
+  const updated = store.state.contracts[id] as Contract
+
+  const message = contractProposed({
+    contract: updated,
+    proposer: sessionRef(store.state, sessionId),
+    settleSeconds,
+  })
+  broadcast(
+    store,
+    parties,
+    {
+      kind: 'contract_proposed',
+      severity: 'warn',
+      message,
+      relatedSessionId: sessionId,
+      contractName: name,
+      relatedPaths: [updated.definedIn, ...updated.consumedBy].filter((p) => p !== ''),
+      at: now,
+    },
+    now,
+    newId,
+  )
+  addActivity(store, message, sessionId, 'info', now)
+  return updated
+}
+
+export type RespondContractArgs = {
+  sessionId: string
+  contractName: string
+  response: 'accept' | 'amend'
+  detail?: string
+  now: number
+  newId: () => string
+}
+
+export type RespondContractResult =
+  | { ok: true; contract: Contract }
+  | { ok: false; state: 'not_found' | 'not_open'; detail: string }
+
+/**
+ * Consumer pushback on an open proposal (§10.3). An amendment re-broadcasts to all
+ * parties as fact and resets the settling window; an accept records the party as heard
+ * (its response is engagement, so its session is touched).
+ */
+export function respondContract(store: Store, args: RespondContractArgs): RespondContractResult {
+  const { sessionId, contractName, response, now, newId } = args
+  const byName = Object.values(store.state.contracts).filter((c) => c.name === contractName)
+  if (byName.length === 0) return { ok: false, state: 'not_found', detail: noContractNamed(contractName) }
+  const contract = byName.find((c) => c.lifecycle === 'proposed')
+  if (!contract) {
+    return { ok: false, state: 'not_open', detail: noOpenProposal(byName[0] as Contract) }
+  }
+
+  if (!contract.parties.includes(sessionId)) {
+    // Late joiner engaging inside the window (§11): it becomes a party through the
+    // same channel as anyone else.
+    store.mutate(
+      'contract.update',
+      { contractId: contract.id, patch: { parties: [...contract.parties, sessionId] } },
+      now,
+    )
+  }
+  const responder = sessionRef(store.state, sessionId)
+
+  if (response === 'accept') {
+    // session.touch marks the party as heard for the all-heard settle rule. It is a
+    // volatile mutation (not WAL-logged); after a replay, window expiry settles instead.
+    store.mutate('session.touch', { sessionId, at: now }, now)
+    addActivity(store, contractAccepted({ contract, responder }), sessionId, 'info', now)
+    return { ok: true, contract: store.state.contracts[contract.id] as Contract }
+  }
+
+  const settleSeconds = DEFAULT_SETTLE_SECONDS
+  store.mutate(
+    'contract.update',
+    { contractId: contract.id, patch: { settlesAt: now + settleSeconds * 1000 } },
+    now,
+  )
+  store.mutate('session.touch', { sessionId, at: now }, now)
+  const updated = store.state.contracts[contract.id] as Contract
+  const message = contractAmended({
+    contract: updated,
+    responder,
+    detail: args.detail ?? '(no detail given)',
+    settleSeconds,
+  })
+  broadcast(
+    store,
+    updated.parties,
+    {
+      kind: 'contract_proposed',
+      severity: 'warn',
+      message,
+      relatedSessionId: sessionId,
+      contractName: updated.name,
+      relatedPaths: [updated.definedIn, ...updated.consumedBy].filter((p) => p !== ''),
+      at: now,
+    },
+    now,
+    newId,
+  )
+  addActivity(store, message, sessionId, 'info', now)
+  return { ok: true, contract: updated }
+}
+
+/**
+ * Settling sweep (§10.4, ~1s cadence). A proposal settles to `agreed` when its window
+ * closed OR every party that is currently engaging has had a hook fire since the
+ * proposal — silence is consent; sessions that are stale/gone never park a proposal.
+ */
+export function settleSweep(store: Store, now: number, newId: () => string): Contract[] {
+  const settled: Contract[] = []
+  for (const contract of Object.values(store.state.contracts)) {
+    if (contract.lifecycle !== 'proposed') continue
+    const windowClosed = contract.settlesAt !== undefined && contract.settlesAt <= now
+    let allHeard = false
+    const proposedAt = proposalTime(store.state, contract.name)
+    if (proposedAt !== null) {
+      allHeard = contract.parties.every((pid) => {
+        if (pid === contract.lastChangedBy) return true // the proposer authored the proposal
+        const s = store.state.sessions[pid]
+        if (!s || s.status === 'stale' || s.status === 'gone') return true // not engaging
+        return s.lastSeen > proposedAt
+      })
+    }
+    if (!windowClosed && !allHeard) continue
+
+    store.mutate('contract.update', { contractId: contract.id, patch: { lifecycle: 'agreed' } }, now)
+    const updated = store.state.contracts[contract.id] as Contract
+    const message = contractAgreed({ contract: updated })
+    broadcast(
+      store,
+      updated.parties,
+      {
+        kind: 'contract_changed',
+        severity: 'info',
+        message,
+        relatedSessionId: updated.lastChangedBy ?? undefined,
+        contractName: updated.name,
+        at: now,
+      },
+      now,
+      newId,
+    )
+    addActivity(store, message, updated.lastChangedBy ?? undefined, 'info', now)
+    settled.push(updated)
+  }
+  return settled
+}
+
+/**
+ * Build-gated sync landed the defining code (§10.5): agreed/proposed contracts among
+ * `contractNames` flip to `implemented`, their version pinned to that sync.
+ */
+export function markImplemented(
+  store: Store,
+  contractNames: string[],
+  now: number,
+  newId: () => string,
+): Contract[] {
+  const wanted = new Set(contractNames)
+  const flipped: Contract[] = []
+  for (const contract of Object.values(store.state.contracts)) {
+    if (!wanted.has(contract.name)) continue
+    if (contract.lifecycle !== 'agreed' && contract.lifecycle !== 'proposed') continue
+    store.mutate('contract.update', { contractId: contract.id, patch: { lifecycle: 'implemented' } }, now)
+    const updated = store.state.contracts[contract.id] as Contract
+    const message = contractImplemented({ contract: updated })
+    broadcast(
+      store,
+      updated.parties,
+      {
+        kind: 'contract_changed',
+        severity: 'info',
+        message,
+        relatedSessionId: updated.lastChangedBy ?? undefined,
+        contractName: updated.name,
+        at: now,
+      },
+      now,
+      newId,
+    )
+    addActivity(store, message, updated.lastChangedBy ?? undefined, 'info', now)
+    flipped.push(updated)
+  }
+  return flipped
+}
+
+function consumerPathFor(state: HubState, sessionId: string, contract: Contract): string | null {
+  const consumed = new Set(contract.consumedBy)
+  for (const lease of Object.values(state.leases)) {
+    if (lease.sessionId !== sessionId || lease.status !== 'held') continue
+    const hit = lease.paths.find((p) => consumed.has(p))
+    if (hit) return hit
+  }
+  const session = state.sessions[sessionId]
+  const task = session?.currentTaskId ? state.tasks[session.currentTaskId] : undefined
+  const hit = task?.suggestedPaths.find((p) => consumed.has(p))
+  return hit ?? null
+}
+
+function openImplicitProposal(
+  store: Store,
+  contract: Contract,
+  editorSessionId: string,
+  now: number,
+  newId: () => string,
+): void {
+  const settleSeconds = DEFAULT_SETTLE_SECONDS
+  store.mutate(
+    'contract.update',
+    {
+      contractId: contract.id,
+      patch: {
+        lifecycle: 'proposed',
+        version: contract.version + 1,
+        lastChangedBy: editorSessionId,
+        settlesAt: now + settleSeconds * 1000,
+      },
+    },
+    now,
+  )
+  const parties = [...new Set([...sessionsOnContract(store.state, contract.id), editorSessionId])]
+  store.mutate('contract.update', { contractId: contract.id, patch: { parties } }, now)
+  const updated = store.state.contracts[contract.id] as Contract
+  const message = contractImplicitProposal({
+    contract: updated,
+    editor: sessionRef(store.state, editorSessionId),
+    settleSeconds,
+  })
+  broadcast(
+    store,
+    parties,
+    {
+      kind: 'contract_proposed',
+      severity: 'warn',
+      message,
+      relatedSessionId: editorSessionId,
+      contractName: updated.name,
+      relatedPaths: [updated.definedIn, ...updated.consumedBy].filter((p) => p !== ''),
+      at: now,
+    },
+    now,
+    newId,
+  )
+  addActivity(store, message, editorSessionId, 'warn', now)
+}
+
+export type DefinerLeaseArgs = {
+  lease: ScopeLease
+  now: number
+  newId: () => string
+}
+
+/**
+ * Drift (§12): a lease newly covering a contract's defining file fires contract_changed
+ * notices at every session holding or tasked with a consumer path — before any breaking
+ * edit lands. If the contract was not already under proposal, an implicit proposal opens
+ * (§12 fold-back): rogue changes re-enter the negotiation machinery instead of bypassing
+ * it. Call when a lease is created or gains paths, not on every TTL refresh.
+ */
+export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): void {
+  const { lease, now, newId } = args
+  const touched = contractsTouchedBy(store.state, lease.paths)
+  if (touched.length === 0) return
+  const editor = sessionRef(store.state, lease.sessionId)
+  for (const contract of touched) {
+    const consumers = sessionsTouchingPaths(store.state, contract.consumedBy).filter(
+      (sid) => sid !== lease.sessionId,
+    )
+    const minutesAgo = (now - lease.grantedAt) / 60_000
+    for (const sid of consumers) {
+      const consumerPath = consumerPathFor(store.state, sid, contract) ?? contract.consumedBy[0] ?? contract.definedIn
+      const message = contractDrift({
+        definerPath: contract.definedIn,
+        editor,
+        contract,
+        consumerPath,
+        minutesAgo,
+      })
+      toSession(
+        store,
+        sid,
+        {
+          id: newId(),
+          kind: 'contract_changed',
+          severity: 'warn',
+          message,
+          relatedSessionId: lease.sessionId,
+          contractName: contract.name,
+          relatedPaths: [contract.definedIn, consumerPath],
+          at: now,
+        },
+        now,
+      )
+    }
+    if (contract.lifecycle !== 'proposed') {
+      openImplicitProposal(store, contract, lease.sessionId, now, newId)
+    }
+  }
+}

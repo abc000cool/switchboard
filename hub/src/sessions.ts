@@ -1,0 +1,197 @@
+// Session lifecycle (spec §22): registration via SessionStart, intent capture,
+// heartbeat-driven liveness walking active → idle → stale → gone, and reconnection.
+// Liveness comes from hook traffic plus the per-session heartbeat daemon (20s), so
+// thresholds are generous enough that a long model think never false-positives.
+
+import type { HubState, Session, SessionStartBody } from './types.ts'
+import type { Store } from './state.ts'
+import { queueNotice } from './notices.ts'
+import { routeToDependents } from './routing.ts'
+import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
+
+export const IDLE_AFTER_MS = 45_000
+export const STALE_AFTER_MS = 90_000
+export const GONE_AFTER_MS = 5 * 60_000
+
+// Per-human lane colors (board §24): deterministic from humanId so lanes are stable
+// across restarts. Palette chosen for dark-background contrast.
+const PALETTE = ['#7dd3fc', '#f9a8d4', '#86efac', '#fcd34d', '#c4b5fd', '#fda4af', '#5eead4', '#fdba74']
+
+export function colorFor(humanId: string): string {
+  let h = 0
+  for (let i = 0; i < humanId.length; i++) h = (h * 31 + humanId.charCodeAt(i)) >>> 0
+  return PALETTE[h % PALETTE.length] as string
+}
+
+export function activeSessions(state: HubState): Session[] {
+  return Object.values(state.sessions).filter((s) => s.status === 'active' || s.status === 'idle')
+}
+
+/** The session MCP calls bind to for a clone: most recently seen non-gone session. */
+export function sessionForClone(state: HubState, cloneId: string): Session | null {
+  let best: Session | null = null
+  for (const s of Object.values(state.sessions)) {
+    if (s.cloneId !== cloneId || s.status === 'gone') continue
+    if (!best || s.lastSeen > best.lastSeen) best = s
+  }
+  return best
+}
+
+export function registerSession(store: Store, body: SessionStartBody, now: number): Session {
+  const existing = store.state.sessions[body.sessionId]
+  if (existing) {
+    // Resume of a known session (e.g. `claude --resume` or a restart mid-session).
+    store.mutate('session.status', { sessionId: body.sessionId, status: 'active' }, now)
+    store.mutate('session.touch', { sessionId: body.sessionId, at: now }, now)
+    return store.state.sessions[body.sessionId] as Session
+  }
+
+  const twin = sessionForClone(store.state, body.cloneId)
+  const session: Session = {
+    id: body.sessionId,
+    humanId: body.humanName.toLowerCase(),
+    humanName: body.humanName,
+    machine: body.machine,
+    cloneId: body.cloneId,
+    agentKind: body.agentKind,
+    status: 'active',
+    lastSeen: now,
+    lastPrompt: '',
+    currentTaskId: null,
+    color: colorFor(body.humanName.toLowerCase()),
+    sync: {
+      workBranch: body.workBranch,
+      baseSha: body.baseSha,
+      behindLive: 0,
+      lastPullAt: now,
+      lastPullOk: true,
+    },
+    health: { state: 'working' },
+  }
+  store.mutate('session.register', { session }, now)
+  store.mutate(
+    'activity.add',
+    {
+      entry: {
+        at: now,
+        text: `${session.humanName}'s session started on ${session.machine} (${session.sync.workBranch}).`,
+        sessionId: session.id,
+        severity: 'info',
+      },
+    },
+    now,
+  )
+  if (twin && (twin.status === 'active' || twin.status === 'idle')) {
+    // One-session-per-clone assumption violated: visible on the board, never blocking.
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at: now,
+          text: `Clone ${body.cloneId.slice(0, 8)} now has two live sessions (${twin.humanName}, ${session.humanName}). MCP identity follows the most recent.`,
+          sessionId: session.id,
+          severity: 'warn',
+        },
+      },
+      now,
+    )
+  }
+  return session
+}
+
+export function capturePrompt(store: Store, sessionId: string, prompt: string, now: number): void {
+  const trimmed = prompt.length > 500 ? prompt.slice(0, 500) : prompt
+  store.mutate('session.prompt', { sessionId, prompt: trimmed }, now)
+}
+
+/** Any hook or heartbeat from a session lands here: touch + reconnect if it had gone quiet. */
+export function touchSession(store: Store, sessionId: string, now: number): void {
+  const session = store.state.sessions[sessionId]
+  if (!session) return
+  const wasQuiet = session.status === 'stale' || session.status === 'gone'
+  store.mutate('session.touch', { sessionId, at: now }, now)
+  if (session.status !== 'active') store.mutate('session.status', { sessionId, status: 'active' }, now)
+  if (wasQuiet) {
+    const message = peerReconnected({ peer: session })
+    queueNotice(
+      store,
+      {
+        id: `${sessionId.slice(0, 8)}-reconnect-${now}`,
+        toSessionId: 'dashboard',
+        kind: 'peer_reconnected',
+        severity: 'info',
+        message,
+        relatedSessionId: sessionId,
+        at: now,
+        delivered: false,
+      },
+      now,
+    )
+    store.mutate('activity.add', { entry: { at: now, text: message, sessionId, severity: 'info' } }, now)
+  }
+}
+
+/**
+ * Liveness sweep (call every ~5s). Walks statuses down; at stale, dependents hear
+ * about it (§18 routing); at gone, leases free and in-progress tasks return to the
+ * pool with micro-commits preserved (§22).
+ */
+export function livenessSweep(store: Store, now: number, newId: () => string): void {
+  for (const session of Object.values(store.state.sessions)) {
+    const quiet = now - session.lastSeen
+    if (session.status === 'active' && quiet > IDLE_AFTER_MS) {
+      store.mutate('session.status', { sessionId: session.id, status: 'idle' }, now)
+    }
+    if ((session.status === 'active' || session.status === 'idle') && quiet > STALE_AFTER_MS) {
+      store.mutate('session.status', { sessionId: session.id, status: 'stale' }, now)
+      const task = session.currentTaskId ? (store.state.tasks[session.currentTaskId] ?? null) : null
+      const lease = Object.values(store.state.leases).find(
+        (l) => l.sessionId === session.id && l.status === 'held',
+      )
+      const message = peerDisconnected({
+        peer: session,
+        sinceSeconds: Math.round(quiet / 1000),
+        task,
+        leasePaths: lease?.paths ?? [],
+        leaseFreesInSeconds: lease ? Math.max(0, Math.round((lease.expiresAt - now) / 1000)) : null,
+      })
+      routeToDependents(store, session.id, {
+        id: newId(),
+        kind: 'peer_disconnected',
+        severity: 'warn',
+        message,
+        relatedSessionId: session.id,
+        at: now,
+      })
+      store.mutate('activity.add', { entry: { at: now, text: message, sessionId: session.id, severity: 'warn' } }, now)
+    }
+    if (session.status === 'stale' && quiet > GONE_AFTER_MS) {
+      store.mutate('session.status', { sessionId: session.id, status: 'gone' }, now)
+      for (const lease of Object.values(store.state.leases)) {
+        if (lease.sessionId !== session.id || lease.status !== 'held') continue
+        store.mutate('lease.status', { leaseId: lease.id, status: 'expired' }, now)
+        const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+        if (task && task.status === 'in_progress') {
+          store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
+        }
+        const message = leaseExpired({ lease, holder: session, task })
+        queueNotice(
+          store,
+          {
+            id: newId(),
+            toSessionId: 'dashboard',
+            kind: 'info',
+            severity: 'info',
+            message,
+            relatedSessionId: session.id,
+            relatedPaths: lease.paths,
+            at: now,
+            delivered: false,
+          },
+          now,
+        )
+        store.mutate('activity.add', { entry: { at: now, text: message, sessionId: session.id, severity: 'info' } }, now)
+      }
+    }
+  }
+}

@@ -1,0 +1,86 @@
+// Plain node:http server + hand router. The fast path lives behind this, so there is
+// no framework in the way: read body, dispatch, write JSON.
+
+import http from 'node:http'
+import type { createHookHandlers } from './hooks.ts'
+
+export type ServerDeps = {
+  hooks: ReturnType<typeof createHookHandlers>
+  /** Streamable HTTP MCP endpoint handler (all methods on /v1/mcp). */
+  mcpHandle?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<void>
+  /** Board static + SSE + actions; returns false when the url is not board-related. */
+  boardHandle?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => boolean
+}
+
+const MAX_BODY = 1 * 1024 * 1024
+
+function readBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => {
+      size += c.length
+      if (size <= MAX_BODY) chunks.push(c)
+    })
+    req.on('end', () => {
+      if (size === 0 || size > MAX_BODY) return resolve({})
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        resolve({})
+      }
+    })
+    req.on('error', () => resolve({}))
+  })
+}
+
+function json(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+  res.end(payload)
+}
+
+export function createServer(deps: ServerDeps): http.Server {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://internal')
+    try {
+      if (url.pathname === '/healthz') return json(res, 200, { ok: true })
+
+      if (url.pathname === '/v1/mcp' && deps.mcpHandle) {
+        await deps.mcpHandle(req, res, url)
+        return
+      }
+
+      if (deps.boardHandle?.(req, res, url)) return
+
+      if (req.method !== 'POST') return json(res, 404, { error: 'not_found' })
+      const body = (await readBody(req)) as never
+
+      switch (url.pathname) {
+        case '/v1/hooks/pre-tool-use':
+          return json(res, 200, deps.hooks.preToolUse(body))
+        case '/v1/hooks/user-prompt-submit':
+          return json(res, 200, deps.hooks.userPromptSubmit(body))
+        case '/v1/hooks/session-start':
+          return json(res, 200, deps.hooks.sessionStart(body))
+        case '/v1/hooks/post-tool-use':
+          return json(res, 200, deps.hooks.postToolUse(body))
+        case '/v1/hooks/stop':
+          return json(res, 200, deps.hooks.stop(body))
+        case '/v1/hooks/heartbeat':
+          return json(res, 200, deps.hooks.heartbeat(body))
+        case '/v1/hooks/session-end':
+          return json(res, 200, deps.hooks.sessionEnd(body))
+        case '/v1/profile':
+          return json(res, 200, deps.hooks.profile(body))
+        default:
+          return json(res, 404, { error: 'not_found' })
+      }
+    } catch (err) {
+      // A hook endpoint that throws must still answer fast — the platform fails open
+      // on non-2xx, which is the §21 posture, but a clean 500 beats a hang.
+      if (!res.headersSent) json(res, 500, { error: 'internal', detail: String(err).slice(0, 200) })
+      else res.end()
+    }
+  })
+}

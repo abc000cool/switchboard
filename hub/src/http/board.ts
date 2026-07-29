@@ -1,0 +1,239 @@
+// Board serving (spec §24, ARCHITECTURE §9): static SPA bundle, the SSE snapshot
+// stream, and the three human actions — all gated by the capability key printed at
+// hub start. Snapshots are sanitized: machine tokens and slow-path caches never
+// leave the process.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { HubState } from '../types.ts'
+import type { Store } from '../state.ts'
+
+const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../board/dist')
+const SNAPSHOT_THROTTLE_MS = 250
+const HEARTBEAT_MS = 15_000
+const MAX_ACTION_BODY = 64 * 1024
+
+/** What the board is allowed to see: HubState minus credentials and model caches. */
+export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches'>
+
+/** One SSE `snapshot` frame: `at` lets the client animate TTL bars against hub time. */
+export type SnapshotFrame = { at: number; snapshot: BoardSnapshot }
+
+export function sanitizeForBoard(state: HubState): BoardSnapshot {
+  const { machineTokens: _machineTokens, caches: _caches, ...visible } = state
+  return visible
+}
+
+export type BoardActionBody = {
+  kind: 'resync' | 'revert' | 'note'
+  sessionId?: string
+  taskId?: string
+  reason?: string
+  text?: string
+  toSessionId?: string
+}
+
+export type BoardDeps = {
+  store: Store
+  boardKey: string
+  actions: {
+    resync: (sessionId: string) => Promise<void>
+    revert: (taskId: string, reason: string) => Promise<void>
+    note: (text: string, toSessionId?: string) => void
+  }
+}
+
+const STATIC_FILES: Record<string, { file: string; type: string }> = {
+  '/board': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/board/': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/board/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+  '/board/board.css': { file: 'board.css', type: 'text/css; charset=utf-8' },
+}
+
+function keyMatches(url: URL, boardKey: string): boolean {
+  const provided = Buffer.from(url.searchParams.get('k') ?? '', 'utf8')
+  const expected = Buffer.from(boardKey, 'utf8')
+  return provided.length === expected.length && timingSafeEqual(provided, expected)
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(body))
+}
+
+function sendPlain(res: ServerResponse, status: number, text: string): void {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
+  res.end(text)
+}
+
+function isNonEmpty(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0
+}
+
+function readBody(req: IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error(`request body exceeds ${limit} bytes`))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+export function createBoardRoutes(deps: BoardDeps): {
+  handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean
+} {
+  const serveStatic = (res: ServerResponse, entry: { file: string; type: string }): void => {
+    let content: Buffer
+    try {
+      content = fs.readFileSync(path.join(DIST_DIR, entry.file))
+    } catch {
+      sendPlain(res, 503, 'The board bundle is not built. scripts/build-board.mjs produces board/dist.')
+      return
+    }
+    res.writeHead(200, { 'content-type': entry.type, 'cache-control': 'no-cache' })
+    res.end(content)
+  }
+
+  const handleStream = (res: ServerResponse): void => {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    const send = (): void => {
+      if (res.writableEnded) return
+      const frame: SnapshotFrame = { at: Date.now(), snapshot: sanitizeForBoard(deps.store.state) }
+      res.write(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`)
+    }
+    send()
+
+    // 250ms trailing throttle: the first rev change schedules one send; further
+    // changes inside the window coalesce into that same frame.
+    let pending: NodeJS.Timeout | null = null
+    const unsubscribe = deps.store.subscribe(() => {
+      if (pending) return
+      pending = setTimeout(() => {
+        pending = null
+        send()
+      }, SNAPSHOT_THROTTLE_MS)
+    })
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(`: hb\n\n`)
+    }, HEARTBEAT_MS)
+
+    let cleaned = false
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      unsubscribe()
+      clearInterval(heartbeat)
+      if (pending) clearTimeout(pending)
+    }
+    res.on('close', cleanup)
+    res.on('error', cleanup)
+  }
+
+  const handleAction = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    let body: BoardActionBody
+    try {
+      body = JSON.parse(await readBody(req, MAX_ACTION_BODY)) as BoardActionBody
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'The request body is not parsable JSON.' })
+      return
+    }
+    try {
+      switch (body.kind) {
+        case 'resync': {
+          if (!isNonEmpty(body.sessionId)) {
+            sendJson(res, 400, { ok: false, error: 'A resync action carries a sessionId.' })
+            return
+          }
+          await deps.actions.resync(body.sessionId)
+          break
+        }
+        case 'revert': {
+          if (!isNonEmpty(body.taskId)) {
+            sendJson(res, 400, { ok: false, error: 'A revert action carries a taskId.' })
+            return
+          }
+          if (!isNonEmpty(body.reason)) {
+            sendJson(res, 400, { ok: false, error: 'A revert action carries a non-empty reason.' })
+            return
+          }
+          await deps.actions.revert(body.taskId, body.reason.trim())
+          break
+        }
+        case 'note': {
+          if (!isNonEmpty(body.text)) {
+            sendJson(res, 400, { ok: false, error: 'A note action carries non-empty text.' })
+            return
+          }
+          deps.actions.note(body.text.trim(), isNonEmpty(body.toSessionId) ? body.toSessionId : undefined)
+          break
+        }
+        default: {
+          sendJson(res, 400, { ok: false, error: 'Action kinds are resync, revert, and note.' })
+          return
+        }
+      }
+      sendJson(res, 200, { ok: true })
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  return {
+    handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+      const staticEntry = STATIC_FILES[url.pathname]
+      if (staticEntry) {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          sendPlain(res, 405, 'This path serves the board bundle over GET.')
+          return true
+        }
+        serveStatic(res, staticEntry)
+        return true
+      }
+
+      if (url.pathname === '/v1/board/stream') {
+        if (req.method !== 'GET') {
+          sendPlain(res, 405, 'The board stream is served over GET.')
+          return true
+        }
+        if (!keyMatches(url, deps.boardKey)) {
+          sendPlain(res, 401, 'The provided key does not match this hub board key.')
+          return true
+        }
+        handleStream(res)
+        return true
+      }
+
+      if (url.pathname === '/v1/board/actions') {
+        if (req.method !== 'POST') {
+          sendPlain(res, 405, 'Board actions are accepted over POST.')
+          return true
+        }
+        if (!keyMatches(url, deps.boardKey)) {
+          sendPlain(res, 401, 'The provided key does not match this hub board key.')
+          return true
+        }
+        void handleAction(req, res)
+        return true
+      }
+
+      return false
+    },
+  }
+}

@@ -1,0 +1,75 @@
+// Sync-point build gate (spec §6). Runs the repo's build and test commands via a
+// shell in the hub clone; a timeout gets ONE automatic retry (the flaky rule),
+// then reports as timeout. Output keeps only the tail — the part with the error.
+// Empty/undefined commands are skipped and count green (a repo with no build).
+
+import { spawn } from 'node:child_process'
+
+const OUTPUT_TAIL = 2000
+
+export type GateArgs = {
+  cwd: string
+  buildCmd?: string
+  testCmd?: string
+  timeoutMs: number
+}
+
+export type GateResult = { result: 'green' | 'red' | 'timeout'; output: string }
+
+function tail(text: string): string {
+  return text.length > OUTPUT_TAIL ? text.slice(-OUTPUT_TAIL) : text
+}
+
+function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<{ status: 'ok' | 'fail' | 'timeout'; output: string }> {
+  return new Promise((resolve) => {
+    // detached: the shell gets its own process group so SIGKILL reaches grandchildren
+    // (a killed shell alone would orphan them and they'd keep running).
+    const child = spawn(cmd, { cwd, shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''
+    const grab = (chunk: Buffer | string) => {
+      out += String(chunk)
+      if (out.length > OUTPUT_TAIL * 2) out = out.slice(-OUTPUT_TAIL)
+    }
+    child.stdout?.on('data', grab)
+    child.stderr?.on('data', grab)
+    let timedOut = false
+    let settled = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL')
+        else child.kill('SIGKILL')
+      } catch {
+        child.kill('SIGKILL')
+      }
+    }, timeoutMs)
+    const settle = (status: 'ok' | 'fail' | 'timeout') => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ status, output: tail(out) })
+    }
+    child.on('error', (err) => {
+      grab(err.message)
+      settle('fail')
+    })
+    // 'exit', not 'close': an orphaned grandchild holding the stdio pipes must not stall the gate.
+    child.on('exit', (code) => settle(timedOut ? 'timeout' : code === 0 ? 'ok' : 'fail'))
+  })
+}
+
+export async function runGate(args: GateArgs): Promise<GateResult> {
+  const commands = [args.buildCmd, args.testCmd].filter((c): c is string => !!c && c.trim().length > 0)
+  const segments: string[] = []
+  for (const cmd of commands) {
+    let run = await runOne(cmd, args.cwd, args.timeoutMs)
+    if (run.status === 'timeout') run = await runOne(cmd, args.cwd, args.timeoutMs) // §6: one retry, on timeout only
+    segments.push(`$ ${cmd}\n${run.output}`.trim())
+    if (run.status === 'timeout') {
+      segments.push(`${cmd} exceeded ${args.timeoutMs}ms twice (initial run and one retry).`)
+      return { result: 'timeout', output: tail(segments.join('\n')) }
+    }
+    if (run.status === 'fail') return { result: 'red', output: tail(segments.join('\n')) }
+  }
+  return { result: 'green', output: tail(segments.join('\n')) }
+}
