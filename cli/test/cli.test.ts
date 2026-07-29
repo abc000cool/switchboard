@@ -221,7 +221,7 @@ describe('pre-l1 decision logic', () => {
   test('denies a fresh foreign lease with the factual local-snapshot reason', () => {
     const reason = decidePreL1({ relPath: 'src/app.ts', cache, now, ownSessionIds: ['sess-mine'] })
     assert.ok(reason !== null)
-    assert.equal(reason, `src/app.ts is leased by Maya's session until ${clock(now + 300_000)} (local snapshot; hub unreachable).`)
+    assert.equal(reason, `src/app.ts is leased by Maya's session until ${clock(now + 300_000)} (local lease snapshot).`)
   })
 
   test('stays silent for own lease, expired lease, unknown path, and no path', () => {
@@ -416,7 +416,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: `src/app.ts is leased by Maya's session until ${clock(expiresAt)} (local snapshot; hub unreachable).`,
+        permissionDecisionReason: `src/app.ts is leased by Maya's session until ${clock(expiresAt)} (local lease snapshot).`,
       },
     })
   })

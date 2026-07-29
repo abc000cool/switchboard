@@ -9,7 +9,7 @@ export function clock(at: number): string {
 }
 
 export function l1LeaseDenied(args: { path: string; holderName: string; expiresAt: number }): string {
-  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local snapshot; hub unreachable).`
+  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local lease snapshot).`
 }
 
 export function commitBlockedByLeases(

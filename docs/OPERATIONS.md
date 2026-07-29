@@ -1,177 +1,135 @@
-# Roster operations
+# Switchboard operations runbook
 
-How to stand up, deploy, verify, and keep a production Roster running. The
-cloud half is `web/` (Next.js on Vercel + Supabase Postgres); the execution
-half is `runner/` on operators' machines (see `runner/README.md`).
+## Running the hub
 
-## Environment variables
+```bash
+cd hub && npm install
+npx tsx src/index.ts start --repo <git-url-or-path> [flags]
+# or: npm run build && node dist/switchboard-hub.mjs start --repo <...>
+```
 
-Set these in `web/.env.local` locally and in Vercel project settings in
-production. `web/.env.example` is the template.
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--repo` | (required) | Git remote of the team repo the hub coordinates |
+| `--base` | `main` | Branch `switchboard/live` is created from |
+| `--live` | `switchboard/live` | The always-green shared branch |
+| `--port` | `7420` | HTTP port (hooks, MCP, board) |
+| `--build` / `--test` | none | Build-gate commands run in the hub's clone at every sync; empty = that step skipped (green) |
+| `--gate-timeout-ms` | `300000` | Per-gate timeout; one automatic retry on timeout, then red |
+| `--data-dir` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
 
-| Variable | Required | Default | What breaks without it |
+State lives in `<data-dir>/wal.jsonl` (every mutation, replayed on restart) and
+`<data-dir>/repo/` (the hub's own clone — never a human working tree). The board
+key persists in `<data-dir>/board.key`, so the projector URL survives restarts.
+Deleting the data dir is a full factory reset.
+
+The hub needs push access to `switchboard/*` on the remote (the operator's own
+git credentials, or a scoped deploy key — see SAAS_UPGRADE.md §5 for the
+GitHub-App shape).
+
+## Model provider (slow path only)
+
+Resolution order, checked at first call:
+
+| Env | Provider | Used for |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY` | Anthropic (`SWITCHBOARD_MODEL`, default `claude-sonnet-5`; `SWITCHBOARD_MODEL_SMALL`, default `claude-haiku-4-5-20251001`) | adjudication, semantic conflicts, stale-context fuzzy pass / compaction, handoff packets, context pack |
+| `HQ_API_KEY` or `NVIDIA_API_KEY` | OpenAI-compatible (`HQ_BASE_URL`, default NVIDIA NIM; `HQ_MODEL`, default `meta/llama-3.3-70b-instruct`) | same |
+| neither | none | every consumer uses its deterministic fallback |
+
+Deterministic fallbacks: adjudication → the Tier-1 denial already carries the
+facts; semantic/integration checks → skipped (no keyword-guess false positives);
+stale-context → contract-graph lookups only; compaction → priority-ordered
+budget truncation; handoff packets → file-list + contract-delta template;
+context pack → default profile. `SWITCHBOARD_MODEL_TIMEOUT_MS` (default 20000)
+caps every call; `maxRetries` is 0 by design — a slow provider degrades, never
+stalls.
+
+## Latency budget, honestly
+
+The spec's "<50 ms" is **hub processing time** on the PreToolUse fast path
+(in-memory lookups only; nothing awaited). End-to-end, a gated edit costs
+node-spawn for the parallel L1 hook (~50–80 ms) + HTTP RTT + hub time — target
+<300 ms on a LAN. Hooks carry explicit 3–5 s timeouts; a slower hub degrades to
+L1 (below) rather than freezing an agent.
+
+## Enforcement tiers (what happens when things fail)
+
+| Tier | Mechanism | Active when | Guarantee |
 | --- | --- | --- | --- |
-| `NEXT_PUBLIC_SUPABASE_URL` | yes | — | Auth is dead: nobody can sign up or sign in; e2e can't derive the session cookie name |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | yes | — | Same — the browser Supabase client can't be constructed |
-| `DATABASE_URL_POOLER` | yes | falls back to `DATABASE_URL` | Every API route 500s: `pool()` throws "DATABASE_URL_POOLER is not set". Must be the **transaction pooler** URL (port 6543) — serverless instances exhaust direct connections |
-| `CRON_SECRET` | production | — | `/api/cron/sweep` returns 403 to everyone, including Vercel's scheduler — the daily backstop sweep never runs (per-poll sweep still heals, see Recovery) |
-| `NVIDIA_API_KEY` | no | — | No model calls; HQ and profile derivation fall back to the deterministic engine (product still fully works) |
-| `NVIDIA_BASE_URL` | no | `https://integrate.api.nvidia.com/v1` | Any OpenAI-compatible endpoint |
-| `NVIDIA_MODEL` | no | `meta/llama-3.3-70b-instruct` | Model id sent to that endpoint |
-| `HQ_API_KEY` / `HQ_BASE_URL` / `HQ_MODEL` | no | — | Optional overrides that win over the `NVIDIA_*` values for HQ routing |
-| `HQ_MODEL_ENABLED` | no | `true` | Set `false` to skip **all** model calls outright (HQ and indexing) and always use the deterministic floor |
-| `HQ_TIMEOUT_MS` | no | `8000` | Model-call timeout before falling back |
-| `SUPABASE_SERVICE_ROLE_KEY` | no | — | Only used by `npm run e2e` to seed pre-confirmed users via the GoTrue admin API; without it e2e falls back to raw `auth.users` SQL inserts |
+| L0 | `http` hook → hub | normal | authoritative leases, notices, sync |
+| L1 | `command` hook → `.switchboard/cache.json` | hub unreachable | denies edits to paths known-held in the last 90 s; never grants; stale cache fails open |
+| L2 | git pre-commit guard | always | refuses commits touching another session's leased paths (fresh cache only) |
+| L3 | the demo video | presentations | the demo runs regardless |
 
-Test-only knobs: `E2E_BASE` (target for `npm run e2e`, default
-`http://127.0.0.1:3000`), `E2E_SKIP_AGENT=1` (skip the live Claude step),
-`PW_BASE` (Playwright target, same default).
+L0 and L1 run in parallel on every PreToolUse; platform precedence
+(deny > defer > ask > allow) means either can block. Hub down mid-task: sessions
+keep working on held paths, micro-commits accumulate locally, syncs flush when
+the hub returns — availability loss costs freshness, never correctness.
 
-## First-time setup on a fresh Supabase project
+Known limits: a repo/user with `core.hooksPath` set bypasses L2; Bash-driven
+file writes are attributed after the fact (micro-commit), not pre-gated; one
+active agent session per clone is the supported shape (a second session in the
+same clone is registered but flagged on the board).
 
-Two equivalent paths — pick one:
+## Repo setup and joining
 
-**A. SQL editor (no DB password needed locally).** Paste all of
-`supabase/BOOTSTRAP.sql` into Dashboard → SQL Editor → Run. It is idempotent,
-creates the whole schema, enables RLS everywhere (deliberately with **zero
-policies** — the API is the only data path), and marks `001_core.sql` +
-`002_infra.sql` as applied in `schema_migrations`.
+`switchboard init --hub <url>` (once per repo, committed) writes
+`.claude/settings.json` (the hook config), `.switchboard/hook.mjs` (the bundled
+hook), `.switchboard/config.json` (hub URL, branches, gate commands — no
+secrets), and the `.gitignore` entries for per-clone state.
 
-**B. Migration runner.**
+Every clone joins itself on first `claude` run: the SessionStart hook creates
+`.switchboard/local.json` (cloneId + machine token), registers with the hub,
+checks out a `switchboard/<sid>` work branch, installs the pre-commit guard,
+starts the heartbeat daemon, and registers the hub MCP server at local scope
+(effective from the *next* session — noted in the seed context). The one manual
+step is the platform's **workspace trust dialog** for project hooks/MCP on a
+fresh clone.
 
-```bash
-cd web
-cp .env.example .env.local     # fill in Supabase + DATABASE_URL_POOLER
-npm install
-npm run db:migrate             # applies supabase/migrations/* in order, skips applied
-```
+## Sync, gate, and recovery
 
-Then fix auth before real users arrive: the project ships with email
-confirmation ON and Supabase's built-in SMTP, which allows only a handful of
-emails per hour — sign-ups **will** stall. Either disable "Confirm email"
-(Supabase → Auth → Providers → Email) or configure custom SMTP.
+- Sync triggers: `hub_release_scope {taskDone: true}`, claiming the next task,
+  or `hub_resync`. Never on a timer, never mid-task.
+- **Red gate:** the merge is held, the task stays in progress, the lease is
+  retained, and the author's session receives the failure output verbatim. Fix,
+  then release again. The live branch never goes red.
+- **Revert:** `hub_revert_session_task {taskId, reason}` or the board button
+  (confirm + reason required). Reverts go through the same gate; dependents get
+  stale-context flags.
+- **Divergence:** each lane shows commits-behind-live and time-since-pull. A
+  failed auto-pull flips the lane to the degraded badge; the clone keeps working
+  on held paths and retries at the next safe point.
+- Merging `switchboard/live` back to `main` is a human PR, on the team's
+  schedule — the hub stops at live by design.
 
-## Deploying to Vercel
+## The board
 
-- Project root directory: `web/` (that's where `vercel.json`, the app, and the
-  build live).
-- Set every required env var above in Vercel project settings, including
-  `CRON_SECRET` (any long random string).
-- `web/vercel.json` declares the cron:
+`http://<host>:<port>/board#k=<key>` — key printed at hub start, persisted in
+the data dir. SSE stream + actions are key-gated (timing-safe compare); the
+static bundle is not (it contains nothing but the UI). Human controls are
+deliberately three: per-lane pause-and-resync, confirmed revert with a reason,
+and a one-line note into the room. Build the bundle with `npm run build:board`
+after UI changes.
 
-  ```json
-  { "crons": [ { "path": "/api/cron/sweep", "schedule": "0 6 * * *" } ] }
-  ```
+## Testing
 
-- Sanity check after deploy: `curl https://<app>/api/health` → `{ ok: true,
-  db: "up" }` (503 with the DB error otherwise).
+| Command | What | Needs |
+| --- | --- | --- |
+| `cd hub && npm test` | unit suites (core, sync, slowpath, contracts, mcp, board) | nothing |
+| `cd hub && npm run test:integration` | full offline loop against a local bare origin | git |
+| `cd hub && node scripts/e2e-live.mjs` | two real Claude Code sessions colliding via installed hooks | signed-in `claude`; ~5 min; `SWITCHBOARD_E2E_SKIP=1` to skip |
+| `cd cli && npm test` | CLI + hook bundle suites | nothing |
 
-### Cron + CRON_SECRET, and why there are two sweep paths
+CI (GitHub Actions) runs everything except the live e2e.
 
-Vercel calls `/api/cron/sweep` with `Authorization: Bearer <CRON_SECRET>`;
-the route rejects anything else (and rejects everything when the var is
-unset), so outsiders can't drive write load through it.
+## Troubleshooting
 
-The schedule is **daily** on purpose: this team is on Vercel **Hobby**, which
-rejects sub-daily cron schedules at deploy time. That would be far too slow
-for recovery on its own, so the same sweep also runs **opportunistically on
-every `/api/state` poll**, scoped to the caller's org — any open dashboard
-heals its own company within seconds, no cron needed. The daily cron is the
-global backstop for orgs nobody is watching. After a Pro upgrade, tighten the
-schedule (e.g. `*/5 * * * *`).
-
-## Rate limits
-
-Fixed-window, stored in Postgres (`rate_limits` table) so limits hold across
-serverless instances. Over-limit responses are `429` with a `Retry-After`
-header. The limiter **fails open**: if the DB check errors, requests pass —
-a rate-limit outage must never take the product down. Actual numbers from
-`web/lib/ratelimit.ts`:
-
-| Bucket | Route | Limit | Window | Scoped per |
-| --- | --- | --- | --- | --- |
-| `indexRepo` | `POST /api/index-repo` | 5 | 10 min | org |
-| `hq` | `POST /api/hq` | 30 | 1 min | org |
-| `orgCreate` | `POST /api/orgs` | 5 | 1 hour | user |
-| `orgJoin` | `POST /api/orgs/join` | 20 | 1 hour | user |
-| `runnerMint` | `POST /api/runners` | 10 | 1 hour | org |
-
-## How recovery works, end to end
-
-The failure this guards against: a runner claims a task and dies (laptop
-closed, process killed) — without recovery the task would show "Running"
-forever.
-
-1. **While executing**, the runner heartbeats every ~20 s
-   (`POST /api/runner/heartbeat` with the task id). Every authenticated runner
-   request bumps `runners.last_seen`; the task-scoped heartbeat also advances
-   `tasks.updated_at`, proving the session is making progress even when Claude
-   is quiet.
-2. **Sweep pass 1 — requeue.** Any `claimed`/`running` task whose runner has
-   no `last_seen` within **90 seconds** goes back to `queued` with
-   `runner_id` cleared; the next available runner picks it up. (The check is
-   "no fresh runner row exists", not "a stale row exists" — a revoked runner's
-   row is deleted, and its tasks must still be recovered.) A dashboard event
-   is logged: "requeued — runner went offline".
-3. **Sweep pass 2 — hard ceiling.** A `running` task whose `updated_at`
-   hasn't advanced in **30 minutes** is marked `failed` ("no progress
-   heartbeat; the session is presumed dead") so nothing zombies forever.
-4. Both passes run in one transaction, from both triggers described above
-   (per-org on every `/api/state` poll, globally on the daily cron).
-
-The 90 s staleness window can never fire on a merely-busy runner: 20 s
-heartbeats keep it fresh through arbitrarily long Claude runs. The runner
-additionally SIGKILLs its own session past `--timeout` minutes (default 15)
-and reports the task failed.
-
-## Verifying a deployment
-
-```bash
-cd web
-npm test                # engine unit tests, offline, no server needed
-npm run typecheck
-
-# Full-stack e2e (reads web/.env.local; needs a running server):
-npm run build && npm run start          # terminal 1 (or npm run dev)
-npm run e2e                             # terminal 2
-E2E_BASE=https://your-app.vercel.app npm run e2e   # against production
-E2E_SKIP_AGENT=1 npm run e2e            # skip the live Claude step
-
-# Playwright UI tests (server must already be running; PW_BASE to retarget):
-npm run test:ui
-```
-
-`npm run e2e` exercises the real thing against the target server: health,
-seeded signup + session cookies (users are created pre-confirmed via the
-admin API or direct SQL — e2e cannot burn real confirmation emails), org
-create/join/rotate/remove, org **isolation**, GitHub repo indexing, HQ
-decisions + memory, runner token mint/revoke, the 426 protocol check, and —
-unless skipped — a live Claude Code session executing a queued task in a
-scratch git repo (`/tmp/roster-e2e-repo`), asserting the file it was asked to
-create actually exists and that its actions streamed to the dashboard feed.
-The agent step needs the `claude` CLI installed and signed in and typically
-takes 1–4 minutes. All e2e users/orgs are deleted afterwards (org FKs cascade).
-
-Exit code is non-zero on any failure, so it slots into CI/scripts directly.
-
-## Known operational constraints
-
-- **Vercel Hobby**: sub-daily cron schedules are rejected at deploy time
-  (hence the daily sweep + per-poll sweep design), and serverless functions
-  cap at ~60 s — repo indexing (~10–60 s) sits close to that ceiling; very
-  large repos may need a Pro plan or a smaller calibration repo.
-- **Supabase email confirmation / SMTP**: confirmation ON + default mailer =
-  a handful of emails per hour. Disable confirmation or configure custom SMTP
-  before launch (see First-time setup).
-- **Model provider is optional**: every model path is bounded
-  (`HQ_TIMEOUT_MS`) and degrades to a deterministic engine that still cites
-  real repo evidence. No `NVIDIA_API_KEY`, a dead endpoint, or
-  `HQ_MODEL_ENABLED=false` all leave the product fully functional.
-- **Execution requires an operator machine**: agents run on runners, not on
-  Vercel. Queued tasks with zero runners online sit until one connects (the
-  dashboard shows a banner with the exact command). Runner protocol changes
-  are handled explicitly — old runners get `426` and a clear update message.
-- **RLS-by-lockdown**: every table has RLS enabled with no policies; only the
-  API's owner-role pooler connection reads data. Adding Supabase Realtime or
-  any direct-from-browser reads later requires deliberately adding narrow
-  SELECT policies.
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Edits never denied anywhere | hooks not trusted / not installed | accept the trust dialog; check `.claude/settings.json` exists in the clone |
+| `hub_*` tools missing in a session | MCP registers at first session start, effective next session | restart the session; or check `claude mcp list` |
+| Lane stuck on degraded badge | auto-pull rebase failed | the clone's work continues safely; `hub_resync` from the agent or the lane button, worst case delete the clone and re-clone |
+| Session shows stale but is working | heartbeat daemon died | it restarts on the next session start; hook traffic alone also revives the session |
+| Sync reports red but tests pass locally | gate commands differ from local ones | gate runs `--build`/`--test` from *hub* flags in the *hub's* clone |
+| Everything gone after hub restart | wrong `--data-dir` | state follows the data dir; point it back |

@@ -1,5 +1,1 @@
-{
-  "crons": [
-    { "path": "/api/cron/sweep", "schedule": "0 6 * * *" }
-  ]
-}
+{"cleanUrls": true}

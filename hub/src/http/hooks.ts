@@ -17,6 +17,7 @@ import { decidePreToolUse } from '../fastpath.ts'
 import { drainForSession, needsCompaction } from '../notices.ts'
 import { activeLeases, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, touchSession } from '../sessions.ts'
+import { createTask } from '../tasks.ts'
 import { toDashboard } from '../routing.ts'
 import { agentErrorLine } from '../messages.ts'
 
@@ -143,6 +144,15 @@ export function createHookHandlers(deps: HookDeps) {
     sessionStart(body: SessionStartBody): HookResponse {
       const at = now()
       const session = registerSession(store, body, at)
+      if (body.machineToken && !store.state.machineTokens[body.machineToken]) {
+        store.mutate(
+          'machineToken.add',
+          {
+            token: { token: body.machineToken, cloneId: body.cloneId, machine: body.machine, createdAt: at },
+          },
+          at,
+        )
+      }
       const context = [buildSessionSeed(deps), drainForSession(store, session.id, at).context]
         .filter(Boolean)
         .join('\n\n')
@@ -281,6 +291,38 @@ export function createHookHandlers(deps: HookDeps) {
         payload: { humanId: body.humanName.toLowerCase(), name: body.humanName, raw: body.raw },
       })
       return {}
+    },
+
+    /** Task creation (spec §25 assumes tasks exist but names no creator; the CLI and
+     *  operators use this). Not an agent surface — agents claim, they don't create. */
+    taskCreate(body: {
+      title?: string
+      area?: string
+      suggestedPaths?: string[]
+      dependsOn?: string[]
+    }): { ok: boolean; taskId?: string; detail?: string } {
+      const at = now()
+      const title = (body.title ?? '').trim()
+      if (title.length < 3 || title.length > 200) {
+        return { ok: false, detail: 'A task title is 3-200 characters.' }
+      }
+      const areas = ['frontend', 'backend', 'infra', 'tests'] as const
+      const area = areas.includes(body.area as (typeof areas)[number])
+        ? (body.area as (typeof areas)[number])
+        : 'backend'
+      const id = `T-${String(Object.keys(store.state.tasks).length + 1).padStart(2, '0')}`
+      const task = createTask(
+        store,
+        {
+          id,
+          title,
+          area,
+          suggestedPaths: (body.suggestedPaths ?? []).slice(0, 40),
+          dependsOn: body.dependsOn ?? [],
+        },
+        at,
+      )
+      return { ok: true, taskId: task.id }
     },
   }
 }

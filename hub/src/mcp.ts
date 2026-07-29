@@ -26,7 +26,12 @@ import {
   helpRoutedToRoom,
   helpRoutedToSession,
   leaseReleased,
+  leaseRetained,
   noHeldLease,
+  syncErrorLine,
+  syncGreenLine,
+  syncNoopLine,
+  syncRedLine,
   noLiveSessionForToken,
   noTokenPresented,
   noteQueuedLine,
@@ -251,8 +256,11 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       const lease = ownLease(state, sessionId, now)
       const freedPaths = lease ? [...lease.paths] : []
       const leaseTask = lease?.taskId ? (state.tasks[lease.taskId] ?? null) : null
+      const taskId = lease?.taskId ?? sess.currentTaskId ?? null
+
       let sequencingNoticesQueued = 0
-      if (lease) {
+      const releaseHere = () => {
+        if (!lease) return
         const { deferredEdits } = releaseLease(deps.store, lease.id, now)
         const byRecipient = new Map<string, string[]>()
         for (const edit of deferredEdits) {
@@ -289,18 +297,49 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
           now,
         )
       }
-      const parts = [lease ? leaseReleased(freedPaths, sess.humanName) : noHeldLease()]
-      if (sequencingNoticesQueued > 0) parts.push(sequencingQueuedLine(sequencingNoticesQueued))
+
+      const parts: string[] = []
       let syncResult: string | undefined
+      let released = false
+
       if (taskDone) {
-        const taskId = lease?.taskId ?? sess.currentTaskId ?? null
+        // Spec §6: the gate decides first. Red holds the merge AND retains the lease —
+        // releasing before the verdict made the buildGateRed notice factually false.
         if (taskId && summary) deps.store.mutate('task.update', { taskId, patch: { summary } }, now)
         const sync = await deps.performSync({ sessionId, taskId, trigger: 'task_done' })
         syncResult = sync.result
-        parts.push(sync.result)
+        if (sync.result === 'green') {
+          // The sync engine released the lease and drained deferred edits itself.
+          released = true
+          parts.push(
+            leaseReleased(freedPaths, sess.humanName),
+            syncGreenLine(deps.store.state.repo.liveBranch, (sync as { sha?: string }).sha),
+          )
+        } else if (sync.result === 'noop') {
+          // Task done with nothing new to merge (e.g. investigation work): release here.
+          releaseHere()
+          released = !!lease
+          if (taskId) {
+            deps.store.mutate('task.update', { taskId, patch: { status: 'done' } }, now)
+            deps.store.mutate('session.task', { sessionId, taskId: null }, now)
+          }
+          parts.push(lease ? leaseReleased(freedPaths, sess.humanName) : noHeldLease(), syncNoopLine())
+        } else if (sync.result === 'red') {
+          parts.push(syncRedLine(), leaseRetained(freedPaths))
+        } else {
+          parts.push(syncErrorLine(sync.result), leaseRetained(freedPaths))
+        }
+      } else if (lease) {
+        releaseHere()
+        released = true
+        parts.push(leaseReleased(freedPaths, sess.humanName))
+      } else {
+        parts.push(noHeldLease())
       }
+
+      if (sequencingNoticesQueued > 0) parts.push(sequencingQueuedLine(sequencingNoticesQueued))
       return ok(parts.join('\n'), {
-        released: !!lease,
+        released,
         freedPaths,
         sequencingNoticesQueued,
         ...(syncResult !== undefined ? { syncResult } : {}),

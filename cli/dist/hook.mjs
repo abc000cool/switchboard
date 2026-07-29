@@ -149,7 +149,7 @@ function clock(at) {
   return `${hh}:${mm}`;
 }
 function l1LeaseDenied(args) {
-  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local snapshot; hub unreachable).`;
+  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local lease snapshot).`;
 }
 function commitBlockedByLeases(violations) {
   const lines = violations.map(
@@ -379,7 +379,8 @@ async function modeSessionStart(input) {
     cwd: root,
     workBranch,
     baseSha,
-    agentKind: "claude-code"
+    agentKind: "claude-code",
+    machineToken: local.machineToken
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body, 4500);
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });

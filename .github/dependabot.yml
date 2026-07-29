@@ -1,12 +1,12 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directory: /web
+    directory: /hub
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
   - package-ecosystem: npm
-    directory: /runner
+    directory: /cli
     schedule:
       interval: weekly
     open-pull-requests-limit: 3

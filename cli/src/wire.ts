@@ -28,6 +28,8 @@ export type SessionStartBody = HookCommon & {
   workBranch: string
   baseSha: string
   agentKind: AgentKind
+  /** Registers this clone's MCP identity with the hub (token → clone → session). */
+  machineToken?: string
 }
 
 export type StopBody = HookCommon & {
