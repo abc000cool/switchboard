@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getUserContext } from "@/lib/auth";
-import { activeProfile, orgRunners, orgTasks, recentEvents } from "@/lib/db";
+import { activeProfile, countCompletedTasks, orgRunners, orgTasks, recentEvents } from "@/lib/db";
 import { buildSnapshot } from "@/lib/mapping";
 import { sweepStuckTasks } from "@/lib/sweep";
 
@@ -25,11 +25,12 @@ export async function GET() {
     console.warn(`[state] sweep failed: ${(err as Error).message}`),
   );
 
-  const [profile, events, tasks, runners] = await Promise.all([
+  const [profile, events, tasks, runners, completedTotal] = await Promise.all([
     activeProfile(ctx.org.id),
     recentEvents(ctx.org.id),
     orgTasks(ctx.org.id),
     orgRunners(ctx.org.id),
+    countCompletedTasks(ctx.org.id),
   ]);
 
   return NextResponse.json(
@@ -39,6 +40,7 @@ export async function GET() {
       events,
       tasks,
       runners,
+      completedTotal,
     }),
   );
 }

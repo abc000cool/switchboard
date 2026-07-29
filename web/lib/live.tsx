@@ -50,6 +50,13 @@ export type LiveData = StateSnapshot & {
 
 const LiveContext = createContext<LiveData | null>(null);
 
+/**
+ * A poll that never settles would leave inFlight stuck true, and every later
+ * poll returns at the guard — the dashboard freezes on old data with no hint
+ * anything is wrong. The timeout guarantees the request ends, one way or other.
+ */
+const POLL_TIMEOUT_MS = 10_000;
+
 export function LiveProvider({ children, pollMs = 3000 }: { children: ReactNode; pollMs?: number }) {
   const [snapshot, setSnapshot] = useState<StateSnapshot>(EMPTY);
   const [ready, setReady] = useState(false);
@@ -61,7 +68,10 @@ export function LiveProvider({ children, pollMs = 3000 }: { children: ReactNode;
     if (inFlight.current) return;
     inFlight.current = true;
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
+      const res = await fetch("/api/state", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+      });
       if (res.status === 401) {
         // Session expired while the dashboard sat open — re-authenticate
         // rather than polling 401s forever behind a stale screen.

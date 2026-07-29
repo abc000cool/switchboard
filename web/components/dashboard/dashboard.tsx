@@ -365,6 +365,12 @@ function Sidebar({
                         type="button"
                         className={cn("nav-item", isActive && "nav-item-active")}
                         onClick={() => {
+                          // Settings is a real route now; everything else is
+                          // still an in-page panel.
+                          if (item === "Settings") {
+                            window.location.assign("/settings");
+                            return;
+                          }
                           onNavigate(item);
                           onClose();
                         }}

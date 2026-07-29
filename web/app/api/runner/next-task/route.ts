@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRunner } from "@/lib/auth";
-import { activeProfile, claimNextTask, touchRunner, updateTask } from "@/lib/db";
+import { activeProfile, claimNextTask, touchRunner } from "@/lib/db";
 import { MIN_RUNNER_PROTOCOL, type NextTaskResponse } from "@/lib/contracts";
 
 export const runtime = "nodejs";
@@ -26,10 +26,12 @@ export async function GET(req: Request) {
   const workspace = new URL(req.url).searchParams.get("workspace") ?? undefined;
   if (workspace) await touchRunner(runner.id, workspace);
 
+  // claimNextTask already marks the task 'running' in its single UPDATE — a
+  // second statement to promote it here could be lost with the instance, leaving
+  // the task in a status neither sweeper branch could recover.
   const task = await claimNextTask(runner.org_id, runner.id);
   if (!task) return NextResponse.json({ task: null } satisfies NextTaskResponse);
 
-  await updateTask({ taskId: task.id, orgId: runner.org_id, status: "running" });
   const profile = await activeProfile(runner.org_id);
 
   return NextResponse.json({
