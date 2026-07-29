@@ -58,6 +58,28 @@ export function leaseReleased(paths: string[], humanName: string): string {
   return `The lease on ${paths.join(', ')} held by ${humanName}'s session is released.`
 }
 
+export function syncGreenLine(liveBranch: string, sha?: string): string {
+  return `The task-boundary sync completed green; the squashed work is on ${liveBranch}${sha ? ` at ${sha.slice(0, 8)}` : ''}.`
+}
+
+export function syncRedLine(): string {
+  return `The task-boundary sync was held by the build gate; the failure output was delivered as a notice.`
+}
+
+export function syncNoopLine(): string {
+  return `The task-boundary sync found no new commits to merge.`
+}
+
+export function syncErrorLine(reason: string): string {
+  return `The task-boundary sync did not complete: ${reason}.`
+}
+
+export function leaseRetained(paths: string[]): string {
+  return paths.length > 0
+    ? `The lease on ${paths.join(', ')} remains held and the task remains in progress (spec §6: red work stays with its author).`
+    : `The task remains in progress.`
+}
+
 export function sequencingQueuedLine(count: number): string {
   return `${count} sequencing notice${plural(count)} ${count === 1 ? 'is' : 'are'} queued for edits deferred behind the released lease.`
 }

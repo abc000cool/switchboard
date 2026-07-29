@@ -1,0 +1,476 @@
+// Flagship offline integration suite: the full Switchboard loop over one booted hub —
+// real git (local bare origin + two agent clones), real HTTP on an ephemeral port,
+// real MCP clients, real build gate, provider 'none', no claude CLI, no network.
+//
+//   cd hub && node_modules/.bin/tsx --test test/integration/full-loop.test.ts
+//
+// The eight scenarios run in order and share one hub: the state each scenario leaves
+// behind is the state the next one needs (session → lease → defer → sync → red gate →
+// revert → drift → WAL replay). Scenario 8 tears the hub down and replays its WAL.
+
+import { after, before, test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
+
+import { emptyState, Store } from '../../src/state.ts'
+import { replayWal } from '../../src/wal.ts'
+import type { Notice, ScopeLease, Session } from '../../src/types.ts'
+import * as H from './harness.ts'
+
+const SESSION_A = 'aaaaaaaa-1111-4222-8333-000000000001'
+const SESSION_B = 'bbbbbbbb-1111-4222-8333-000000000002'
+
+let fx: H.Fixture
+let hub: H.HubHandle
+let agentA: H.AgentSim
+let agentB: H.AgentSim
+
+const mcpClients = new Map<string, Client>()
+async function mcpFor(agent: H.AgentSim): Promise<Client> {
+  let client = mcpClients.get(agent.token)
+  if (!client) {
+    client = await H.connectMcp(hub.baseUrl, agent.token)
+    mcpClients.set(agent.token, client)
+  }
+  return client
+}
+
+function heldLease(agent: H.AgentSim): ScopeLease | undefined {
+  return Object.values(hub.store.state.leases).find(
+    (l) => l.sessionId === agent.sessionId && l.status === 'held',
+  )
+}
+
+function pendingOf(agent: H.AgentSim, kind?: Notice['kind']): Notice[] {
+  return hub.store.state.notices.filter(
+    (n) => n.toSessionId === agent.sessionId && !n.delivered && (kind === undefined || n.kind === kind),
+  )
+}
+
+function lsRemoteLive(): string {
+  const line = H.git(fx.root, 'ls-remote', fx.origin, `refs/heads/${H.LIVE_BRANCH}`)
+  return line.split('\t')[0] ?? ''
+}
+
+before(async () => {
+  fx = H.makeFixture()
+  hub = await bootAndSeed()
+})
+
+async function bootAndSeed(): Promise<H.HubHandle> {
+  const handle = await H.bootHub(fx)
+  agentA = H.makeAgent(fx, {
+    sessionId: SESSION_A,
+    humanName: 'Ansh',
+    machine: 'ansh-mbp',
+    cloneId: 'clone-ansh',
+    token: 'tok-ansh-x1',
+  })
+  agentB = H.makeAgent(fx, {
+    sessionId: SESSION_B,
+    humanName: 'Maya',
+    machine: 'maya-mbp',
+    cloneId: 'clone-maya',
+    token: 'tok-maya-x2',
+  })
+  handle.registerMachineToken(agentA)
+  handle.registerMachineToken(agentB)
+  return handle
+}
+
+after(async () => {
+  for (const client of mcpClients.values()) {
+    try {
+      await client.close()
+    } catch {
+      // hub already torn down in scenario 8; a dead socket here is expected
+    }
+  }
+  await hub.close()
+})
+
+// ---- 1. Session lifecycle ----
+
+test('1. session-start registers A and B; the seed context carries board state; /healthz answers', async () => {
+  const resA = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentA, fx.mainSha))
+  assert.equal(resA.status, 200)
+  assert.match(String(resA.json.context), /Switchboard board state at session start:/)
+  // The boot-time contract parse is already in the seed (settled contracts line).
+  assert.match(String(resA.json.context), /GET \/api\/cart/)
+  assert.match(String(resA.json.context), /CartItem/)
+
+  // Intent capture (native http hook shape) so B's seed reports what A is doing.
+  const prompt = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/user-prompt-submit',
+    H.platformPrompt(agentA, 'Building the cart API GET route'),
+  )
+  assert.equal(prompt.status, 200)
+
+  const resB = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentB, fx.mainSha))
+  assert.equal(resB.status, 200)
+  assert.match(String(resB.json.context), /Ansh's session on ansh-mbp is active/)
+  assert.match(String(resB.json.context), /Building the cart API GET route/)
+
+  const sessions = hub.store.state.sessions
+  assert.equal(sessions[SESSION_A]?.status, 'active')
+  assert.equal(sessions[SESSION_B]?.status, 'active')
+  assert.equal(sessions[SESSION_A]?.sync.workBranch, agentA.branch)
+
+  const health = await fetch(`${hub.baseUrl}/healthz`)
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { ok: true })
+})
+
+// ---- 2. Lease + denial ----
+
+test('2. first edit silently grants a lease; a cross-session overlap is denied with the §16 facts', async () => {
+  // An open unassigned task exists so the denial can offer it (§3 Tier 1 facts).
+  const created = await H.post(hub.baseUrl, '/v1/tasks', { title: 'Checkout flow polish', area: 'frontend' })
+  assert.equal(created.status, 200)
+  assert.equal(created.json.taskId, 'T-01')
+
+  // A edits api/routes.ts: 200 with NO permissionDecision — the silent grant.
+  const grantA = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'))
+  assert.equal(grantA.status, 200)
+  assert.equal(grantA.json.hookSpecificOutput?.permissionDecision, undefined)
+  const leaseA = heldLease(agentA)
+  assert.ok(leaseA, 'A holds a lease after the silent grant')
+  assert.deepEqual(leaseA.paths, ['api/routes.ts'])
+
+  // B on the same file: deny carrying holder name, machine, TTL expiry, intent,
+  // free siblings, and the open-task facts.
+  const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'))
+  assert.equal(denyB.status, 200)
+  const out = denyB.json.hookSpecificOutput
+  assert.equal(out.permissionDecision, 'deny')
+  const reason = String(out.permissionDecisionReason)
+  assert.match(reason, /api\/routes\.ts is leased by Ansh's session on ansh-mbp until \d{2}:\d{2}\./)
+  assert.match(reason, /Recorded intent for that lease: Building the cart API GET route/)
+  assert.match(reason, /api\/types\.ts/) // unleased sibling in the same directory
+  assert.match(reason, /T-01 \(Checkout flow polish\)/) // open and unassigned
+  assert.equal(heldLease(agentA)?.deferredEdits.length, 0, 'a plain deny records no deferred edit')
+
+  // B on a different file: silent grant.
+  const grantB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'ui/consumer.ts'))
+  assert.equal(grantB.status, 200)
+  assert.equal(grantB.json.hookSpecificOutput?.permissionDecision, undefined)
+  assert.deepEqual(heldLease(agentB)?.paths, ['ui/consumer.ts'])
+})
+
+// ---- 3. Defer on coupled work ----
+
+test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a recorded deferred edit', async () => {
+  // A releases its exploratory lease so the claim below creates the lease that carries
+  // the taskId — the coupling key the fast path reads.
+  const release = await H.callTool(await mcpFor(agentA), 'hub_release_scope', {})
+  assert.equal(release.structured.released, true)
+  assert.deepEqual(release.structured.freedPaths, ['api/routes.ts'])
+
+  const t2 = await H.post(hub.baseUrl, '/v1/tasks', {
+    title: 'Cart API route',
+    area: 'backend',
+    suggestedPaths: ['api/routes.ts'],
+  })
+  assert.equal(t2.json.taskId, 'T-02')
+  const t3 = await H.post(hub.baseUrl, '/v1/tasks', {
+    title: 'Cart UI wiring',
+    area: 'frontend',
+    suggestedPaths: ['ui/consumer.ts'],
+    dependsOn: ['T-02'],
+  })
+  assert.equal(t3.json.taskId, 'T-03')
+
+  // A claims T-02: suggested paths are pre-leased and the lease carries the task.
+  const claimA = await H.callTool(await mcpFor(agentA), 'hub_claim_task', { taskId: 'T-02' })
+  assert.equal(claimA.structured.claimed, true)
+  assert.deepEqual(claimA.structured.suggestedPaths, ['api/routes.ts'])
+  assert.equal(heldLease(agentA)?.taskId, 'T-02')
+  assert.equal(hub.store.state.tasks['T-02']?.status, 'in_progress')
+
+  // B's claim of the dependent task is refused with the dependency facts.
+  const claimB = await H.callTool(await mcpFor(agentB), 'hub_claim_task', { taskId: 'T-03' })
+  assert.equal(claimB.structured.claimed, false)
+  assert.match(String(claimB.structured.detail), /T-03 depends on T-02, which is not done/)
+
+  // In-harness stand-in for the refused claim still being B's current work: the CLI
+  // records the intent-to-work; here the store mutation sets it directly (sanctioned
+  // by the suite brief — the coupling input is session.currentTaskId).
+  hub.store.mutate('session.task', { sessionId: agentB.sessionId, taskId: 'T-03' }, Date.now())
+
+  const deferB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'))
+  assert.equal(deferB.status, 200)
+  const out = deferB.json.hookSpecificOutput
+  assert.equal(out.permissionDecision, 'deny') // spec-defer ships as deny (ARCHITECTURE §3b)
+  const reason = String(out.permissionDecisionReason)
+  assert.match(reason, /api\/routes\.ts is leased by Ansh's session on ansh-mbp until \d{2}:\d{2}\./)
+  assert.match(reason, /T-03 depends on T-02, which is in progress\./)
+  assert.match(reason, /queued behind that lease; a sequencing notice reports when the paths free/)
+
+  const leaseA = heldLease(agentA)
+  assert.ok(leaseA)
+  assert.ok(
+    leaseA.deferredEdits.some((e) => e.sessionId === agentB.sessionId && e.path === 'api/routes.ts'),
+    "the lease's deferredEdits recorded B",
+  )
+  assert.equal(hub.store.state.sessions[SESSION_B]?.health.state, 'blocked')
+})
+
+// ---- 4. Full green sync loop ----
+
+test('4. green sync: live advances on origin, task done, sequencing + sync_event reach B, board snapshot is sanitized', async () => {
+  // Real edit + real micro-commit on A's session branch, pushed to origin (bg-sync).
+  const sha = H.commitAndPush(
+    agentA,
+    'api/routes.ts',
+    '\n// cart totals stay server-side (T-02)\n',
+    `[switchboard] session=${SESSION_A} task=T-02 extend cart route`,
+  )
+  const postA = await H.post(hub.baseUrl, '/v1/hooks/post-tool-use', {
+    ...H.wireCommon(agentA),
+    toolName: 'Edit',
+    paths: ['api/routes.ts'],
+    commit: { sha, files: ['api/routes.ts'], branch: agentA.branch },
+  })
+  assert.equal(postA.status, 200)
+  assert.deepEqual(heldLease(agentA)?.commitRange, { from: sha, to: sha })
+  assert.equal(postA.json.leaseSnapshot?.['api/routes.ts']?.sessionId, SESSION_A)
+
+  const release = await H.callTool(await mcpFor(agentA), 'hub_release_scope', {
+    taskDone: true,
+    summary: 'cart route extended',
+  })
+  assert.equal(release.structured.released, true)
+  // On green the ENGINE releases the lease and emits the sequencing notices (§5);
+  // the tool's own counter stays 0 and the notice is asserted from state below.
+  assert.equal(release.structured.sequencingNoticesQueued, 0)
+  assert.equal(release.structured.syncResult, 'green')
+
+  const t02 = hub.store.state.tasks['T-02']
+  assert.ok(t02)
+  assert.equal(t02.status, 'done')
+  assert.ok(t02.liveSha, 'the squash commit sha is recorded on the task')
+  assert.deepEqual(t02.commitRange, { from: fx.mainSha, to: sha })
+
+  // Origin's switchboard/live advanced to the squash commit (bare-repo truth).
+  assert.equal(lsRemoteLive(), t02.liveSha)
+  assert.equal(hub.liveTip(), t02.liveSha)
+
+  // A's lease is released by the engine, which also emitted B's release-facts
+  // sequencing notice. Let the slow path finish before reading B's queue: the green
+  // sync also enqueues a handoff job whose packet ships as a 'sequencing' notice with
+  // the SAME §17 dedup key (kind, relatedSessionId), so newest-wins dedup
+  // deterministically collapses the release notice into the packet.
+  assert.equal(heldLease(agentA), undefined)
+  await hub.slowpath.idle()
+  const seq = pendingOf(agentB, 'sequencing')[0]
+  assert.ok(seq, 'sequencing notice queued for B')
+  assert.equal(seq.relatedSessionId, SESSION_A)
+  assert.deepEqual(seq.relatedPaths, ['api/routes.ts'])
+  assert.match(seq.message, /T-02 \(Cart API route\) is done/)
+  assert.match(seq.message, /T-03 has no remaining unmet dependencies/)
+  const ev = pendingOf(agentB, 'sync_event')[0]
+  assert.ok(ev, 'sync_event broadcast queued for B')
+  assert.match(ev.message, /synced to switchboard\/live/)
+
+  // The notices drain on B's next stop hook, which also advises the safe-point pull.
+  const stopB = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentB) })
+  assert.equal(stopB.status, 200)
+  assert.match(String(stopB.json.context), /T-02 \(Cart API route\) is done/)
+  assert.match(String(stopB.json.context), /synced to switchboard\/live/)
+  assert.equal(stopB.json.pullAdvised, true)
+  assert.equal(stopB.json.liveTip, t02.liveSha)
+
+  // Board SSE: first frame shows the done task; machine tokens never leave the process.
+  const frame = await H.readFirstSseFrame(`${hub.baseUrl}/v1/board/stream?k=${hub.boardKey}`)
+  assert.equal(frame.status, 200)
+  const dataLine = frame.raw.split('\n').find((l) => l.startsWith('data: '))
+  assert.ok(dataLine, 'the SSE frame carries a data line')
+  const parsed = JSON.parse(dataLine.slice('data: '.length)) as {
+    snapshot: { tasks: Record<string, { status: string }> }
+  }
+  assert.equal(parsed.snapshot.tasks['T-02']?.status, 'done')
+  assert.ok(!frame.raw.includes('machineTokens'), 'the machineTokens key is absent from the board payload')
+  assert.ok(!frame.raw.includes(agentA.token) && !frame.raw.includes(agentB.token), 'token values are absent')
+
+  const badKey = await H.readFirstSseFrame(`${hub.baseUrl}/v1/board/stream?k=wrong-key`)
+  assert.equal(badKey.status, 401)
+
+  await hub.slowpath.idle()
+})
+
+// ---- 5. Red gate holds ----
+
+test('5. red build gate: merge held, origin live unchanged, task in progress, verbatim failure notice for B', async () => {
+  hub.gateConfig.testCmd = 'echo boom >&2; exit 1'
+
+  // T-02 is done, so T-03 is claimable now.
+  const claimB = await H.callTool(await mcpFor(agentB), 'hub_claim_task', { taskId: 'T-03' })
+  assert.equal(claimB.structured.claimed, true)
+
+  const sha = H.commitAndPush(
+    agentB,
+    'ui/consumer.ts',
+    '\n// render the cart count (T-03)\n',
+    `[switchboard] session=${SESSION_B} task=T-03 wire cart ui`,
+  )
+  await H.post(hub.baseUrl, '/v1/hooks/post-tool-use', {
+    ...H.wireCommon(agentB),
+    toolName: 'Edit',
+    paths: ['ui/consumer.ts'],
+    commit: { sha, files: ['ui/consumer.ts'], branch: agentB.branch },
+  })
+
+  const liveBefore = lsRemoteLive()
+  const release = await H.callTool(await mcpFor(agentB), 'hub_release_scope', { taskDone: true, summary: 'ui wired' })
+  assert.equal(release.structured.syncResult, 'red')
+
+  assert.equal(lsRemoteLive(), liveBefore, 'origin live tip is unchanged after a red gate')
+  assert.equal(hub.store.state.tasks['T-03']?.status, 'in_progress')
+  assert.equal(hub.store.state.buildStatus, 'failing')
+  assert.equal(hub.store.state.sessions[SESSION_B]?.health.state, 'erroring')
+
+  // §6: the author receives the verbatim failure output.
+  const blockNotice = pendingOf(agentB).find((n) => n.kind === 'sync_event' && n.severity === 'block')
+  assert.ok(blockNotice, 'block-severity sync_event queued for B')
+  assert.match(blockNotice.message, /Build failed at sync point for T-03/)
+  assert.match(blockNotice.message, /boom/)
+
+  // Spec §6: red work stays with its author — the gate verdict comes first and a
+  // red merge RETAINS the lease (hub_release_scope defers release until the verdict).
+  const leaseB = Object.values(hub.store.state.leases).find(
+    (l) => l.sessionId === agentB.sessionId && l.paths.includes('ui/consumer.ts'),
+  )
+  assert.ok(leaseB)
+  assert.equal(leaseB.status, 'held')
+})
+
+// ---- 6. Revert ----
+
+test('6. revert of a green-synced task: live gains a revert commit, task reopens, room-wide finding', async () => {
+  hub.gateConfig.testCmd = 'exit 0'
+  const liveBefore = lsRemoteLive()
+
+  const revert = await H.callTool(await mcpFor(agentA), 'hub_revert_session_task', {
+    taskId: 'T-02',
+    reason: 'wrong data model',
+  })
+  assert.equal(revert.structured.result, 'green')
+
+  const liveAfter = lsRemoteLive()
+  assert.notEqual(liveAfter, liveBefore, 'origin live gained the revert commit')
+  const event = hub.store.state.syncLog.at(-1)
+  assert.ok(event)
+  assert.equal(event.kind, 'revert')
+  assert.equal(event.sha, liveAfter)
+  assert.deepEqual(event.files, ['api/routes.ts'])
+
+  const t02 = hub.store.state.tasks['T-02']
+  assert.equal(t02?.status, 'open')
+  assert.equal(t02?.claimedBy, null)
+
+  // Room-wide finding: both live sessions hear the revert and the reason.
+  for (const agent of [agentA, agentB]) {
+    const finding = pendingOf(agent, 'finding')[0]
+    assert.ok(finding, `finding queued for ${agent.humanName}`)
+    assert.match(finding.message, /T-02 \(Cart API route\) was reverted by Ansh/)
+    assert.match(finding.message, /wrong data model/)
+  }
+
+  await hub.slowpath.idle()
+})
+
+// ---- 7. Contract drift ----
+
+test('7. definer lease under a consuming task: drift notice for B and an implicit proposal opens', async () => {
+  // The boot-time parse found the express route and the exported type.
+  const route = hub.store.state.contracts['http_route:GET /api/cart']
+  assert.ok(route, 'express-style route contract derived')
+  assert.equal(route.definedIn, 'api/routes.ts')
+  assert.deepEqual(route.consumedBy, ['ui/consumer.ts'])
+  const cartItem = hub.store.state.contracts['type:CartItem']
+  assert.ok(cartItem, 'exported type contract derived')
+  assert.equal(cartItem.definedIn, 'api/types.ts')
+  assert.deepEqual(cartItem.consumedBy, ['api/routes.ts', 'ui/consumer.ts'])
+
+  // The T-02 green sync settled the route contract back to implemented (§10.5).
+  assert.equal(route.lifecycle, 'implemented')
+  const versionBefore = route.version
+
+  // B's claimed task T-03 consumes ui/consumer.ts; A takes a fresh lease on the
+  // route-defining file → drift fires before any breaking edit lands (§12).
+  assert.equal(hub.store.state.sessions[SESSION_B]?.currentTaskId, 'T-03')
+  const grant = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'))
+  assert.equal(grant.status, 200)
+  assert.equal(grant.json.hookSpecificOutput?.permissionDecision, undefined)
+
+  const drift = pendingOf(agentB, 'contract_changed')[0]
+  assert.ok(drift, 'contract_changed drift notice queued for B')
+  assert.equal(drift.contractName, 'GET /api/cart')
+  assert.match(drift.message, /api\/routes\.ts was modified by Ansh's session/)
+  assert.match(drift.message, /It defines GET \/api\/cart, which ui\/consumer\.ts consumes\./)
+
+  // §12 fold-back: the rogue definer edit re-enters the negotiation machinery.
+  const after7 = hub.store.state.contracts['http_route:GET /api/cart']
+  assert.ok(after7)
+  assert.equal(after7.lifecycle, 'proposed')
+  assert.equal(after7.version, versionBefore + 1)
+  assert.ok(after7.parties.includes(SESSION_A) && after7.parties.includes(SESSION_B))
+  assert.ok(pendingOf(agentB, 'contract_proposed')[0], 'the implicit proposal was broadcast to B')
+
+  await hub.slowpath.idle()
+})
+
+// ---- 8. WAL survival ----
+
+test('8. teardown + WAL replay rebuilds rev, tasks, leases, contracts, notices, and sessions (minus volatile noise)', async () => {
+  await hub.slowpath.idle()
+  const live = hub.store.state
+  const snapshot = structuredClone({
+    rev: live.rev,
+    tasks: live.tasks,
+    leases: live.leases,
+    contracts: live.contracts,
+    machineTokens: live.machineTokens,
+    notices: live.notices,
+    sessions: live.sessions,
+  })
+
+  await hub.close()
+
+  const lines = fs.readFileSync(hub.walPath, 'utf8').split('\n').filter(Boolean)
+  assert.ok(lines.length > 0, 'the WAL has entries')
+  const lastRev = (JSON.parse(lines.at(-1) as string) as { rev: number }).rev
+
+  const fresh = new Store(
+    emptyState({ name: 'fixture', remote: fx.origin, baseBranch: H.BASE_BRANCH, liveBranch: H.LIVE_BRANCH }),
+    null,
+  )
+  const replayed = await replayWal(hub.walPath, (e) => fresh.applyReplay(e))
+  assert.ok(replayed > 0)
+
+  // Volatile kinds (session.touch, session.divergence) bump the live rev but never land
+  // in the WAL; replay lands exactly on the last logged rev.
+  assert.equal(fresh.state.rev, lastRev)
+  assert.ok(lastRev <= snapshot.rev)
+
+  // The WAL is JSONL, so equality is modulo JSON encoding: live state holds a few
+  // explicit `undefined` properties (e.g. Contract.proposedShape) that a JSON round
+  // trip drops. Normalizing both sides through JSON is the honest comparison.
+  const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
+  assert.deepEqual(j(fresh.state.tasks), j(snapshot.tasks))
+  assert.deepEqual(j(fresh.state.leases), j(snapshot.leases))
+  assert.deepEqual(j(fresh.state.contracts), j(snapshot.contracts))
+  assert.deepEqual(j(fresh.state.machineTokens), j(snapshot.machineTokens))
+  assert.deepEqual(j(fresh.state.notices), j(snapshot.notices))
+
+  const stripVolatile = (s: Session) => {
+    const { lastSeen: _lastSeen, sync: _sync, ...rest } = s
+    return rest
+  }
+  assert.deepEqual(
+    j(Object.fromEntries(Object.entries(fresh.state.sessions).map(([id, s]) => [id, stripVolatile(s)]))),
+    j(Object.fromEntries(Object.entries(snapshot.sessions).map(([id, s]) => [id, stripVolatile(s)]))),
+  )
+})

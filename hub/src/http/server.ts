@@ -73,6 +73,10 @@ export function createServer(deps: ServerDeps): http.Server {
           return json(res, 200, deps.hooks.sessionEnd(body))
         case '/v1/profile':
           return json(res, 200, deps.hooks.profile(body))
+        case '/v1/tasks': {
+          const created = deps.hooks.taskCreate(body)
+          return json(res, created.ok ? 200 : 400, created)
+        }
         default:
           return json(res, 404, { error: 'not_found' })
       }

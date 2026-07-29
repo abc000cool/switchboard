@@ -16,6 +16,9 @@ usage:
       Run at the target repo root. Installs the Claude Code hook config,
       the .switchboard/ hook bundle + config, and the .gitignore entries.
 
+  switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
+      Puts a task on the board; suggested paths are pre-leased at claim time.
+
   switchboard profile "<freeform text about yourself>"
       Sends your context-pack profile to the hub.
 
@@ -76,6 +79,43 @@ async function cmdProfile(argv: string[]): Promise<number> {
   return 0
 }
 
+async function cmdTask(argv: string[]): Promise<number> {
+  const flagIndexes = new Set<number>()
+  for (const name of ['hub', 'area', 'paths', 'depends']) {
+    const i = argv.indexOf(`--${name}`)
+    if (i >= 0) {
+      flagIndexes.add(i)
+      flagIndexes.add(i + 1)
+    }
+  }
+  const title = argv
+    .filter((_, i) => !flagIndexes.has(i))
+    .join(' ')
+    .trim()
+  if (title.length === 0) {
+    console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]')
+    return 1
+  }
+  const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
+  if (!hubUrl) {
+    console.error('no hub configured here — run switchboard init first, or pass --hub <url>')
+    return 1
+  }
+  const body = {
+    title,
+    area: flagValue(argv, 'area'),
+    suggestedPaths: (flagValue(argv, 'paths') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
+    dependsOn: (flagValue(argv, 'depends') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
+  }
+  const res = await hubPost<{ ok?: boolean; taskId?: string; detail?: string }>(hubUrl, '/v1/tasks', body, 5000)
+  if (res === null || !res.ok) {
+    console.error(res?.detail ?? `the hub at ${hubUrl} did not accept the task (unreachable or non-2xx)`)
+    return 1
+  }
+  console.log(`created ${res.taskId}: ${title}`)
+  return 0
+}
+
 async function cmdStatus(): Promise<number> {
   const root = process.cwd()
   const config = readConfig(root)
@@ -100,6 +140,9 @@ async function main(): Promise<void> {
       break
     case 'profile':
       process.exit(await cmdProfile(rest))
+      break
+    case 'task':
+      process.exit(await cmdTask(rest))
       break
     case 'status':
       process.exit(await cmdStatus())

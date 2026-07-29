@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Switchboard — parallel agents, across machines, on one repo</title>
+<meta name="description" content="Switchboard runs N coding agents across M people's machines, on one repo, and keeps the work fitting together while it's being built.">
+<style>
+  :root{
+    --bg:#0b0e14; --bg2:#10141d; --panel:#131826; --line:#232b3d;
+    --ink:#e8ecf4; --dim:#9aa5bb; --faint:#5d6880;
+    --accent:#5eead4; --accent2:#818cf8; --glow:rgba(94,234,212,.14);
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg); color:var(--ink);
+    font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+    background-image:
+      radial-gradient(1100px 520px at 70% -10%, rgba(129,140,248,.12), transparent 60%),
+      radial-gradient(900px 480px at 10% 0%, var(--glow), transparent 55%);
+    background-repeat:no-repeat;
+  }
+  .wrap{max-width:880px;margin:0 auto;padding:0 24px}
+  header{display:flex;align-items:center;justify-content:space-between;padding:28px 0}
+  .wordmark{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;letter-spacing:.2px}
+  .mark{width:26px;height:26px;flex:none}
+  nav a{color:var(--dim);text-decoration:none;font-size:14px;border:1px solid var(--line);
+    padding:7px 14px;border-radius:8px;transition:color .15s,border-color .15s}
+  nav a:hover{color:var(--ink);border-color:var(--faint)}
+  .hero{padding:64px 0 20px}
+  .kicker{color:var(--accent);font-size:13px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;margin-bottom:18px}
+  h1{font-size:clamp(30px,5.4vw,46px);line-height:1.14;font-weight:750;letter-spacing:-.02em;max-width:20ch}
+  h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2));
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .pitch{margin-top:22px;font-size:18px;color:var(--dim);max-width:62ch}
+  .pitch strong{color:var(--ink);font-weight:600}
+  .cta-row{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
+  .btn{display:inline-block;text-decoration:none;font-weight:600;font-size:15px;
+    padding:11px 20px;border-radius:10px;transition:transform .12s,box-shadow .12s}
+  .btn-primary{background:linear-gradient(135deg,var(--accent),#38bdf8);color:#06231e}
+  .btn-primary:hover{transform:translateY(-1px);box-shadow:0 6px 24px rgba(94,234,212,.25)}
+  .btn-ghost{color:var(--ink);border:1px solid var(--line)}
+  .btn-ghost:hover{border-color:var(--faint)}
+  .how{margin:64px 0 0}
+  h2{font-size:14px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:20px 0 56px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 18px 16px}
+  .card h3{font-size:15px;font-weight:650;margin-bottom:6px}
+  .card p{font-size:14px;color:var(--dim)}
+  .quick{background:var(--bg2);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:64px}
+  .quick-bar{display:flex;align-items:center;justify-content:space-between;
+    padding:10px 16px;border-bottom:1px solid var(--line)}
+  .quick-bar span{font-size:13px;color:var(--faint);font-weight:600;letter-spacing:.06em}
+  .copy{background:none;border:1px solid var(--line);color:var(--dim);font:12px/1 inherit;
+    padding:6px 12px;border-radius:7px;cursor:pointer;transition:color .15s,border-color .15s}
+  .copy:hover{color:var(--ink);border-color:var(--faint)}
+  pre{padding:20px 22px;overflow-x:auto;
+    font:13.5px/2 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
+  pre .c{color:var(--faint)}
+  pre .p{color:var(--accent)}
+  pre b{color:var(--ink);font-weight:600}
+  footer{border-top:1px solid var(--line);padding:26px 0 40px;display:flex;
+    justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--faint);font-size:13.5px}
+  footer a{color:var(--dim);text-decoration:none}
+  footer a:hover{color:var(--ink)}
+  @media (max-width:560px){.hero{padding-top:40px}.pitch{font-size:16.5px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="wordmark">
+      <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="29" height="29" rx="7" stroke="#5eead4" stroke-width="2"/>
+        <circle cx="10" cy="10" r="2.6" fill="#5eead4"/>
+        <circle cx="22" cy="10" r="2.6" fill="#818cf8"/>
+        <circle cx="10" cy="22" r="2.6" fill="#818cf8"/>
+        <circle cx="22" cy="22" r="2.6" fill="#5eead4"/>
+        <path d="M12 11.5 20 20.5 M20 11.5 12 20.5" stroke="#9aa5bb" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      Switchboard
+    </div>
+    <nav><a href="https://github.com/ychackathon-coder/switchboard">GitHub &nearr;</a></nav>
+  </header>
+
+  <section class="hero">
+    <div class="kicker">Multiplayer coding agents</div>
+    <h1>N agents. M machines. <em>One repo.</em></h1>
+    <p class="pitch">
+      Every parallel-agent tool today runs N agents on one machine for one person.
+      <strong>Switchboard runs N agents across M people's machines, on one repo,</strong>
+      keeps them continuously in sync, and the work fits together
+      <strong>while it's being built</strong> — not at the end.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="#quickstart">Get started</a>
+      <a class="btn btn-ghost" href="https://github.com/ychackathon-coder/switchboard">View the code</a>
+    </div>
+  </section>
+
+  <section class="how">
+    <h2>How it works</h2>
+    <div class="grid">
+      <div class="card"><h3>Scope leases</h3>
+        <p>Every edit passes through the hub before it lands. No two sessions ever hold the same file — collisions are prevented, not resolved.</p></div>
+      <div class="card"><h3>Contract negotiation</h3>
+        <p>Agents agree on interfaces before code is written, so parallel work composes instead of colliding at review time.</p></div>
+      <div class="card"><h3>Continuous sync</h3>
+        <p>Real-time for information, task-boundary for bytes: agents learn of changes instantly and receive code at stable, build-verified moments.</p></div>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <h2>Quickstart</h2>
+    <div class="quick">
+      <div class="quick-bar"><span>terminal</span><button class="copy" id="copy">Copy</button></div>
+      <pre id="cmds"><span class="c"># 1 — one teammate starts the hub</span>
+<span class="p">$</span> <b>switchboard-hub start</b> --repo &lt;url&gt;
+
+<span class="c"># 2 — wire the repo to the hub</span>
+<span class="p">$</span> <b>switchboard init</b> --hub http://&lt;host&gt;:7420
+
+<span class="c"># 3 — commit the config</span>
+<span class="p">$</span> <b>git commit</b> -am "add switchboard"
+
+<span class="c"># 4 — teammates clone and just run claude</span>
+<span class="p">$</span> <b>claude</b></pre>
+    </div>
+  </section>
+
+  <footer>
+    <div>Switchboard — coordination for coding agents.</div>
+    <div><a href="https://github.com/ychackathon-coder/switchboard">github.com/ychackathon-coder/switchboard</a></div>
+  </footer>
+
+</div>
+<script>
+  document.getElementById('copy').addEventListener('click',function(){
+    var t=document.getElementById('cmds').innerText.split('\n')
+      .filter(function(l){return l.indexOf('$')===0})
+      .map(function(l){return l.slice(2)}).join('\n');
+    navigator.clipboard.writeText(t).then(function(){
+      var b=document.getElementById('copy');b.textContent='Copied';
+      setTimeout(function(){b.textContent='Copy'},1400);
+    });
+  });
+</script>
+</body>
+</html>

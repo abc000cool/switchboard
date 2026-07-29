@@ -1,0 +1,469 @@
+// Offline integration harness for the full-loop suite. Boots the hub exactly the way
+// src/index.ts assembles it — real Wal, real HubRepo over a local bare origin, real
+// slow path (provider 'none'), real build gate, real HTTP on an ephemeral port — but
+// injectable: temp dirs, a mutable gate config, and no interval timers (tests drive
+// every sweep explicitly). Also carries the simulated-agent helpers: platform-shaped
+// hook posts, wire-shaped hook posts, real git clones/commits/pushes, and a real MCP
+// client over StreamableHTTPClientTransport.
+
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import type { AddressInfo } from 'node:net'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+
+import { emptyState, Store } from '../../src/state.ts'
+import { Wal, replayWal } from '../../src/wal.ts'
+import { createHookHandlers } from '../../src/http/hooks.ts'
+import { createServer } from '../../src/http/server.ts'
+import { createBoardRoutes } from '../../src/http/board.ts'
+import { createMcp } from '../../src/mcp.ts'
+import { HubRepo } from '../../src/sync/git.ts'
+import { runGate } from '../../src/sync/buildgate.ts'
+import { performSync, type SyncDeps } from '../../src/sync/engine.ts'
+import { performRevert } from '../../src/sync/revert.ts'
+import { refreshContracts, contractsTouchedBy } from '../../src/contracts/registry.ts'
+import { onDefinerLeaseGranted, markImplemented } from '../../src/contracts/lifecycle.ts'
+import { createSlowPath, type SlowPath } from '../../src/slowpath/queue.ts'
+import { runStaleCheck } from '../../src/slowpath/stale.ts'
+import { ask, askJson, setProvider } from '../../src/model/ask.ts'
+import { resolveProvider } from '../../src/model/provider.ts'
+import { toRoom, toSession } from '../../src/routing.ts'
+import { syncEventLine } from '../../src/messages.ts'
+
+// Fully offline, no model keys: unset every key the provider resolution reads, then pin
+// the resolved provider to what a key-free environment yields — 'none'. Every slow-path
+// handler must run on its deterministic fallback.
+delete process.env.ANTHROPIC_API_KEY
+delete process.env.HQ_API_KEY
+delete process.env.NVIDIA_API_KEY
+setProvider(resolveProvider(process.env))
+
+export const LIVE_BRANCH = 'switchboard/live'
+export const BASE_BRANCH = 'main'
+export const BOARD_KEY = 'itest-board-key-a1b2c3'
+
+export function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+}
+
+// ---- fixture repo: bare origin seeded with a tree the contract parser will read ----
+
+export const FIXTURE_FILES: Record<string, string> = {
+  'README.md': '# cart fixture\n',
+  // Express-style route registration (matches the parser's EXPRESS_ROUTE_RE) that also
+  // imports the shared type — so api/routes.ts both defines `GET /api/cart` and
+  // consumes `CartItem`.
+  'api/routes.ts': [
+    "import type { CartItem } from './types.ts'",
+    '',
+    'type Handler = (req: unknown, res: { json: (body: unknown) => void }) => void',
+    '',
+    'const routes = new Map<string, Handler>()',
+    'const router = {',
+    '  get(route: string, handler: Handler): void {',
+    '    routes.set(route, handler)',
+    '  },',
+    '}',
+    '',
+    "router.get('/api/cart', (_req, res) => {",
+    '  const items: CartItem[] = []',
+    '  res.json(items)',
+    '})',
+    '',
+    'export { router, routes }',
+    '',
+  ].join('\n'),
+  'api/types.ts': ['export type CartItem = {', '  id: string', '  qty: number', '}', ''].join('\n'),
+  // Consumes the type (relative import) and the route (URL literal).
+  'ui/consumer.ts': [
+    "import type { CartItem } from '../api/types.ts'",
+    '',
+    'export async function loadCart(): Promise<CartItem[]> {',
+    "  const res = await fetch('/api/cart')",
+    '  return (await res.json()) as CartItem[]',
+    '}',
+    '',
+  ].join('\n'),
+}
+
+export type Fixture = { root: string; origin: string; mainSha: string }
+
+/** Bare origin + an initial commit on main carrying FIXTURE_FILES, seeded via a temp clone. */
+export function makeFixture(): Fixture {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-fullloop-'))
+  const origin = path.join(root, 'origin.git')
+  fs.mkdirSync(origin)
+  git(origin, 'init', '--bare', '--initial-branch=main')
+
+  const seed = path.join(root, 'seed')
+  fs.mkdirSync(seed)
+  git(seed, 'init', '--initial-branch=main')
+  git(seed, 'config', 'user.name', 'Seeder')
+  git(seed, 'config', 'user.email', 'seed@example.invalid')
+  git(seed, 'config', 'commit.gpgsign', 'false')
+  for (const [rel, content] of Object.entries(FIXTURE_FILES)) {
+    const abs = path.join(seed, rel)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, content)
+  }
+  git(seed, 'add', '.')
+  git(seed, 'commit', '-m', 'init fixture tree')
+  git(seed, 'remote', 'add', 'origin', origin)
+  git(seed, 'push', '-u', 'origin', 'main')
+  return { root, origin, mainSha: git(seed, 'rev-parse', 'HEAD') }
+}
+
+// ---- simulated agents: a real clone with a session work branch ----
+
+export type AgentSim = {
+  sessionId: string
+  humanName: string
+  machine: string
+  cloneId: string
+  token: string
+  cloneDir: string
+  branch: string
+}
+
+export function makeAgent(
+  fx: Fixture,
+  args: { sessionId: string; humanName: string; machine: string; cloneId: string; token: string },
+): AgentSim {
+  const cloneDir = path.join(fx.root, `clone-${args.humanName.toLowerCase()}`)
+  git(fx.root, 'clone', fx.origin, cloneDir)
+  git(cloneDir, 'config', 'user.name', args.humanName)
+  git(cloneDir, 'config', 'user.email', `${args.humanName.toLowerCase()}@example.invalid`)
+  git(cloneDir, 'config', 'commit.gpgsign', 'false')
+  const branch = `switchboard/${args.sessionId.slice(0, 8)}`
+  git(cloneDir, 'checkout', '-b', branch)
+  return { ...args, cloneDir, branch }
+}
+
+/** What the micro-commit hook + bg-sync do: change the file, commit on the session branch, push. */
+export function commitAndPush(agent: AgentSim, relPath: string, appendText: string, message: string): string {
+  const abs = path.join(agent.cloneDir, relPath)
+  fs.appendFileSync(abs, appendText)
+  git(agent.cloneDir, 'add', relPath)
+  git(agent.cloneDir, 'commit', '-m', message)
+  git(agent.cloneDir, 'push', '-u', 'origin', agent.branch)
+  return git(agent.cloneDir, 'rev-parse', 'HEAD')
+}
+
+// ---- hook wire helpers ----
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- wire JSON is asserted field-by-field in the tests
+export async function post(
+  baseUrl: string,
+  pathName: string,
+  body: unknown,
+): Promise<{ status: number; json: any }> {
+  const res = await fetch(baseUrl + pathName, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  return { status: res.status, json: await res.json() }
+}
+
+/** Platform-shaped stdin JSON, as a native http hook posts it. */
+export function platformPreToolUse(agent: AgentSim, repoRelFile: string): Record<string, unknown> {
+  return {
+    session_id: agent.sessionId,
+    cwd: agent.cloneDir,
+    tool_name: 'Edit',
+    tool_input: { file_path: path.join(agent.cloneDir, repoRelFile) },
+  }
+}
+
+export function platformPrompt(agent: AgentSim, prompt: string): Record<string, unknown> {
+  return { session_id: agent.sessionId, prompt }
+}
+
+/** Our wire-shaped HookCommon envelope (hub/src/types.ts). */
+export function wireCommon(agent: AgentSim): Record<string, unknown> {
+  return { sessionId: agent.sessionId, cloneId: agent.cloneId, machine: agent.machine, at: Date.now() }
+}
+
+export function wireSessionStart(agent: AgentSim, baseSha: string): Record<string, unknown> {
+  return {
+    ...wireCommon(agent),
+    humanName: agent.humanName,
+    cwd: agent.cloneDir,
+    workBranch: agent.branch,
+    baseSha,
+    agentKind: 'claude-code',
+  }
+}
+
+// ---- SSE + MCP helpers ----
+
+/** Reads the response head plus the first complete SSE frame (up to the first blank line). */
+export function readFirstSseFrame(urlStr: string): Promise<{ status: number; raw: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(urlStr, (res) => {
+      let buf = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk: string) => {
+        buf += chunk
+        const end = buf.indexOf('\n\n')
+        if (end !== -1) {
+          resolve({ status: res.statusCode ?? 0, raw: buf.slice(0, end) })
+          req.destroy()
+        }
+      })
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, raw: buf }))
+    })
+    req.on('error', (err) => reject(err))
+  })
+}
+
+export async function connectMcp(baseUrl: string, token: string): Promise<Client> {
+  const client = new Client({ name: 'full-loop-itest', version: '1.0.0' })
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp?t=${token}`)))
+  return client
+}
+
+export async function callTool(
+  client: Client,
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<{ text: string; structured: Record<string, unknown>; isError: boolean }> {
+  const res = (await client.callTool({ name, arguments: args })) as {
+    content?: { type: string; text?: string }[]
+    structuredContent?: Record<string, unknown>
+    isError?: boolean
+  }
+  const text = (res.content ?? [])
+    .map((c) => (c.type === 'text' ? (c.text ?? '') : ''))
+    .join('\n')
+  return { text, structured: res.structuredContent ?? {}, isError: res.isError === true }
+}
+
+// ---- the hub itself, assembled the way src/index.ts does it ----
+
+export type HubHandle = {
+  store: Store
+  repo: HubRepo
+  walPath: string
+  dataDir: string
+  baseUrl: string
+  port: number
+  boardKey: string
+  /** Mutable gate config shared with SyncDeps — tests flip testCmd per scenario. */
+  gateConfig: { buildCmd?: string; testCmd?: string; gateTimeoutMs: number }
+  slowpath: SlowPath
+  liveTip: () => string | null
+  repoTree: () => string[]
+  registerMachineToken: (agent: AgentSim) => void
+  close: () => Promise<void>
+}
+
+export async function bootHub(fx: Fixture): Promise<HubHandle> {
+  const newId = () => crypto.randomUUID()
+  const now = () => Date.now()
+
+  const dataDir = path.join(fx.root, 'hub-data')
+  const walPath = path.join(dataDir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(
+    emptyState({ name: 'fixture', remote: fx.origin, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH }),
+    wal,
+  )
+  await replayWal(walPath, (e) => store.applyReplay(e))
+
+  const repo = new HubRepo({ remote: fx.origin, dataDir, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH })
+  const cloned = await repo.ensureClone()
+  if (!cloned.ok) throw new Error(`ensureClone failed: ${cloned.reason}`)
+  const live = await repo.ensureLiveBranch()
+  if (!live.ok) throw new Error(`ensureLiveBranch failed: ${live.reason}`)
+  let repoTree = await repo.listTree()
+  let liveTip = await repo.tipOf(LIVE_BRANCH)
+  refreshContracts(store, repo.dir, repoTree, now())
+
+  const slowDeps = { store, newId, now, ask, askJson, repoDir: repo.dir }
+  const slowpath = createSlowPath(slowDeps)
+
+  const gateConfig = { testCmd: 'exit 0', gateTimeoutMs: 30_000 } as HubHandle['gateConfig']
+  const syncDeps: SyncDeps = {
+    store,
+    repo,
+    gate: runGate,
+    config: gateConfig,
+    enqueue: slowpath.enqueue,
+    newId,
+    now,
+  }
+
+  // Mirrors index.ts doSync: refresh tree/tip/contracts on green, mark implemented,
+  // run the direct stale check and flip heavily-invalidated sessions to waiting_sync.
+  async function doSync(args: { sessionId: string; taskId: string | null; trigger: string }) {
+    const result = await performSync(syncDeps, args as never)
+    if (result.result === 'green') {
+      repoTree = await repo.listTree()
+      liveTip = await repo.tipOf(LIVE_BRANCH)
+      refreshContracts(store, repo.dir, repoTree, now())
+      const latest = store.state.syncLog[store.state.syncLog.length - 1]
+      if (latest?.contractsTouched.length) markImplemented(store, latest.contractsTouched, now(), newId)
+      if (latest) {
+        const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
+        for (const sid of flaggedSessions) {
+          store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+        }
+      }
+    }
+    return result
+  }
+
+  async function doRevert(args: { taskId: string; invoker: string; reason: string }) {
+    const result = await performRevert({ ...syncDeps }, args as never)
+    if (result.result === 'green') {
+      repoTree = await repo.listTree()
+      liveTip = await repo.tipOf(LIVE_BRANCH)
+      refreshContracts(store, repo.dir, repoTree, now())
+    }
+    return result
+  }
+
+  // Mirrors index.ts resyncSummary (deterministic, model-free).
+  async function resyncSummary(sessionId: string): Promise<string> {
+    const session = store.state.sessions[sessionId]
+    const tip = liveTip
+    if (!session || !tip) return 'The live branch has no recorded tip yet; nothing to summarize.'
+    const files = session.sync.baseSha ? await repo.changedFiles(session.sync.baseSha, tip) : []
+    const recent = store.state.syncLog.slice(-8)
+    const lines: string[] = []
+    lines.push(
+      files.length > 0
+        ? `Since this session's base, ${files.length} file(s) changed on ${LIVE_BRANCH}: ${files.slice(0, 20).join(', ')}.`
+        : `No files have changed on ${LIVE_BRANCH} since this session's base.`,
+    )
+    for (const ev of recent) {
+      const t = store.state.tasks[ev.taskId] ?? null
+      lines.push(syncEventLine({ event: ev, bySession: store.state.sessions[ev.sessionId] ?? null, task: t }))
+    }
+    const touched = contractsTouchedBy(store.state, files)
+    if (touched.length > 0) {
+      lines.push(`Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`)
+    }
+    return lines.slice(0, 12).join('\n')
+  }
+
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now,
+    repoTree: () => repoTree,
+    liveTip: () => liveTip,
+    enqueue: slowpath.enqueue,
+    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+  })
+
+  const mcp = createMcp({
+    store,
+    newId,
+    now,
+    performSync: doSync,
+    performRevert: doRevert,
+    resyncSummary,
+    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    boardSnapshot: () => ({
+      rev: store.state.rev,
+      repo: store.state.repo,
+      buildStatus: store.state.buildStatus,
+      tasks: Object.values(store.state.tasks),
+      sessions: Object.values(store.state.sessions).map((s) => ({
+        humanName: s.humanName,
+        machine: s.machine,
+        status: s.status,
+        intent: s.lastPrompt,
+        currentTaskId: s.currentTaskId,
+        behindLive: s.sync.behindLive,
+      })),
+      heldScopes: Object.values(store.state.leases)
+        .filter((l) => l.status === 'held')
+        .map((l) => ({ paths: l.paths, sessionId: l.sessionId, expiresAt: l.expiresAt })),
+      contracts: Object.values(store.state.contracts).map((c) => ({
+        name: c.name,
+        kind: c.kind,
+        lifecycle: c.lifecycle,
+        version: c.version,
+      })),
+    }),
+  })
+
+  const board = createBoardRoutes({
+    store,
+    boardKey: BOARD_KEY,
+    actions: {
+      resync: async (sessionId: string) => {
+        const at = now()
+        store.mutate('session.health', { sessionId, state: 'waiting_sync' }, at)
+        toSession(
+          store,
+          sessionId,
+          {
+            id: newId(),
+            kind: 'sync_event',
+            severity: 'info',
+            message: `A pause-and-resync was requested for this session from the board. The hub_resync tool returns the compacted change summary.`,
+            at,
+          },
+          at,
+        )
+      },
+      revert: async (taskId: string, reason: string) => {
+        await doRevert({ taskId, invoker: 'the board', reason })
+      },
+      note: (text: string, toSessionId?: string) => {
+        const at = now()
+        const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }
+        if (toSessionId) toSession(store, toSessionId, draft, at)
+        else toRoom(store, draft, at)
+      },
+    },
+  })
+
+  const server = createServer({
+    hooks,
+    mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
+    boardHandle: (req, res, url) => board.handle(req, res, url),
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  let closed = false
+  return {
+    store,
+    repo,
+    walPath,
+    dataDir,
+    baseUrl: `http://127.0.0.1:${port}`,
+    port,
+    boardKey: BOARD_KEY,
+    gateConfig,
+    slowpath,
+    liveTip: () => liveTip,
+    repoTree: () => repoTree,
+    registerMachineToken: (agent: AgentSim) => {
+      store.mutate(
+        'machineToken.add',
+        { token: { token: agent.token, cloneId: agent.cloneId, machine: agent.machine, createdAt: now() } },
+        now(),
+      )
+    },
+    close: async () => {
+      if (closed) return
+      closed = true
+      await slowpath.idle()
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      slowpath.stop()
+      wal.close()
+    },
+  }
+}

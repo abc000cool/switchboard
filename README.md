@@ -1,93 +1,133 @@
-# Roster — your AI workforce
+# Switchboard
 
-Index your GitHub repo, calibrate an HQ that routes work the way your team
-actually works, and put **real coding agents** to work on your machines — with
-every decision and every file edit visible live on a company dashboard.
+**Several people. Several coding agents. One repo. No collisions.**
+
+Every parallel-agent tool today runs N agents on one machine for one person.
+Switchboard runs N agents across M people's machines, on one repo, keeps them
+continuously in sync, and the work fits together *while it's being built* — not
+at the end.
 
 ```
-┌───────────────────────── CLOUD (Vercel + Supabase) ─────────────────────────┐
-│  landing · auth · onboarding · dashboard                                    │
-│  HQ engine: routes requests → agents, cites real repo evidence, remembers   │
-│  Postgres: orgs · members · profiles · events · tasks · runners (RLS-locked)│
-└──────────────┬──────────────────────────────────────────▲──────────────────┘
-        tasks  ▼                                          │  live activity
-┌─────────────────────── LOCAL RUNNER (your machine) ─────┴──────────────────┐
-│  roster-runner: claims tasks → spawns your own `claude` CLI in the repo    │
-│  you pointed it at → streams every real tool action back up                │
-└────────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────── HUB (one process, any machine) ───────────────────────────┐
+│  scope leases · fast path <50ms on every edit · notices · contract negotiation       │
+│  task board · adjudication + semantic conflict detection (model-optional)            │
+│  task-boundary sync: squash-merge → switchboard/live, build-gated, always green      │
+│  the board: projector dashboard at /board#k=<key>                                    │
+└───────▲──────────────▲──────────────▲───────────────────────────┬────────────────────┘
+        │ hooks + MCP  │              │                           │ merges, build gate
+┌───────┴──────┐ ┌─────┴────────┐ ┌───┴──────────┐        ┌───────▼────────┐
+│ Maya's clone │ │ Dev's clone  │ │ your clone   │  ⇄git⇄ │ origin         │
+│ claude       │ │ claude       │ │ claude       │        │ switchboard/*  │
+└──────────────┘ └──────────────┘ └──────────────┘        │ branches       │
+  every edit gated by the hub · micro-commits             └────────────────┘
+  auto-pull at safe points · context stays fresh
+```
+
+## How it works
+
+- **Scope leases.** The first edit to a file silently grants that session an
+  exclusive, TTL'd lease. A colliding edit from another machine is refused
+  *before it lands*, with a factual reason: who holds it, until when, what they
+  are doing, and which paths and tasks are free. Coupled work is *deferred*
+  instead — queued behind the lease and released as an ordered handoff.
+- **Two speeds.** The blocking decision is dumb and instant (in-memory, no model).
+  Everything intelligent — collision adjudication, semantic conflict detection
+  ("different files, same interaction — these two intents will fight"),
+  stale-context flags, handoff packets — runs async and arrives on the next hook.
+- **Hybrid sync.** Agents learn about relevant changes in real time; they receive
+  the actual code only at task boundaries — squash-merged to `switchboard/live`,
+  **build-gated so the live branch is green by construction**, and pulled
+  automatically at safe points. Leases guarantee every merge touches disjoint
+  files, so automated merging is always clean.
+- **Contract negotiation.** Agents agree on interfaces *before* the code exists:
+  propose a shape, consumers push back inside a settling window, silence is
+  consent, late joiners inherit settled contracts as facts.
+- **Everything is visible.** The board shows every session's lane — held paths,
+  intent, TTL, divergence from live, health — plus the task graph, contract
+  lifecycles, an activity feed, and a flash zone for denials and conflicts.
+  Legible on a projector from twenty feet. No login; the key rides the URL.
+
+Claude Code sessions need zero configuration: hooks ship in the repo, a session
+registers itself on start, and enforcement works even under
+`--dangerously-skip-permissions`. If the hub is unreachable, everything fails
+open in tiers (local lease cache → git pre-commit guard) — a coordination plane
+must never be able to brick a team.
+
+## Quickstart
+
+**One person runs the hub** (any machine the team can reach):
+
+```bash
+cd hub && npm install
+npx tsx src/index.ts start --repo git@github.com:you/your-repo.git \
+  --base main --test "npm test" --port 7420
+# prints the board URL: http://<host>:7420/board#k=<key>
+```
+
+**Once per repo** — install the hooks and commit them:
+
+```bash
+cd ~/work/your-repo
+node <switchboard>/cli/dist/switchboard.mjs init --hub http://<hub-host>:7420
+git add -A && git commit -m "Add switchboard" && git push
+```
+
+**Every teammate:**
+
+```bash
+git clone git@github.com:you/your-repo.git && cd your-repo
+claude   # accept the workspace trust dialog — that's the whole setup
+```
+
+**Put work on the board:**
+
+```bash
+switchboard task "Add variantId to the cart API" --area backend \
+  --paths src/api/cart.ts --depends T-01
+```
+
+Agents claim tasks, release scope, negotiate contracts, and pull notices through
+the hub's MCP tools (`hub_claim_task`, `hub_release_scope`, `hub_get_board`,
+`hub_propose_contract`, `hub_send_note`, `hub_resync`, `hub_revert_session_task`,
+…all 12 in the spec §23) — registered automatically at first session start.
+
+## Model intelligence (optional, degradable)
+
+Set `ANTHROPIC_API_KEY` on the hub for the slow-path model calls (adjudication,
+semantic conflicts, stale-context, notice compaction, handoff packets); an
+OpenAI-compatible endpoint (`HQ_API_KEY`/`NVIDIA_API_KEY`) works as a fallback
+provider. **With no key at all, every model path degrades to a deterministic
+fallback and the product remains fully functional** — leases, sync, contracts,
+notices, and the board never depend on a model.
+
+## Verify
+
+```bash
+cd hub && npm test                 # 69 unit tests: leases, fast path, notices, sync, contracts, MCP, board
+npm run test:integration           # full offline loop: real git origin, two simulated agents, deny/defer/sync/revert
+node scripts/e2e-live.mjs          # two REAL Claude Code sessions colliding via installed hooks (needs `claude`)
+cd ../cli && npm test              # 19 tests: settings generation, L1 cache guard, micro-commits, pre-commit tier
 ```
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `web/` | The Next.js app — landing (`/`), auth (`/login`), onboarding (`/onboarding`, `/join`), dashboard (`/dashboard`), and the whole API |
-| `runner/` | `roster-runner` CLI — executes tasks with real Claude Code sessions |
-| `supabase/migrations/` | Schema, applied with `npm run db:migrate` (from `web/`) |
+| `hub/` | The coordination hub: fast path, sync engine, contracts, slow-path intelligence, MCP server, board |
+| `cli/` | `switchboard` CLI + the agent-side hook bundle (`init`, `task`, `profile`, L1/L2 fallback tiers) |
+| `SWITCHBOARD_FEATURES.md` | The product spec (Parts I–VII are implemented; Part VIII is the explicit not-yet list) |
+| `ARCHITECTURE.md` | How the spec maps to this codebase, and every platform-reality decision |
+| `docs/OPERATIONS.md` | Runbook: configuration, latency budget, degradation tiers, troubleshooting |
+| `docs/SAAS_UPGRADE.md` | The ordered path from this demo-day system to a hosted, multi-tenant product |
+| `web/` | Static landing page (Vercel-deployable) |
 
-## Run it locally
+## Security model, stated honestly
 
-```bash
-cd web
-cp .env.example .env.local          # fill in Supabase + provider values
-npm install
-npm run db:migrate                  # applies supabase/migrations/*
-npm run dev                         # http://localhost:3000
-```
-
-Flow: sign up at `/login` → create your company at `/onboarding` → index a
-GitHub repo (~10–60s) → you get an invite code → teammates sign up and join at
-`/join` → everyone lands on the same live dashboard.
-
-## Put a real agent to work
-
-```bash
-# 1. Mint a runner token (signed in): POST /api/runners, or from the dashboard.
-# 2. On any machine with Claude Code installed and signed in:
-cd runner && npm install
-npx tsx src/index.ts start \
-  --hub https://your-deployment.vercel.app \
-  --token rt_... \
-  --repo ~/work/the-repo-agents-should-edit
-```
-
-The runner only ever works inside the git repo you point it at
-(`--permission-mode acceptEdits` by default). Type a request into the dashboard
-terminal — HQ routes it, a task is queued, the runner picks it up, a real
-Claude session does the work, and every edit streams to the dashboard.
-
-## Verify
-
-```bash
-cd web
-npm test          # engine unit tests (offline)
-npm run e2e       # full stack against a running server — auth, orgs, invite
-                  # join, org isolation, indexing, HQ, and a REAL agent session
-                  # in a scratch repo. E2E_SKIP_AGENT=1 skips the agent step.
-```
-
-## Security model
-
-- Every table has **RLS enabled with zero policies** — browsers cannot touch
-  data even with the anon key. The only data path is the API, which resolves
-  the org from the session (or runner token) server-side and queries Postgres
-  directly through the Supabase pooler.
-- Runner tokens are shown once and stored **hashed**; runners can only claim
-  and update tasks inside their own org.
-- Supabase Auth handles identity only. Sign-ups currently require email
-  confirmation (project setting) — see Operational notes.
-
-## Operational notes
-
-- **Email confirmation + default SMTP**: the Supabase project has confirmation
-  ON with Supabase's built-in mailer, which is rate-limited to a handful of
-  emails per hour — real sign-ups will stall. Either disable "Confirm email"
-  (Supabase → Auth → Providers → Email) or configure custom SMTP before
-  launch.
-- **Model provider**: HQ and profile derivation call an OpenAI-compatible
-  endpoint (NVIDIA NIM by default). Every model path is bounded and degrades
-  to a deterministic engine that still cites real repo evidence — the product
-  works fully with no model reachable. `HQ_MODEL_ENABLED=false` skips model
-  calls outright.
-- Earlier prototype code was consolidated into `web/` + `runner/`; the full
-  history is in git before the "production consolidation" commit.
+- The public repo carries **no secrets**: hook config and the hub URL are
+  committed; per-clone identity lives in gitignored `.switchboard/local.json`.
+- The board requires its capability key; hook endpoints trust the network they
+  run on (a LAN or tunnel) — the documented demo-grade tradeoff, with the
+  hardening path in `docs/SAAS_UPGRADE.md`.
+- The hub pushes only `switchboard/*` branches. `main` merges stay human.
+- Enforcement is honest about its limits: it degrades (never silently), and the
+  spec's Part VIII lists what is deliberately unmeasured or unbuilt.

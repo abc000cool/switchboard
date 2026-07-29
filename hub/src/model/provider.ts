@@ -3,7 +3,8 @@
 // when HQ_API_KEY/NVIDIA_API_KEY exists, else none — and every consumer of the model has
 // a deterministic fallback, so 'none' is a fully functional configuration.
 //
-// maxRetries: 0 is load-bearing (ported from web/lib/hq/model.ts): the SDKs default to
+// maxRetries: 0 is load-bearing (ported from the retired v1 web/lib/hq/model.ts, now in
+// git history only): the SDKs default to
 // 2 transport retries, which silently turns one timeout into three full timeouts. The
 // slow path knows WHY a call failed (lastFailure taxonomy in ask.ts) and owns retry
 // policy; blind transport retries only multiply latency.

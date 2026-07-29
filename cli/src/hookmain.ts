@@ -268,6 +268,7 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
     workBranch,
     baseSha,
     agentKind: 'claude-code',
+    machineToken: local.machineToken,
   }
   const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-start', body, 4500)
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })

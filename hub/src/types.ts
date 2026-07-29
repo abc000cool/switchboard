@@ -258,6 +258,8 @@ export type SessionStartBody = HookCommon & {
   workBranch: string
   baseSha: string
   agentKind: AgentKind
+  /** The clone's MCP identity token; registering it here is what makes hub_* tools work. */
+  machineToken?: string
 }
 
 export type UserPromptSubmitBody = HookCommon & {

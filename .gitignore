@@ -1,5 +1,4 @@
 node_modules/
-.next/
 .env
 .env.local
 .env.local*
@@ -7,8 +6,8 @@ node_modules/
 .DS_Store
 .npm-cache/
 .vercel
-tsconfig.tsbuildinfo
-next-env.d.ts
+hub/dist/
+.switchboard/local.json
 
 # Migration scratch env holding the new project service_role key
 .env.local.new-project

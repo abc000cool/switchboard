@@ -15,6 +15,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { emptyState, Store } from '../src/state.ts'
 import { registerSession } from '../src/sessions.ts'
 import { createTask } from '../src/tasks.ts'
+import { releaseLease } from '../src/leases.ts'
+import { emitSequencingNotices } from '../src/sync/engine.ts'
 import { ensureLease } from '../src/leases.ts'
 import type { Session } from '../src/types.ts'
 import type { McpDeps } from '../src/mcp.ts'
@@ -102,6 +104,9 @@ const store = new Store(
 
 const syncCalls: { sessionId: string; taskId: string | null; trigger: string }[] = []
 const revertCalls: { taskId: string; invoker: string; reason: string }[] = []
+// The fake honors the real engine contract: typed results, and on green the ENGINE
+// releases the lease and drains deferred edits (sync/engine.ts does this in prod).
+let nextSyncOutcome: 'green' | 'red' = 'green'
 const fakeBoard = {
   openTasks: [{ id: 'T-02', title: 'Cart UI' }],
   sessions: [{ human: 'Ansh', machine: 'mba', intent: 'cart api', status: 'active' }],
@@ -116,7 +121,20 @@ const deps: McpDeps = {
   now: () => (clockNow += 10),
   performSync: async (args) => {
     syncCalls.push(args)
-    return { result: `${args.taskId ?? '(no task)'} merged to switchboard/live: 2 files (src/api/cart.ts, src/api/types.ts).` }
+    if (nextSyncOutcome === 'red') return { result: 'red' }
+    const lease = Object.values(store.state.leases).find(
+      (l) => l.sessionId === args.sessionId && l.status === 'held',
+    )
+    if (lease) {
+      const sess = store.state.sessions[args.sessionId]
+      const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+      const { deferredEdits } = releaseLease(store, lease.id, clockNow)
+      if (sess) emitSequencingNotices(store, newId, sess, task, deferredEdits, clockNow)
+    }
+    if (args.taskId) {
+      store.mutate('task.update', { taskId: args.taskId, patch: { status: 'done', liveSha: 'deadbeef' } }, clockNow)
+    }
+    return { result: 'green', sha: 'deadbeef' }
   },
   performRevert: async (args) => {
     revertCalls.push(args)
@@ -311,15 +329,64 @@ test('hub_release_scope with taskDone drains deferred edits and reports the buil
   }
   assert.equal(structured.released, true)
   assert.deepEqual(structured.freedPaths, ['src/api/cart.ts'])
-  assert.equal(structured.sequencingNoticesQueued, 1)
-  assert.match(structured.syncResult, /T-01 merged to switchboard\/live/)
+  assert.equal(structured.syncResult, 'green')
 
   assert.deepEqual(syncCalls, [{ sessionId: SESS_A, taskId: 'T-01', trigger: 'task_done' }])
   assert.equal(store.state.tasks['T-01']?.summary, 'Cart route added with variantId.')
+  // On green the ENGINE releases the lease and drains the deferred edits (§5);
+  // the tool reports it and never pre-releases.
   assert.equal(store.state.leases[lease.id]?.status, 'released')
   const sequencing = noticesFor(SESS_B).find((n) => n.kind === 'sequencing')
   assert.ok(sequencing)
-  assert.match(sequencing.message, /lease on src\/api\/cart\.ts held by Ansh's session has been released/)
+  assert.match(sequencing.message, /src\/api\/cart\.ts/)
+})
+
+test('hub_release_scope with a red gate retains the lease and reports the held merge (§6)', async () => {
+  // Fresh lease for A over a new path, with a deferred edit from B behind it.
+  const T_RED = 'T-RED'
+  createTask(store, { id: T_RED, title: 'Red work', area: 'backend', suggestedPaths: [] }, clockNow)
+  store.mutate('task.update', { taskId: T_RED, patch: { status: 'in_progress', claimedBy: SESS_A } }, clockNow)
+  store.mutate('session.task', { sessionId: SESS_A, taskId: T_RED }, clockNow)
+  store.mutate(
+    'lease.create',
+    {
+      lease: {
+        id: 'lease-red',
+        sessionId: SESS_A,
+        humanId: 'ansh',
+        taskId: T_RED,
+        paths: ['src/api/pricing.ts'],
+        status: 'held',
+        grantedAt: clockNow,
+        expiresAt: clockNow + 600_000,
+        intent: 'red work',
+        editCount: 1,
+        deferredEdits: [{ sessionId: SESS_B, path: 'src/api/pricing.ts', toolName: 'Edit', at: clockNow }],
+      },
+    },
+    clockNow,
+  )
+
+  nextSyncOutcome = 'red'
+  const result = await client.callTool({
+    name: 'hub_release_scope',
+    arguments: { taskDone: true, summary: 'attempt' },
+  })
+  nextSyncOutcome = 'green'
+  const structured = result.structuredContent as {
+    released: boolean
+    freedPaths: string[]
+    sequencingNoticesQueued: number
+    syncResult: string
+  }
+  assert.equal(structured.released, false)
+  assert.equal(structured.syncResult, 'red')
+  assert.equal(structured.sequencingNoticesQueued, 0)
+  assert.equal(store.state.leases['lease-red']?.status, 'held')
+  assert.equal(store.state.tasks[T_RED]?.status, 'in_progress')
+  const text = (result.content as { type: string; text: string }[]).map((c) => c.text).join('\n')
+  assert.match(text, /remains held/)
+  assert.doesNotMatch(text, /\byou\b/i)
 })
 
 test('hub_request_help routes to the holder of the lease the caller is deferred behind', async () => {
