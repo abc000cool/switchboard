@@ -98,6 +98,8 @@ function LoginForm() {
 
         <p className="auth-foot">
           Joining a team? Sign up first, then use your invite code at <a href="/join">/join</a>.
+          <br />
+          Forgot your password? <a href="/reset">Reset it</a>.
         </p>
       </form>
     </main>

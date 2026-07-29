@@ -3,6 +3,16 @@
  * speak exactly these shapes. One file so nothing drifts.
  */
 
+/**
+ * Runner <-> hub protocol version. Runners send it as X-Roster-Runner-Version;
+ * the hub refuses (426) anything below MIN_RUNNER_PROTOCOL, so a breaking API
+ * change tells old runners "update" instead of stranding them with confusing
+ * errors. Bump PROTOCOL when the wire shape changes; bump MIN only when old
+ * runners genuinely cannot work anymore.
+ */
+export const PROTOCOL_VERSION = 1;
+export const MIN_RUNNER_PROTOCOL = 1;
+
 /* --------------------------------- company --------------------------------- */
 
 export type Org = {

@@ -48,7 +48,29 @@ function sessionCookie(session: Session): string {
   return `sb-${projectRef()}-auth-token=${value}`;
 }
 
+/**
+ * Preferred seeding path: the admin API creates a pre-confirmed user through
+ * GoTrue itself — no reverse-engineered auth.users insert, works on any
+ * project. Falls back to raw SQL when no service-role key is configured.
+ */
+async function seedUserAdmin(email: string, password: string): Promise<string | null> {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) return null;
+  const admin = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, key, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+  const { data, error } = await admin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: true,
+  });
+  if (error) throw new Error(`admin createUser: ${error.message}`);
+  return data.user.id;
+}
+
 async function seedUser(c: pg.Client, email: string, password: string): Promise<string> {
+  const viaAdmin = await seedUserAdmin(email, password);
+  if (viaAdmin) return viaAdmin;
   const { rows } = await c.query(
     `with new_user as (
        insert into auth.users
@@ -194,6 +216,37 @@ async function main() {
   assert(minted.status === 200 && token?.startsWith("rt_"), "runner token minted");
   const badRunner = await fetch(`${BASE}/api/runner/next-task`, { headers: { Authorization: "Bearer rt_wrong" } });
   assert(badRunner.status === 401, "bad runner token rejected (401)");
+
+  hr("6b. org administration + token revocation");
+  const second = await ownerApi("POST", "/api/runners", { name: "throwaway" });
+  const secondTok = second.json.token as string;
+  const secondId = (second.json.runner as { id: string }).id;
+  // Heartbeat, NOT next-task: next-task CLAIMS the queued task, which this
+  // probe once did — stranding the real agent step behind a revoked runner.
+  const preRevoke = await fetch(`${BASE}/api/runner/heartbeat`, { method: "POST", headers: { Authorization: `Bearer ${secondTok}`, "Content-Type": "application/json" }, body: "{}" });
+  assert(preRevoke.status === 200, "second runner token works before revocation");
+  const revoked = await ownerApi("DELETE", `/api/runners/${secondId}`);
+  assert(revoked.status === 200, "runner revoked");
+  const postRevoke = await fetch(`${BASE}/api/runner/heartbeat`, { method: "POST", headers: { Authorization: `Bearer ${secondTok}`, "Content-Type": "application/json" }, body: "{}" });
+  assert(postRevoke.status === 401, "revoked token is dead immediately (401)");
+
+  const oldProto = await fetch(`${BASE}/api/runner/next-task`, { headers: { Authorization: `Bearer ${token}` } });
+  assert(oldProto.status === 426, "version-less runner refused with 426 (update required)");
+
+  const members = await ownerApi("GET", "/api/orgs/members");
+  assert(((members.json.members as unknown[]) ?? []).length === 2, "member list shows owner + teammate");
+  const memberRemove = await memberApi("POST", "/api/orgs/rotate-invite");
+  assert(memberRemove.status === 403, "non-owner cannot rotate the invite code");
+  const rotated = await ownerApi("POST", "/api/orgs/rotate-invite");
+  const newCode = rotated.json.invite_code as string;
+  assert(rotated.status === 200 && newCode?.startsWith("RSTR-") && newCode !== org!.invite_code, "invite code rotated");
+  const staleJoin = await outsiderApi("POST", "/api/orgs/join", { code: org!.invite_code, display_name: "Late" });
+  assert([404, 409].includes(staleJoin.status), "old invite code is dead");
+  const memberUserId = (members.json.members as Array<{ user_id: string; role: string }>).find((m) => m.role === "member")?.user_id;
+  const removed = await ownerApi("DELETE", `/api/orgs/members/${memberUserId}`);
+  assert(removed.status === 200, "owner removed the teammate");
+  const kicked = await memberApi("GET", "/api/state");
+  assert((kicked.json as { org: unknown }).org === null, "removed teammate no longer sees the company");
 
   if (process.env.E2E_SKIP_AGENT === "1") {
     hr("7. REAL agent session — SKIPPED (E2E_SKIP_AGENT=1)");

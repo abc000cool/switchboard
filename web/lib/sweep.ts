@@ -36,9 +36,11 @@ export async function sweepStuckTasks(orgId?: string): Promise<SweepResult> {
         where t.status in ('claimed', 'running')
           and ($1::uuid is null or t.org_id = $1)
           and t.runner_id is not null
-          and exists (select 1 from runners r
-                       where r.id = t.runner_id
-                         and r.last_seen < now() - interval '${STALE_RUNNER}')
+          -- NOT-exists-fresh rather than exists-stale: a revoked runner's row is
+          -- DELETED, so exists(stale) never matched and its tasks stranded.
+          and not exists (select 1 from runners r
+                           where r.id = t.runner_id
+                             and r.last_seen >= now() - interval '${STALE_RUNNER}')
         returning t.id, t.org_id, t.team, t.request, t.sub_agent`,
       [orgId ?? null],
     );

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireRunner } from "@/lib/auth";
 import { activeProfile, claimNextTask, touchRunner, updateTask } from "@/lib/db";
-import type { NextTaskResponse } from "@/lib/contracts";
+import { MIN_RUNNER_PROTOCOL, type NextTaskResponse } from "@/lib/contracts";
 
 export const runtime = "nodejs";
 
@@ -13,6 +13,15 @@ export async function GET(req: Request) {
   const auth = await requireRunner(req);
   if ("error" in auth) return auth.error;
   const { runner } = auth;
+
+  // Missing header = pre-versioning runner = protocol 0.
+  const proto = Number(req.headers.get("x-roster-runner-version") ?? "0");
+  if (!Number.isFinite(proto) || proto < MIN_RUNNER_PROTOCOL) {
+    return NextResponse.json(
+      { error: `runner protocol ${proto} is no longer supported — update roster-runner` },
+      { status: 426 },
+    );
+  }
 
   const workspace = new URL(req.url).searchParams.get("workspace") ?? undefined;
   if (workspace) await touchRunner(runner.id, workspace);

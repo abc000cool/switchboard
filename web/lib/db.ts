@@ -15,6 +15,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type {
   Decision,
   EventRow,
+  Membership,
   Org,
   Runner,
   Task,
@@ -117,6 +118,51 @@ export async function joinOrg(a: {
     [org.id, a.userId, a.displayName],
   );
   return org;
+}
+
+export async function orgMembers(orgId: string): Promise<Membership[]> {
+  const { rows } = await pool().query(
+    `select org_id, user_id, role, display_name from org_members
+      where org_id = $1 order by created_at`,
+    [orgId],
+  );
+  return rows as Membership[];
+}
+
+/** Owner-only at the route layer. Owners cannot be removed (transfer first). */
+export async function removeMember(orgId: string, userId: string): Promise<boolean> {
+  const { rowCount } = await pool().query(
+    `delete from org_members where org_id = $1 and user_id = $2 and role <> 'owner'`,
+    [orgId, userId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** Invalidates a leaked invite code by replacing it. */
+export async function rotateInviteCode(orgId: string): Promise<string> {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const code = generateInviteCode();
+      await pool().query(`update orgs set invite_code = $2 where id = $1`, [orgId, code]);
+      return code;
+    } catch (err) {
+      if (!/orgs_invite_code_key/.test(String(err))) throw err;
+    }
+  }
+  throw new Error("could not generate a unique invite code");
+}
+
+/**
+ * Revocation = deletion: runnerByToken finds nothing, so the token dies
+ * instantly. Tasks it was executing keep their dangling runner_id (no FK) and
+ * the sweeper requeues them once the heartbeats stop.
+ */
+export async function deleteRunner(orgId: string, runnerId: string): Promise<boolean> {
+  const { rowCount } = await pool().query(
+    `delete from runners where id = $1 and org_id = $2`,
+    [runnerId, orgId],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 /* -------------------------------- profiles --------------------------------- */
