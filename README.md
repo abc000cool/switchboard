@@ -89,6 +89,5 @@ npm run e2e       # full stack against a running server — auth, orgs, invite
   to a deterministic engine that still cites real repo evidence — the product
   works fully with no model reachable. `HQ_MODEL_ENABLED=false` skips model
   calls outright.
-- The early projects (Roster hub, roster/, prototype-ui/,
-  roster/) were consolidated into `web/` + `runner/`; their full history is
-  in git before the "production consolidation" commit.
+- Earlier prototype code was consolidated into `web/` + `runner/`; the full
+  history is in git before the "production consolidation" commit.
