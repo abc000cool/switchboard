@@ -14,9 +14,48 @@ import type {
   Task,
   TeamProfile,
 } from "./contracts";
-import { teamToDepartment } from "./hq/engine";
+import { teamToDepartment, type Department } from "./hq/engine";
 
 const ACCENTS = ["violet", "blue", "amber", "mint", "rose"] as const;
+
+/**
+ * Which department each standing agent belongs to. An agent's home is a
+ * property of the AGENT, never of whoever filed the request — routing sends
+ * Sales people to Build Agent all day, and Build Agent still lives in
+ * Engineering. Keyed lowercase; keep in sync with AGENT_CATALOG in hq/engine.
+ */
+const STANDING_AGENT_DEPARTMENTS: Record<string, Department> = {
+  "sales agent": "Sales",
+  "support agent": "Support",
+  "finance agent": "Operations",
+  "ops agent": "Operations",
+  "build agent": "Engineering",
+  hq: "Operations",
+};
+
+/**
+ * teamToDepartment() returns Operations for anything it does not recognize, so
+ * it cannot by itself say whether a name matched. This distinguishes a real
+ * match from that default, and returns null when the name says nothing.
+ */
+function departmentFromOwnName(name: string): Department | null {
+  const dept = teamToDepartment(name);
+  if (dept !== "Operations") return dept;
+  return /\bops\b|operation|finance|payroll|procurement|logistics|vendor/i.test(name)
+    ? "Operations"
+    : null;
+}
+
+/**
+ * Department for an agent node. Spawned specialists are not in the catalog, so
+ * their own name is read next ("Engineering Specialist" -> Engineering); the
+ * requester's team is only a last resort for names that reveal nothing.
+ */
+export function departmentForAgent(name: string, requestTeam: string): Department {
+  const standing = STANDING_AGENT_DEPARTMENTS[(name ?? "").trim().toLowerCase()];
+  if (standing) return standing;
+  return departmentFromOwnName(name ?? "") ?? teamToDepartment(requestTeam);
+}
 
 export function initialsOf(name: string): string {
   const words = (name ?? "").trim().split(/\s+/).filter(Boolean);
@@ -31,9 +70,9 @@ function accentFor(name: string): string {
   return ACCENTS[Math.abs(hash) % ACCENTS.length]!;
 }
 
-function elapsedSince(iso: string): string {
-  const ms = Math.max(0, Date.now() - Date.parse(iso));
-  const total = Math.floor(ms / 1000);
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms)) return "00:00";
+  const total = Math.floor(Math.max(0, ms) / 1000);
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   if (mins >= 60) {
@@ -41,6 +80,21 @@ function elapsedSince(iso: string): string {
     return `${hrs}:${String(mins % 60).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function elapsedSince(iso: string): string {
+  return formatDuration(Date.now() - Date.parse(iso));
+}
+
+/**
+ * done/failed are terminal — the clock stopped when the row was last written.
+ * Measuring from now would keep counting up on work that already finished.
+ */
+function taskElapsed(t: Task): string {
+  if (t.status === "done" || t.status === "failed") {
+    return formatDuration(Date.parse(t.updated_at) - Date.parse(t.created_at));
+  }
+  return elapsedSince(t.created_at);
 }
 
 export function agoLabel(iso: string): string {
@@ -85,6 +139,12 @@ export function buildSnapshot(a: {
   events: EventRow[];
   tasks: Task[];
   runners: Runner[];
+  /**
+   * Org-wide count of completed tasks. `tasks` is only the newest page, so the
+   * done rows inside it shrink as newer work arrives; the caller must query the
+   * real total or "Tasks Completed" counts backwards.
+   */
+  completedTotal?: number;
 }): StateSnapshot {
   const { events, tasks, runners } = a;
 
@@ -96,7 +156,7 @@ export function buildSnapshot(a: {
     team: teamToDepartment(t.team),
     status: taskStatusToOperation(t.status),
     progress: taskProgress(t),
-    elapsed: elapsedSince(t.created_at),
+    elapsed: taskElapsed(t),
     initials: initialsOf(t.sub_agent),
     accent: accentFor(t.sub_agent),
   }));
@@ -127,7 +187,7 @@ export function buildSnapshot(a: {
     id: name.toLowerCase().replace(/\s+/g, "-"),
     name,
     initials: initialsOf(name),
-    team: teamToDepartment("team" in info.latest ? info.latest.team : ""),
+    team: departmentForAgent(name, info.latest.team),
     working: info.working,
     task: info.task,
     progress: info.progress,
@@ -154,7 +214,7 @@ export function buildSnapshot(a: {
   const spawned = events.filter((e) => e.decision === "spawn_new").length;
   const metrics: Metrics = {
     activeAgents: agents.filter((x) => x.working).length,
-    tasksCompleted: done,
+    tasksCompleted: a.completedTotal ?? done,
     interventionRate: events.length ? Math.round((spawned / events.length) * 100) : 0,
     pendingApprovals: tasks.filter((t) => t.status === "queued").length,
     runnersOnline: runners.filter((r) => r.status === "online").length,

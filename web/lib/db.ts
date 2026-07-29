@@ -74,15 +74,25 @@ export async function createOrg(a: {
   try {
     await client.query("begin");
     // Retry on the astronomically-unlikely invite-code collision rather than 500ing.
+    //
+    // Each attempt needs its own SAVEPOINT: in Postgres a failed statement puts
+    // the whole transaction into the aborted state, where every later statement
+    // fails with 25P02 — so a plain catch-and-retry inside the transaction could
+    // never succeed. ROLLBACK TO SAVEPOINT is the only way to clear the error and
+    // leave the transaction usable, and it keeps the org + owner-membership
+    // insert atomic (a pre-check outside the transaction would race anyway).
     let org: Org | null = null;
     for (let i = 0; i < 3 && !org; i++) {
+      await client.query("savepoint invite_code_attempt");
       try {
         const { rows } = await client.query(
           `insert into orgs (name, invite_code, created_by) values ($1, $2, $3) returning *`,
           [a.name, generateInviteCode(), a.userId],
         );
-        org = rows[0];
+        org = rows[0] ?? null;
+        await client.query("release savepoint invite_code_attempt");
       } catch (err) {
+        await client.query("rollback to savepoint invite_code_attempt");
         if (!/orgs_invite_code_key/.test(String(err))) throw err;
       }
     }
@@ -101,23 +111,35 @@ export async function createOrg(a: {
   }
 }
 
+/**
+ * The caller must be able to tell "no such code" from "you are already in an
+ * org": org_members_one_org_per_user turns the insert into a silent no-op for a
+ * user who already belongs to one, and reporting success there hands back an org
+ * the user is NOT a member of (the dashboard then renders their real org).
+ */
+export type JoinOrgResult =
+  | { ok: true; org: Org }
+  | { ok: false; reason: "bad_code" | "already_member" };
+
 export async function joinOrg(a: {
   userId: string;
   code: string;
   displayName: string;
-}): Promise<Org | null> {
+}): Promise<JoinOrgResult> {
   const { rows } = await pool().query(`select * from orgs where invite_code = $1`, [
     a.code.trim().toUpperCase(),
   ]);
   const org: Org | undefined = rows[0];
-  if (!org) return null;
-  await pool().query(
+  if (!org) return { ok: false, reason: "bad_code" };
+  const { rowCount } = await pool().query(
     `insert into org_members (org_id, user_id, role, display_name)
      values ($1, $2, 'member', $3)
      on conflict (user_id) do nothing`,
     [org.id, a.userId, a.displayName],
   );
-  return org;
+  // do-nothing conflict => the membership row was NOT written for this org.
+  if ((rowCount ?? 0) === 0) return { ok: false, reason: "already_member" };
+  return { ok: true, org };
 }
 
 export async function orgMembers(orgId: string): Promise<Membership[]> {
@@ -129,13 +151,41 @@ export async function orgMembers(orgId: string): Promise<Membership[]> {
   return rows as Membership[];
 }
 
-/** Owner-only at the route layer. Owners cannot be removed (transfer first). */
+/**
+ * Owner-only at the route layer. Owners cannot be removed (transfer first).
+ *
+ * Deleting the membership row alone does NOT cut the member off: any member can
+ * mint a runner token, and runners authenticate by token hash with no reference
+ * to org_members — so the ex-member's runner would keep claiming this org's
+ * tasks (prompts, team profile) and posting events. Their runners must die with
+ * their membership, in one transaction, or a partial failure leaves a live token
+ * behind with no member row to explain it.
+ */
 export async function removeMember(orgId: string, userId: string): Promise<boolean> {
-  const { rowCount } = await pool().query(
-    `delete from org_members where org_id = $1 and user_id = $2 and role <> 'owner'`,
-    [orgId, userId],
-  );
-  return (rowCount ?? 0) > 0;
+  const client = await pool().connect();
+  try {
+    await client.query("begin");
+    const { rowCount } = await client.query(
+      `delete from org_members where org_id = $1 and user_id = $2 and role <> 'owner'`,
+      [orgId, userId],
+    );
+    const removed = (rowCount ?? 0) > 0;
+    if (removed) {
+      // Runners minted before 003 have created_by = null and match nothing here;
+      // they must be revoked by hand from the runners list.
+      await client.query(`delete from runners where org_id = $1 and created_by = $2`, [
+        orgId,
+        userId,
+      ]);
+    }
+    await client.query("commit");
+    return removed;
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** Invalidates a leaked invite code by replacing it. */
@@ -188,6 +238,12 @@ export async function setActiveProfile(orgId: string, p: TeamProfile): Promise<v
   const client = await pool().connect();
   try {
     await client.query("begin");
+    // team_profiles_one_active_per_org is a partial unique index, so two
+    // concurrent calls that both deactivate-then-insert make the second insert
+    // violate it (a 500). Taking the org row's lock first serializes them per
+    // org: the loser waits, then deactivates the winner's row as intended. The
+    // lock is scoped to this org and released with the transaction.
+    await client.query(`select 1 from orgs where id = $1 for update`, [orgId]);
     await client.query(`update team_profiles set is_active = false where org_id = $1 and is_active`, [orgId]);
     await client.query(
       `insert into team_profiles (org_id, archetype, summary, traits, directive, source_repo)
@@ -265,6 +321,21 @@ export async function createTask(t: {
   return rowToTask(rows[0]);
 }
 
+/**
+ * Lifetime completed count.
+ *
+ * The dashboard used to count 'done' rows inside the 30-task page it already
+ * had, so the "Tasks Completed" number DECREASED as older done rows aged out
+ * of the window.
+ */
+export async function countCompletedTasks(orgId: string): Promise<number> {
+  const { rows } = await pool().query(
+    `select count(*)::int as n from tasks where org_id = $1 and status = 'done'`,
+    [orgId],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
 export async function orgTasks(orgId: string, limit = 30): Promise<Task[]> {
   const { rows } = await pool().query(
     `select * from tasks where org_id = $1 order by created_at desc limit $2`,
@@ -277,6 +348,13 @@ export async function orgTasks(orgId: string, limit = 30): Promise<Task[]> {
  * Atomically claim the oldest queued task for an org. The CTE + FOR UPDATE
  * SKIP LOCKED makes two runners polling simultaneously get different tasks,
  * never the same one.
+ *
+ * Goes straight to 'running' in this one UPDATE. Claiming as 'claimed' and
+ * promoting with a second statement was not atomic: if the instance died or the
+ * response was lost in between, the task stayed 'claimed' with a runner that
+ * keeps polling (so runner staleness never fired) and a status the hard ceiling
+ * did not match — stuck forever. 'claimed' now exists only as a legacy value on
+ * rows written before this change, which the sweeper still handles.
  */
 export async function claimNextTask(orgId: string, runnerId: string): Promise<Task | null> {
   const { rows } = await pool().query(
@@ -287,7 +365,7 @@ export async function claimNextTask(orgId: string, runnerId: string): Promise<Ta
         for update skip locked
         limit 1
      )
-     update tasks t set status = 'claimed', runner_id = $2, updated_at = now()
+     update tasks t set status = 'running', runner_id = $2, updated_at = now()
        from next where t.id = next.id
      returning t.*`,
     [orgId, runnerId],
@@ -345,13 +423,19 @@ function rowToTask(r: Record<string, unknown>): Task {
 export async function createRunner(a: {
   orgId: string;
   name: string;
+  /**
+   * The member minting this token. Optional only so callers that predate
+   * runner ownership still compile; pass it whenever a user identity is in
+   * scope, because removeMember can only revoke runners it can attribute.
+   */
+  createdBy?: string | null;
 }): Promise<{ runner: Runner; token: string }> {
   // rt_ prefix makes the token recognizable in configs and impossible to
   // mistake for a Supabase key.
   const token = `rt_${randomUUID().replace(/-/g, "")}${randomBytes(8).toString("hex")}`;
   const { rows } = await pool().query(
-    `insert into runners (org_id, name, token_hash) values ($1, $2, $3) returning *`,
-    [a.orgId, a.name, sha256(token)],
+    `insert into runners (org_id, name, token_hash, created_by) values ($1, $2, $3, $4) returning *`,
+    [a.orgId, a.name, sha256(token), a.createdBy ?? null],
   );
   return { runner: rowToRunner(rows[0]), token };
 }

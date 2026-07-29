@@ -233,6 +233,14 @@ async function main() {
   const oldProto = await fetch(`${BASE}/api/runner/next-task`, { headers: { Authorization: `Bearer ${token}` } });
   assert(oldProto.status === 426, "version-less runner refused with 426 (update required)");
 
+  // Regression: an ex-member's runner token used to keep claiming this org's
+  // tasks forever — the runners table had no creator, so removal revoked
+  // nothing and the owner couldn't even tell which runner was theirs.
+  const memberRunner = await memberApi("POST", "/api/runners", { name: "member-owned" });
+  const memberTok = memberRunner.json.token as string;
+  const memberTokLive = await fetch(`${BASE}/api/runner/heartbeat`, { method: "POST", headers: { Authorization: `Bearer ${memberTok}`, "Content-Type": "application/json" }, body: "{}" });
+  assert(memberTokLive.status === 200, "teammate's runner token works while they are a member");
+
   const members = await ownerApi("GET", "/api/orgs/members");
   assert(((members.json.members as unknown[]) ?? []).length === 2, "member list shows owner + teammate");
   const memberRemove = await memberApi("POST", "/api/orgs/rotate-invite");
@@ -247,6 +255,10 @@ async function main() {
   assert(removed.status === 200, "owner removed the teammate");
   const kicked = await memberApi("GET", "/api/state");
   assert((kicked.json as { org: unknown }).org === null, "removed teammate no longer sees the company");
+
+  const orphanTok = await fetch(`${BASE}/api/runner/heartbeat`, { method: "POST", headers: { Authorization: `Bearer ${memberTok}`, "Content-Type": "application/json" }, body: "{}" });
+  assert(orphanTok.status === 401, "removal REVOKED the ex-member's runner token");
+  assert(Boolean((removed.json as { invite_code?: string }).invite_code), "removal also rotated the invite code");
 
   if (process.env.E2E_SKIP_AGENT === "1") {
     hr("7. REAL agent session — SKIPPED (E2E_SKIP_AGENT=1)");

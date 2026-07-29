@@ -22,7 +22,13 @@ export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as { name?: string };
   const name = (body.name ?? "runner").trim().slice(0, 60) || "runner";
 
-  const { runner, token } = await createRunner({ orgId: auth.ctx.org.id, name });
+  // createdBy is what lets member removal revoke this token; without it the
+  // column stays NULL and an ex-member's runner keeps claiming tasks.
+  const { runner, token } = await createRunner({
+    orgId: auth.ctx.org.id,
+    name,
+    createdBy: auth.ctx.userId,
+  });
   return NextResponse.json({
     runner: { id: runner.id, name: runner.name },
     token,
