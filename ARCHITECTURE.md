@@ -81,7 +81,10 @@ switchboard/
         app.tsx         SPA root: one EventSource, panel toggles, flash queue
         graph.ts        pure snapshot → {nodes, edges} derivation
         physics.ts      force-directed layout, annealing, sleep
-        labels.ts       screen-space label placement (never over a node)
+        labels.ts       screen-space placement — node labels and the floating card,
+                        both under one rule: never drawn over a node
+        pointer.ts      which node a pointer gesture names (pointer capture retargets the
+                        compat mouse events, so a press is remembered), node hit radius
         model.ts        SSE client, board key from the URL hash, POST helpers
         readouts.ts     top-bar readouts (fast path, denial tally)
         components/     graph · card · topbar · legend · feed · notifications · contracts · flash
@@ -491,7 +494,9 @@ Obsidian-style force-directed map of live hub state:
   refuses to draw a label over a node. Legibility does not degrade with zoom.
 - **Interaction** — hover a node for a floating card (a session card carries the human,
   machine, their own words, held paths and the lease countdown), drag to pin, double-click
-  to release, drag the background to pan, wheel to zoom, `fit` to reframe.
+  to release, drag the background to pan, wheel to zoom, `fit` to reframe. A double-click
+  is a gesture with no affordance, so a `release N pins` button appears beside `fit`
+  whenever anything is pinned: the layout can always be handed back to the physics.
 - **Around the graph** — a one-line top rail (repo, live build status, the *measured*
   fast-path p95, node population, panel toggles, full-bleed), and panels that float over
   the map rather than taking width from it: activity feed, notifications (severity

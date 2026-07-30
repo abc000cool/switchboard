@@ -6,6 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { emptyState, Store } from '../src/state.ts'
+import { createSessionIdentity } from '../src/identity.ts'
 import { buildSessionSeed, createHookHandlers } from '../src/http/hooks.ts'
 import { registerSession, livenessSweep, STALE_AFTER_MS } from '../src/sessions.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
@@ -296,6 +297,63 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
     assert.doesNotMatch(n.message, /\byou\b/i)
   }
   assert.ok(h.store.state.notices.some((n) => n.toSessionId === 'dashboard' && n.kind === 'finding'))
+})
+
+// ---- the SessionStart seed is where a session learns its own MCP identity ----
+
+// The token-less MCP path needs a value the caller POSSESSES rather than one it can
+// read off the board, and the seed is the only place that value is ever published.
+// Each session hears its own and nobody else's — a seed that named a peer's key
+// would hand over that peer's whole authority, which is the escalation the key
+// exists to close.
+test('the SessionStart seed states this session\'s own id and key, and no other session\'s key', () => {
+  const store = new Store(emptyState({ ...REPO }), null)
+  const identity = createSessionIdentity('hooks-test-secret')
+  const handlers = createHookHandlers({
+    store,
+    newId,
+    now: () => T0,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+    sessionKeyFor: identity.keyFor,
+  })
+
+  const peer = addSession(store, 'sess-peer', 'Maya')
+  const joiner: SessionStartBody = {
+    sessionId: 'sess-joiner',
+    cloneId: 'clone-joiner',
+    machine: 'joiner-mbp',
+    humanName: 'Dev',
+    cwd: '/repo',
+    workBranch: 'switchboard/sess-joi',
+    baseSha: 'base0',
+    agentKind: 'claude-code',
+    at: T0,
+  }
+  const context = String(handlers.sessionStart(joiner).context)
+
+  assert.ok(context.includes('sess-joiner'), 'the seed states the joining session id')
+  assert.ok(context.includes(identity.keyFor('sess-joiner')), 'the seed states the joining session key')
+  assert.match(context, /sessionId and sessionKey arguments/)
+  assert.ok(!context.includes(identity.keyFor(peer.id)), "a peer's key reached another session's seed")
+
+  // Keys are per session, not per hub: one seed is not a master key.
+  assert.notEqual(identity.keyFor('sess-joiner'), identity.keyFor(peer.id))
+
+  // Without a wired key source the seed degrades to the id alone rather than
+  // inventing one — a fixture that exercises no MCP surface stays unchanged.
+  const bare = createHookHandlers({
+    store,
+    newId,
+    now: () => T0,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+  })
+  const bareContext = String(bare.sessionStart({ ...joiner, sessionId: 'sess-bare', cloneId: 'clone-bare' }).context)
+  assert.ok(bareContext.includes('sess-bare'))
+  assert.doesNotMatch(bareContext, /session key/)
 })
 
 // ---- SessionStart seed is bounded (context cost, not correctness) ----

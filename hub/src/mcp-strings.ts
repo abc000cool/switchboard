@@ -29,11 +29,28 @@ export function sessionNotRegistered(sessionId: string): string {
  * per-clone machine token (see the header of mcp.ts for the trust posture).
  */
 export const SESSION_ID_ARGUMENT =
-  "The calling session's id, as stated in the SessionStart context. It identifies the caller on a connection that carries no machine token."
+  "The calling session's id, as stated in the SessionStart context. It identifies the caller on a connection that carries no machine token, paired with sessionKey."
+
+/**
+ * The `sessionKey` argument that accompanies `sessionId`. A session id is readable —
+ * the SessionStart seed hands each agent its own and hub_get_board reports peers' —
+ * so the key is the half of the pair a caller has to possess rather than read.
+ */
+export const SESSION_KEY_ARGUMENT =
+  "The calling session's key, as stated alongside its id in the SessionStart context. It is the half of the token-less identity that is not readable from the board."
 
 /** Token-less connection with no sessionId argument: state both halves of the fact. */
 export function sessionArgumentMissing(tokenReason: string): string {
-  return `${tokenReason} No sessionId argument was presented either. Every hub_* tool accepts the calling session's id as an optional sessionId argument, and the SessionStart context of each session states that id.`
+  return `${tokenReason} No sessionId argument was presented either. Every hub_* tool accepts the calling session's id and key as optional sessionId and sessionKey arguments, and the SessionStart context of each session states both.`
+}
+
+/**
+ * A named session whose key was absent or did not match. The same line covers both,
+ * deliberately: a message that distinguishes "no key" from "wrong key" is an oracle,
+ * and neither case tells the caller anything about the named session's state.
+ */
+export function sessionKeyUnmatched(sessionId: string): string {
+  return `The sessionKey argument presented for session ${sessionId.slice(0, 8)} does not match the key that session holds. Each session's own key is stated in its SessionStart context, and a machine token in the t query parameter is the other identity path.`
 }
 
 /** A gone session holds no leases and drains no notices — it identifies nothing (§22). */

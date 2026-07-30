@@ -36,6 +36,14 @@ export type HookDeps = {
   enqueue: (job: { kind: string; payload: unknown }) => void
   /** Contract drift check on lease grant (§12); wired at integration. */
   onLeaseActivity?: (args: { lease: ScopeLease; now: number }) => void
+  /**
+   * The session's own MCP key (identity.ts), stated once in its SessionStart seed.
+   * The seed is the ONLY place it is published — it is in no board snapshot, no
+   * notice and no hub_get_board result, which is what makes it a credential rather
+   * than a second name. Absent in unit fixtures that exercise no MCP surface; the
+   * seed then states the id alone, exactly as it did before the key existed.
+   */
+  sessionKeyFor?: (sessionId: string) => string
 }
 
 // Platform stdin JSON for native http hooks (fields we consume).
@@ -485,10 +493,12 @@ const SEED_MAX_SETTLED = 15
 const SEED_MAX_PROPOSALS = 10
 
 /** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text.
- *  `sessionId` is the joining session's own id: the hub_* tools accept it as their
- *  sessionId argument, which is the only identity a connection opened from the
- *  committed project-scope .mcp.json has (mcp.ts identity note). One line, because
- *  the seed is charged against every session's context budget. */
+ *  `sessionId` is the joining session's own id and, with `deps.sessionKeyFor`, its own
+ *  key: the hub_* tools accept the pair as their sessionId/sessionKey arguments, which
+ *  is the only identity a connection opened from the committed project-scope .mcp.json
+ *  has (mcp.ts identity note). One line, because the seed is charged against every
+ *  session's context budget — and one line per SESSION, never per peer: a seed that
+ *  named another session's key would hand over that session's whole authority. */
 export function buildSessionSeed(deps: HookDeps, sessionId?: string): string {
   const state = deps.store.state
   const at = deps.now()
@@ -548,8 +558,11 @@ export function buildSessionSeed(deps: HookDeps, sessionId?: string): string {
 
   lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')
   if (sessionId) {
+    const key = deps.sessionKeyFor?.(sessionId)
     lines.push(
-      `This session's id is ${sessionId}. Each hub_* tool takes it as an optional sessionId argument, which identifies the caller when a tool reports no bound session.`,
+      key
+        ? `This session's id is ${sessionId} and its session key is ${key}. Each hub_* tool takes them as optional sessionId and sessionKey arguments, which identify the caller when a tool reports no bound session. The key belongs to this session alone and appears in no board snapshot.`
+        : `This session's id is ${sessionId}. Each hub_* tool takes it as an optional sessionId argument, which identifies the caller when a tool reports no bound session.`,
     )
   }
   return lines.join('\n')

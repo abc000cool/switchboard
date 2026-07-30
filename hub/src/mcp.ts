@@ -10,23 +10,34 @@
 //     a valid token is presented it wins outright and any sessionId argument is
 //     ignored. `switchboard init` registered this way at local scope, and every
 //     clone initialised before the project-scope switch still does.
-//  2. No valid token → the `sessionId` argument each tool accepts, which must name
-//     a registered, non-gone session. This exists because the tools have to be
-//     present in the FIRST Claude Code session in a fresh clone: Claude Code reads
-//     its MCP server list before any hook runs, so a `claude mcp add` performed
-//     inside SessionStart cannot reach the session that performed it. The fix is a
-//     committed project-scope `.mcp.json` — and a committed file cannot carry a
-//     per-clone secret, so a token-less connection has to be able to identify
-//     itself some other way. The SessionStart seed states the session's own id.
+//  2. No valid token → the `sessionId` AND `sessionKey` arguments each tool accepts.
+//     `sessionId` must name a registered, non-gone session; `sessionKey` must be
+//     that session's own key (identity.ts, derived HMAC — never in HubState, never
+//     in a board snapshot, never in a notice). This path exists because the tools
+//     have to be present in the FIRST Claude Code session in a fresh clone: Claude
+//     Code reads its MCP server list before any hook runs, so a `claude mcp add`
+//     performed inside SessionStart cannot reach the session that performed it. The
+//     fix is a committed project-scope `.mcp.json` — and a committed file cannot
+//     carry a per-clone secret, so a token-less connection identifies itself with
+//     the pair its own SessionStart seed states.
 //
-// Trust posture, stated plainly: path 2 means anyone who can reach this port and
-// knows (or reads, via hub_get_board) a live session id can act as that session.
-// That is the SAME boundary the hook endpoints already sit behind — they are
-// unauthenticated by design at demo grade (ARCHITECTURE §3b: "Hook endpoints
-// trust the LAN"), and a POST to /v1/hooks/pre-tool-use with a guessed session id
-// is exactly as powerful. It is not a new trust boundary, and it is not
-// SaaS-grade; docs/SAAS_UPGRADE.md owns the path to per-session auth. The board
-// key still gates the board, and the token path above stays the strong binding.
+// Why the key exists, and why an id alone was not enough: presenting the machine
+// token is the CLIENT's choice, so a binding that a client can discard by dropping
+// `?t=` is not a binding at all. With the id as the only fallback, escalation needed
+// nothing but the caller's own session id — hub_get_board reports every peer's id in
+// heldScopes, and hub_release_scope{sessionId: peer, taskDone: true} then runs that
+// peer's task-boundary sync: its branch squash-merged onto the live branch and
+// pushed to origin, its task flipped done, its lease freed. That is exactly the
+// capability ops.ts withholds from agents and /v1/ops gates behind the board key,
+// and no /v1/hooks/* endpoint can do any of it — so the fallback was a strictly
+// larger authority than the LAN-trust hook surface, not the same one.
+//
+// Trust posture, stated plainly: the key rides in one agent's context window and
+// dies with that session. Anyone who can read a session's context can act as that
+// session; nobody who can only reach the port can. That is a demo-grade binding on
+// a LAN-trust surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3 owns per-session
+// auth. The board key still gates the board and /v1/ops, and the token path above
+// stays the strong binding.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -69,17 +80,23 @@ import {
   releasedActivity,
   sequencingQueuedLine,
   SESSION_ID_ARGUMENT,
+  SESSION_KEY_ARGUMENT,
   sessionArgumentMissing,
   sessionIsGone,
+  sessionKeyUnmatched,
   sessionNotRegistered,
   taskClaimedLine,
   unknownMachineToken,
 } from './mcp-strings.ts'
+import type { SessionIdentity } from './identity.ts'
 
 export type McpDeps = {
   store: Store
   newId: () => string
   now: () => number
+  /** Verifier for the token-less path's sessionKey. Required: an unverified fallback
+   *  is an open door, so every construction site has to state how it checks. */
+  sessionIdentity: SessionIdentity
   performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<{ result: string }>
   performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string; reason?: string }>
   resyncSummary: (sessionId: string) => Promise<string>
@@ -153,25 +170,41 @@ function resolveIdentity(state: HubState, token: string | null): Identity {
   return { bound: true, sessionId: session.id }
 }
 
-/** The optional per-tool identity argument; ignored whenever a valid token is bound. */
+/** The optional per-tool identity arguments; ignored whenever a valid token is bound. */
 const sessionIdArg = z.string().optional().describe(SESSION_ID_ARGUMENT)
+const sessionKeyArg = z.string().optional().describe(SESSION_KEY_ARGUMENT)
+/** Spread into every tool's inputSchema: the token-less identity pair, in one place. */
+const identityArgs = { sessionId: sessionIdArg, sessionKey: sessionKeyArg }
+
+/** What a tool hands `caller`: whatever the client claimed about who it is. */
+type ClaimedIdentity = { sessionId?: string | undefined; sessionKey?: string | undefined }
 
 function buildServer(deps: McpDeps, identity: Identity): McpServer {
   const server = new McpServer({ name: 'switchboard-hub', version: '2.0.0' })
 
   /**
    * Per-call identity. State is re-read on every call (a bound session can go
-   * gone mid-connection), and the token binding always outranks the argument.
+   * gone mid-connection), and the token binding always outranks the arguments.
+   *
+   * On the token-less path BOTH arguments are checked: the id names a session, the
+   * key proves the caller is it. The key check runs BEFORE the liveness check, so a
+   * caller holding the wrong key learns nothing about the named session — not
+   * whether it is live, not whether it has gone — and the same line covers an absent
+   * key, a wrong key and a peer's key rather than acting as an oracle for which.
    */
-  const caller = (arg: string | undefined): { ok: true; session: Session } | { ok: false; text: string } => {
+  const caller = (claimed: ClaimedIdentity): { ok: true; session: Session } | { ok: false; text: string } => {
     const state = deps.store.state
     if (identity.bound) {
       const bound = state.sessions[identity.sessionId]
       return bound ? { ok: true, session: bound } : { ok: false, text: sessionNotRegistered(identity.sessionId) }
     }
+    const arg = claimed.sessionId
     if (!arg) return { ok: false, text: sessionArgumentMissing(identity.tokenReason) }
     const named = state.sessions[arg]
     if (!named) return { ok: false, text: sessionNotRegistered(arg) }
+    if (!deps.sessionIdentity.matches(arg, claimed.sessionKey)) {
+      return { ok: false, text: sessionKeyUnmatched(arg) }
+    }
     if (named.status === 'gone') return { ok: false, text: sessionIsGone(named.humanName) }
     return { ok: true, session: named }
   }
@@ -182,7 +215,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Undelivered notices',
       description:
         'Returns every undelivered notice queued for this session, in full, and marks them delivered. The push channel is budget-capped; this channel is not.',
-      inputSchema: { sessionId: sessionIdArg },
+      inputSchema: { ...identityArgs },
       outputSchema: {
         count: z.number(),
         notices: z.array(
@@ -191,9 +224,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ sessionId: from }) => {
+    async ({ sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sessionId = who.session.id
       const pending = pendingFor(deps.store.state, sessionId).sort((a, b) => a.at - b.at)
@@ -215,12 +248,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Board snapshot',
       description:
         'Returns the current board: open tasks, active sessions with human, machine, intent and status, held scopes, sync state, and build status.',
-      inputSchema: { sessionId: sessionIdArg },
+      inputSchema: { ...identityArgs },
       outputSchema: z.object({}).passthrough(),
       annotations: { readOnlyHint: true },
     },
-    async ({ sessionId: from }) => {
-      const who = caller(from)
+    async ({ sessionId: from, sessionKey }) => {
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const snapshot = deps.boardSnapshot() as Record<string, unknown>
       return ok(JSON.stringify(snapshot, null, 2), snapshot)
@@ -232,7 +265,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
     {
       title: 'Contract detail',
       description: 'Returns a registered contract: shape, lifecycle state, version, definer, and consumers.',
-      inputSchema: { name: z.string(), sessionId: sessionIdArg },
+      inputSchema: { name: z.string(), ...identityArgs },
       outputSchema: {
         found: z.boolean(),
         name: z.string(),
@@ -259,8 +292,8 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ name, sessionId: from }) => {
-      const who = caller(from)
+    async ({ name, sessionId: from, sessionKey }) => {
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const state = deps.store.state
       const definerOf = (contract: Contract): string | null => {
@@ -312,7 +345,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Claim a task',
       description:
         'Claims an open task for this session. Suggested paths are pre-leased; any stored handoff packet from completed dependencies is included.',
-      inputSchema: { taskId: z.string(), sessionId: sessionIdArg },
+      inputSchema: { taskId: z.string(), ...identityArgs },
       outputSchema: {
         claimed: z.boolean(),
         detail: z.string().optional(),
@@ -322,9 +355,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         handoffPacket: z.string().optional(),
       },
     },
-    async ({ taskId, sessionId: from }) => {
+    async ({ taskId, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const sessionId = sess.id
@@ -415,7 +448,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Release held scope',
       description:
         "Releases this session's lease; edits deferred behind it receive sequencing notices. With taskDone, the task summary is recorded and a task-boundary sync runs; the build-gate outcome is reported.",
-      inputSchema: { taskDone: z.boolean().optional(), summary: z.string().optional(), sessionId: sessionIdArg },
+      inputSchema: { taskDone: z.boolean().optional(), summary: z.string().optional(), ...identityArgs },
       outputSchema: {
         released: z.boolean(),
         freedPaths: z.array(z.string()),
@@ -423,9 +456,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         syncResult: z.string().optional(),
       },
     },
-    async ({ taskDone, summary, sessionId: from }) => {
+    async ({ taskDone, summary, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const sessionId = sess.id
@@ -538,7 +571,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         path: z.string().optional(),
         contractName: z.string().optional(),
         room: z.boolean().optional(),
-        sessionId: sessionIdArg,
+        ...identityArgs,
       },
       outputSchema: {
         queued: z.boolean(),
@@ -547,9 +580,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         detail: z.string().optional(),
       },
     },
-    async ({ text, toSessionId, path, contractName, sessionId: from }) => {
+    async ({ text, toSessionId, path, contractName, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const sessionId = sess.id
@@ -612,7 +645,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         kind: z.enum(['http_route', 'type', 'component_prop', 'env_var']),
         name: z.string(),
         shape: z.string(),
-        sessionId: sessionIdArg,
+        ...identityArgs,
       },
       outputSchema: {
         ok: z.boolean(),
@@ -623,9 +656,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         settlesAt: z.number().optional(),
       },
     },
-    async ({ kind, name, shape, sessionId: from }) => {
+    async ({ kind, name, shape, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const contract = proposeContract(deps.store, { sessionId: sess.id, kind, name, shape, now, newId: deps.newId })
@@ -651,7 +684,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         contractName: z.string(),
         response: z.enum(['accept', 'amend']),
         detail: z.string().optional(),
-        sessionId: sessionIdArg,
+        ...identityArgs,
       },
       outputSchema: {
         ok: z.boolean(),
@@ -661,9 +694,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         lifecycle: z.string().optional(),
       },
     },
-    async ({ contractName, response, detail, sessionId: from }) => {
+    async ({ contractName, response, detail, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const result = respondContract(deps.store, {
         sessionId: who.session.id,
@@ -695,7 +728,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         text: z.string(),
         relatedPath: z.string().optional(),
         contractName: z.string().optional(),
-        sessionId: sessionIdArg,
+        ...identityArgs,
       },
       outputSchema: {
         queued: z.boolean(),
@@ -704,9 +737,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         detail: z.string().optional(),
       },
     },
-    async ({ text, relatedPath, contractName, sessionId: from }) => {
+    async ({ text, relatedPath, contractName, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const sessionId = sess.id
@@ -746,12 +779,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Request help',
       description:
         'Declares this session blocked. Routed to the holder of the lease its recorded edits are deferred behind, else the owning human of the touched area, else the room.',
-      inputSchema: { text: z.string(), sessionId: sessionIdArg },
+      inputSchema: { text: z.string(), ...identityArgs },
       outputSchema: { queued: z.boolean(), routedTo: z.string(), detail: z.string() },
     },
-    async ({ text, sessionId: from }) => {
+    async ({ text, sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       const sessionId = sess.id
@@ -809,12 +842,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Pause and resync',
       description:
         'Runs pause-and-resync for this session: a pull of the live branch is advised for the clone at its next safe point, and a compacted summary of everything changed since its last sync is returned.',
-      inputSchema: { sessionId: sessionIdArg },
+      inputSchema: { ...identityArgs },
       outputSchema: { summary: z.string() },
     },
-    async ({ sessionId: from }) => {
+    async ({ sessionId: from, sessionKey }) => {
       const now = deps.now()
-      const who = caller(from)
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sessionId = who.session.id
       // One-shot pull advisory: the next hook response carries pullAdvised even if
@@ -831,11 +864,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Revert a session task',
       description:
         "Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.",
-      inputSchema: { taskId: z.string(), reason: z.string().min(1), sessionId: sessionIdArg },
+      inputSchema: { taskId: z.string(), reason: z.string().min(1), ...identityArgs },
       outputSchema: { result: z.string() },
     },
-    async ({ taskId, reason, sessionId: from }) => {
-      const who = caller(from)
+    async ({ taskId, reason, sessionId: from, sessionKey }) => {
+      const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
       // Spec §7: the reason is a mandatory audit field — whitespace would land an

@@ -20,8 +20,9 @@ import { emptyState, Store } from '../../src/state.ts'
 import { Wal, replayWal } from '../../src/wal.ts'
 import { createHookHandlers } from '../../src/http/hooks.ts'
 import { createServer } from '../../src/http/server.ts'
-import { createBoardRoutes } from '../../src/http/board.ts'
+import { createBoardRoutes, sanitizeRepo } from '../../src/http/board.ts'
 import { createMcp } from '../../src/mcp.ts'
+import { createSessionIdentity } from '../../src/identity.ts'
 import { HubRepo } from '../../src/sync/git.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../../src/sync/engine.ts'
@@ -49,6 +50,13 @@ setProvider(resolveProvider(process.env))
 export const LIVE_BRANCH = 'switchboard/live'
 export const BASE_BRANCH = 'main'
 export const BOARD_KEY = 'itest-board-key-a1b2c3'
+/** Mirrors config.sessionSecret: the HMAC behind every session's MCP key (identity.ts). */
+export const SESSION_SECRET = 'itest-session-secret-d4e5f6'
+export const sessionIdentity = createSessionIdentity(SESSION_SECRET)
+/** The key a session's own SessionStart seed states — what a token-less call presents. */
+export function sessionKeyOf(agent: AgentSim): string {
+  return sessionIdentity.keyFor(agent.sessionId)
+}
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -231,6 +239,13 @@ export async function connectMcp(baseUrl: string, token: string): Promise<Client
   return client
 }
 
+/** The committed project-scope .mcp.json path: no `?t=`, identity by argument pair. */
+export async function connectMcpTokenless(baseUrl: string): Promise<Client> {
+  const client = new Client({ name: 'full-loop-itest-tokenless', version: '1.0.0' })
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
+  return client
+}
+
 export async function callTool(
   client: Client,
   name: string,
@@ -374,19 +389,22 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     liveTip: () => liveTip,
     enqueue: slowpath.enqueue,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    sessionKeyFor: sessionIdentity.keyFor,
   })
 
   const mcp = createMcp({
     store,
     newId,
     now,
+    sessionIdentity,
     performSync: doSync,
     performRevert: doRevert,
     resyncSummary,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
     boardSnapshot: () => ({
       rev: store.state.rev,
-      repo: store.state.repo,
+      // Mirrors index.ts: the remote is a push credential, so the board shape ships.
+      repo: sanitizeRepo(store.state.repo),
       buildStatus: store.state.buildStatus,
       tasks: Object.values(store.state.tasks),
       sessions: Object.values(store.state.sessions).map((s) => ({

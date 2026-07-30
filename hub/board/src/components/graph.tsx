@@ -35,11 +35,21 @@ import {
   coolAlpha,
   layoutFor,
   makeBody,
+  pinnedCount,
+  releaseAllPins,
   stepLayout,
   type Body,
   type Layout,
   type Spring,
 } from '../physics.ts'
+import {
+  HIT_RADIUS_K,
+  NODE_ID_ATTR,
+  RELEASE_SLOP_PX,
+  nodeIdFromTarget,
+  releaseTargetId,
+  type NodePress,
+} from '../pointer.ts'
 import type { BoardSnapshot } from '../model.ts'
 import { FloatingCard } from './card.tsx'
 
@@ -267,6 +277,8 @@ export function GraphSurface({
   const alphaRef = useRef(1)
   const dragRef = useRef<{ pointerId: number; nodeId: string; ox: number; oy: number; moved: number } | null>(null)
   const panRef = useRef<{ pointerId: number; x: number; y: number; moved: number } | null>(null)
+  /** The last press, kept because pointer capture strips the node off the release click. */
+  const pressRef = useRef<NodePress | null>(null)
   const sigRef = useRef('')
   const layoutSigRef = useRef('')
   const needsWakeRef = useRef(false)
@@ -477,6 +489,17 @@ export function GraphSurface({
     }
   }
 
+  /** Hands one node back to the force layout; a node that was not pinned is a no-op. */
+  const releasePin = useCallback(
+    (nodeId: string | null): void => {
+      const body = nodeId === null ? undefined : bodiesRef.current.get(nodeId)
+      if (!body || !body.pinned) return
+      body.pinned = false
+      wake()
+    },
+    [wake],
+  )
+
   const endPointer = (e: ReactPointerEvent<SVGSVGElement>): void => {
     const drag = dragRef.current
     if (drag && drag.pointerId === e.pointerId) {
@@ -524,6 +547,7 @@ export function GraphSurface({
       : []
 
   const sessionCount = Object.keys(snapshot.sessions).length
+  const pinned = pinnedCount(bodiesRef.current.values())
 
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
@@ -543,11 +567,25 @@ export function GraphSurface({
         onPointerDown={(e) => {
           if (e.button !== 0) return
           svgRef.current?.setPointerCapture(e.pointerId)
+          // A press on open canvas is not a press on a node: the release fallback below
+          // must not inherit whichever node was dragged before it.
+          pressRef.current = null
           panRef.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, moved: 0 }
         }}
         onPointerMove={onPointerMove}
         onPointerUp={endPointer}
         onPointerCancel={endPointer}
+        onDoubleClick={(e) => {
+          releasePin(
+            releaseTargetId({
+              targetNodeId: nodeIdFromTarget(e.target),
+              press: pressRef.current,
+              x: e.clientX,
+              y: e.clientY,
+              slop: RELEASE_SLOP_PX,
+            }),
+          )
+        }}
       >
         <defs>
           <pattern id="dotgrid" width={34} height={34} patternUnits="userSpaceOnUse">
@@ -647,7 +685,9 @@ export function GraphSurface({
                 <g
                   key={n.id}
                   className={cls}
-                  data-node-id={n.id}
+                  // The attribute the release resolver looks for, written from the
+                  // constant it looks for so the two can never drift apart.
+                  {...{ [NODE_ID_ATTR]: n.id }}
                   data-node-kind={n.kind}
                   transform={`translate(${b.x} ${b.y})`}
                   onPointerEnter={() => setHoverId(n.id)}
@@ -656,17 +696,13 @@ export function GraphSurface({
                     if (e.button !== 0) return
                     e.stopPropagation()
                     svgRef.current?.setPointerCapture(e.pointerId)
+                    pressRef.current = { nodeId: n.id, x: e.clientX, y: e.clientY }
                     const w = toWorld(e.clientX, e.clientY)
                     dragRef.current = { pointerId: e.pointerId, nodeId: n.id, ox: b.x - w.x, oy: b.y - w.y, moved: 0 }
                   }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation()
-                    b.pinned = false
-                    wake()
-                  }}
                 >
                   <NodeGlyph node={n} />
-                  <circle r={n.radius * 1.5} fill="transparent" className="hit" />
+                  <circle r={n.radius * HIT_RADIUS_K} fill="transparent" className="hit" />
                   {b.pinned && (
                     <circle r={n.radius + 15} fill="none" stroke={n.color} strokeWidth={1} strokeDasharray="2 5" vectorEffect="non-scaling-stroke" />
                   )}
@@ -734,6 +770,18 @@ export function GraphSurface({
       {/* Instructions for handling nodes are noise on a board that has none. */}
       <div className="graph-hint" hidden={graph.nodes.length === 0}>
         <span className="hint-text">drag a node to pin it · double-click to release · drag the background to pan · wheel to zoom</span>
+        {/* A double-click is a gesture with no affordance: if it misses, or the pointer
+            never finds the glyph again, this is the way back out of a frozen layout. */}
+        {pinned > 0 && (
+          <button
+            className="btn ghost"
+            onClick={() => {
+              if (releaseAllPins(bodiesRef.current.values()) > 0) wake()
+            }}
+          >
+            release {pinned} pin{pinned === 1 ? '' : 's'}
+          </button>
+        )}
         <button
           className="btn ghost"
           onClick={() => {
@@ -754,8 +802,11 @@ export function GraphSurface({
             node={node}
             snapshot={snapshot}
             nowSrv={nowSrv}
-            sx={p.x + node.radius * cam.k}
+            sx={p.x}
             sy={p.y}
+            // The card clears the hit circle, not the glyph: covering the hit circle is
+            // what took the node's own clicks away from it.
+            sr={node.radius * HIT_RADIUS_K * cam.k}
             viewport={viewport}
             interactive={interactive}
             onClose={() => onFocus(null)}

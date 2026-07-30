@@ -17,7 +17,8 @@ import { attachVerdict, summarizeDenials } from '../src/denials.ts'
 import { createProgressTracker, PROGRESS_EDIT_STRIDE, PROGRESS_MIN_INTERVAL_MS } from '../src/progress.ts'
 import { runAdjudication } from '../src/slowpath/adjudicate.ts'
 import { registerSession, capturePrompt } from '../src/sessions.ts'
-import { claimTask, createTask } from '../src/tasks.ts'
+import { releaseLease } from '../src/leases.ts'
+import { claimTask, createTask, returnTaskToPool } from '../src/tasks.ts'
 import { DENIAL_CAP } from '../src/state.ts'
 import type { AskArgs, AskJsonFn } from '../src/model/ask.ts'
 import type { DenialRecord, PostToolUseBody, Session, WalEntry } from '../src/types.ts'
@@ -186,6 +187,80 @@ test('the throttle is per task and a changed build signal is its second trigger'
   assert.equal(tracker.observe(store, { sessionId: 'sess-a', now: later, newId }), true)
   const newest = progressNotices(store).at(-1)
   assert.match(newest?.message ?? '', /most recent build signal recorded on this board is failing/)
+})
+
+// REGRESSION: the throttle keyed on task.id alone and stored the previous holder's
+// editCount — but editCount is per-LEASE. When a task changed hands (an operator
+// force_release or cancel_task, a lease TTL lapse, the gone-session sweep, a revert:
+// all of them call returnTaskToPool) the successor's lease restarted at 1 while the
+// map still held the predecessor's total, so `current - previous >= stride` was
+// negative forever and the successor's work was never reported at all.
+test('a task that changes hands reports progress again: the throttle follows the lease, not the task', () => {
+  const store = new Store(emptyState({ ...REPO }), null)
+  const tracker = createProgressTracker()
+  addSession(store, 'sess-maya', 'Maya')
+  addSession(store, 'sess-dev', 'Dev')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
+
+  // Maya runs the task well past the stride, so the recorded count is a big number.
+  claimTask(store, 'sess-maya', 'T-01', T0, newId)
+  const mayaLease = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-maya')!
+  store.mutate('lease.refresh', { leaseId: mayaLease.id, expiresAt: mayaLease.expiresAt, editCount: 30 }, T0)
+  assert.equal(tracker.observe(store, { sessionId: 'sess-maya', now: T0, newId }), true)
+  assert.equal(progressNotices(store).length, 1)
+
+  // The task goes back to the pool — the exact path force_release, cancel_task,
+  // lease expiry, the gone sweep and revert all take.
+  releaseLease(store, mayaLease.id, T0 + 1_000)
+  returnTaskToPool(store, 'T-01', T0 + 1_000, true)
+
+  // Dev claims it and does its own work. Its lease counter starts from zero.
+  const devAt = T0 + 2_000
+  claimTask(store, 'sess-dev', 'T-01', devAt, newId)
+  const devLease = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-dev')!
+  assert.notEqual(devLease.id, mayaLease.id)
+  store.mutate('lease.refresh', { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, devAt)
+
+  // A stride of Dev's own edits is a stride, not a debt against Maya's 30.
+  assert.equal(
+    tracker.observe(store, { sessionId: 'sess-dev', now: devAt + PROGRESS_MIN_INTERVAL_MS + 1, newId }),
+    true,
+    "the successor's first stride reports, rather than paying off the predecessor's count",
+  )
+  const newest = progressNotices(store).at(-1)
+  assert.match(newest?.message ?? '', /T-01 \(Cart API\) in Dev's session/)
+
+  // The throttle still throttles WITHIN Dev's lease: a changed holder resets the
+  // baseline, it does not disable the floor.
+  store.mutate('lease.refresh', { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE * 4 }, devAt)
+  assert.equal(tracker.observe(store, { sessionId: 'sess-dev', now: devAt + PROGRESS_MIN_INTERVAL_MS + 2, newId }), false)
+})
+
+// The map had no TTL and no removal path, so every task the hub ever ran stayed in it
+// for the life of the process. Entries are bookkeeping for live work only.
+test('throttle entries are dropped once a task leaves in_progress', () => {
+  const store = new Store(emptyState({ ...REPO }), null)
+  const tracker = createProgressTracker()
+  addSession(store, 'sess-maya', 'Maya')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
+  claimTask(store, 'sess-maya', 'T-01', T0, newId)
+  const lease = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-maya')!
+  store.mutate('lease.refresh', { leaseId: lease.id, expiresAt: lease.expiresAt, editCount: 30 }, T0)
+  assert.equal(tracker.observe(store, { sessionId: 'sess-maya', now: T0, newId }), true)
+
+  // Task done, then re-opened and re-claimed by the SAME session on a new lease:
+  // with a retained entry this is the same silent-successor bug, minus the handoff.
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done' } }, T0 + 1_000)
+  releaseLease(store, lease.id, T0 + 1_000)
+  // An observe on unrelated traffic is what sweeps the stale entry.
+  tracker.observe(store, { sessionId: 'sess-maya', now: T0 + 1_100, newId })
+  returnTaskToPool(store, 'T-01', T0 + 2_000, true)
+
+  const again = T0 + 3_000
+  claimTask(store, 'sess-maya', 'T-01', again, newId)
+  const second = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-maya' && l.status === 'held')!
+  store.mutate('lease.refresh', { leaseId: second.id, expiresAt: second.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, again)
+  assert.equal(tracker.observe(store, { sessionId: 'sess-maya', now: again, newId }), true)
 })
 
 test('no progress notice is ever addressed to a session, and none reaches a hook response', () => {

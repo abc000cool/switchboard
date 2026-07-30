@@ -14,13 +14,25 @@ export type HubRepoConfig = {
   dataDir: string
   baseBranch: string
   liveBranch: string
-  /** Ceiling for network-touching and plumbing git calls (clone, fetch, push, rev-parse). */
+  /** Ceiling for LOCAL plumbing (rev-parse, ls-tree, diff, checkout, commit). */
   gitTimeoutMs?: number
+  /** Ceiling for the network verbs: clone, fetch, push. */
+  gitNetworkTimeoutMs?: number
   /** Ceiling for merge and revert, which read and rewrite the whole tree. */
   gitMergeTimeoutMs?: number
 }
 
+/**
+ * Three ceilings, because the three classes of git call have nothing in common.
+ * 20s is a generous cap on local plumbing and a hostile one on a clone: a large
+ * monorepo, a cold GitHub or a slow uplink exceeds it routinely, and the clone is on
+ * the hub's startup path (a failure there exits before the hub ever listens) while
+ * the push is on every task-boundary sync (a failure there retains the lease and
+ * leaves the task in progress, on every retry). All three are overridable from
+ * HubConfig — flag or env — so no ceiling here is a wall.
+ */
 export const DEFAULT_GIT_TIMEOUT_MS = 20_000
+export const DEFAULT_GIT_NETWORK_TIMEOUT_MS = 5 * 60_000
 export const DEFAULT_GIT_MERGE_TIMEOUT_MS = 60_000
 
 /**
@@ -61,6 +73,7 @@ export class HubRepo {
   private readonly baseBranch: string
   private readonly dataDir: string
   private readonly timeoutMs: number
+  private readonly networkTimeoutMs: number
   private readonly mergeTimeoutMs: number
 
   constructor(cfg: HubRepoConfig) {
@@ -70,7 +83,18 @@ export class HubRepo {
     this.baseBranch = cfg.baseBranch
     this.liveBranch = cfg.liveBranch
     this.timeoutMs = cfg.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+    // A caller that raises only the plumbing ceiling means the network ceiling too:
+    // a network verb is never allowed less time than local plumbing gets.
+    this.networkTimeoutMs = Math.max(
+      cfg.gitNetworkTimeoutMs ?? DEFAULT_GIT_NETWORK_TIMEOUT_MS,
+      this.timeoutMs,
+    )
     this.mergeTimeoutMs = cfg.gitMergeTimeoutMs ?? DEFAULT_GIT_MERGE_TIMEOUT_MS
+  }
+
+  /** The ceiling a network verb runs under; read by tests and by the startup banner. */
+  get networkTimeout(): number {
+    return this.networkTimeoutMs
   }
 
   /**
@@ -114,18 +138,18 @@ export class HubRepo {
   async ensureClone(): Promise<{ ok: true } | { ok: false; reason: string }> {
     if (fs.existsSync(path.join(this.dir, '.git'))) {
       await this.ensureIdentity()
-      const f = await this.exec(['fetch', 'origin', '--prune'])
+      const f = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
       return f.ok ? { ok: true } : { ok: false, reason: reasonOf(f) }
     }
     fs.mkdirSync(this.dataDir, { recursive: true })
-    const clone = await this.exec(['clone', this.remote, this.dir], this.dataDir)
+    const clone = await this.exec(['clone', this.remote, this.dir], this.dataDir, this.networkTimeoutMs)
     if (!clone.ok) return { ok: false, reason: reasonOf(clone) }
     await this.ensureIdentity()
     return { ok: true }
   }
 
   async fetch(): Promise<boolean> {
-    const r = await this.exec(['fetch', 'origin', '--prune'])
+    const r = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
     return r.ok
   }
 
@@ -150,7 +174,7 @@ export class HubRepo {
     if (!base.ok) return { ok: false, reason: `origin/${this.baseBranch} not found` }
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.baseBranch}`])
     if (!co.ok) return { ok: false, reason: reasonOf(co) }
-    const push = await this.exec(['push', '-u', 'origin', this.liveBranch])
+    const push = await this.exec(['push', '-u', 'origin', this.liveBranch], this.dir, this.networkTimeoutMs)
     if (!push.ok) return { ok: false, reason: reasonOf(push) }
     return { ok: true, sha: base.stdout.trim(), created: true }
   }
@@ -232,7 +256,7 @@ export class HubRepo {
   }
 
   async push(branch: string): Promise<boolean> {
-    const r = await this.exec(['push', 'origin', branch])
+    const r = await this.exec(['push', 'origin', branch], this.dir, this.networkTimeoutMs)
     return r.ok
   }
 

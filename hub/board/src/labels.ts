@@ -1,4 +1,8 @@
-// Screen-space label placement for the graph surface.
+// Screen-space placement for the graph surface: the node labels, and the floating card.
+//
+// One rule ties the two together — nothing is ever drawn on top of a node. A label that
+// lands on a glyph is illegible; a *card* that lands on its own glyph is worse than
+// illegible, because it swallows the clicks meant for the node underneath it.
 //
 // Positioning a label is easy; *placing* one is the job here. A force layout puts nodes
 // wherever the physics leaves them, so a label anchored blindly under its node lands on a
@@ -106,6 +110,44 @@ export function rectHitsDisc(r: Rect, d: Disc): boolean {
   const cx = clamp(d.x, r.x, r.x + r.w)
   const cy = clamp(d.y, r.y, r.y + r.h)
   return Math.hypot(d.x - cx, d.y - cy) < d.r
+}
+
+/** Gap between a node's edge and the card beside it. */
+export const CARD_GAP = 20
+/** Clearance the card keeps from the viewport edges. */
+export const CARD_MARGIN = 10
+/** The card floats over the graph but never over the rail — those toggles stay reachable. */
+export const CARD_TOP_MARGIN = 60
+
+export type CardPlacement = { left: number; top: number; side: 'left' | 'right' }
+
+/**
+ * Where the floating node card sits, in screen pixels.
+ *
+ * The card clears the node's *edges*, never its centre. Flipping against the centre put a
+ * left-flipped card on top of the very glyph it described — so the card covered the node,
+ * and every later click meant for that node landed on the card body instead. The side with
+ * room wins; when the card fits on neither side (a card wider than the space beside it)
+ * the roomier side is used and the clamp keeps it on screen, because half a card off the
+ * edge of the projector is worse than an overlap.
+ */
+export function placeCard(input: {
+  /** Node centre and node radius, all in screen pixels. */
+  sx: number
+  sy: number
+  sr: number
+  w: number
+  h: number
+  viewport: { w: number; h: number }
+}): CardPlacement {
+  const { sx, sy, sr, w, h, viewport } = input
+  const roomRight = viewport.w - CARD_MARGIN - (sx + sr + CARD_GAP)
+  const roomLeft = sx - sr - CARD_GAP - CARD_MARGIN
+  const side: 'left' | 'right' = roomRight >= w || roomRight >= roomLeft ? 'right' : 'left'
+  const raw = side === 'right' ? sx + sr + CARD_GAP : sx - sr - CARD_GAP - w
+  const left = clamp(raw, CARD_MARGIN, Math.max(CARD_MARGIN, viewport.w - w - CARD_MARGIN))
+  const top = clamp(sy - h / 2, CARD_TOP_MARGIN, Math.max(CARD_TOP_MARGIN, viewport.h - h - CARD_MARGIN))
+  return { left, top, side }
 }
 
 function rectInside(r: Rect, area: Rect): boolean {

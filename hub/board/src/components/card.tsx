@@ -27,11 +27,8 @@ import {
   type BoardSnapshot,
 } from '../model.ts'
 import { denialsForSession, denialsOnPath } from '../readouts.ts'
+import { placeCard } from '../labels.ts'
 
-const GAP = 20
-const MARGIN = 10
-/** The card floats over the graph but never over the rail — those toggles stay reachable. */
-const TOP_MARGIN = 60
 
 /**
  * The card body scrolls, so anything a click reveals can open below the fold — a control
@@ -454,6 +451,7 @@ export function FloatingCard({
   nowSrv,
   sx,
   sy,
+  sr,
   viewport,
   interactive,
   onClose,
@@ -461,8 +459,11 @@ export function FloatingCard({
   node: GraphNode
   snapshot: BoardSnapshot
   nowSrv: number
+  /** Node centre in screen pixels. */
   sx: number
   sy: number
+  /** Node radius in screen pixels — the card clears this, not the centre. */
+  sr: number
   viewport: { w: number; h: number }
   interactive: boolean
   onClose: () => void
@@ -477,13 +478,7 @@ export function FloatingCard({
     setSize((cur) => (Math.abs(cur.w - r.width) < 1 && Math.abs(cur.h - r.height) < 1 ? cur : { w: r.width, h: r.height }))
   })
 
-  const flipX = sx + GAP + size.w > viewport.w - MARGIN
-  const rawLeft = flipX ? sx - GAP - size.w : sx + GAP
-  const left = Math.min(Math.max(MARGIN, rawLeft), Math.max(MARGIN, viewport.w - size.w - MARGIN))
-  const top = Math.min(
-    Math.max(TOP_MARGIN, sy - size.h / 2),
-    Math.max(TOP_MARGIN, viewport.h - size.h - MARGIN),
-  )
+  const { left, top } = placeCard({ sx, sy, sr, w: size.w, h: size.h, viewport })
 
   const accent = node.kind === 'session' ? laneColor(snapshot, node.refId) : node.color
 

@@ -27,7 +27,8 @@ import { runStaleCheck } from './slowpath/stale.ts'
 import { ask, askJson } from './model/ask.ts'
 import { providerLabel } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
-import { createBoardRoutes } from './http/board.ts'
+import { createSessionIdentity } from './identity.ts'
+import { createBoardRoutes, sanitizeRepo } from './http/board.ts'
 
 /** Non-internal IPv4 addresses, so the banner can print a URL another machine can use. */
 function lanAddresses(): string[] {
@@ -74,7 +75,16 @@ async function start(): Promise<void> {
     dataDir: config.dataDir,
     baseBranch: config.baseBranch,
     liveBranch: config.liveBranch,
+    // The ceilings are config, not constants (see git.ts): a clone or a push that
+    // takes longer than local plumbing does is normal, and an untunable 20s over
+    // both made a slow uplink a fatal startup and every sync an error.
+    gitTimeoutMs: config.gitTimeoutMs,
+    gitNetworkTimeoutMs: config.gitNetworkTimeoutMs,
+    gitMergeTimeoutMs: config.gitMergeTimeoutMs,
   })
+  // One HMAC secret, one derived key per session id: the token-less MCP path's
+  // credential (identity.ts). Never in HubState, so it cannot ride a board frame.
+  const sessionIdentity = createSessionIdentity(config.sessionSecret)
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
@@ -191,19 +201,24 @@ async function start(): Promise<void> {
     liveTip: () => liveTip,
     enqueue: slowpath.enqueue,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    sessionKeyFor: sessionIdentity.keyFor,
   })
 
   const mcp = createMcp({
     store,
     newId,
     now,
+    sessionIdentity,
     performSync: doSync,
     performRevert: doRevert,
     resyncSummary,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
     boardSnapshot: () => ({
       rev: store.state.rev,
-      repo: store.state.repo,
+      // Same redaction as the SSE stream: `repo.remote` is a push credential in the
+      // documented deployment (§6), and this snapshot is JSON-stringified whole into
+      // every agent's context — and from there into model-provider transcripts.
+      repo: sanitizeRepo(store.state.repo),
       buildStatus: store.state.buildStatus,
       tasks: Object.values(store.state.tasks),
       sessions: Object.values(store.state.sessions).map((s) => ({

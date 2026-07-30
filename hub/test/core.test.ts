@@ -9,7 +9,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { emptyState, Store } from '../src/state.ts'
 import { loadConfig, loadEnvFile } from '../src/config.ts'
-import { HubRepo } from '../src/sync/git.ts'
+import {
+  DEFAULT_GIT_MERGE_TIMEOUT_MS,
+  DEFAULT_GIT_NETWORK_TIMEOUT_MS,
+  DEFAULT_GIT_TIMEOUT_MS,
+  HubRepo,
+} from '../src/sync/git.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import {
   ensureLease,
@@ -641,6 +646,92 @@ test('a --repo that cannot be cloned exits non-zero with the reason, never a hea
   assert.match(run.stderr, new RegExp(bogus.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.doesNotMatch(run.stdout, /listening on/, 'a hub with no clone never claims to be listening')
   assert.doesNotMatch(run.stdout, /clone ready/)
+})
+
+// REGRESSION: loadOrCreateBoardKey only checked fs.existsSync and then trimmed, so a
+// truncated first write, a full disk, a restored backup or `: > board.key` produced
+// boardKey === ''. An empty key is not a weak key — it is the absence of a check at
+// every call site that compares against it.
+test('a blank board.key is treated as absent and regenerated, so no key is ever empty', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-blankkey-'))
+  for (const blank of ['', '   ', '\n', '\t \n']) {
+    fs.writeFileSync(path.join(dir, 'board.key'), blank)
+    fs.writeFileSync(path.join(dir, 'session.key'), blank)
+    const config = loadConfig(['--repo', 'file:///tmp/example.git', '--data-dir', dir])
+    assert.ok(config.boardKey.length > 0, `a blank board.key (${JSON.stringify(blank)}) survived as the key`)
+    assert.ok(config.sessionSecret.length > 0, 'a blank session.key survived as the secret')
+    // Regenerated on disk too, so the next start reads the real key rather than
+    // regenerating a different one and invalidating the projector URL again.
+    assert.equal(fs.readFileSync(path.join(dir, 'board.key'), 'utf8').trim(), config.boardKey)
+  }
+
+  // A real key is still stable across loads: regeneration is for blanks only.
+  const first = loadConfig(['--repo', 'file:///tmp/example.git', '--data-dir', dir])
+  const second = loadConfig(['--repo', 'file:///tmp/example.git', '--data-dir', dir])
+  assert.equal(first.boardKey, second.boardKey)
+  assert.equal(first.sessionSecret, second.sessionSecret)
+  // The two secrets are independent: the board key never doubles as the MCP secret.
+  assert.notEqual(first.boardKey, first.sessionSecret)
+})
+
+// REGRESSION: the git ceilings were unreachable configuration — HubRepoConfig exposed
+// them, nothing in production set them, and the single 20s default covered the clone
+// (fatal at startup) and the live-branch push (every sync 'error', lease retained).
+test('the git ceilings are real configuration: flag, env, and a network default above plumbing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-gitcfg-'))
+  const base = ['--repo', 'file:///tmp/example.git', '--data-dir', dir]
+
+  const defaults = loadConfig(base)
+  assert.equal(defaults.gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS)
+  assert.equal(defaults.gitNetworkTimeoutMs, DEFAULT_GIT_NETWORK_TIMEOUT_MS)
+  assert.equal(defaults.gitMergeTimeoutMs, DEFAULT_GIT_MERGE_TIMEOUT_MS)
+  assert.ok(
+    defaults.gitNetworkTimeoutMs > defaults.gitTimeoutMs,
+    'a clone/fetch/push default equal to the rev-parse default is the bug this closes',
+  )
+
+  const flagged = loadConfig([
+    ...base,
+    '--git-timeout-ms', '31000',
+    '--git-network-timeout-ms', '900000',
+    '--git-merge-timeout-ms', '120000',
+  ])
+  assert.equal(flagged.gitTimeoutMs, 31_000)
+  assert.equal(flagged.gitNetworkTimeoutMs, 900_000)
+  assert.equal(flagged.gitMergeTimeoutMs, 120_000)
+
+  const saved = { ...process.env }
+  try {
+    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = '600000'
+    process.env.SWITCHBOARD_GIT_TIMEOUT_MS = '25000'
+    const fromEnv = loadConfig(base)
+    assert.equal(fromEnv.gitNetworkTimeoutMs, 600_000)
+    assert.equal(fromEnv.gitTimeoutMs, 25_000)
+    // Flags outrank env, as everywhere else in this config.
+    assert.equal(loadConfig([...base, '--git-network-timeout-ms', '120000']).gitNetworkTimeoutMs, 120_000)
+    // Junk falls back rather than producing a 0ms ceiling that kills every git call.
+    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = 'soon'
+    assert.equal(loadConfig(base).gitNetworkTimeoutMs, DEFAULT_GIT_NETWORK_TIMEOUT_MS)
+    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = '0'
+    assert.equal(loadConfig(base).gitNetworkTimeoutMs, DEFAULT_GIT_NETWORK_TIMEOUT_MS)
+  } finally {
+    delete process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS
+    delete process.env.SWITCHBOARD_GIT_TIMEOUT_MS
+    Object.assign(process.env, saved)
+  }
+
+  // And the values reach the clone, which is the half that was missing: index.ts
+  // constructed HubRepo with four fields and none of them was a ceiling.
+  const repo = new HubRepo({
+    remote: flagged.remote,
+    dataDir: flagged.dataDir,
+    baseBranch: flagged.baseBranch,
+    liveBranch: flagged.liveBranch,
+    gitTimeoutMs: flagged.gitTimeoutMs,
+    gitNetworkTimeoutMs: flagged.gitNetworkTimeoutMs,
+    gitMergeTimeoutMs: flagged.gitMergeTimeoutMs,
+  })
+  assert.equal(repo.networkTimeout, 900_000)
 })
 
 test('the hub-side clone directory and config.clonePath are the same path', () => {

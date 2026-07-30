@@ -9,7 +9,13 @@ import { releaseLease } from '../leases.ts'
 import { returnTaskToPool } from '../tasks.ts'
 import { toDashboard, toRoom, toSession } from '../routing.ts'
 import { revertLanded } from '../messages.ts'
-import { revertAlreadyUndone, revertConflictsWithLaterWork, revertHeldRed, revertHeldTimeout } from './strings.ts'
+import {
+  revertAlreadyUndone,
+  revertConflictsWithLaterWork,
+  revertedSummary,
+  revertHeldRed,
+  revertHeldTimeout,
+} from './strings.ts'
 import { emitSequencingNotices, touchedContracts, type SyncDeps, type SyncResult } from './engine.ts'
 
 export async function performRevert(
@@ -149,6 +155,22 @@ export async function performRevert(
       emitSequencingNotices(store, deps.newId, claimantSession, store.state.tasks[task.id] ?? null, deferredEdits, at)
     }
   }
+
+  // The merge bookkeeping describes a branch state this revert just undid.
+  // returnTaskToPool only patches status/claimedBy, so without this the card, the
+  // MCP board and the next claimant's handoff packet all keep stating that the
+  // reverted work is on the live branch at a sha that no longer carries it.
+  store.mutate(
+    'task.update',
+    {
+      taskId: task.id,
+      patch: {
+        summary: revertedSummary({ liveBranch: repo.liveBranch, revertedSha: liveSha, revertSha: revert.sha }),
+      },
+    },
+    at,
+  )
+  store.mutate('task.clearSyncRecord', { taskId: task.id }, at)
 
   returnTaskToPool(store, task.id, at, true)
 

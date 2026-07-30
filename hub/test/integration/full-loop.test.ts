@@ -303,6 +303,21 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
   assert.equal(parsed.snapshot.tasks['T-02']?.status, 'done')
   assert.ok(!frame.raw.includes('machineTokens'), 'the machineTokens key is absent from the board payload')
   assert.ok(!frame.raw.includes(agentA.token) && !frame.raw.includes(agentB.token), 'token values are absent')
+  // The git remote is a push credential in the documented deployment (§6): it is
+  // redacted out of the snapshot, not merely unrendered by the SPA.
+  assert.ok(!frame.raw.includes(fx.origin), 'the git remote rode the board stream')
+  const boardRepo = (JSON.parse(dataLine.slice('data: '.length)) as { snapshot: { repo: Record<string, unknown> } })
+    .snapshot.repo
+  assert.deepEqual(Object.keys(boardRepo).sort(), ['baseBranch', 'liveBranch', 'name'])
+
+  // The same redaction on the agent side: hub_get_board is stringified whole into
+  // every agent's context, so a credential there is a credential in a transcript.
+  const agentBoard = await H.callTool(await mcpFor(agentA), 'hub_get_board')
+  assert.ok(!agentBoard.text.includes(fx.origin), 'the git remote reached an agent context')
+  assert.deepEqual(
+    Object.keys((agentBoard.structured as { repo: Record<string, unknown> }).repo).sort(),
+    ['baseBranch', 'liveBranch', 'name'],
+  )
 
   const badKey = await H.readFirstSseFrame(`${hub.baseUrl}/v1/board/stream?k=wrong-key`)
   assert.equal(badKey.status, 401)
@@ -379,6 +394,15 @@ test('6. revert of a green-synced task: live gains a revert commit, task reopens
   const t02 = hub.store.state.tasks['T-02']
   assert.equal(t02?.status, 'open')
   assert.equal(t02?.claimedBy, null)
+  // §16: what the card, the seed and the next claimant's handoff read must be true of
+  // the branch. The revert rolled this work off live, so the merge bookkeeping goes
+  // with it rather than sitting next to `status: open` claiming otherwise.
+  assert.equal(t02?.liveSha, undefined, 'the reverted task still states a live sha')
+  assert.equal(t02?.commitRange, undefined, 'the reverted task still states a commit range')
+  assert.equal(t02?.handoffPacket, undefined, 'the reverted task still hands over a merge packet')
+  assert.match(String(t02?.summary), /reverted out of switchboard\/live/)
+  const agentView = await H.callTool(await mcpFor(agentB), 'hub_get_board')
+  assert.ok(!/merged to switchboard\/live/.test(agentView.text), 'agents still read the reverted work as merged')
 
   // Room-wide finding: both live sessions hear the revert and the reason.
   for (const agent of [agentA, agentB]) {
@@ -464,6 +488,68 @@ test('8. the board resync control sets the one-shot pull advisory; the next hook
   assert.equal(hub.store.state.sessions[SESSION_A]?.sync.pullRequested, undefined, 'one-shot: consumed')
 
   await hub.slowpath.idle()
+})
+
+// ---- 8b. Token-less MCP identity ----
+
+// REGRESSION (the escalation, end to end on the real surface): presenting `?t=` is
+// the client's choice, so when the sessionId argument authorised by itself, the same
+// client could simply drop the token and become any session whose id it could read —
+// and hub_get_board hands out every peer's id in heldScopes. From there
+// hub_release_scope{taskDone} ran the PEER's task-boundary sync: its branch
+// squash-merged onto switchboard/live and pushed to origin, its task flipped done,
+// its lease freed. /v1/ops gates exactly that behind the board key and ops.ts keeps
+// it off the agent surface entirely, and no /v1/hooks/* endpoint can do any of it.
+test('8b. a token-less MCP client cannot act as a peer: a readable session id is not a credential', async () => {
+  const tokenless = await H.connectMcpTokenless(hub.baseUrl)
+  try {
+    // B holds a lease on ui/consumer.ts with T-03 in progress (scenario 5's red gate).
+    const leaseB = heldLease(agentB)
+    assert.ok(leaseB, 'B holds a lease to be taken')
+    assert.equal(hub.store.state.tasks['T-03']?.status, 'in_progress')
+    const liveBefore = lsRemoteLive()
+
+    // A legitimate token-less caller: A's own id and A's own key, as its seed states.
+    const board = await H.callTool(tokenless, 'hub_get_board', {
+      sessionId: agentA.sessionId,
+      sessionKey: H.sessionKeyOf(agentA),
+    })
+    assert.equal(board.isError, false, 'the §5b first-session path still works')
+    // The peer's id is still reported — reading it was never the vulnerability.
+    const heldScopes = board.structured.heldScopes as { sessionId: string }[]
+    assert.ok(heldScopes.some((h) => h.sessionId === agentB.sessionId))
+
+    // The escalation itself, verbatim: name the peer, ask for its task-boundary sync.
+    for (const args of [
+      { sessionId: agentB.sessionId, taskDone: true },
+      { sessionId: agentB.sessionId, sessionKey: 'guessed', taskDone: true },
+      { sessionId: agentB.sessionId, sessionKey: H.sessionKeyOf(agentA), taskDone: true },
+    ]) {
+      const taken = await H.callTool(tokenless, 'hub_release_scope', args)
+      assert.equal(taken.isError, true, 'a peer session id took the peer scope')
+      assert.match(taken.text, /does not match the key that session holds/)
+    }
+
+    // Nothing moved on the repo or the board.
+    assert.equal(lsRemoteLive(), liveBefore, 'origin live moved on a forged identity')
+    assert.equal(heldLease(agentB)?.id, leaseB.id, "the peer's lease was released")
+    assert.equal(hub.store.state.tasks['T-03']?.status, 'in_progress')
+    assert.equal(hub.store.state.tasks['T-03']?.claimedBy, agentB.sessionId)
+
+    // The other state-changing tools refuse the same way, so this is a property of
+    // identity resolution rather than of one tool.
+    const claimed = await H.callTool(tokenless, 'hub_claim_task', { sessionId: agentB.sessionId, taskId: 'T-02' })
+    assert.equal(claimed.isError, true)
+    const reverted = await H.callTool(tokenless, 'hub_revert_session_task', {
+      sessionId: agentB.sessionId,
+      taskId: 'T-02',
+      reason: 'forged',
+    })
+    assert.equal(reverted.isError, true)
+    assert.equal(lsRemoteLive(), liveBefore)
+  } finally {
+    await tokenless.close()
+  }
 })
 
 // ---- 9. WAL survival ----

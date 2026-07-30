@@ -20,7 +20,15 @@ export const PROGRESS_EDIT_STRIDE = 5
 /** Floor on the gap between two progress notices for one task. */
 export const PROGRESS_MIN_INTERVAL_MS = 30_000
 
-type Emitted = { at: number; editCount: number; buildStatus: HubState['buildStatus'] }
+/**
+ * `editCount` is a per-LEASE counter, so it is only comparable within one lease.
+ * `leaseId` records which lease the recorded count belongs to: when a task changes
+ * hands — returned to the pool by an operator force-release or cancel, by lease
+ * expiry, by the gone-session sweep or by a revert, then re-claimed — the successor's
+ * lease restarts at 1 while the map still holds the predecessor's total, and a
+ * difference against a stranger's counter is not a stride.
+ */
+type Emitted = { at: number; editCount: number; buildStatus: HubState['buildStatus']; leaseId: string }
 
 export type ProgressTracker = {
   /** Queue a dashboard-only progress notice if this session's task is due one. */
@@ -28,9 +36,12 @@ export type ProgressTracker = {
 }
 
 /**
- * Per-hub throttle bookkeeping, keyed by task id. Ephemeral by design (like the
- * agent_error failure streaks): it is a rate limiter, not state anyone can act on, so
- * it stays out of HubState and out of the WAL. A restart costs at most one extra notice.
+ * Per-hub throttle bookkeeping, keyed by task id and qualified by the lease the
+ * recorded counts came from. Ephemeral by design (like the agent_error failure
+ * streaks): it is a rate limiter, not state anyone can act on, so it stays out of
+ * HubState and out of the WAL. A restart costs at most one extra notice. Entries for
+ * tasks that leave in_progress are dropped, so the map tracks live work rather than
+ * growing for the life of the process.
  */
 export function createProgressTracker(): ProgressTracker {
   const lastEmitted = new Map<string, Emitted>()
@@ -38,6 +49,13 @@ export function createProgressTracker(): ProgressTracker {
   return {
     observe(store, { sessionId, now, newId }): boolean {
       const state = store.state
+      // A task that left in_progress will never be compared against again under this
+      // entry: the next holder arrives on a new lease. Dropping it here is what keeps
+      // the map the size of the in-flight work rather than of the whole session.
+      for (const taskId of lastEmitted.keys()) {
+        if (state.tasks[taskId]?.status !== 'in_progress') lastEmitted.delete(taskId)
+      }
+
       const session = state.sessions[sessionId]
       if (!session?.currentTaskId) return false
       const task = state.tasks[session.currentTaskId]
@@ -46,10 +64,11 @@ export function createProgressTracker(): ProgressTracker {
       if (!lease || lease.editCount === 0) return false
 
       const buildStatus = state.buildStatus
+      const current: Emitted = { at: now, editCount: lease.editCount, buildStatus, leaseId: lease.id }
       const previous = lastEmitted.get(task.id)
-      if (!due(previous, { at: now, editCount: lease.editCount, buildStatus })) return false
+      if (!due(previous, current)) return false
 
-      lastEmitted.set(task.id, { at: now, editCount: lease.editCount, buildStatus })
+      lastEmitted.set(task.id, current)
       toDashboard(
         store,
         {
@@ -76,7 +95,10 @@ export function createProgressTracker(): ProgressTracker {
 }
 
 export function due(previous: Emitted | undefined, current: Emitted): boolean {
-  if (!previous) return current.editCount >= PROGRESS_EDIT_STRIDE
+  // A different lease is a different counter: the successor starts from scratch
+  // rather than from its predecessor's total, which would otherwise be a debt it
+  // pays off in silence.
+  if (!previous || previous.leaseId !== current.leaseId) return current.editCount >= PROGRESS_EDIT_STRIDE
   if (current.at - previous.at < PROGRESS_MIN_INTERVAL_MS) return false
   if (current.buildStatus !== previous.buildStatus) return true
   return current.editCount - previous.editCount >= PROGRESS_EDIT_STRIDE
