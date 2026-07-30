@@ -59,7 +59,7 @@ must never be able to brick a team.
 
 ```bash
 git clone https://github.com/abc000cool/roster
-cd switchboard/cli && npm install && npm run build && npm link
+cd roster/cli && npm install && npm run build && npm link
 ```
 
 (Prefer not to `npm link`? Every `switchboard <command>` below also runs as
