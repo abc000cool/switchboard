@@ -3,11 +3,12 @@
 // power defer-over-deny and handoff routing, and — once done — their handoff packet
 // and micro-commit range.
 
-import type { Task, TaskArea } from './types.ts'
+import type { Session, Task, TaskArea } from './types.ts'
 import type { Store } from './state.ts'
 import { LEASE_TTL_MS, ownLease } from './leases.ts'
 import { toSession } from './routing.ts'
 import { taskReturnedToPool } from './messages.ts'
+import { joinOpenProposals } from './contracts/lifecycle.ts'
 
 export function createTask(
   store: Store,
@@ -49,16 +50,20 @@ export type ClaimResult =
   | { ok: false; state: 'not_found' | 'not_open' | 'blocked_by_dependencies' | 'paths_leased'; detail: string }
 
 /**
- * Claim a task for a session: validates dependencies, pre-leases suggestedPaths
- * (spec §1/§25), delivers any stored handoff packet from completed dependencies (§14).
+ * Cheap claim validation, extracted so hub_claim_task can refuse BEFORE running the
+ * task-boundary sync — a refused claim claims nothing (§5), so it must not
+ * force-complete and publish the previous task. `assumeDone` names the caller's own
+ * in-progress task, which the boundary sync completes first: its dependency edge
+ * counts as satisfied here and claimTask re-checks it after the boundary lands.
+ * Returns null when the claim can proceed.
  */
-export function claimTask(
+export function validateClaim(
   store: Store,
   sessionId: string,
   taskId: string,
   now: number,
-  newId: () => string,
-): ClaimResult {
+  opts?: { assumeDone?: string },
+): (ClaimResult & { ok: false }) | null {
   const state = store.state
   const task = state.tasks[taskId]
   const session = state.sessions[sessionId]
@@ -71,7 +76,7 @@ export function claimTask(
       detail: `${task.id} is ${task.status}${holder ? `, claimed by ${holder.humanName}'s session` : ''}.`,
     }
   }
-  const unmet = task.dependsOn.filter((id) => state.tasks[id]?.status !== 'done')
+  const unmet = task.dependsOn.filter((id) => id !== opts?.assumeDone && state.tasks[id]?.status !== 'done')
   if (unmet.length > 0) {
     return {
       ok: false,
@@ -95,6 +100,25 @@ export function claimTask(
       detail: `Suggested paths for ${task.id} are currently leased: ${conflicts.join(', ')}.`,
     }
   }
+  return null
+}
+
+/**
+ * Claim a task for a session: validates dependencies, pre-leases suggestedPaths
+ * (spec §1/§25), delivers any stored handoff packet from completed dependencies (§14).
+ */
+export function claimTask(
+  store: Store,
+  sessionId: string,
+  taskId: string,
+  now: number,
+  newId: () => string,
+): ClaimResult {
+  const state = store.state
+  const refusal = validateClaim(store, sessionId, taskId, now)
+  if (refusal) return refusal
+  const task = state.tasks[taskId] as Task
+  const session = state.sessions[sessionId] as Session
 
   store.mutate('task.update', { taskId, patch: { status: 'in_progress', claimedBy: sessionId } }, now)
   store.mutate('session.task', { sessionId, taskId }, now)
@@ -141,6 +165,10 @@ export function claimTask(
     },
     now,
   )
+
+  // §11 late joiner: a claimed task touching an open proposal's definer or a
+  // consumer makes this session a party mid-window, with the proposal notified.
+  joinOpenProposals(store, { sessionId, paths: task.suggestedPaths, now, newId })
 
   // Dependencies' stored handoff packets arrive at claim time too (§14).
   const packets = task.dependsOn

@@ -5,7 +5,7 @@
 // copes with pile-ups (whole-notice drops + the MCP overflow pointer).
 
 import type { NoticeSeverity } from '../types.ts'
-import { needsCompaction, pendingFor, PRIORITY } from '../notices.ts'
+import { COMPACTION_THRESHOLD, needsCompaction, pendingFor, PRIORITY } from '../notices.ts'
 import type { SlowPathDeps } from './queue.ts'
 
 export type CompactPayload = { sessionId: string }
@@ -21,9 +21,15 @@ export async function runCompaction(deps: SlowPathDeps, payload: CompactPayload)
   const { store } = deps
   const state = store.state
   if (!needsCompaction(state, payload.sessionId)) return
-  const pending = pendingFor(state, payload.sessionId).sort(
-    (a, b) => (PRIORITY[a.kind] ?? 99) - (PRIORITY[b.kind] ?? 99) || a.at - b.at,
-  )
+  // Notices carrying a contractName stay out of the compaction set: the settling
+  // sweep (settle-by-all-heard) and §17 dedup both key on contractName, and a
+  // merged paragraph carries no key — compacting a contract_proposed notice would
+  // make the open proposal invisible to both. Those notices ride the drain intact.
+  const pending = pendingFor(state, payload.sessionId)
+    .filter((n) => n.contractName === undefined)
+    .sort((a, b) => (PRIORITY[a.kind] ?? 99) - (PRIORITY[b.kind] ?? 99) || a.at - b.at)
+  // Below the threshold the collapse is not worth a model call; the push budget copes.
+  if (pending.length <= COMPACTION_THRESHOLD) return
   const top = pending[0]
   if (!top) return
 
@@ -34,6 +40,14 @@ export async function runCompaction(deps: SlowPathDeps, payload: CompactPayload)
     maxTokens: 400,
   })
   if (!text) return
+  // The hook drain runs while the model call is in flight: any notice from the
+  // snapshot it delivered is already in the agent's context. Replacing the set
+  // would erase delivered originals from the log and queue their content again
+  // as a new undelivered notice — so the whole job bails; the paragraph was
+  // composed from the full snapshot and has no undelivered subset to stand for.
+  // A later pile-up re-triggers compaction via needsCompaction.
+  const undelivered = new Set(pendingFor(store.state, payload.sessionId).map((n) => n.id))
+  if (!pending.every((n) => undelivered.has(n.id))) return
   const paragraph = clampParagraph(text.trim(), 799)
   if (paragraph === '') return
 

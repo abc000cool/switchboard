@@ -9,7 +9,7 @@ import { releaseLease } from '../leases.ts'
 import { returnTaskToPool } from '../tasks.ts'
 import { toDashboard, toRoom, toSession } from '../routing.ts'
 import { revertLanded } from '../messages.ts'
-import { revertHeldRed, revertHeldTimeout } from './strings.ts'
+import { revertAlreadyUndone, revertConflictsWithLaterWork, revertHeldRed, revertHeldTimeout } from './strings.ts'
 import { emitSequencingNotices, touchedContracts, type SyncDeps, type SyncResult } from './engine.ts'
 
 export async function performRevert(
@@ -27,26 +27,51 @@ export async function performRevert(
   const claimant = task.claimedBy
   const claimantSession = claimant ? (store.state.sessions[claimant] ?? null) : null
 
-  if (!(await repo.fetch())) return { result: 'error', reason: 'fetch failed' }
-
-  const revert = await repo.revertShas({
-    shas: [task.liveSha],
-    message: `[switchboard] revert task=${task.id} by=${args.invoker}: ${args.reason}`,
-  })
-  if (!revert.ok) {
+  if (!(await repo.fetch())) {
     const at = deps.now()
     store.mutate(
       'activity.add',
       {
         entry: {
           at,
-          text: `Revert of ${task.id}: git revert failed (${revert.reason}). The clone was reset clean; ${repo.liveBranch} is unchanged.`,
+          text: `Revert of ${task.id}: fetch from origin failed; the revert was not attempted.`,
           severity: 'warn',
         },
       },
       at,
     )
-    return { result: 'error', reason: revert.reason }
+    return { result: 'error', reason: 'fetch failed' }
+  }
+
+  const liveSha = task.liveSha
+  const revert = await repo.revertShas({
+    shas: [liveSha],
+    message: `[switchboard] revert task=${task.id} by=${args.invoker}: ${args.reason}`,
+  })
+  if (!revert.ok) {
+    const at = deps.now()
+    // Raw git plumbing (sequencer advice, conflict hints) never reaches humans or
+    // agents (§16). The two realistic failure shapes get factual reasons — and both
+    // deliberately leave the task done, which the reason states; anything else keeps
+    // a trimmed git tail for the operator.
+    const raw = revert.reason
+    const reason = /nothing to commit|working tree clean|is a no-op/i.test(raw)
+      ? revertAlreadyUndone({ taskId: task.id, sha: liveSha, liveBranch: repo.liveBranch })
+      : /could not revert|conflict/i.test(raw)
+        ? revertConflictsWithLaterWork({ taskId: task.id, sha: liveSha, liveBranch: repo.liveBranch })
+        : `git revert failed (${raw}); the clone was reset clean and ${repo.liveBranch} is unchanged`
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at,
+          text: `Revert of ${task.id} did not complete: ${reason}.`,
+          severity: 'warn',
+        },
+      },
+      at,
+    )
+    return { result: 'error', reason }
   }
 
   const gate = await deps.gate({
@@ -85,6 +110,18 @@ export async function performRevert(
 
   if (!(await repo.push(repo.liveBranch))) {
     await repo.resetToRemote(repo.liveBranch)
+    const at = deps.now()
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at,
+          text: `Revert of ${task.id}: push of ${repo.liveBranch} to origin failed; the clone was reset clean and ${repo.liveBranch} is unchanged.`,
+          severity: 'warn',
+        },
+      },
+      at,
+    )
     return { result: 'error', reason: 'push failed' }
   }
 

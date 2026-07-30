@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { configPath, heartbeatPidPath, readJsonFile, switchboardDir, writeJsonFile } from './files.ts'
+import { configPath, heartbeatPidPath, PRE_COMMIT_MARKER, readJsonFile, switchboardDir, writeJsonFile } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
 import { mergeSettings, stripSwitchboardHooks } from './settings.ts'
@@ -79,8 +79,17 @@ export function runInit(args: {
   mkdirSync(switchboardDir(root), { recursive: true })
   copyFileSync(hookBundle, path.join(switchboardDir(root), 'hook.mjs'))
 
-  const existing = readJsonFile<SettingsJson>(settingsPath(root))
-  writeJsonFile(settingsPath(root), mergeSettings(existing, config.hubUrl))
+  const settingsFile = settingsPath(root)
+  const existing = readJsonFile<SettingsJson>(settingsFile)
+  if (existing === null && existsSync(settingsFile)) {
+    // The file exists but does not parse (trailing comma, comment): mergeSettings(null)
+    // would replace the user's config wholesale. The original bytes are preserved
+    // next to it before proceeding — user config is never silently discarded.
+    const backupFile = `${settingsFile}.switchboard-backup`
+    copyFileSync(settingsFile, backupFile)
+    console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`)
+  }
+  writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl))
 
   appendGitignore(root)
 
@@ -113,7 +122,26 @@ export function runUninstall(root: string): number {
   }
   rmSync(switchboardDir(root), { recursive: true, force: true })
 
+  // The session-start hook installs an L2 pre-commit guard that exec's
+  // .switchboard/hook.mjs — left behind it would fail every later git commit.
+  // The marker check mirrors installPreCommitGuard: a hook that belongs to
+  // somebody else is left alone.
+  let guardRemoved = false
+  const gitDir = git(root, 'rev-parse', '--git-dir')
+  if (gitDir.ok) {
+    const hookFile = path.resolve(root, gitDir.out, 'hooks', 'pre-commit')
+    try {
+      if (readFileSync(hookFile, 'utf8').includes(PRE_COMMIT_MARKER)) {
+        rmSync(hookFile, { force: true })
+        guardRemoved = true
+      }
+    } catch {
+      // no pre-commit hook installed — nothing to remove
+    }
+  }
+
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`)
+  if (guardRemoved) console.log('The switchboard pre-commit guard was removed from .git/hooks/.')
   console.log('The .gitignore entries and any switchboard/* git branches were left in place.')
   return 0
 }

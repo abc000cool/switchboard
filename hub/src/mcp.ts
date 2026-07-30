@@ -18,11 +18,12 @@ import { pendingFor } from './notices.ts'
 import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toRoom, toSession } from './routing.ts'
 import { findingRelay, helpWanted, noteRelay, sequencingFreed } from './messages.ts'
 import { emitSequencingNotices } from './sync/engine.ts'
-import { claimTask } from './tasks.ts'
+import { claimTask, validateClaim } from './tasks.ts'
 import { proposeContract, respondContract } from './contracts/lifecycle.ts'
 import {
   claimRefusedBySync,
   contractFacts,
+  contractNameShared,
   contractNotFound,
   findingQueuedLine,
   helpRoutedToRoom,
@@ -31,6 +32,8 @@ import {
   leaseRetained,
   noHeldLease,
   resyncPullQueued,
+  revertErrorLine,
+  revertHeldLine,
   syncErrorLine,
   syncGreenLine,
   syncNoopLine,
@@ -38,7 +41,9 @@ import {
   noLiveSessionForToken,
   noTokenPresented,
   noteQueuedLine,
+  noteToGoneSession,
   noUndeliveredNotices,
+  revertReasonRequired,
   releasedActivity,
   sequencingQueuedLine,
   sessionNotRegistered,
@@ -51,7 +56,7 @@ export type McpDeps = {
   newId: () => string
   now: () => number
   performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<{ result: string }>
-  performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string }>
+  performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string; reason?: string }>
   resyncSummary: (sessionId: string) => Promise<string>
   boardSnapshot: () => unknown
   /** Contract drift check on lease grants made through MCP (claim pre-leasing, §12). */
@@ -79,9 +84,14 @@ function liveSessionIdsExcept(state: HubState, excludeId: string): string[] {
     .map((s) => s.id)
 }
 
+/** Contracts are keyed kind:name, so one name can be shared across kinds — all matches, insertion order. */
+function contractsByName(state: HubState, name: string): Contract[] {
+  return Object.values(state.contracts).filter((c) => c.name === name)
+}
+
+/** First registered match; callers that must disambiguate use contractsByName. */
 function contractByName(state: HubState, name: string): Contract | null {
-  for (const c of Object.values(state.contracts)) if (c.name === name) return c
-  return null
+  return contractsByName(state, name)[0] ?? null
 }
 
 /** Area owner per the context pack (§26): a profile whose `owns` entries prefix-match the paths or name the task area. */
@@ -175,17 +185,55 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         definedIn: z.string().optional(),
         definer: z.string().optional(),
         consumers: z.array(z.string()).optional(),
+        matches: z
+          .array(
+            z.object({
+              name: z.string(),
+              kind: z.string(),
+              lifecycle: z.string(),
+              version: z.number(),
+              shape: z.string().optional(),
+              definedIn: z.string(),
+              consumers: z.array(z.string()),
+            }),
+          )
+          .optional(),
       },
       annotations: { readOnlyHint: true },
     },
     async ({ name }) => {
       if (!session()) return fail(sessionNotRegistered(sessionId))
       const state = deps.store.state
-      const contract = contractByName(state, name)
-      if (!contract) return ok(contractNotFound(name), { found: false, name })
-      const definerSession = contract.lastChangedBy ? state.sessions[contract.lastChangedBy] : undefined
-      const definer = definerSession ? `${definerSession.humanName}'s session` : (contract.lastChangedBy ?? undefined)
-      return ok(contractFacts(contract, definer ?? null), {
+      const definerOf = (contract: Contract): string | null => {
+        const definerSession = contract.lastChangedBy ? state.sessions[contract.lastChangedBy] : undefined
+        return definerSession ? `${definerSession.humanName}'s session` : (contract.lastChangedBy ?? null)
+      }
+      const matches = contractsByName(state, name)
+      if (matches.length === 0) return ok(contractNotFound(name), { found: false, name })
+      if (matches.length > 1) {
+        // One name across kinds (e.g. a type and an env_var): answering with an
+        // arbitrary match hides the others — every match's facts ship, kind-qualified.
+        const text = [
+          contractNameShared(name, matches.map((c) => c.kind)),
+          ...matches.map((c) => contractFacts(c, definerOf(c))),
+        ].join('\n')
+        return ok(text, {
+          found: true,
+          name,
+          matches: matches.map((c) => ({
+            name: c.name,
+            kind: c.kind,
+            lifecycle: c.lifecycle,
+            version: c.version,
+            ...(c.proposedShape !== undefined ? { shape: c.proposedShape } : {}),
+            definedIn: c.definedIn,
+            consumers: [...c.consumedBy],
+          })),
+        })
+      }
+      const contract = matches[0] as Contract
+      const definer = definerOf(contract)
+      return ok(contractFacts(contract, definer), {
         found: true,
         name: contract.name,
         kind: contract.kind,
@@ -193,7 +241,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         version: contract.version,
         ...(contract.proposedShape !== undefined ? { shape: contract.proposedShape } : {}),
         definedIn: contract.definedIn,
-        ...(definer !== undefined ? { definer } : {}),
+        ...(definer !== null ? { definer } : {}),
         consumers: [...contract.consumedBy],
       })
     },
@@ -225,12 +273,26 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       // and its lease never has the next task's paths glued onto it.
       const prevTaskId = ownLease(deps.store.state, sessionId, now)?.taskId ?? sess.currentTaskId
       const prevTask = prevTaskId ? deps.store.state.tasks[prevTaskId] : undefined
-      if (
-        prevTaskId &&
+      const boundaryWillRun =
+        prevTaskId !== null &&
         prevTaskId !== taskId &&
         prevTask?.status === 'in_progress' &&
         prevTask.claimedBy === sessionId
-      ) {
+
+      // Cheap validation BEFORE the boundary sync: a refused claim claims nothing
+      // (§5), so it must not force-complete and publish the previous task. The
+      // caller's own in-progress task counts as satisfiable here — the boundary
+      // completes it — and claimTask re-validates after the boundary lands.
+      const refusal = validateClaim(
+        deps.store,
+        sessionId,
+        taskId,
+        now,
+        boundaryWillRun ? { assumeDone: prevTaskId } : undefined,
+      )
+      if (refusal) return ok(refusal.detail, { claimed: false, detail: refusal.detail })
+
+      if (boundaryWillRun) {
         const sync = await deps.performSync({ sessionId, taskId: prevTaskId, trigger: 'claim_next' })
         if (sync.result === 'noop') {
           // Nothing new to merge (investigation work): close the boundary here,
@@ -431,9 +493,18 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       let recipients: string[] = []
       let room = false
       if (toSessionId) {
-        if (!state.sessions[toSessionId]) {
+        const target = state.sessions[toSessionId]
+        if (!target) {
           const detail = sessionNotRegistered(toSessionId)
           return ok(detail, { queued: false, recipientSessionIds: [], room: false, detail })
+        }
+        if (target.status === 'gone') {
+          // A gone session never drains notices (no hook traffic, no MCP binding):
+          // 'queued for 1 session' would report an undeliverable note as delivered.
+          toDashboard(deps.store, { ...base, id: deps.newId() }, now)
+          deps.store.mutate('activity.add', { entry: { at: now, text: message, sessionId, severity: 'info' } }, now)
+          const detail = noteToGoneSession(target.humanName)
+          return ok(detail, { queued: true, recipientSessionIds: [], room: false, detail })
         }
         toSession(deps.store, toSessionId, { ...base, id: deps.newId() }, now)
         recipients = [toSessionId]
@@ -673,14 +744,31 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Revert a session task',
       description:
         "Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.",
-      inputSchema: { taskId: z.string(), reason: z.string() },
+      inputSchema: { taskId: z.string(), reason: z.string().min(1) },
       outputSchema: { result: z.string() },
     },
     async ({ taskId, reason }) => {
       const sess = session()
       if (!sess) return fail(sessionNotRegistered(sessionId))
-      const result = await deps.performRevert({ taskId, invoker: sess.humanName, reason })
-      return ok(result.result, { result: result.result })
+      // Spec §7: the reason is a mandatory audit field — whitespace would land an
+      // empty 'Reason given:' in the room-wide finding. The schema refuses '';
+      // this refuses whitespace, factually.
+      const trimmedReason = reason.trim()
+      if (trimmedReason.length === 0) {
+        const text = revertReasonRequired()
+        return ok(text, { result: text })
+      }
+      const result = await deps.performRevert({ taskId, invoker: sess.humanName, reason: trimmedReason })
+      // §16: outcome tokens carry no facts on their own. The error branch surfaces
+      // the engine's runtime reason (fetch/push failure, no synced commits); red
+      // states the held revert — its failure output ships separately as a notice.
+      const text =
+        result.result === 'error'
+          ? revertErrorLine(result.reason ?? result.result)
+          : result.result === 'red'
+            ? revertHeldLine()
+            : result.result
+      return ok(text, { result: text })
     },
   )
 

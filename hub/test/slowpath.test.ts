@@ -4,8 +4,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Store, emptyState } from '../src/state.ts'
-import type { Contract, Notice, NoticeKind, Session, SyncEvent, Task } from '../src/types.ts'
-import { pendingFor } from '../src/notices.ts'
+import type { Contract, Notice, NoticeKind, ScopeLease, Session, SyncEvent, Task } from '../src/types.ts'
+import { drainForSession, pendingFor } from '../src/notices.ts'
 import { resolveProvider } from '../src/model/provider.ts'
 import { ask, askJson, extractJson, lastFailure, setProvider, type AskArgs, type AskFn, type AskJsonFn } from '../src/model/ask.ts'
 import { createSlowPath, type SlowPathDeps } from '../src/slowpath/queue.ts'
@@ -16,6 +16,8 @@ import { runHandoff } from '../src/slowpath/handoff.ts'
 import { runCompaction } from '../src/slowpath/compaction.ts'
 import { runIntegrationCheck } from '../src/slowpath/integration.ts'
 import { runContextPack } from '../src/slowpath/context-pack.ts'
+import { createHookHandlers } from '../src/http/hooks.ts'
+import type { StopBody } from '../src/types.ts'
 
 const NOW = 1_800_000_000_000
 
@@ -347,6 +349,65 @@ test('stale-context: one touched contract warns without flagging; a revert flags
   assert.deepEqual(revertResult.flaggedSessions, ['s1'])
 })
 
+test('stale-context: a held lease on a consumer path flags a session with no claimed task', async () => {
+  const store = newStore()
+  addContract(store, 'c1', 'POST /api/cart/items', 'api/routes/cart.ts', ['ui/consumer.ts'])
+  addContract(store, 'c2', 'CartItemInput', 'api/types.ts', ['ui/consumer.ts'])
+  addSession(store, 's0', 'Sam') // the syncing session
+  addSession(store, 's1', 'Eve') // no task; the live lease is the only link to the contracts
+  const lease: ScopeLease = {
+    id: 'L-eve',
+    sessionId: 's1',
+    humanId: 'eve',
+    taskId: null,
+    paths: ['ui/consumer.ts'],
+    status: 'held',
+    grantedAt: NOW,
+    expiresAt: NOW + 600_000,
+    intent: 'polishing the consumer screen states',
+    editCount: 3,
+    deferredEdits: [],
+  }
+  store.mutate('lease.create', { lease }, NOW)
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['api/routes/cart.ts', 'api/types.ts'] })
+
+  // Provider none: the deterministic pass alone covers the held-lease consumer (§13).
+  const result = await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
+
+  const stale = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
+  assert.equal(stale.length, 2)
+  for (const notice of stale) {
+    assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
+  }
+  // Both changed contracts land on the held path → severity scales to flagged.
+  assert.deepEqual(result.flaggedSessions, ['s1'])
+})
+
+test('stale-context: an expired lease on a consumer path does not flag', async () => {
+  const store = newStore()
+  addContract(store, 'c1', 'POST /api/cart/items', 'api/routes/cart.ts', ['ui/consumer.ts'])
+  addSession(store, 's0', 'Sam')
+  addSession(store, 's1', 'Eve')
+  const lease: ScopeLease = {
+    id: 'L-eve',
+    sessionId: 's1',
+    humanId: 'eve',
+    taskId: null,
+    paths: ['ui/consumer.ts'],
+    status: 'held',
+    grantedAt: NOW - 700_000,
+    expiresAt: NOW - 100_000, // lapsed before the sync
+    intent: '',
+    editCount: 3,
+    deferredEdits: [],
+  }
+  store.mutate('lease.create', { lease }, NOW - 700_000)
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['api/routes/cart.ts'] })
+
+  await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
+  assert.equal(pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context').length, 0)
+})
+
 // ---- handoff ----
 
 test('handoff deterministic fallback produces a factual packet, stores it, and notifies dependents', async () => {
@@ -426,6 +487,127 @@ test('compaction is a no-op below the threshold and with no provider', async () 
   for (let i = 0; i < 4; i += 1) addNotice(store, 's1', 'sync_event', `sync line ${i}`, { relatedSessionId: `r${i}` })
   await runCompaction(makeDeps(store), { sessionId: 's1' })
   assert.equal(pendingFor(store.state, 's1').length, 5)
+})
+
+test('compaction bails when the drain delivers its snapshot during the model call', async () => {
+  const store = newStore()
+  addSession(store, 's1', 'Maya')
+  const originals = [
+    addNotice(store, 's1', 'overlap_denied', 'api/cart.ts is leased until 14:32.', { severity: 'block' }),
+    addNotice(store, 's1', 'sync_event', 'T-01 synced 3 files.'),
+    addNotice(store, 's1', 'finding', 'Finding: the cart fixture assumes an empty variant list.'),
+    addNotice(store, 's1', 'info', 'T-07 is open and unassigned.'),
+    addNotice(store, 's1', 'progress', 'Edit count is 12.'),
+  ]
+  // runCompaction suspends at the model call; a hook drain (e.g. past the compact
+  // grace window) delivers the whole snapshot to the agent before the paragraph
+  // comes back. The job must then bail: replacing would erase the delivered
+  // originals from the log and re-queue the same content as a fresh notice.
+  const racingAsk: AskFn = async () => {
+    const { deliveredIds } = drainForSession(store, 's1', NOW + 1)
+    assert.equal(deliveredIds.length, originals.length)
+    return 'One merged paragraph that would now be a duplicate delivery.'
+  }
+  await runCompaction(makeDeps(store, { ask: racingAsk }), { sessionId: 's1' })
+
+  // The delivered originals stay in the log (the audit record survives) …
+  for (const original of originals) {
+    const kept = store.state.notices.find((n) => n.id === original.id)
+    assert.ok(kept, `notice ${original.id} is still in the log`)
+    assert.equal(kept.delivered, true)
+  }
+  // … and no duplicate undelivered notice waits for the next hook.
+  assert.deepEqual(pendingFor(store.state, 's1'), [])
+  assert.equal(store.state.notices.some((n) => n.compactedFrom !== undefined), false)
+})
+
+test('compaction leaves contract-keyed notices intact: settle-by-all-heard keeps its key', async () => {
+  const store = newStore()
+  addSession(store, 's1', 'Maya')
+  addNotice(store, 's1', 'contract_proposed', 'Contract POST /api/cart v1 proposed.', { contractName: 'POST /api/cart' })
+  for (let i = 0; i < 5; i += 1) addNotice(store, 's1', 'sync_event', `sync line ${i}`, { relatedSessionId: `r${i}` })
+  await runCompaction(makeDeps(store, { ask: async () => 'Five syncs landed on switchboard/live.' }), { sessionId: 's1' })
+
+  const pending = pendingFor(store.state, 's1')
+  const proposal = pending.find((n) => n.kind === 'contract_proposed')
+  assert.ok(proposal, 'the contract_proposed notice survives compaction uncompacted')
+  assert.equal(proposal?.contractName, 'POST /api/cart')
+  const merged = pending.find((n) => n.compactedFrom)
+  assert.ok(merged, 'the un-keyed pile compacted')
+  assert.equal(merged?.compactedFrom?.length, 5)
+  assert.equal(pending.length, 2)
+})
+
+test('wired flow: the hook that triggers compaction holds the pile; the next hook ships one paragraph', async () => {
+  const store = newStore()
+  addSession(store, 's1', 'Maya')
+  for (let i = 0; i < 6; i += 1) {
+    addNotice(store, 's1', 'sync_event', `T-0${i} synced ${i + 1} files to switchboard/live.`, { relatedSessionId: `r${i}` })
+  }
+  let askCalls = 0
+  const compactAsk: AskFn = async () => {
+    askCalls += 1
+    return 'Six syncs landed: T-00 through T-05 each merged files to switchboard/live.'
+  }
+  const slowpath = createSlowPath(makeDeps(store, { ask: compactAsk }))
+  let clock = NOW
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now: () => (clock += 1),
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: slowpath.enqueue,
+  })
+
+  const first = hooks.stop({ sessionId: 's1' } as StopBody)
+  assert.equal(first.context, undefined, 'the triggering hook holds the pile instead of delivering it verbatim')
+  await slowpath.idle()
+  assert.equal(askCalls, 1)
+
+  const second = hooks.stop({ sessionId: 's1' } as StopBody)
+  const context = String(second.context)
+  assert.ok(context.length < 800)
+  assert.match(context, /T-00 through T-05/)
+  assert.doesNotMatch(context, /T-00 synced 1 files/, 'no verbatim original rides along')
+
+  // Delivered exactly once, as exactly one notice; the originals were replaced.
+  const delivered = store.state.notices.filter((n) => n.toSessionId === 's1' && n.delivered)
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0]?.compactedFrom?.length, 6)
+  assert.equal(pendingFor(store.state, 's1').length, 0)
+})
+
+test('wired flow with no provider: the held pile falls through to the budget drain after the grace window', async () => {
+  const store = newStore()
+  addSession(store, 's1', 'Maya')
+  for (let i = 0; i < 6; i += 1) {
+    addNotice(store, 's1', 'sync_event', `sync line ${i}`, { relatedSessionId: `r${i}` })
+  }
+  const slowpath = createSlowPath(makeDeps(store)) // ask → null: compact no-ops
+  let clock = NOW
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now: () => clock,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: slowpath.enqueue,
+  })
+
+  assert.equal(hooks.stop({ sessionId: 's1' } as StopBody).context, undefined)
+  await slowpath.idle()
+
+  // Within the grace window the pile stays held for the in-flight job.
+  clock = NOW + 2_000
+  assert.equal(hooks.stop({ sessionId: 's1' } as StopBody).context, undefined)
+
+  // Past it, the documented budget rules deliver: notices are never held forever.
+  clock = NOW + 6_000
+  const fallback = hooks.stop({ sessionId: 's1' } as StopBody)
+  assert.match(String(fallback.context), /sync line 0/)
+  assert.match(String(fallback.context), /sync line 5/)
+  assert.equal(pendingFor(store.state, 's1').length, 0)
 })
 
 // ---- integration check ----

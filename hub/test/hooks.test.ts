@@ -6,7 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { emptyState, Store } from '../src/state.ts'
-import { createHookHandlers } from '../src/http/hooks.ts'
+import { buildSessionSeed, createHookHandlers } from '../src/http/hooks.ts'
 import { registerSession, livenessSweep, STALE_AFTER_MS } from '../src/sessions.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { ensureLease } from '../src/leases.ts'
@@ -232,4 +232,72 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
     assert.doesNotMatch(n.message, /\byou\b/i)
   }
   assert.ok(h.store.state.notices.some((n) => n.toSessionId === 'dashboard' && n.kind === 'finding'))
+})
+
+// ---- SessionStart seed is bounded (context cost, not correctness) ----
+
+test('buildSessionSeed caps every list with factual +N more (hub_get_board) tails and stays bounded', () => {
+  const h = makeHarness()
+  const seedDeps = {
+    store: h.store,
+    newId,
+    now: () => T0,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+  }
+
+  for (let i = 1; i <= 20; i += 1) {
+    createTask(h.store, { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' }, T0)
+  }
+  for (let i = 0; i < 14; i += 1) {
+    addSession(h.store, `sess-${i}`, `Human${i}`)
+    h.store.mutate('session.prompt', { sessionId: `sess-${i}`, prompt: `working on area ${i}` }, T0)
+  }
+  for (let i = 0; i < 20; i += 1) {
+    h.store.mutate(
+      'contract.upsert',
+      { contract: { id: `c-s-${i}`, kind: 'type', name: `Settled${i}`, definedIn: 'src/t.ts', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'implemented', proposedShape: 's'.repeat(100), parties: [] } },
+      T0,
+    )
+  }
+  for (let i = 0; i < 15; i += 1) {
+    h.store.mutate(
+      'contract.upsert',
+      { contract: { id: `c-p-${i}`, kind: 'env_var', name: `Proposed${i}`, definedIn: '', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'proposed', proposedShape: 'p'.repeat(150), settlesAt: T0 + 90_000, parties: [] } },
+      T0,
+    )
+  }
+
+  const seed = buildSessionSeed(seedDeps)
+  const openLine = seed.split('\n').find((l) => l.startsWith('Open tasks:'))!
+  assert.ok(openLine)
+  assert.equal((openLine.match(/T-\d\d/g) ?? []).length, 12, 'open-task list capped at 12 entries')
+  assert.match(openLine, /\+8 more open tasks on the board \(hub_get_board\)\./)
+
+  const sessionLines = seed.split('\n').filter((l) => /'s session on /.test(l))
+  assert.equal(sessionLines.length, 10, 'session list capped at 10 lines')
+  assert.match(seed, /\+4 more sessions on the board \(hub_get_board\)\./)
+
+  const settledLine = seed.split('\n').find((l) => l.startsWith('Settled contracts:'))!
+  assert.equal((settledLine.match(/Settled\d+ v1/g) ?? []).length, 15, 'settled list capped at 15 entries')
+  assert.match(settledLine, /\+5 more settled contracts on the board \(hub_get_board\)\./)
+
+  const proposalLines = seed.split('\n').filter((l) => /is proposed/.test(l))
+  assert.equal(proposalLines.length, 10, 'proposal list capped at 10 lines')
+  assert.match(seed, /\+5 more proposed contracts on the board \(hub_get_board\)\./)
+
+  // Boundedness: doubling the board only moves the +N counters, not the seed size.
+  for (let i = 21; i <= 60; i += 1) {
+    createTask(h.store, { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' }, T0)
+  }
+  for (let i = 20; i < 50; i += 1) {
+    h.store.mutate(
+      'contract.upsert',
+      { contract: { id: `c-s-${i}`, kind: 'type', name: `Settled${i}`, definedIn: 'src/t.ts', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'implemented', proposedShape: 's'.repeat(100), parties: [] } },
+      T0,
+    )
+  }
+  const bigger = buildSessionSeed(seedDeps)
+  assert.ok(Math.abs(bigger.length - seed.length) < 20, `seed grew with the board: ${seed.length} -> ${bigger.length}`)
 })

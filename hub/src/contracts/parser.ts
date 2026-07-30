@@ -129,9 +129,16 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
     }
     for (const r of routes) {
       const consumers = importersOf(f)
-      if (r.url.length > 1) {
+      // Dynamic segments never appear literally in callers — fetch(`/api/items/${id}`)
+      // does not contain '[id]' — so consumers match on the static prefix before the
+      // first '['. Static routes are unchanged (needle === url). The length guard
+      // keeps a root-level dynamic route ('/[slug]' → '/') from matching every file;
+      // extra matches are spurious consumers, the accepted cheap side of the trade.
+      const bracket = r.url.indexOf('[')
+      const needle = bracket === -1 ? r.url : r.url.slice(0, bracket)
+      if (needle.length > 1) {
         for (const [g, c] of contents) {
-          if (g !== f && c.includes(r.url)) consumers.push(g)
+          if (g !== f && c.includes(needle)) consumers.push(g)
         }
       }
       add('http_route', `${r.method} ${r.url}`, f, consumers)

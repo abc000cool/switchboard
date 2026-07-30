@@ -5,6 +5,7 @@ import type { HubState, Task } from './types.ts'
 import type { Store } from './state.ts'
 import { ensureLease, findBlockingLease, freeSiblings } from './leases.ts'
 import { denialReason, deferReason } from './messages.ts'
+import { toDashboard } from './routing.ts'
 
 export type FastPathInput = {
   sessionId: string
@@ -43,8 +44,10 @@ function openUnassignedTasks(state: HubState, cap = 3): Task[] {
 
 /**
  * Decide one PreToolUse edit. Mutates state (lease create/refresh, defer records,
- * session health) through the store; attaches no notices — the hook endpoint drains
- * those separately so every response shape shares one code path.
+ * session health) through the store; attaches no agent-facing notices — the hook
+ * endpoint drains those separately so every response shape shares one code path.
+ * The deny branch queues one dashboard-only overlap_denied notice (spec §24 flash);
+ * dashboard notices never enter hook responses, so the push budget is untouched.
  */
 export function decidePreToolUse(store: Store, repoTree: string[], input: FastPathInput): FastPathResult {
   const { sessionId, paths, now } = input
@@ -80,6 +83,35 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
 
     if (!holder) continue // holder session evaporated; sweep will expire the lease — do not block on a ghost
 
+    if (holder.cloneId === session.cloneId) {
+      // Same working tree: a clone can never conflict with itself (§5). The
+      // predecessor looked live at SessionStart (crash without SessionEnd, or a
+      // straggler heartbeat resurrecting a gone session), so lease inheritance
+      // was skipped there; hand the lease — and any in-progress task claim —
+      // over now instead of blocking the successor on its own clone's files.
+      store.mutate('lease.reassign', { leaseId: blocker.id, sessionId: session.id, humanId: session.humanId }, now)
+      if (blocker.taskId) {
+        const task = state.tasks[blocker.taskId]
+        if (task && task.status === 'in_progress' && task.claimedBy === holder.id) {
+          store.mutate('task.update', { taskId: task.id, patch: { claimedBy: session.id } }, now)
+          store.mutate('session.task', { sessionId: session.id, taskId: task.id }, now)
+        }
+      }
+      store.mutate(
+        'activity.add',
+        {
+          entry: {
+            at: now,
+            text: `${session.humanName}'s new session took over the lease on ${blocker.paths.join(', ')} from this clone's previous session.`,
+            sessionId,
+            severity: 'info',
+          },
+        },
+        now,
+      )
+      continue
+    }
+
     if (tasksCoupled(state, requesterTask, holderTask)) {
       store.mutate(
         'lease.defer',
@@ -105,16 +137,33 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
       }
     }
 
+    const deniedLine = `Denied: ${session.humanName}'s edit to ${path} — leased by ${holder.humanName}'s session.`
     store.mutate('session.health', { sessionId, state: 'replanning' }, now)
     store.mutate(
       'activity.add',
       {
         entry: {
           at: now,
-          text: `Denied: ${session.humanName}'s edit to ${path} — leased by ${holder.humanName}'s session.`,
+          text: deniedLine,
           sessionId,
           severity: 'block',
         },
+      },
+      now,
+    )
+    // §24: a denial takes over the board's flash zone and the notifications panel.
+    // queueNotice's (kind, relatedSessionId) dedup collapses rapid repeat denials
+    // from the same session; newest wins.
+    toDashboard(
+      store,
+      {
+        id: input.newId(),
+        kind: 'overlap_denied',
+        severity: 'block',
+        message: deniedLine,
+        relatedSessionId: sessionId,
+        relatedPaths: [path],
+        at: now,
       },
       now,
     )

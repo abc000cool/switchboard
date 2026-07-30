@@ -8,11 +8,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { Store, emptyState } from '../src/state.ts'
 import type { Contract, ScopeLease, Session, Task } from '../src/types.ts'
-import { pendingFor } from '../src/notices.ts'
+import { drainForSession, pendingFor } from '../src/notices.ts'
+import { claimTask } from '../src/tasks.ts'
 import { parseContracts } from '../src/contracts/parser.ts'
 import { contractsTouchedBy, refreshContracts } from '../src/contracts/registry.ts'
 import {
   DEFAULT_SETTLE_SECONDS,
+  joinOpenProposals,
   markImplemented,
   onDefinerLeaseGranted,
   proposeContract,
@@ -60,6 +62,20 @@ const FIXTURE: Record<string, string> = {
     '}',
   ].join('\n'),
   'src/lib/env.ts': ["export const apiUrl = process.env.API_URL ?? 'http://localhost:3000'"].join('\n'),
+  'app/api/items/[id]/route.ts': [
+    'export async function GET(req: Request) {',
+    '  return Response.json({ ok: true })',
+    '}',
+    'export async function PUT(req: Request) {',
+    '  return Response.json({ ok: true })',
+    '}',
+  ].join('\n'),
+  'src/items/client.ts': [
+    'export async function getItem(id: string): Promise<unknown> {',
+    '  const res = await fetch(`/api/items/${id}`)',
+    '  return res.json()',
+    '}',
+  ].join('\n'),
   '.env.example': 'API_URL=http://localhost:3000\n',
   'node_modules/pkg/index.ts': 'export type ShouldNotAppear = number',
   'dist/out.ts': 'export type AlsoHidden = number',
@@ -165,6 +181,16 @@ test('parser: routes, types, component props, env vars, consumers, skip dirs', (
   assert.equal(health.definedIn, 'server/api.ts')
   assert.deepEqual(health.consumedBy, [])
 
+  // Dynamic route: real callers write fetch(`/api/items/${id}`), which never
+  // contains the literal '[id]' — consumers match on the static prefix.
+  const itemGet = byId.get('http_route:GET /api/items/[id]')
+  assert.ok(itemGet)
+  assert.equal(itemGet.definedIn, 'app/api/items/[id]/route.ts')
+  assert.deepEqual(itemGet.consumedBy, ['src/items/client.ts'])
+  const itemPut = byId.get('http_route:PUT /api/items/[id]')
+  assert.ok(itemPut)
+  assert.deepEqual(itemPut.consumedBy, ['src/items/client.ts'])
+
   const cartItem = byId.get('type:CartItem')
   assert.ok(cartItem)
   assert.equal(cartItem.definedIn, 'src/types.ts')
@@ -254,6 +280,141 @@ test('amend: re-broadcast to all parties as fact, settling window resets', () =>
   const amendment = aNotices.find((n) => n.relatedSessionId === 'sess-b')
   assert.ok(amendment)
   assert.match(amendment.message, /amendment from Bob's session: the response also carries quantity/)
+
+  // Authorship of the live content moved to the amender: the next 1s sweep does
+  // NOT settle while the original proposer's amendment notice is undelivered.
+  assert.equal(res.contract.lastChangedBy, 'sess-b')
+  assert.deepEqual(settleSweep(store, t2 + 1000, idFactory('s0')), [])
+  assert.equal(contract(store, `http_route:${ROUTE}`).lifecycle, 'proposed')
+
+  // The proposer's next hook drains the amendment; silence after that is consent.
+  drainForSession(store, 'sess-a', t2 + 2000)
+  const settled = settleSweep(store, t2 + 3000, idFactory('s1'))
+  assert.equal(settled.length, 1)
+  assert.equal(contract(store, `http_route:${ROUTE}`).lifecycle, 'agreed')
+})
+
+test('greenfield proposal: the room is party, the sweep waits, a response finds it open', () => {
+  const store = seededStore()
+  const t1 = T0 + 60_000
+  const NAME = 'POST /api/wishlist'
+  const c = proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'http_route',
+    name: NAME,
+    shape: 'payload { productId: string }',
+    now: t1,
+    newId: idFactory('g'),
+  })
+  // No code graph exists yet: every live session is a party and each hears it.
+  assert.deepEqual([...c.parties].sort(), ['sess-a', 'sess-b'])
+  assert.ok(pendingFor(store.state, 'sess-b').some((n) => n.kind === 'contract_proposed' && n.contractName === NAME))
+
+  // The next 1s sweep leaves it open: sess-b has not heard the proposal.
+  assert.deepEqual(settleSweep(store, t1 + 1000, idFactory('s0')), [])
+  assert.equal(contract(store, `http_route:${NAME}`).lifecycle, 'proposed')
+
+  // A response 5 seconds in finds the proposal open, and all-heard settles it.
+  const res = respondContract(store, {
+    sessionId: 'sess-b',
+    contractName: NAME,
+    response: 'accept',
+    now: t1 + 5000,
+    newId: idFactory('r'),
+  })
+  assert.equal(res.ok, true)
+  const settled = settleSweep(store, t1 + 6000, idFactory('s1'))
+  assert.equal(settled.length, 1)
+  assert.equal(contract(store, `http_route:${NAME}`).lifecycle, 'agreed')
+})
+
+test('greenfield proposal with a lone session settles only by window expiry', () => {
+  const store = new Store(
+    emptyState({ name: 'fixture', remote: 'origin', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    null,
+  )
+  store.mutate('session.register', { session: makeSession('sess-a', 'Alice', T0) }, T0)
+  const t1 = T0 + 60_000
+  proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'http_route',
+    name: 'POST /api/wishlist',
+    shape: 'payload { productId: string }',
+    now: t1,
+    newId: idFactory('g'),
+  })
+  // All-heard is vacuous with no party but the proposer: the 1s sweep never settles it.
+  assert.deepEqual(settleSweep(store, t1 + 1000, idFactory('s0')), [])
+  assert.equal(contract(store, 'http_route:POST /api/wishlist').lifecycle, 'proposed')
+
+  const settled = settleSweep(store, t1 + DEFAULT_SETTLE_SECONDS * 1000 + 1, idFactory('s1'))
+  assert.equal(settled.length, 1)
+  assert.equal(contract(store, 'http_route:POST /api/wishlist').lifecycle, 'agreed')
+})
+
+test('late joiner via claim: a task on a consumer path joins the parties mid-window', () => {
+  const store = seededStore()
+  const t1 = T0 + 60_000
+  proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'http_route',
+    name: ROUTE,
+    shape: 'payload { productId: string, qty: number }',
+    now: t1,
+    newId: idFactory('p'),
+  })
+  // Carol registers 20s into the window and claims a task touching the consumer.
+  const t2 = t1 + 20_000
+  store.mutate('session.register', { session: makeSession('sess-c', 'Carol', t2) }, t2)
+  const taskC: Task = {
+    id: 'T-03',
+    title: 'Cart client polish',
+    area: 'frontend',
+    suggestedPaths: [CONSUMER],
+    dependsOn: [],
+    status: 'open',
+    claimedBy: null,
+  }
+  store.mutate('task.create', { task: taskC }, t2)
+  const claim = claimTask(store, 'sess-c', 'T-03', t2, idFactory('l'))
+  assert.equal(claim.ok, true)
+
+  const c = contract(store, `http_route:${ROUTE}`)
+  assert.ok(c.parties.includes('sess-c'))
+  const notice = pendingFor(store.state, 'sess-c').find((n) => n.kind === 'contract_proposed')
+  assert.ok(notice)
+  assert.match(notice.message, /70 seconds/) // the remaining window, not a fresh 90
+
+  // As a party with an undelivered copy, Carol parks the all-heard settle.
+  assert.deepEqual(settleSweep(store, t2 + 1000, idFactory('s0')), [])
+})
+
+test('late joiner via registration: a new session joins open greenfield proposals', () => {
+  const store = seededStore()
+  const t1 = T0 + 60_000
+  const NAME = 'POST /api/wishlist'
+  proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'http_route',
+    name: NAME,
+    shape: 'payload { productId: string }',
+    now: t1,
+    newId: idFactory('g'),
+  })
+  const t2 = t1 + 30_000
+  store.mutate('session.register', { session: makeSession('sess-c', 'Carol', t2) }, t2)
+  joinOpenProposals(store, { sessionId: 'sess-c', paths: [], newSession: true, now: t2, newId: idFactory('j') })
+
+  const c = contract(store, `http_route:${NAME}`)
+  assert.ok(c.parties.includes('sess-c'))
+  const notice = pendingFor(store.state, 'sess-c').find((n) => n.kind === 'contract_proposed' && n.contractName === NAME)
+  assert.ok(notice)
+  assert.match(notice.message, /60 seconds/) // the remaining window
+
+  // A plain re-registration does not duplicate the party or the notice.
+  joinOpenProposals(store, { sessionId: 'sess-c', paths: [], newSession: true, now: t2 + 1000, newId: idFactory('j2') })
+  const again = contract(store, `http_route:${NAME}`)
+  assert.equal(again.parties.filter((pid) => pid === 'sess-c').length, 1)
 })
 
 test('settle by window expiry, then markImplemented on build-gated sync', () => {

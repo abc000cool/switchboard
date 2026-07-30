@@ -6,7 +6,7 @@ import os from 'node:os'
 
 import { readConfig } from './files.ts'
 import { gitUserName } from './git.ts'
-import { hubGet, hubPost } from './hub.ts'
+import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
 
 const USAGE = `switchboard — multi-machine agent coordination for one repo
@@ -57,7 +57,10 @@ async function cmdInit(argv: string[]): Promise<number> {
 
 async function cmdProfile(argv: string[]): Promise<number> {
   const hubFlagAt = argv.indexOf('--hub')
-  const positional = argv.filter((a, i) => !a.startsWith('--') && i !== hubFlagAt + 1)
+  // Only exclude the flag-value index when --hub is actually present: with the
+  // flag absent, hubFlagAt is -1 and `i !== hubFlagAt + 1` would drop index 0 —
+  // the profile text itself.
+  const positional = argv.filter((a, i) => !a.startsWith('--') && (hubFlagAt < 0 || i !== hubFlagAt + 1))
   const raw = positional.join(' ').trim()
   if (raw.length === 0) {
     console.error('profile needs the freeform text: switchboard profile "backend, owns the API layer, ..."')
@@ -70,9 +73,14 @@ async function cmdProfile(argv: string[]): Promise<number> {
     return 1
   }
   const humanName = gitUserName(root) ?? os.userInfo().username
-  const res = await hubPost<{ ok?: boolean }>(hubUrl, '/v1/profile', { humanName, raw }, 5000)
+  const res = await hubPostRaw<{ ok?: boolean; detail?: string; error?: string }>(hubUrl, '/v1/profile', { humanName, raw }, 5000)
   if (res === null) {
-    console.error(`the hub at ${hubUrl} did not accept the profile (unreachable or non-2xx)`)
+    console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`)
+    return 1
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const detail = res.body?.detail ?? res.body?.error
+    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`)
     return 1
   }
   console.log(`profile stored for ${humanName}`)
@@ -107,12 +115,19 @@ async function cmdTask(argv: string[]): Promise<number> {
     suggestedPaths: (flagValue(argv, 'paths') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
     dependsOn: (flagValue(argv, 'depends') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
   }
-  const res = await hubPost<{ ok?: boolean; taskId?: string; detail?: string }>(hubUrl, '/v1/tasks', body, 5000)
-  if (res === null || !res.ok) {
-    console.error(res?.detail ?? `the hub at ${hubUrl} did not accept the task (unreachable or non-2xx)`)
+  const res = await hubPostRaw<{ ok?: boolean; taskId?: string; detail?: string; error?: string }>(hubUrl, '/v1/tasks', body, 5000)
+  if (res === null) {
+    console.error(`the hub at ${hubUrl} is unreachable; the task was not created`)
     return 1
   }
-  console.log(`created ${res.taskId}: ${title}`)
+  if (res.status < 200 || res.status >= 300 || !res.body?.ok) {
+    // The hub answers validation failures as 4xx with {ok:false, detail} — the
+    // detail names what to fix (title length, area, unknown dependency).
+    const detail = res.body?.detail ?? res.body?.error
+    console.error(detail ?? `the hub at ${hubUrl} did not accept the task (HTTP ${res.status})`)
+    return 1
+  }
+  console.log(`created ${res.body.taskId}: ${title}`)
   return 0
 }
 

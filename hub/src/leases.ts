@@ -6,7 +6,7 @@
 import type { HubState, ScopeLease, Session, Task } from './types.ts'
 import type { Store } from './state.ts'
 import { toSession } from './routing.ts'
-import { sequencingLeaseExpired } from './messages.ts'
+import { leaseExpired, sequencingLeaseExpired } from './messages.ts'
 
 export const LEASE_TTL_MS = 10 * 60_000
 
@@ -147,11 +147,36 @@ export function expireLeases(store: Store, now: number, newId: () => string): Sc
     if (lease.status !== 'held' || lease.expiresAt > now) continue
     store.mutate('lease.status', { leaseId: lease.id, status: 'expired' }, now)
     const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+    const holder = store.state.sessions[lease.sessionId] ?? null
     if (task && task.status === 'in_progress') {
       store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
     }
+    // The holder's task pointer clears with the lease (mirroring windDownSession):
+    // a later fast-path grant must not tag a fresh lease with the returned task.
+    if (holder && task && holder.currentTaskId === task.id) {
+      store.mutate('session.task', { sessionId: lease.sessionId, taskId: null }, now)
+    }
+    // A still-live holder hears the expiry — its next edit gets a fresh lease and
+    // the returned task needs a re-claim, neither of which is visible otherwise.
+    // relatedSessionId keys the dashboard copy so the sweep's own dashboard line
+    // (index.ts) collapses with it instead of doubling in the panel.
+    if (holder && holder.status !== 'gone') {
+      toSession(
+        store,
+        lease.sessionId,
+        {
+          id: newId(),
+          kind: 'info',
+          severity: 'warn',
+          message: leaseExpired({ lease, holder, task }),
+          relatedSessionId: lease.sessionId,
+          relatedPaths: lease.paths,
+          at: now,
+        },
+        now,
+      )
+    }
     if (lease.deferredEdits.length > 0) {
-      const holder = store.state.sessions[lease.sessionId] ?? null
       emitExpiredDeferredNotices(store, newId, lease, holder, task, lease.expiresAt, now)
     }
     expired.push(lease)

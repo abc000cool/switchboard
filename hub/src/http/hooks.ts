@@ -20,7 +20,8 @@ import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../lease
 import { capturePrompt, registerSession, touchSession, windDownSession } from '../sessions.ts'
 import { createTask } from '../tasks.ts'
 import { toDashboard, toSession } from '../routing.ts'
-import { agentErrorLine, bashOverlapFinding } from '../messages.ts'
+import { agentErrorLine, bashOverlapFinding, moreOnBoard } from '../messages.ts'
+import { joinOpenProposals } from '../contracts/lifecycle.ts'
 
 export type HookDeps = {
   store: Store
@@ -71,12 +72,10 @@ function leaseSnapshot(store: Store, now: number): NonNullable<HookResponse['lea
   return out
 }
 
-function drainWithCompaction(deps: HookDeps, sessionId: string): string | undefined {
-  if (needsCompaction(deps.store.state, sessionId)) {
-    deps.enqueue({ kind: 'compact', payload: { sessionId } })
-  }
-  return drainForSession(deps.store, sessionId, deps.now()).context
-}
+/** How long a hook drain waits for an enqueued compact job before the budget-rules
+ *  fallback delivers the pile verbatim (§17). Covers provider 'none', where the
+ *  job no-ops — notices are never held past this window. */
+const COMPACT_GRACE_MS = 5_000
 
 function pullAdvice(
   deps: HookDeps,
@@ -114,6 +113,34 @@ function clearSyncedTipIfCaughtUp(deps: HookDeps, sessionId: string, baseSha: st
 export function createHookHandlers(deps: HookDeps) {
   const { store, newId, now } = deps
 
+  /** Sessions with a compact job in flight: sessionId → enqueue time. Ephemeral by
+   *  design — after a hub restart the next pile-up simply re-enqueues. */
+  const compactInFlight = new Map<string, number>()
+
+  /**
+   * Drain this session's pending notices, letting §17 compaction precede delivery:
+   * a pile over the threshold is held for one hook while the compact job runs, and
+   * the compacted paragraph ships on the next drain. If the job never lands
+   * (no provider, model failure), the grace window expires and the pile falls
+   * through to drainForSession's documented budget rules.
+   */
+  function drainWithCompaction(sessionId: string): string | undefined {
+    const at = now()
+    if (!needsCompaction(store.state, sessionId)) {
+      compactInFlight.delete(sessionId)
+      return drainForSession(store, sessionId, at).context
+    }
+    const enqueuedAt = compactInFlight.get(sessionId)
+    if (enqueuedAt === undefined) {
+      compactInFlight.set(sessionId, at)
+      deps.enqueue({ kind: 'compact', payload: { sessionId } })
+      return undefined
+    }
+    if (at - enqueuedAt <= COMPACT_GRACE_MS) return undefined
+    compactInFlight.delete(sessionId)
+    return drainForSession(store, sessionId, at).context
+  }
+
   return {
     /** Fast path. Returns the platform hookSpecificOutput JSON. */
     preToolUse(body: PlatformHookBody): Record<string, unknown> {
@@ -144,7 +171,7 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
 
-      const additionalContext = drainWithCompaction(deps, sessionId)
+      const additionalContext = drainWithCompaction(sessionId)
       const out: Record<string, unknown> = { hookEventName: 'PreToolUse' }
       if (result.decision !== 'allow') {
         // Spec-defer ships as deny with the queue-behind-lease facts (ARCHITECTURE §3b).
@@ -161,7 +188,7 @@ export function createHookHandlers(deps: HookDeps) {
       const sessionId = body.session_id ?? ''
       touchSession(store, sessionId, at)
       if (body.prompt) capturePrompt(store, sessionId, body.prompt, at)
-      const additionalContext = drainWithCompaction(deps, sessionId)
+      const additionalContext = drainWithCompaction(sessionId)
       return additionalContext
         ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
         : {}
@@ -179,6 +206,10 @@ export function createHookHandlers(deps: HookDeps) {
           at,
         )
       }
+      // §11 late joiner: a session registering mid-window becomes a party to open
+      // greenfield proposals (their parties are the whole room); its copy of the
+      // proposal quotes the remaining window and drains into the context below.
+      joinOpenProposals(store, { sessionId: session.id, paths: [], newSession: true, now: at, newId })
       const context = [buildSessionSeed(deps), drainForSession(store, session.id, at).context]
         .filter(Boolean)
         .join('\n\n')
@@ -294,7 +325,7 @@ export function createHookHandlers(deps: HookDeps) {
       }
 
       return {
-        context: drainWithCompaction(deps, body.sessionId),
+        context: drainWithCompaction(body.sessionId),
         leaseSnapshot: leaseSnapshot(store, at),
         ...pullAdvice(deps, body.sessionId),
       }
@@ -334,7 +365,7 @@ export function createHookHandlers(deps: HookDeps) {
       }
       deps.enqueue({ kind: 'semantic_sweep', payload: {} }) // §3 Tier 3 fires on Stop
       return {
-        context: drainWithCompaction(deps, body.sessionId),
+        context: drainWithCompaction(body.sessionId),
         leaseSnapshot: leaseSnapshot(store, at),
         ...pullAdvice(deps, body.sessionId),
       }
@@ -412,6 +443,15 @@ export function createHookHandlers(deps: HookDeps) {
   }
 }
 
+/** Seed list caps: the seed is injected into EVERY joining session's context, so it
+ *  must stay bounded on a busy board (it grew linearly before). Overflow is stated
+ *  factually and points at hub_get_board — the unlimited pull channel (§17 rule 4). */
+const SEED_MAX_OPEN_TASKS = 12
+const SEED_MAX_IN_PROGRESS = 12
+const SEED_MAX_SESSIONS = 10
+const SEED_MAX_SETTLED = 15
+const SEED_MAX_PROPOSALS = 10
+
 /** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text. */
 export function buildSessionSeed(deps: HookDeps): string {
   const state = deps.store.state
@@ -421,39 +461,53 @@ export function buildSessionSeed(deps: HookDeps): string {
   const open = Object.values(state.tasks).filter((t) => t.status === 'open')
   const inProgress = Object.values(state.tasks).filter((t) => t.status === 'in_progress')
   if (open.length > 0) {
-    lines.push(`Open tasks: ${open.map((t) => `${t.id} (${t.title})`).join(', ')}.`)
+    const shown = open.slice(0, SEED_MAX_OPEN_TASKS)
+    const tail = open.length > shown.length ? ` ${moreOnBoard(open.length - shown.length, 'open task')}` : ''
+    lines.push(`Open tasks: ${shown.map((t) => `${t.id} (${t.title})`).join(', ')}.${tail}`)
   }
-  for (const t of inProgress) {
+  for (const t of inProgress.slice(0, SEED_MAX_IN_PROGRESS)) {
     const who = t.claimedBy ? state.sessions[t.claimedBy]?.humanName : null
     lines.push(`${t.id} (${t.title}) is in progress${who ? ` with ${who}'s session` : ''}.`)
   }
+  if (inProgress.length > SEED_MAX_IN_PROGRESS) {
+    lines.push(moreOnBoard(inProgress.length - SEED_MAX_IN_PROGRESS, 'in-progress task'))
+  }
 
+  const sessionLines: string[] = []
   for (const session of Object.values(state.sessions)) {
     if (session.status === 'gone') continue
     const held = activeLeases(state, at).filter((l) => l.sessionId === session.id)
     const paths = held.flatMap((l) => l.paths)
     if (paths.length > 0 || session.lastPrompt) {
-      lines.push(
+      sessionLines.push(
         `${session.humanName}'s session on ${session.machine} is ${session.status}${paths.length ? `, holding ${paths.join(', ')}` : ''}${session.lastPrompt ? `; recorded intent: ${session.lastPrompt.slice(0, 140)}` : ''}.`,
       )
     }
+  }
+  lines.push(...sessionLines.slice(0, SEED_MAX_SESSIONS))
+  if (sessionLines.length > SEED_MAX_SESSIONS) {
+    lines.push(moreOnBoard(sessionLines.length - SEED_MAX_SESSIONS, 'session'))
   }
 
   const contracts = Object.values(state.contracts)
   const settled = contracts.filter((c) => c.lifecycle === 'agreed' || c.lifecycle === 'implemented')
   const openProposals = contracts.filter((c) => c.lifecycle === 'proposed')
   if (settled.length > 0) {
+    const tail = settled.length > SEED_MAX_SETTLED ? ` ${moreOnBoard(settled.length - SEED_MAX_SETTLED, 'settled contract')}` : ''
     lines.push(
       `Settled contracts: ${settled
-        .slice(0, 20)
+        .slice(0, SEED_MAX_SETTLED)
         .map((c) => `${c.name} v${c.version} (${c.lifecycle}${c.proposedShape ? `: ${c.proposedShape.slice(0, 80)}` : ''})`)
-        .join('; ')}.`,
+        .join('; ')}.${tail}`,
     )
   }
-  for (const c of openProposals) {
+  for (const c of openProposals.slice(0, SEED_MAX_PROPOSALS)) {
     lines.push(
       `Contract ${c.name} v${c.version} is proposed${c.proposedShape ? `: ${c.proposedShape.slice(0, 120)}` : ''}${c.settlesAt ? `; settling window closes at ${new Date(c.settlesAt).toISOString().slice(11, 16)}` : ''}.`,
     )
+  }
+  if (openProposals.length > SEED_MAX_PROPOSALS) {
+    lines.push(moreOnBoard(openProposals.length - SEED_MAX_PROPOSALS, 'proposed contract'))
   }
 
   lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')

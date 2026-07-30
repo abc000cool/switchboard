@@ -31,6 +31,11 @@ export function contractNotFound(name: string): string {
   return `No contract named ${name} is registered.`
 }
 
+/** Contracts are keyed kind:name, so one name can be legitimately shared across kinds. */
+export function contractNameShared(name: string, kinds: string[]): string {
+  return `${kinds.length} contracts share the name ${name}: ${kinds.join(', ')}. The facts for each follow.`
+}
+
 export function contractFacts(contract: Contract, definer: string | null): string {
   const parts = [`Contract ${contract.name} v${contract.version} (${contract.kind}) is ${contract.lifecycle}.`]
   if (contract.proposedShape) parts.push(`Shape: ${contract.proposedShape}.`)
@@ -77,6 +82,26 @@ export function syncErrorLine(reason: string): string {
 /** Claim-next boundary sync (§5 step 1) came back red/error: the claim does not proceed. */
 export function claimRefusedBySync(newTaskId: string, prevTaskId: string, syncLine: string): string {
   return `${newTaskId} was not claimed: claiming a task is a task boundary, so a sync for ${prevTaskId} ran first. ${syncLine} ${prevTaskId} remains in progress and its lease remains held.`
+}
+
+/** hub_revert_session_task error outcome: the engine's runtime reason as a factual line (§16). */
+export function revertErrorLine(reason: string): string {
+  return `The revert did not complete: ${reason}.`
+}
+
+/** hub_revert_session_task red outcome: the gate held the revert; the failure output ships as a notice. */
+export function revertHeldLine(): string {
+  return `The revert failed the build gate and is held; the live branch is unchanged and the failure output was delivered as a notice.`
+}
+
+/** Spec §7: the reason is a mandatory audit field — the room-wide finding reports what was reverted and why. */
+export function revertReasonRequired(): string {
+  return `The revert did not run: the reason given is empty. The room-wide revert finding reports what was reverted and why, so the revert proceeds only with a non-empty reason.`
+}
+
+/** A gone session drains no notices — no hook traffic, no MCP binding (§22). */
+export function noteToGoneSession(humanName: string): string {
+  return `${humanName}'s session is gone and no longer receives notices. The note is recorded on the dashboard only.`
 }
 
 /** hub_resync's pull is delivered as an advisory the clone consumes at its next safe point. */
