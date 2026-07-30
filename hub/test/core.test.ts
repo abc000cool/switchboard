@@ -7,7 +7,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { emptyState, Store } from '../src/state.ts'
-import { loadEnvFile } from '../src/config.ts'
+import { loadConfig, loadEnvFile } from '../src/config.ts'
+import { HubRepo } from '../src/sync/git.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import {
   ensureLease,
@@ -504,4 +505,21 @@ test('loadEnvFile fills missing keys, never overrides an exported variable, and 
   assert.equal(env.SWITCHBOARD_MODEL_SMALL, 'haiku-quoted')
   assert.equal(env.ALREADY_SET, 'from-environment', 'a real exported variable outranks the file')
   assert.equal(loadEnvFile({}, path.join(dir, 'nope')), null, 'a missing file is not an error')
+})
+
+// ---- clone path wiring (the parser and the clone must be the same directory) ----
+
+test('the hub-side clone directory and config.clonePath are the same path', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-clone-'))
+  const config = loadConfig(['--repo', 'file:///tmp/example.git', '--data-dir', dir])
+  const repo = new HubRepo({
+    remote: config.remote,
+    dataDir: config.dataDir,
+    baseBranch: config.baseBranch,
+    liveBranch: config.liveBranch,
+  })
+  // index.ts passes config.clonePath to the contract parser and the slow path while
+  // HubRepo clones into repo.dir. If these ever diverge, every parser read misses and
+  // the hub derives zero contracts — with no error anywhere.
+  assert.equal(repo.dir, config.clonePath)
 })

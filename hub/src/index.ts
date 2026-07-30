@@ -54,8 +54,11 @@ async function start(): Promise<void> {
   clampLivenessToBoot(store, now())
 
   const repo = new HubRepo({
+    // HubRepo appends 'repo' itself, so it takes the DATA dir — handing it
+    // config.clonePath nested the clone at <data>/repo/repo while the contract
+    // parser read <data>/repo, silently deriving zero contracts in production.
     remote: config.remote,
-    dataDir: config.clonePath,
+    dataDir: config.dataDir,
     baseBranch: config.baseBranch,
     liveBranch: config.liveBranch,
   })
