@@ -47,16 +47,32 @@ at the end.
   couplings as edges — who claims what, which task depends on which, who holds
   which file, which contract defines it, and a red dashed conflict edge between
   the two sessions a denial just named. Hover any node for the facts, drag to
-  pin, wheel to zoom. Around it: activity feed, notifications, contract
-  lifecycles, a flash zone for denials and conflicts, and the measured fast-path
-  p95 in the top rail. Legible on a projector from twenty feet; state is carried
-  by shape and a badge word, never by color alone. No login; the key rides the URL.
+  pin, wheel to zoom. Around it: a one-line room summary under the rail, an
+  activity feed, notifications, contract lifecycles, a flash zone for denials and
+  conflicts, and the measured fast-path p95 in the top rail. Legible on a
+  projector from twenty feet; state is carried by shape and a badge word, never
+  by color alone. No login; the key rides the URL.
 
 Claude Code sessions need zero configuration: hooks and the MCP registration ship
 in the repo, a session registers itself on start, and enforcement works even under
 `--dangerously-skip-permissions`. If the hub is unreachable, everything fails
 open in tiers (local lease cache → git pre-commit guard) — a coordination plane
 must never be able to brick a team.
+
+**What walking up to the board is like.** One line under the top rail names
+everyone in the room and the task in their hands, and ends in whatever is wrong
+*right now* — `3 denials in the last minute`, `build failing`, `2 tasks blocked` —
+or, when nothing is, `nothing blocked`, because a missing warning and a clear
+board must not look the same. That line answers "who is working on what, and is
+anything broken" before you have read a single node. On the map itself **exactly
+three things move**: a live session's ring, a running task's, and the red conflict
+edge between the two sessions a denial just named, which lives 25 seconds and then
+goes. Nothing else animates — not a proposal waiting out its settling window, not
+a badge, not a panel. When a refusal lands, the map dims and the denial takes the
+middle of the screen for three seconds in the same words the agent was given.
+Then it goes quiet again: the layout anneals and *sleeps*, scheduling no animation
+frames at all once settled (measured 0/s on a twelve-session, 55-node map), so the
+projector laptop is not doing work between events.
 
 ## See it in one command
 

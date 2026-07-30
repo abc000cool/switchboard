@@ -111,42 +111,93 @@ button {
   transition: stroke 0.18s ease, opacity 0.18s ease;
 }
 
+/* The edge hierarchy is the answer to "who is working on what", so it is ranked rather
+   than uniform: a claim is the brightest line on the map, a dependency next, and the
+   contract's consumers are the faintest — context you follow deliberately, never
+   something that competes with a person's own work at a glance. */
 .edge-claims {
-  stroke: rgba(167, 139, 250, 0.5);
-  stroke-width: 2.2;
+  stroke: rgba(198, 178, 255, 0.88);
+  stroke-width: 2.6;
 }
 
 .edge-depends {
-  stroke: rgba(125, 211, 252, 0.45);
-  stroke-width: 2;
+  stroke: rgba(125, 211, 252, 0.62);
+  stroke-width: 2.1;
 }
 
 .edge-holds {
-  stroke: rgba(200, 200, 225, 0.3);
+  stroke: rgba(200, 200, 225, 0.34);
   stroke-width: 1.6;
 }
 
 .edge-defines {
-  stroke: rgba(167, 139, 250, 0.46);
-  stroke-width: 2;
+  stroke: rgba(167, 139, 250, 0.44);
+  stroke-width: 1.9;
 }
 
 .edge-consumes {
-  stroke: rgba(167, 139, 250, 0.24);
+  stroke: rgba(167, 139, 250, 0.2);
   stroke-width: 1.4;
   stroke-dasharray: 3 6;
 }
 
+/* A refusal is the one edge on the map that must not be mistaken for structure. It is
+   drawn twice — a wide, slowly breathing wash that reads as "here" from the back of a
+   room, and the crisp marching dashes on top that say what it is — and it sits in its own
+   layer above every other edge. Two sessions on this board can be coloured close to the
+   alarm red, so the *form* carries it: nothing else is this wide, this dashed, or moving
+   this way. */
 .edge-conflict {
+  stroke: #ff6b6b;
+  stroke-width: 3.6;
+  stroke-dasharray: 14 9;
+  stroke-linecap: round;
+}
+
+/* Opacity only: animating stroke-width would re-rasterize the path every frame, which is
+   the projector-laptop cost this board spends its frame budget avoiding. */
+.edge-conflict-wash {
+  fill: none;
   stroke: var(--alarm);
-  stroke-width: 3.2;
-  stroke-dasharray: 12 8;
-  filter: drop-shadow(0 0 6px rgba(248, 113, 113, 0.55));
+  stroke-width: 14;
+  stroke-linecap: round;
+  animation: conflictwash 1.6s ease-in-out infinite;
+}
+
+.layer-conflicts .conflict.faded {
+  opacity: 0.12;
+}
+
+@keyframes conflictwash {
+  0%,
+  100% {
+    opacity: 0.1;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
+/* Under the two edge kinds a room actually traces by eye. Where a dozen edges converge,
+   an unbroken dark stroke behind the meaningful ones turns a junction back into a
+   crossing — cheaper than bundling and it costs one extra path per edge. */
+.edge-casing {
+  fill: none;
+  stroke: var(--bg);
+  stroke-width: 6;
+  stroke-linecap: round;
+  opacity: 0.85;
+  pointer-events: none;
 }
 
 .edge.flow {
   stroke-dasharray: 11 9;
   animation: flow 0.9s linear infinite;
+}
+
+.edge-conflict.flow {
+  stroke-dasharray: 14 9;
+  animation: flow 0.75s linear infinite;
 }
 
 .edge.lit {
@@ -208,26 +259,36 @@ button {
   pointer-events: none;
 }
 
+/* The only two pulses on the map: a live session and a running task (graph.ts documents
+   why nothing else moves). A breath, not a strobe — loud enough to read as alive across a
+   room, quiet enough that ten of them do not become the thing you look at. */
 .node .ring.pulse {
   transform-box: fill-box;
   transform-origin: center;
-  animation: ringpulse 2.1s ease-in-out infinite;
+  animation: ringpulse 2.6s ease-in-out infinite;
 }
 
 @keyframes ringpulse {
   0%,
   100% {
-    opacity: 0.28;
+    opacity: 0.34;
     transform: scale(1);
   }
   50% {
-    opacity: 0.95;
-    transform: scale(1.14);
+    opacity: 0.9;
+    transform: scale(1.09);
   }
 }
 
 .node.dim {
   opacity: 0.62;
+}
+
+/* An unleased path is scaffolding — it exists so a contract's define/consume edge has
+   somewhere to land. On a crowded board a dozen of them at the same weight as a held one
+   read as a dozen unnamed objects, so they drop back to texture. */
+.node-path.dim {
+  opacity: 0.4;
 }
 
 .node.ghost {
@@ -321,20 +382,54 @@ button {
 }
 
 .graph-empty-title {
-  font-size: 24px;
+  font-size: 26px;
+  font-weight: 600;
   color: var(--ink);
+  letter-spacing: -0.01em;
 }
 
 .graph-empty-sub {
   font-size: 17px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  max-width: 600px;
+  margin: 0 auto;
+}
+
+/* The shape vocabulary, shown only while there is nothing else to show. */
+.graph-empty-key {
+  display: flex;
+  justify-content: center;
+  gap: 26px;
+  flex-wrap: wrap;
+  margin: 10px auto 2px;
+  padding: 14px 22px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.empty-key-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  font-size: 16px;
   color: var(--ink-3);
-  max-width: 620px;
+}
+
+.empty-key-glyph {
+  width: 30px;
+  height: 30px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.2;
 }
 
 .graph-empty-meta {
   font-size: 16px;
   color: var(--ink-3);
-  opacity: 0.75;
+  opacity: 0.8;
 }
 
 /* A one-line statement of a real state, never a placeholder over a populated graph. */
@@ -518,6 +613,123 @@ button {
   color: var(--ink-3);
 }
 
+/* ---- the room line ---- */
+
+/* One line, always there, directly under the rail: who is holding what, and — at the far
+   end — whether anything is wrong. The graph answers "what is coupled to what" better
+   than any list; this answers "who is working on what" faster than any graph, which is
+   the question a person walking up to the projector asks first. It is sized by the same
+   insets the graph fits itself into, so it never runs under a panel. */
+.roomline {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 30px;
+  padding: 0 4px;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.roomline-crew {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  flex: 1 1 auto;
+}
+
+.crew {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 1 auto;
+  min-width: 0;
+  pointer-events: auto;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  padding: 3px 12px 3px 9px;
+  font-size: 16px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.crew:hover {
+  border-color: var(--border-lit);
+  background: rgba(167, 139, 250, 0.14);
+}
+
+.crew-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.crew-free .crew-dot {
+  opacity: 0.5;
+}
+
+.crew-name {
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.crew-task {
+  color: var(--ink);
+  flex: 0 0 auto;
+}
+
+.crew-title {
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.crew-none {
+  color: var(--ink-3);
+}
+
+.crew-more {
+  color: var(--ink-3);
+  font-size: 16px;
+  white-space: nowrap;
+  padding-left: 2px;
+}
+
+/* The right end is the whole "is anything wrong" answer, so it is either a calm statement
+   or an alarm one — never absent, because a missing warning and a clear board look the
+   same and only one of them is good news. */
+.roomline-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  font-size: 16px;
+  border-radius: 999px;
+  padding: 3px 13px;
+  white-space: nowrap;
+}
+
+.roomline-state.ok {
+  color: var(--ink-3);
+}
+
+.roomline-state.bad {
+  color: #ffd7d7;
+  font-weight: 600;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.16);
+}
+
+.roomline-mark {
+  color: var(--alarm);
+}
+
 .banner-down {
   position: absolute;
   top: 52px;
@@ -560,6 +772,18 @@ button {
   color: var(--ink-3);
   border-bottom: 1px solid var(--border);
   flex: 0 0 auto;
+}
+
+/* A scrolling list clipped flat at the panel edge leaves a row sliced in half, which is
+   the single loudest "unfinished" tell on a board like this. Every scroller therefore
+   fades out over its last few pixels: content that continues *looks* like it continues,
+   and a list that fits lands its fade on its own bottom padding where nobody sees it. */
+.contract-rows,
+.feed-rows,
+.notice-rows {
+  padding-bottom: 10px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
 }
 
 .empty {
@@ -645,10 +869,11 @@ button {
   color: var(--ink-2);
 }
 
+/* No animation: an open proposal can sit here for its whole settling window, and a badge
+   that breathes for ninety seconds is decoration. Color plus the word carry it. */
 .lifecycle.proposed {
   color: var(--accent);
   border-color: var(--border-lit);
-  animation: softpulse 1.9s ease-in-out infinite;
 }
 
 .lifecycle.agreed {
@@ -659,16 +884,6 @@ button {
 .lifecycle.changed {
   color: var(--warm);
   border-color: rgba(251, 191, 36, 0.4);
-}
-
-@keyframes softpulse {
-  0%,
-  100% {
-    opacity: 0.55;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 
 .contract-meta {
@@ -816,8 +1031,16 @@ button {
   border-left: 3px solid var(--ink-3);
 }
 
+/* A refusal is the reason this panel exists. It keeps its place in the chronology and
+   takes weight instead of position: a heavier edge, a faint wash, brighter text. */
 .notice-row.block {
   border-left-color: var(--alarm);
+  border-left-width: 4px;
+  background: rgba(248, 113, 113, 0.075);
+}
+
+.notice-row.block .notice-msg {
+  color: #ffe2e2;
 }
 
 .notice-row.warn {
@@ -837,8 +1060,15 @@ button {
   background: rgba(255, 255, 255, 0.014);
 }
 
+/* Ambient rows also give up their *height*: a four-line edit-count report costs the same
+   room as a denial and there are always more of them. Two lines, then an ellipsis. */
 .notice-row.ambient .notice-msg {
   color: var(--ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .notice-head {
@@ -1209,9 +1439,43 @@ input[type='text']:focus {
 
 /* ---- flash zone ---- */
 
+/* The scrim is what makes the flash the *most* salient thing rather than merely a loud
+   one: for three seconds the map behind it goes down, so a denial cannot be lost in a
+   board full of colour. Both halves run one 3s timeline — in, hold, out — matching
+   FLASH_MS in app.tsx, so the flash leaves rather than vanishing. */
+.flash-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+}
+
+.flash-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 8, 11, 0.62);
+  animation: scrimlife 3s ease-out forwards;
+}
+
+.flash-scrim.block {
+  background: radial-gradient(circle at 50% 50%, rgba(60, 12, 16, 0.5) 0%, rgba(8, 8, 11, 0.74) 62%);
+}
+
+@keyframes scrimlife {
+  0% {
+    opacity: 0;
+  }
+  8%,
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .flash {
   position: absolute;
-  z-index: 9;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
@@ -1219,11 +1483,10 @@ input[type='text']:focus {
   padding: 34px 40px;
   border-radius: 20px;
   border: 2px solid var(--ink-3);
-  background: rgba(13, 13, 17, 0.9);
+  background: rgba(13, 13, 17, 0.94);
   backdrop-filter: saturate(150%) blur(20px);
   box-shadow: 0 30px 90px rgba(0, 0, 0, 0.7);
-  animation: flashin 0.18s ease-out;
-  pointer-events: none;
+  animation: flashlife 3s cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
 }
 
 .flash.block {
@@ -1242,11 +1505,18 @@ input[type='text']:focus {
 }
 
 .flash-kind {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   font-size: 22px;
   letter-spacing: 0.2em;
   text-transform: uppercase;
   color: var(--ink-3);
-  margin-bottom: 12px;
+  margin-bottom: 14px;
+}
+
+.flash-mark {
+  letter-spacing: 0;
 }
 
 .flash.block .flash-kind {
@@ -1257,16 +1527,53 @@ input[type='text']:focus {
   color: var(--warm);
 }
 
-.flash-msg {
-  font-size: 30px;
-  line-height: 1.28;
-  color: var(--ink);
+.flash.info .flash-kind {
+  color: var(--accent);
 }
 
-@keyframes flashin {
-  from {
+.flash-msg {
+  font-size: 32px;
+  line-height: 1.3;
+  color: var(--ink);
+  text-wrap: balance;
+}
+
+@keyframes flashlife {
+  0% {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.97);
+    transform: translate(-50%, -50%) scale(0.94);
+  }
+  7% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  88% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.99);
+  }
+}
+
+/* Every state on this board is carried by a shape and a word as well as by motion, so a
+   viewer who has asked for less of it loses nothing: the pulses, the marching dashes and
+   the flash's entrance all stop, the conflict wash holds at its bright end so a refusal is
+   still the loudest thing on the map, and the flash still leaves after its three seconds
+   because app.tsx unmounts it rather than a keyframe fading it. */
+@media (prefers-reduced-motion: reduce) {
+  .node .ring.pulse,
+  .edge.flow,
+  .edge-conflict.flow,
+  .edge-conflict-wash,
+  .flash,
+  .flash-scrim,
+  .float-card {
+    animation: none;
+  }
+  .edge-conflict-wash {
+    opacity: 0.26;
   }
 }
 

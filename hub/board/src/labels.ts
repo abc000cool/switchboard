@@ -86,8 +86,21 @@ const GAPS = [11, 30, 56]
  * unambiguous. Path tags take the drop instead; that is what a crowd is supposed to cost.
  */
 const FAR_GAP = 96
-/** Kinds that get the far ring: sessions and tasks (KIND_RANK 0 and 1). */
+/**
+ * And one ring further still, for sessions alone. Twelve people on a 1280 projector can
+ * box a disc in so completely that all sixty candidates inside FAR_GAP land on a glyph,
+ * and the name that then goes missing is a person's. A session is the only kind whose
+ * label is worth putting this far out, because it is the only kind whose absence a room
+ * would notice; the leader line is what keeps it attached to its disc.
+ */
+const FURTHEST_GAP = 150
+/**
+ * Rings tried, nearest first: everything gets GAPS, sessions and tasks get FAR_GAP as
+ * well, and a session alone gets FURTHEST_GAP after that. A path tag takes the drop
+ * instead; that is what a crowd is supposed to cost.
+ */
 function gapsFor(kind: NodeKind): number[] {
+  if (kind === 'session') return [...GAPS, FAR_GAP, FURTHEST_GAP]
   return KIND_RANK[kind] <= 1 ? [...GAPS, FAR_GAP] : GAPS
 }
 

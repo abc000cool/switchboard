@@ -5,7 +5,15 @@
 // it asserts graph.ts.
 
 import type { BoardSnapshot } from '../../src/http/board.ts'
-import type { ActivityEntry, DenialRecord, FastPathLatency, Notice, NoticeKind, NoticeSeverity } from '../../src/types.ts'
+import type {
+  ActivityEntry,
+  DenialRecord,
+  FastPathLatency,
+  Notice,
+  NoticeKind,
+  NoticeSeverity,
+  SessionStatus,
+} from '../../src/types.ts'
 
 /** Milliseconds at the precision the number deserves: 0.21ms, 4.3ms, 51ms. */
 export function fmtMs(ms: number): string {
@@ -126,4 +134,136 @@ export function ambientCount(notices: Notice[]): number {
   let n = 0
   for (const notice of notices) if (isAmbient(notice)) n += 1
   return n
+}
+
+// ---- the room line ----
+//
+// A graph answers "what is coupled to what" better than anything else on this board, and
+// worse than a list at "who is working on what". Tracing a claims edge from a disc to a
+// square takes a few seconds per session; a person walking up to the projector has about
+// three seconds for the whole room. So one line above the map states the same facts the
+// graph draws — a name, the task in their hands, and whether anything is wrong right now.
+// It is derived here, purely, rather than assembled in the component, so board.test.ts
+// pins every word of it.
+
+/** A denial older than this is history the rail's tally already carries, not news. */
+export const RECENT_DENIAL_MS = 60_000
+
+/** The line never runs longer than this many trouble phrases; the panels hold the rest. */
+export const MAX_TROUBLES = 3
+
+export type CrewMember = {
+  sessionId: string
+  human: string
+  color: string
+  status: SessionStatus
+  /** The in-progress task in this session's hands, or null when it holds none. */
+  taskId: string | null
+  taskTitle: string | null
+}
+
+export type RoomSummary = {
+  /** Sessions still in contact, task-holders first. */
+  crew: CrewMember[]
+  /** How many of them hold an in-progress task. */
+  working: number
+  /** Everything wrong right now as noun phrases, most alarming first; empty when nothing is. */
+  troubles: string[]
+  /** The trouble phrases joined, or the statement that stands in when there are none. */
+  state: string
+  /** False the moment any trouble phrase exists — the line's alarm styling hangs off this. */
+  ok: boolean
+}
+
+const STATUS_RANK: Record<SessionStatus, number> = { active: 0, idle: 1, stale: 2, gone: 3 }
+
+/** Roughly what a chip costs: a dot, a name and a task id. */
+const CHIP_PX = 152
+/** ...and the same chip carrying the task's title as well. */
+const CHIP_TITLED_PX = 290
+/** Room kept at the right end for the "is anything wrong" statement. */
+const STATE_RESERVE_PX = 230
+/** ...and for the "+N more" count, once there is one. */
+const MORE_PX = 92
+
+/**
+ * How much of the room fits on one line at this width.
+ *
+ * Titles are the first thing spent. A twelve-person board that shows four names and
+ * truncates every title to "Curr…" has spent its pixels on nothing: the title is the least
+ * of the three facts, so either every shown chip carries a readable one or none does, and
+ * the width goes to names instead. Pure, so board.test.ts pins the trade rather than a
+ * screenshot having to.
+ */
+export function crewFit(width: number, crewCount: number): { shown: number; withTitles: boolean } {
+  const avail = Math.max(0, width - STATE_RESERVE_PX)
+  const withTitles = crewCount * CHIP_TITLED_PX <= avail
+  const per = withTitles ? CHIP_TITLED_PX : CHIP_PX
+  const all = Math.floor(avail / per)
+  if (all >= crewCount) return { shown: crewCount, withTitles }
+  return { shown: Math.max(1, Math.floor((avail - MORE_PX) / per)), withTitles }
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`
+}
+
+/**
+ * Who is working on what, and whether anything is wrong — from one snapshot, no clock of
+ * its own. `nowSrv` is the hub-clock estimate the rest of the board already animates
+ * against, so "in the last minute" means the hub's minute rather than the projector's.
+ */
+export function roomSummary(snapshot: BoardSnapshot, nowSrv: number): RoomSummary {
+  const crew: CrewMember[] = []
+  let outOfContact = 0
+  let failedPull = 0
+  for (const id of Object.keys(snapshot.sessions).sort()) {
+    const s = snapshot.sessions[id]
+    if (s === undefined) continue
+    if (s.status === 'gone') {
+      outOfContact += 1
+      continue
+    }
+    if (s.status === 'stale') outOfContact += 1
+    if (!s.sync.lastPullOk) failedPull += 1
+    const task = s.currentTaskId === null ? undefined : snapshot.tasks[s.currentTaskId]
+    const holding = task !== undefined && task.status === 'in_progress' ? task : undefined
+    crew.push({
+      sessionId: id,
+      human: s.humanName,
+      color: s.color,
+      status: s.status,
+      taskId: holding?.id ?? null,
+      taskTitle: holding?.title ?? null,
+    })
+  }
+  // Whoever has work in their hands is the answer to the question, so they lead.
+  crew.sort(
+    (a, b) =>
+      Number(b.taskId !== null) - Number(a.taskId !== null) ||
+      (a.taskId ?? '').localeCompare(b.taskId ?? '') ||
+      STATUS_RANK[a.status] - STATUS_RANK[b.status] ||
+      a.human.localeCompare(b.human),
+  )
+
+  let blocked = 0
+  for (const t of Object.values(snapshot.tasks)) if (t.status === 'blocked') blocked += 1
+  let recentDenials = 0
+  for (const d of snapshot.denials) if (nowSrv - d.at <= RECENT_DENIAL_MS) recentDenials += 1
+
+  const troubles: string[] = []
+  if (recentDenials > 0) troubles.push(`${plural(recentDenials, 'denial', 'denials')} in the last minute`)
+  if (snapshot.buildStatus === 'failing') troubles.push('build failing')
+  if (blocked > 0) troubles.push(`${plural(blocked, 'task', 'tasks')} blocked`)
+  if (outOfContact > 0) troubles.push(`${plural(outOfContact, 'session', 'sessions')} out of contact`)
+  if (failedPull > 0) troubles.push(`${plural(failedPull, 'clone', 'clones')} behind live`)
+  const shown = troubles.slice(0, MAX_TROUBLES)
+
+  return {
+    crew,
+    working: crew.filter((c) => c.taskId !== null).length,
+    troubles: shown,
+    state: shown.length > 0 ? shown.join(' · ') : 'nothing blocked',
+    ok: shown.length === 0,
+  }
 }

@@ -20,8 +20,11 @@ import { ContractPanel } from './components/contracts.tsx'
 import { ActivityFeed } from './components/feed.tsx'
 import { NotificationsPanel } from './components/notifications.tsx'
 import { FlashZone } from './components/flash.tsx'
+import { RoomLine } from './components/roomline.tsx'
+import { roomSummary } from './readouts.ts'
 
 const FLASH_KINDS = new Set<Notice['kind']>(['overlap_denied', 'semantic_conflict', 'contract_proposed'])
+/** Total life of one flash, entrance and exit animations included (see .flash in board.css). */
 const FLASH_MS = 3000
 const DEFAULT_PANELS: PanelKey[] = ['feed', 'notices', 'contracts']
 /** Narrower than this and the panels would leave the graph a column, so they start closed. */
@@ -30,6 +33,8 @@ const WIDE_PANELS_PX = 1400
 const TOP_INSET = 62
 const BOTTOM_INSET = 58
 const PANEL_GAP = 14
+/** What the room line adds to the top inset while there is a room to summarise. */
+const ROOMLINE_INSET = 38
 /** What the unreachable banner adds to the top inset while it is up. */
 const BANNER_INSET = 38
 /**
@@ -46,9 +51,9 @@ const BARE_INSETS: Insets = { left: 0, right: 0, top: TOP_INSET, bottom: BOTTOM_
  * than duplicated from the stylesheet — a media query that narrows a panel is then
  * something the graph fit already knows about.
  */
-function measureInsets(bannerUp: boolean): Insets {
+function measureInsets(bannerUp: boolean, roomUp: boolean): Insets {
   const vw = window.innerWidth
-  const top = bannerUp ? TOP_INSET + BANNER_INSET : TOP_INSET
+  const top = TOP_INSET + (bannerUp ? BANNER_INSET : 0) + (roomUp ? ROOMLINE_INSET : 0)
   let left = 0
   let right = 0
   for (const el of document.querySelectorAll('.panel')) {
@@ -91,15 +96,18 @@ function App() {
   // The banner is only raised once the drop has outlasted a reconnect cycle; `frame` is
   // in the deps because a stream that reopens re-lays the panels under it.
   const bannerUp = unreachableSince !== null && now - unreachableSince >= BANNER_GRACE_MS
+  // The room line only exists when there is a room: a hub nobody has joined states that
+  // in the middle of the empty map instead, and the graph keeps the strip's height.
+  const roomUp = frame !== null && Object.values(frame.snapshot.sessions).some((s) => s.status !== 'gone')
 
   // Measured after commit so the panels that just mounted are the ones being measured;
   // the equality guard is what stops measure → setState → measure from looping.
   useLayoutEffect(() => {
     setInsets((cur) => {
-      const next = measureInsets(bannerUp)
+      const next = measureInsets(bannerUp, roomUp)
       return sameInsets(cur, next) ? cur : next
     })
-  }, [panels, winW, frame, bannerUp])
+  }, [panels, winW, frame, bannerUp, roomUp])
 
   useEffect(() => {
     // EventSource reconnects on its own after a drop; the hub answers every fresh
@@ -140,6 +148,7 @@ function App() {
   const nowSrv = frame ? serverNow(frame, receivedAt, now) : now
   const snapshot = frame?.snapshot ?? null
   const graph = useMemo(() => (snapshot ? buildGraph(snapshot, nowSrv) : { nodes: [], edges: [] }), [snapshot, nowSrv])
+  const room = useMemo(() => (snapshot ? roomSummary(snapshot, nowSrv) : null), [snapshot, nowSrv])
 
   if (!frame || !snapshot) {
     return (
@@ -182,6 +191,17 @@ function App() {
 
       {bannerUp && unreachableSince !== null && (
         <div className="banner-down">hub unreachable since {fmtClock(unreachableSince)}</div>
+      )}
+
+      {roomUp && room !== null && (
+        <RoomLine
+          summary={room}
+          width={Math.max(320, winW - insets.left - insets.right - 24)}
+          left={insets.left + 12}
+          right={insets.right + 12}
+          top={TOP_INSET - 8 + (bannerUp ? BANNER_INSET : 0)}
+          onFocusSession={setFocusNodeId}
+        />
       )}
 
       {panels.has('contracts') && <ContractPanel snapshot={snapshot} onFocusContract={setFocusNodeId} />}

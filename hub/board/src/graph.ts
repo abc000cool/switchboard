@@ -39,7 +39,13 @@ export type GraphNode = {
   state: string
   /** Short word drawn on the node so state survives a colorblind projector. */
   badge: string
-  /** Ring pulses: live session, running task, open contract proposal. */
+  /**
+   * Ring pulses. Exactly two things on this map move on their own: a session that is
+   * live, and a task that is running. Motion is the board's scarcest signal — a room
+   * reads three pulses and looks; it reads eleven and looks away — so every other state
+   * (a proposal awaiting agreement, a done task, a free path) is carried by shape, badge
+   * word and weight alone, and the only other thing in motion is a conflict edge.
+   */
   pulse: boolean
   /** Quiet but present: idle/stale session, done task, implemented contract, free path. */
   dim: boolean
@@ -181,6 +187,13 @@ export function buildGraph(snapshot: BoardSnapshot, nowSrv: number): Graph {
         kind: 'claims',
         source: sessionNodeId(t.claimedBy),
         target: taskNodeId(id),
+        // Shorter than `depends`, so a person sits nearer the task in their hands than
+        // two tasks sit to each other — but deliberately not down at the separation the
+        // collision solver enforces (56 + 45 + 16). Pulling it that tight was tried and
+        // reverted: on a twelve-session board it closed the gap the label solver needs,
+        // and a human whose name is missing from the map costs more than a slightly
+        // looser pairing. The claim reads by weight (its edge is the brightest on the
+        // board and marches while the task runs), not by crushing the layout.
         length: 135,
         flow: t.status === 'in_progress',
         directed: false,
@@ -267,7 +280,11 @@ export function buildGraph(snapshot: BoardSnapshot, nowSrv: number): Graph {
       radius: 23,
       state: c.lifecycle,
       badge: c.lifecycle,
-      pulse: c.lifecycle === 'proposed',
+      // A proposal is a state, not an event: it can sit open for its whole settling
+      // window, and a diamond that pulses for ninety seconds is decoration competing
+      // with the sessions and tasks that are actually moving. The hollow diamond, the
+      // `proposed` badge and the flash when it opens carry it.
+      pulse: false,
       dim: c.lifecycle === 'implemented',
       ghost: false,
     })
