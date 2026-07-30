@@ -194,11 +194,12 @@ function cacheIsFresh(cache, now) {
 function heldByOther(cache, relPath, now, ownSessionIds2) {
   const entry = cache.leases?.[relPath];
   if (!entry) return null;
-  if (typeof entry.sessionId !== "string" || typeof entry.humanName !== "string" || typeof entry.expiresAt !== "number" || !Number.isFinite(entry.expiresAt)) {
+  if (typeof entry.humanName !== "string" || typeof entry.expiresAt !== "number" || !Number.isFinite(entry.expiresAt)) {
     return null;
   }
+  if (entry.sessionId !== void 0 && typeof entry.sessionId !== "string") return null;
   if (entry.expiresAt <= now) return null;
-  if (ownSessionIds2.includes(entry.sessionId)) return null;
+  if (entry.sessionId !== void 0 && ownSessionIds2.includes(entry.sessionId)) return null;
   return { path: relPath, holderName: entry.humanName, expiresAt: entry.expiresAt };
 }
 function decidePreL1(args) {

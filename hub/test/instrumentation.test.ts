@@ -76,7 +76,9 @@ function addSession(store: Store, id: string, humanName: string, at = T0): Sessi
       at,
     },
     at,
-  )
+    // Registration returns how the POST identified itself too; these fixtures
+    // exercise no MCP surface, so they take the session and drop the rest.
+  ).session
 }
 
 function platformEdit(sessionId: string, repoRelPath: string): Record<string, unknown> {

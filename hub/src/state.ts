@@ -74,6 +74,15 @@ const mutators = {
     const sess = s.sessions[p.sessionId]
     if (sess) sess.health = { state: p.state, lastError: p.lastError }
   },
+  /**
+   * Walk a session's key epoch forward (identity.ts): every key derived at an earlier
+   * epoch stops matching. The absolute value rides the payload — a replay must land on
+   * the same epoch without re-deriving it from anything the replay cannot see.
+   */
+  'session.keyEpoch': (s: HubState, p: { sessionId: string; epoch: number }) => {
+    const binding = s.sessions[p.sessionId]?.keyBinding
+    if (binding) binding.epoch = p.epoch
+  },
   'session.prompt': (s: HubState, p: { sessionId: string; prompt: string }) => {
     const sess = s.sessions[p.sessionId]
     if (sess) sess.lastPrompt = p.prompt

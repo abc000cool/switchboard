@@ -20,7 +20,8 @@ import { createLatencyWindow } from '../latency.ts'
 import { drainForSession, needsCompaction } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
-import { capturePrompt, registerSession, touchSession, windDownSession } from '../sessions.ts'
+import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
+import type { SessionIdentity } from '../identity.ts'
 import { createTask } from '../tasks.ts'
 import { toDashboard, toSession } from '../routing.ts'
 import { agentErrorLine, bashOverlapFinding, moreOnBoard } from '../messages.ts'
@@ -37,13 +38,15 @@ export type HookDeps = {
   /** Contract drift check on lease grant (§12); wired at integration. */
   onLeaseActivity?: (args: { lease: ScopeLease; now: number }) => void
   /**
-   * The session's own MCP key (identity.ts), stated once in its SessionStart seed.
-   * The seed is the ONLY place it is published — it is in no board snapshot, no
-   * notice and no hub_get_board result, which is what makes it a credential rather
-   * than a second name. Absent in unit fixtures that exercise no MCP surface; the
-   * seed then states the id alone, exactly as it did before the key existed.
+   * Session-key identity (identity.ts). Two jobs here: fingerprint the machine token
+   * a SessionStart POST carries, so registration can tell a session's own clone from
+   * anyone else who can name it, and derive the key the seed states back to that
+   * clone. The seed is the ONLY place a key is published — it is in no board snapshot,
+   * no notice and no hub_get_board result, which is what makes it a credential rather
+   * than a second name. Absent in unit fixtures that exercise no MCP surface; the seed
+   * then states the id alone, exactly as it did before the key existed.
    */
-  sessionKeyFor?: (sessionId: string) => string
+  identity?: SessionIdentity
 }
 
 // Platform stdin JSON for native http hooks (fields we consume).
@@ -68,13 +71,26 @@ function repoRelative(cwd: string | undefined, filePath: string | undefined): st
   return rel.split(path.sep).join('/')
 }
 
-function leaseSnapshot(store: Store, now: number): NonNullable<HookResponse['leaseSnapshot']> {
+/**
+ * The L1 cache refresh that rides every hook response (§21). A path held by a PEER is
+ * reported by the holder's human name and TTL and by nothing else: a peer's session id
+ * is half of the token-less MCP identity, and every /v1/hooks/* endpoint is
+ * unauthenticated LAN surface (§3b) — a snapshot that mapped paths → peers' session
+ * ids handed the whole roster to anyone who could reach the port, which is how the
+ * audited impersonation chain started. The VIEWER's own id stays: the L1 guard needs
+ * it to tell its own lease from a peer's (cli/src/l1.ts), and the viewer already has it.
+ */
+function leaseSnapshot(
+  store: Store,
+  now: number,
+  viewerSessionId: string,
+): NonNullable<HookResponse['leaseSnapshot']> {
   const out: NonNullable<HookResponse['leaseSnapshot']> = {}
   for (const lease of activeLeases(store.state, now)) {
     const holder = store.state.sessions[lease.sessionId]
     for (const p of lease.paths) {
       out[p] = {
-        sessionId: lease.sessionId,
+        ...(lease.sessionId === viewerSessionId ? { sessionId: lease.sessionId } : {}),
         humanName: holder?.humanName ?? lease.humanId,
         expiresAt: lease.expiresAt,
       }
@@ -229,9 +245,18 @@ export function createHookHandlers(deps: HookDeps) {
         : {}
     },
 
+    /**
+     * Registration, and the one place a session key is ever published. The endpoint is
+     * unauthenticated by design (§21 fail-open), so what the POST proves is the whole
+     * question: a POST that carries the machine token this session is bound to comes
+     * from that session's clone and gets the key; a POST that merely NAMES the session
+     * gets the same board seed as any other joiner, minus the key, and re-binds nothing.
+     */
     sessionStart(body: SessionStartBody): HookResponse {
       const at = now()
-      const session = registerSession(store, body, at)
+      const tokenFp =
+        body.machineToken && deps.identity ? deps.identity.fingerprint(body.machineToken) : null
+      const { session, authenticated, created } = registerSession(store, body, at, tokenFp)
       if (body.machineToken && !store.state.machineTokens[body.machineToken]) {
         store.mutate(
           'machineToken.add',
@@ -244,14 +269,22 @@ export function createHookHandlers(deps: HookDeps) {
       // §11 late joiner: a session registering mid-window becomes a party to open
       // greenfield proposals (their parties are the whole room); its copy of the
       // proposal quotes the remaining window and drains into the context below.
-      joinOpenProposals(store, { sessionId: session.id, paths: [], newSession: true, now: at, newId })
-      const context = [buildSessionSeed(deps, session.id), drainForSession(store, session.id, at).context]
+      // A POST that could not prove it is this session's clone speaks for nobody, so
+      // it neither joins proposals in the session's name nor consumes its pull advisory.
+      const ownCall = created || authenticated
+      if (ownCall) {
+        joinOpenProposals(store, { sessionId: session.id, paths: [], newSession: true, now: at, newId })
+      }
+      const context = [
+        buildSessionSeed(deps, session.id, authenticated),
+        ownCall ? drainForSession(store, session.id, at).context : '',
+      ]
         .filter(Boolean)
         .join('\n\n')
       return {
         context: context || undefined,
-        leaseSnapshot: leaseSnapshot(store, at),
-        ...pullAdvice(deps, session.id),
+        leaseSnapshot: leaseSnapshot(store, at, session.id),
+        ...(ownCall ? pullAdvice(deps, session.id) : {}),
       }
     },
 
@@ -366,7 +399,7 @@ export function createHookHandlers(deps: HookDeps) {
 
       return {
         context: drainWithCompaction(body.sessionId),
-        leaseSnapshot: leaseSnapshot(store, at),
+        leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
         ...pullAdvice(deps, body.sessionId),
       }
     },
@@ -406,7 +439,7 @@ export function createHookHandlers(deps: HookDeps) {
       deps.enqueue({ kind: 'semantic_sweep', payload: {} }) // §3 Tier 3 fires on Stop
       return {
         context: drainWithCompaction(body.sessionId),
-        leaseSnapshot: leaseSnapshot(store, at),
+        leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
         ...pullAdvice(deps, body.sessionId),
       }
     },
@@ -432,6 +465,11 @@ export function createHookHandlers(deps: HookDeps) {
         // leases at its SessionStart, and true abandonment is what the TTL sweep and
         // the 5-minute-quiet gone path (windDownSession) are for.
         store.mutate('session.status', { sessionId: body.sessionId, status: 'gone' }, at)
+        // The key stated in this session's seed dies with the registration: the epoch
+        // walks forward, so a key that leaked out of the context window authorises
+        // nothing afterwards, and only a resume from this session's own clone (which
+        // states the new key) brings the session back (identity.ts, sessions.ts).
+        revokeSessionKey(store, session, at)
         store.mutate(
           'activity.add',
           { entry: { at, text: `${session.humanName}'s session on ${session.machine} ended.`, sessionId: session.id, severity: 'info' } },
@@ -493,13 +531,17 @@ const SEED_MAX_SETTLED = 15
 const SEED_MAX_PROPOSALS = 10
 
 /** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text.
- *  `sessionId` is the joining session's own id and, with `deps.sessionKeyFor`, its own
- *  key: the hub_* tools accept the pair as their sessionId/sessionKey arguments, which
- *  is the only identity a connection opened from the committed project-scope .mcp.json
- *  has (mcp.ts identity note). One line, because the seed is charged against every
- *  session's context budget — and one line per SESSION, never per peer: a seed that
- *  named another session's key would hand over that session's whole authority. */
-export function buildSessionSeed(deps: HookDeps, sessionId?: string): string {
+ *  `sessionId` is the joining session's own id and, when `keyed`, its own key: the hub_*
+ *  tools accept the pair as their sessionId/sessionKey arguments, which is the only
+ *  identity a connection opened from the committed project-scope .mcp.json has (mcp.ts
+ *  identity note). One line, because the seed is charged against every session's context
+ *  budget — and one line per SESSION, never per peer: a seed that named another
+ *  session's key would hand over that session's whole authority.
+ *
+ *  `keyed` is the registration's own answer to "did this POST come from this session's
+ *  clone" (sessions.ts). False states the id alone: naming a session is not being it,
+ *  so a caller that only knows the name learns only the name. */
+export function buildSessionSeed(deps: HookDeps, sessionId?: string, keyed = false): string {
   const state = deps.store.state
   const at = deps.now()
   const lines: string[] = ['Switchboard board state at session start:']
@@ -558,7 +600,7 @@ export function buildSessionSeed(deps: HookDeps, sessionId?: string): string {
 
   lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')
   if (sessionId) {
-    const key = deps.sessionKeyFor?.(sessionId)
+    const key = keyed ? deps.identity?.keyFor(sessionId) : null
     lines.push(
       key
         ? `This session's id is ${sessionId} and its session key is ${key}. Each hub_* tool takes them as optional sessionId and sessionKey arguments, which identify the caller when a tool reports no bound session. The key belongs to this session alone and appears in no board snapshot.`

@@ -545,6 +545,28 @@ describe('pre-l1 decision logic', () => {
     assert.deepEqual(stagedLeaseViolations({ staged, cache: stale, now, ownSessionIds: ['sess-mine'] }), [])
   })
 
+  // The hub states a session id only for the viewing session's OWN leases: a peer's
+  // session id is half of the token-less MCP identity and every hook endpoint is
+  // unauthenticated LAN surface, so the snapshot names peers by human and stops there
+  // (hub/src/http/hooks.ts). The tier that has to keep working on that shape is this
+  // one — an entry with no id is a peer's, which is exactly the case that denies.
+  test('an entry with no session id is a peer lease and denies in both tiers', () => {
+    const redacted = {
+      fetchedAt: now - 10_000,
+      leases: {
+        'src/app.ts': { humanName: 'Maya', expiresAt: now + 300_000 },
+        'src/mine.ts': { sessionId: 'sess-mine', humanName: 'Me', expiresAt: now + 300_000 },
+      },
+    }
+    const reason = decidePreL1({ relPath: 'src/app.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] })
+    assert.equal(reason, `src/app.ts is leased by Maya's session until ${clock(now + 300_000)} (local lease snapshot).`)
+    assert.equal(decidePreL1({ relPath: 'src/mine.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] }), null)
+    assert.deepEqual(
+      stagedLeaseViolations({ staged: ['src/app.ts', 'src/mine.ts'], cache: redacted, now, ownSessionIds: ['sess-mine'] }),
+      [{ path: 'src/app.ts', holderName: 'Maya', expiresAt: now + 300_000 }],
+    )
+  })
+
   test('malformed lease entries fail open in both tiers — never a "leased by undefined until NaN:NaN" deny', () => {
     // Shapes a hub-side bug or protocol skew could write: missing fields, a
     // non-numeric or non-finite expiresAt. Untrustworthy cache data fails open (§21).

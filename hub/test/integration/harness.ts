@@ -22,7 +22,12 @@ import { createHookHandlers } from '../../src/http/hooks.ts'
 import { createServer } from '../../src/http/server.ts'
 import { createBoardRoutes, sanitizeRepo } from '../../src/http/board.ts'
 import { createMcp } from '../../src/mcp.ts'
-import { createSessionIdentity } from '../../src/identity.ts'
+import {
+  createSessionIdentity,
+  deriveSessionKey,
+  fingerprintToken,
+  FIRST_KEY_EPOCH,
+} from '../../src/identity.ts'
 import { HubRepo } from '../../src/sync/git.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../../src/sync/engine.ts'
@@ -52,10 +57,18 @@ export const BASE_BRANCH = 'main'
 export const BOARD_KEY = 'itest-board-key-a1b2c3'
 /** Mirrors config.sessionSecret: the HMAC behind every session's MCP key (identity.ts). */
 export const SESSION_SECRET = 'itest-session-secret-d4e5f6'
-export const sessionIdentity = createSessionIdentity(SESSION_SECRET)
-/** The key a session's own SessionStart seed states — what a token-less call presents. */
-export function sessionKeyOf(agent: AgentSim): string {
-  return sessionIdentity.keyFor(agent.sessionId)
+/**
+ * The key a session's own SessionStart seed states — what a token-less call presents.
+ * Derived here exactly as the hub derives it: id, registration epoch and the
+ * fingerprint of the machine token the clone posted at SessionStart (wireSessionStart
+ * carries it). `epoch` defaults to a first registration; a session that has ended and
+ * resumed is one epoch further on, which is what makes the earlier key dead.
+ */
+export function sessionKeyOf(agent: AgentSim, epoch = FIRST_KEY_EPOCH): string {
+  return deriveSessionKey(SESSION_SECRET, agent.sessionId, {
+    epoch,
+    tokenFp: fingerprintToken(SESSION_SECRET, agent.token),
+  })
 }
 
 export function git(cwd: string, ...args: string[]): string {
@@ -200,6 +213,8 @@ export function wireCommon(agent: AgentSim): Record<string, unknown> {
   return { sessionId: agent.sessionId, cloneId: agent.cloneId, machine: agent.machine, at: Date.now() }
 }
 
+/** What the real SessionStart hook posts — including the clone's machine token, which
+ *  is what binds the session's MCP key to this clone (cli/src/hookmain.ts). */
 export function wireSessionStart(agent: AgentSim, baseSha: string): Record<string, unknown> {
   return {
     ...wireCommon(agent),
@@ -208,6 +223,7 @@ export function wireSessionStart(agent: AgentSim, baseSha: string): Record<strin
     workBranch: agent.branch,
     baseSha,
     agentKind: 'claude-code',
+    machineToken: agent.token,
   }
 }
 
@@ -285,6 +301,8 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
   const newId = () => crypto.randomUUID()
   const now = () => Date.now()
 
+  // Mirrors index.ts: the identity reads each session's binding out of live state, so
+  // an epoch bump (session end) invalidates keys without any other bookkeeping.
   const dataDir = path.join(fx.root, 'hub-data')
   const walPath = path.join(dataDir, 'wal.jsonl')
   const wal = new Wal(walPath)
@@ -293,6 +311,10 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     wal,
   )
   await replayWal(walPath, (e) => store.applyReplay(e))
+  const sessionIdentity = createSessionIdentity(
+    SESSION_SECRET,
+    (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
+  )
 
   const repo = new HubRepo({ remote: fx.origin, dataDir, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH })
   const cloned = await repo.ensureClone()
@@ -389,7 +411,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     liveTip: () => liveTip,
     enqueue: slowpath.enqueue,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
-    sessionKeyFor: sessionIdentity.keyFor,
+    identity: sessionIdentity,
   })
 
   const mcp = createMcp({

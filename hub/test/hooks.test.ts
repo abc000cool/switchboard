@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { emptyState, Store } from '../src/state.ts'
 import { createSessionIdentity } from '../src/identity.ts'
 import { buildSessionSeed, createHookHandlers } from '../src/http/hooks.ts'
-import { registerSession, livenessSweep, STALE_AFTER_MS } from '../src/sessions.ts'
+import { registerSession, livenessSweep, GONE_AFTER_MS, STALE_AFTER_MS } from '../src/sessions.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { ensureLease } from '../src/leases.ts'
 import { pendingFor } from '../src/notices.ts'
@@ -67,7 +67,9 @@ function addSession(store: Store, id: string, humanName: string, baseSha = 'base
       at,
     },
     at,
-  )
+    // Registration returns how the POST identified itself too; these fixtures
+    // exercise no MCP surface, so they take the session and drop the rest.
+  ).session
 }
 
 function wire(id: string): { sessionId: string; cloneId: string; machine: string; at: number } {
@@ -306,54 +308,173 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
 // Each session hears its own and nobody else's — a seed that named a peer's key
 // would hand over that peer's whole authority, which is the escalation the key
 // exists to close.
-test('the SessionStart seed states this session\'s own id and key, and no other session\'s key', () => {
+/** A hub whose hook handlers carry the real identity, with its own store. */
+function keyedHarness(secret = 'hooks-test-secret') {
   const store = new Store(emptyState({ ...REPO }), null)
-  const identity = createSessionIdentity('hooks-test-secret')
+  const identity = createSessionIdentity(
+    secret,
+    (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
+  )
+  let clockNow = T0
   const handlers = createHookHandlers({
     store,
     newId,
-    now: () => T0,
+    now: () => clockNow,
     repoTree: () => [],
     liveTip: () => null,
     enqueue: () => {},
-    sessionKeyFor: identity.keyFor,
+    identity,
   })
+  return { store, identity, handlers, setNow: (t: number) => (clockNow = t) }
+}
 
-  const peer = addSession(store, 'sess-peer', 'Maya')
-  const joiner: SessionStartBody = {
-    sessionId: 'sess-joiner',
-    cloneId: 'clone-joiner',
-    machine: 'joiner-mbp',
+function startBody(sessionId: string, machineToken?: string): SessionStartBody {
+  return {
+    sessionId,
+    cloneId: `clone-${sessionId}`,
+    machine: `${sessionId}-mbp`,
     humanName: 'Dev',
     cwd: '/repo',
-    workBranch: 'switchboard/sess-joi',
+    workBranch: `switchboard/${sessionId.slice(0, 8)}`,
     baseSha: 'base0',
     agentKind: 'claude-code',
     at: T0,
+    ...(machineToken ? { machineToken } : {}),
   }
-  const context = String(handlers.sessionStart(joiner).context)
+}
+
+test('the SessionStart seed states this session\'s own id and key, and no other session\'s key', () => {
+  const h = keyedHarness()
+  const peer = addSession(h.store, 'sess-peer', 'Maya')
+  h.store.mutate(
+    'session.register',
+    {
+      session: {
+        ...(h.store.state.sessions[peer.id] as Session),
+        keyBinding: { epoch: 1, tokenFp: h.identity.fingerprint('tok-peer') },
+      },
+    },
+    T0,
+  )
+
+  const context = String(h.handlers.sessionStart(startBody('sess-joiner', 'tok-joiner')).context)
 
   assert.ok(context.includes('sess-joiner'), 'the seed states the joining session id')
-  assert.ok(context.includes(identity.keyFor('sess-joiner')), 'the seed states the joining session key')
+  assert.ok(context.includes(h.identity.keyFor('sess-joiner') as string), 'the seed states the joining session key')
   assert.match(context, /sessionId and sessionKey arguments/)
-  assert.ok(!context.includes(identity.keyFor(peer.id)), "a peer's key reached another session's seed")
+  assert.ok(!context.includes(h.identity.keyFor(peer.id) as string), "a peer's key reached another session's seed")
 
   // Keys are per session, not per hub: one seed is not a master key.
-  assert.notEqual(identity.keyFor('sess-joiner'), identity.keyFor(peer.id))
+  assert.notEqual(h.identity.keyFor('sess-joiner'), h.identity.keyFor(peer.id))
 
-  // Without a wired key source the seed degrades to the id alone rather than
+  // Without a wired identity the seed degrades to the id alone rather than
   // inventing one — a fixture that exercises no MCP surface stays unchanged.
   const bare = createHookHandlers({
-    store,
+    store: h.store,
     newId,
     now: () => T0,
     repoTree: () => [],
     liveTip: () => null,
     enqueue: () => {},
   })
-  const bareContext = String(bare.sessionStart({ ...joiner, sessionId: 'sess-bare', cloneId: 'clone-bare' }).context)
+  const bareContext = String(bare.sessionStart(startBody('sess-bare', 'tok-bare')).context)
   assert.ok(bareContext.includes('sess-bare'))
   assert.doesNotMatch(bareContext, /session key/)
+})
+
+// REGRESSION (audited impersonation, step 2). /v1/hooks/session-start is unauthenticated
+// by design (§21 fail-open) and treats a POST naming a registered session as a resume.
+// While the key was derived from the session id alone, that resume answered with the
+// named session's key — so "a value the caller possesses" was really "a value the caller
+// asks for by name", and the whole token-less MCP authority came with it. The key is now
+// derived from the clone's machine token, and stated only to a POST that presents it.
+test('a session-start naming a registered session without its clone token states no key and re-binds nothing', () => {
+  const h = keyedHarness()
+  const seeded = String(h.handlers.sessionStart(startBody('sess-victim', 'tok-victim')).context)
+  const realKey = h.identity.keyFor('sess-victim') as string
+  assert.ok(seeded.includes(realKey), 'the clone that registered the session learns its key')
+
+  for (const [label, body] of [
+    ['no machine token at all', startBody('sess-victim')],
+    ['a machine token of the caller\'s own', startBody('sess-victim', 'tok-attacker')],
+  ] as const) {
+    const context = String(h.handlers.sessionStart({ ...body, cloneId: 'clone-attacker' }).context)
+    assert.doesNotMatch(context, /session key/, `${label}: the seed stated a key`)
+    assert.ok(!context.includes(realKey), `${label}: the seed leaked the session's key`)
+    // The seed still reports board state and the session's own id: this endpoint
+    // fails open, and naming a session was never the thing being refused.
+    assert.match(context, /Switchboard board state at session start:/)
+  }
+
+  // The binding is untouched, so the real clone's key is still the same key.
+  assert.equal(h.identity.keyFor('sess-victim'), realKey)
+  assert.equal(h.store.state.sessions['sess-victim']?.cloneId, 'clone-sess-victim')
+})
+
+// REGRESSION (audited impersonation, step 1): the L1 snapshot mapped every held path to
+// its holder's SESSION ID, on an unauthenticated endpoint — the roster of ids to name in
+// step 2, handed to anyone who could reach the port. Held paths are peer-visible facts;
+// the ids are the credential-adjacent half.
+test('the lease snapshot names peers by human and never by session id', () => {
+  const h = keyedHarness()
+  const holder = addSession(h.store, 'sess-holder', 'Maya')
+  ensureLease(h.store, holder, ['api/routes.ts'], 'cart route', T0, newId())
+
+  const joinerView = h.handlers.sessionStart(startBody('sess-joiner', 'tok-joiner')).leaseSnapshot ?? {}
+  const entry = joinerView['api/routes.ts']
+  assert.ok(entry, 'the held path is still reported')
+  assert.equal(entry.humanName, 'Maya', "the holder's human is still named")
+  assert.equal(entry.sessionId, undefined, "a peer's session id rode the snapshot")
+  assert.ok(!JSON.stringify(joinerView).includes('sess-holder'))
+
+  // The viewer's OWN lease still carries its id: the L1 guard tells its own lease
+  // from a peer's with it, and the viewer already knows its own id.
+  const ownView = h.handlers.stop({ sessionId: 'sess-holder', cloneId: 'clone-sess-holder', machine: 'x', at: T0 })
+  assert.equal(ownView.leaseSnapshot?.['api/routes.ts']?.sessionId, 'sess-holder')
+})
+
+// REGRESSION (finding 2): a key was unrevocable — the derivation had nothing in it that
+// could change — and a gone session could be revived by an unauthenticated POST, which
+// re-armed any key that had leaked. The registration epoch is the revocation, and only
+// the session's own clone can bring it back.
+test('SessionEnd revokes the stated key, and only the clone that holds the token revives the session', () => {
+  const h = keyedHarness()
+  h.handlers.sessionStart(startBody('sess-a', 'tok-a'))
+  const statedKey = h.identity.keyFor('sess-a') as string
+  assert.ok(h.identity.matches('sess-a', statedKey))
+
+  h.handlers.sessionEnd({ sessionId: 'sess-a' })
+  assert.equal(h.store.state.sessions['sess-a']?.status, 'gone')
+  assert.equal(h.identity.matches('sess-a', statedKey), false, 'a key stated before the end still matched')
+  assert.notEqual(h.identity.keyFor('sess-a'), statedKey)
+
+  // An unauthenticated POST cannot bring the session back, so it cannot re-arm the key.
+  h.handlers.sessionStart({ ...startBody('sess-a'), cloneId: 'clone-attacker' })
+  assert.equal(h.store.state.sessions['sess-a']?.status, 'gone')
+  h.handlers.sessionStart({ ...startBody('sess-a', 'tok-attacker'), cloneId: 'clone-attacker' })
+  assert.equal(h.store.state.sessions['sess-a']?.status, 'gone')
+
+  // The clone that holds the token resumes it, and hears the new key — not the old one.
+  const resumed = String(h.handlers.sessionStart(startBody('sess-a', 'tok-a')).context)
+  assert.equal(h.store.state.sessions['sess-a']?.status, 'active')
+  const newKey = h.identity.keyFor('sess-a') as string
+  assert.ok(resumed.includes(newKey))
+  assert.ok(!resumed.includes(statedKey))
+  assert.equal(h.identity.matches('sess-a', statedKey), false)
+  assert.ok(h.identity.matches('sess-a', newKey))
+})
+
+// The gone path of the liveness sweep is the other end of a registration (§22), and it
+// revokes exactly like a clean SessionEnd — an abandoned session's key is not a longer-
+// lived key than an ended one's.
+test('the gone sweep revokes the session key too', () => {
+  const h = keyedHarness()
+  h.handlers.sessionStart(startBody('sess-quiet', 'tok-quiet'))
+  const statedKey = h.identity.keyFor('sess-quiet') as string
+  livenessSweep(h.store, T0 + GONE_AFTER_MS + 1_000, newId)
+  livenessSweep(h.store, T0 + GONE_AFTER_MS + 2_000, newId)
+  assert.equal(h.store.state.sessions['sess-quiet']?.status, 'gone')
+  assert.equal(h.identity.matches('sess-quiet', statedKey), false)
 })
 
 // ---- SessionStart seed is bounded (context cost, not correctness) ----

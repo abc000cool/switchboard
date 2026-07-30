@@ -1,6 +1,8 @@
 // Switchboard v2 domain model — spec Part VII with the deltas in ARCHITECTURE.md §7.
 // Everything the hub knows lives in HubState; every mutation bumps `rev` and lands in the WAL.
 
+import type { SessionKeyBinding } from './identity.ts'
+
 export type LeaseStatus = 'held' | 'released' | 'expired' | 'deferred'
 
 export type DeferredEdit = {
@@ -38,6 +40,14 @@ export type Session = {
   /** Which repo clone this session runs in; MCP identity binds machine token → clone → active session. */
   cloneId: string
   agentKind: AgentKind
+  /**
+   * What this session's token-less MCP key is derived from (identity.ts): the
+   * fingerprint of the machine token its clone presented at registration, plus the
+   * registration epoch that revokes the key when the session ends. Absent when the
+   * registration presented no machine token — such a session has no key at all.
+   * The key itself is never stored, here or anywhere else in HubState.
+   */
+  keyBinding?: SessionKeyBinding
   status: SessionStatus
   lastSeen: number
   lastPrompt: string
@@ -320,8 +330,14 @@ export type HookResponse = {
   reason?: string
   /** Text to inject into the agent's context, already §17-budgeted. */
   context?: string
-  /** L1 lease-snapshot refresh: repo-relative path → {sessionId, humanName, expiresAt}. */
-  leaseSnapshot?: Record<string, { sessionId: string; humanName: string; expiresAt: number }>
+  /**
+   * L1 lease-snapshot refresh: repo-relative path → {humanName, expiresAt}, plus
+   * `sessionId` only where the holder is the session this response is answering.
+   * A peer's session id is half of the token-less MCP identity and every hook
+   * endpoint is unauthenticated LAN surface (§3b), so peers' held paths are reported
+   * by their HUMAN and never by their session id (http/hooks.ts).
+   */
+  leaseSnapshot?: Record<string, { sessionId?: string; humanName: string; expiresAt: number }>
   /** Set when the clone should fetch+rebase switchboard/live at its next safe point. */
   pullAdvised?: boolean
   liveTip?: string

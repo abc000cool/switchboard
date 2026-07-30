@@ -5,6 +5,7 @@
 
 import type { HubState, Session, SessionStartBody } from './types.ts'
 import type { Store } from './state.ts'
+import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
@@ -48,13 +49,70 @@ export function sessionForClone(state: HubState, cloneId: string): Session | nul
   return best ?? bestGone
 }
 
-export function registerSession(store: Store, body: SessionStartBody, now: number): Session {
+export type Registration = {
+  session: Session
+  /**
+   * The POST presented the machine token this session's key binding was made from —
+   * i.e. it came from that session's own clone. Only then does the caller learn the
+   * session's MCP key (http/hooks.ts), and only then may a gone session be revived.
+   */
+  authenticated: boolean
+  /** The POST created the session rather than resuming a registered one. */
+  created: boolean
+}
+
+/**
+ * SessionStart registration. `/v1/hooks/session-start` is unauthenticated by design
+ * (§21 fail-open), so `tokenFp` — the fingerprint of the machine token the POST
+ * carried, computed by the caller because the secret lives there — is the only thing
+ * that distinguishes a session's own clone from anyone else who can name it:
+ *
+ *  - fresh session id: registered, and BOUND to the presented token if there was one.
+ *    A registration with no token gets no binding and therefore no MCP key, which the
+ *    seed states by omission rather than by handing out a derivable value.
+ *  - known session id with the matching token: a resume. Status returns to active,
+ *    including from gone, which is the one path that revives an ended session.
+ *  - known session id without the matching token: not that clone. Nothing re-binds,
+ *    nothing revives, and the response states no key. A live session is still touched:
+ *    naming a live session is the same authority every other /v1/hooks/* endpoint has.
+ */
+export function registerSession(
+  store: Store,
+  body: SessionStartBody,
+  now: number,
+  tokenFp: string | null = null,
+): Registration {
   const existing = store.state.sessions[body.sessionId]
   if (existing) {
-    // Resume of a known session (e.g. `claude --resume` or a restart mid-session).
+    const binding = existing.keyBinding ?? null
+    const authenticated =
+      binding !== null && tokenFp !== null && constantTimeEquals(binding.tokenFp, tokenFp)
+    if (!authenticated) {
+      if (existing.status !== 'gone') {
+        store.mutate('session.touch', { sessionId: body.sessionId, at: now }, now)
+      }
+      return { session: existing, authenticated: false, created: false }
+    }
+    // Resume from this session's own clone (`claude --resume`, a restart mid-session,
+    // or a re-registration after the hub lost its liveness view).
+    const wasGone = existing.status === 'gone'
     store.mutate('session.status', { sessionId: body.sessionId, status: 'active' }, now)
     store.mutate('session.touch', { sessionId: body.sessionId, at: now }, now)
-    return store.state.sessions[body.sessionId] as Session
+    if (wasGone) {
+      store.mutate(
+        'activity.add',
+        {
+          entry: {
+            at: now,
+            text: `${existing.humanName}'s session on ${existing.machine} resumed from its own clone after it had ended.`,
+            sessionId: existing.id,
+            severity: 'info',
+          },
+        },
+        now,
+      )
+    }
+    return { session: store.state.sessions[body.sessionId] as Session, authenticated: true, created: false }
   }
 
   const twin = sessionForClone(store.state, body.cloneId)
@@ -65,6 +123,7 @@ export function registerSession(store: Store, body: SessionStartBody, now: numbe
     machine: body.machine,
     cloneId: body.cloneId,
     agentKind: body.agentKind,
+    ...(tokenFp ? { keyBinding: { epoch: FIRST_KEY_EPOCH, tokenFp } } : {}),
     status: 'active',
     lastSeen: now,
     lastPrompt: '',
@@ -109,7 +168,18 @@ export function registerSession(store: Store, body: SessionStartBody, now: numbe
   } else {
     inheritCloneLeases(store, session, now)
   }
-  return session
+  return { session, authenticated: tokenFp !== null, created: true }
+}
+
+/**
+ * End of a registration: the session's key epoch walks forward, so every key stated
+ * for it is dead from here (identity.ts). Recovery is a resume from the session's own
+ * clone, which states the new key in the new seed; nothing else can re-arm the old one.
+ */
+export function revokeSessionKey(store: Store, session: Session, now: number): void {
+  const binding = session.keyBinding
+  if (!binding) return
+  store.mutate('session.keyEpoch', { sessionId: session.id, epoch: binding.epoch + 1 }, now)
 }
 
 /**
@@ -204,6 +274,7 @@ export function clampLivenessToBoot(store: Store, bootAt: number): void {
 export function windDownSession(store: Store, session: Session, now: number, newId: () => string): void {
   if (session.status !== 'gone') {
     store.mutate('session.status', { sessionId: session.id, status: 'gone' }, now)
+    revokeSessionKey(store, session, now)
   }
   for (const lease of Object.values(store.state.leases)) {
     if (lease.sessionId !== session.id || lease.status !== 'held') continue
