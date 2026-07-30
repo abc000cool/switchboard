@@ -5,6 +5,17 @@ runs them. The hub half lives in `hub/`.
 
 ## Install into a repo (once, by whoever sets Switchboard up)
 
+First, put the `switchboard` bin on PATH (once per machine that runs it):
+
+```sh
+cd <switchboard>/cli && npm install && npm run build && npm link
+```
+
+Without `npm link`, the same commands run as
+`node <switchboard>/cli/dist/switchboard.mjs <command> ...`.
+
+Then install the hooks into the target repo:
+
 ```sh
 cd ~/work/your-repo            # the repo your team's agents work in
 switchboard init --hub http://<hub-host>:7420 [--base main] [--build "npm run build"] [--test "npm test"]

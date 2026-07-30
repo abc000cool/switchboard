@@ -60,17 +60,22 @@ switchboard/
         hooks.ts        /v1/hooks/* endpoints (see §4)
         board.ts        /board static SPA + /v1/board/stream SSE + key gate
       mcp.ts            Streamable HTTP MCP server: the 12 hub_* tools
-    board/              Vite + React SPA (built to hub/board/dist, served by the hub)
+    board/              esbuild-bundled React SPA (built to hub/board/dist, served by the hub)
     test/               node:test unit + integration suites
   cli/            switchboard — the per-machine/agent-side CLI (evolved from runner/)
     src/
-      index.ts          command dispatch: init | hook | status | uninstall
+      index.ts          command dispatch: init | task | profile | status | uninstall
       init.ts           installs everything into a target repo (see §5)
-      hook.ts           single hook entrypoint; event name comes via argv
-      cache.ts          L1 lease-snapshot cache (~/.switchboard/cache/<repoKey>.json)
-      microcommit.ts    PostToolUse: stage file → commit on session branch → async push
-      autopull.ts       fetch + rebase onto switchboard/live at safe points
-      precommit.ts      L2 git pre-commit guard
+      hookmain.ts       hook bundle entry (dist/hook.mjs): every hook mode via argv,
+                        micro-commits, auto-pull at safe points, heartbeat + bg-sync spawns
+      l1.ts             pure decision logic for the L1 cache guard and L2 pre-commit guard
+                        (snapshot lives at <repo>/.switchboard/cache.json)
+      files.ts          .switchboard/ paths + config/local/cache read-write
+      git.ts            never-throw wrappers over the git CLI
+      hub.ts            never-throw fail-open HTTP wrapper (2.5s timeout)
+      settings.ts       .claude/settings.json hook config generation + merge
+      strings.ts        agent-facing factual strings (§16)
+      wire.ts           wire types shared with the hub's hook responses
   docs/
     OPERATIONS.md       runbook (rewritten for v2)
     SAAS_UPGRADE.md     the path from demo-day grade to SaaS grade
@@ -98,7 +103,7 @@ SAAS_UPGRADE.md). The hub owns:
 - **A hub-side clone** of the target repo at `~/.switchboard-hub/<repoKey>/repo/` used for
   merges, build gates, reverts, and contract parsing. Never a working tree humans touch.
 - **Timers** — heartbeat walker (5s), lease TTL sweep (5s), settling-window closer (1s),
-  slow-path queue drain (continuous).
+  divergence refresh (30s), slow-path queue drain (continuous).
 
 The **fast path** (§3 below) is synchronous request handling over in-memory maps — no disk,
 no model calls, no awaits on anything but the response write. The **slow path** consumes a
@@ -150,7 +155,8 @@ Verified against official docs (2026-07-28):
   stdin, and block only via a 2xx response carrying `hookSpecificOutput`
   (`permissionDecision: allow|deny|ask|defer` + reason). Non-2xx, timeout, or connection
   refused cannot block — **fail-open is platform behavior**, exactly the spec's §21
-  posture. Default timeout is 600s, so every hook sets an explicit 3–5s timeout.
+  posture. Default timeout is 600s, so every hook sets an explicit short per-event
+  timeout (3–10s; exact values in §4).
 - **Multiple hooks on one event run in parallel; most restrictive wins: deny > defer >
   ask > allow.** L0 (http → hub) and L1 (local command → cache) on the same PreToolUse
   event compose with zero extra wiring, exactly as §21 describes.
@@ -188,7 +194,9 @@ micro-commits preserved).
 
 ## 4. Hub HTTP surface
 
-All under `/v1`, JSON bodies, capability key required (see §9) except `/healthz`:
+All under `/v1`, JSON bodies. The capability key gates the board stream and board
+actions (see §9); the hook/task/profile endpoints trust the LAN per the §3b identity
+decision; `/healthz` is open:
 
 - `POST /v1/hooks/pre-tool-use` — fast path. Responds with the Claude Code hook JSON
   (`hookSpecificOutput.permissionDecision[Reason]`) plus queued-notice text in the
@@ -202,13 +210,18 @@ All under `/v1`, JSON bodies, capability key required (see §9) except `/healthz
 - `POST /v1/hooks/user-prompt-submit` — intent capture (§22).
 - `POST /v1/hooks/stop` — sync trigger check (§5), semantic-conflict trigger (§3 Tier 3).
 - `POST /v1/hooks/heartbeat` — CLI-side interval ping (session liveness between tool calls).
+- `POST /v1/hooks/session-end` — clean session close; stops liveness tracking.
+- `POST /v1/profile` — context-pack profile intake (`switchboard profile`).
+- `POST /v1/tasks` — task creation (`switchboard task`).
 - `GET  /v1/board/stream` — SSE: full snapshot on connect, then rev-stamped deltas.
 - `POST /v1/board/actions` — the three §24 human controls (resync, revert+confirm, note).
 - `GET  /healthz`.
 - `ALL  /v1/mcp` — Streamable HTTP MCP endpoint (the 12 tools).
 
-The CLI hook entrypoint carries explicit timeouts (3s; 5s for session-start and async
-refresh — §22) and **fails open** exactly as the spec's L0/L1 tiering dictates.
+The installed hook config carries explicit per-event timeouts (3s PreToolUse and
+UserPromptSubmit — the gating paths; 8s PostToolUse and Stop; 10s SessionStart; 5s
+SessionEnd), the hook bundle's own hub calls time out at 2.5s, and everything
+**fails open** exactly as the spec's L0/L1 tiering dictates.
 
 ## 5. Agent-side installation (`switchboard init`)
 
@@ -237,13 +250,17 @@ but flagged on the board, and MCP binding follows the most recent active session
 - **Session branch:** at SessionStart, if the clone is on the configured base branch, the
   CLI creates/switches to `switchboard/<sessionId8>` from HEAD. Micro-commit hook
   (PostToolUse, async): `git add <file> && git commit -m "[switchboard] session=<sid>
-  task=<tid> <summary>"` then **best-effort `git push origin <sessionBranch>`** — so
+  <tool>: <path>"` then **best-effort `git push origin <sessionBranch>`** — so
   origin always has the session branch near-current and the hub can sync without pulling
   from agent machines directly.
-- **Task-boundary sync (§5):** trigger (task done via `hub_release_scope{taskDone}` /
-  claim-next / Stop-with-done, or manual `hub_resync`) → hub clone: fetch origin →
-  candidate merge of session branch onto `switchboard/live` → **build gate** (§6: build +
-  test commands from config, timeout, one retry on flake/timeout) → green: squash-merge
+- **Task-boundary sync (§5):** trigger (task done via `hub_release_scope{taskDone}`, or
+  `hub_claim_task` when a previous task is still in progress — claiming is a task
+  boundary, so the old task syncs first; `hub_resync` advises a safe-point pull and
+  returns the compacted summary) → hub clone: fetch origin (with a tip-freshness guard:
+  the merge refuses to run while origin is behind the session's last reported
+  micro-commit) → candidate merge of session branch onto `switchboard/live` → **build
+  gate** (§6: build + test commands from config, timeout, one retry on red or timeout) →
+  green: squash-merge
   with attributed message, push `switchboard/live` to origin, broadcast `sync_event`
   notices, flip task done, store commitRange + handoff packet → red: hold merge, retain
   lease, task stays in_progress, verbatim failure notice to the author (§6).
@@ -296,7 +313,8 @@ integration check by (sync rev, intent-set hash). Cache is in HubState, WAL-logg
 ## 9. Board + access (locked: token link, no login)
 
 Hub prints `http://<host>:<port>/board#k=<capability-key>` at start. The key gates the SSE
-stream, board actions, and the board bundle itself. No user accounts anywhere in v2. The
+stream and board actions; the static bundle itself is served ungated (it contains only
+the UI — no state flows without the key). No user accounts anywhere in v2. The
 board is the §24 layout: lanes / center task+contract panels / activity feed /
 notifications panel / flash zone / three controls, dark, ≥16px, per-human colors, tested
 at 1280×720.
@@ -324,7 +342,7 @@ patterns ("do not", "you must", "please", second-person commands).**
   Claude — CI-runnable.
 - **E2E (local, real agents):** scratch repo + local bare origin + hub + **two real Claude
   Code sessions with hooks installed**, driven headless; asserts a real denial reroute, a
-  real synced task, and board state. `E2E_SKIP_AGENT=1` skips (v1 pattern preserved).
+  real synced task, and board state. `SWITCHBOARD_E2E_SKIP=1` skips (v1 pattern preserved).
 - **CI:** typecheck + unit + integration + builds for hub/, cli/, board.
 
 ## 12. Retirement map (full pivot)

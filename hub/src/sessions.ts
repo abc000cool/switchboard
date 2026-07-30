@@ -5,6 +5,7 @@
 
 import type { HubState, Session, SessionStartBody } from './types.ts'
 import type { Store } from './state.ts'
+import { emitExpiredDeferredNotices } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
 import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
@@ -30,11 +31,19 @@ export function activeSessions(state: HubState): Session[] {
 /** The session MCP calls bind to for a clone: most recently seen non-gone session. */
 export function sessionForClone(state: HubState, cloneId: string): Session | null {
   let best: Session | null = null
+  let bestGone: Session | null = null
   for (const s of Object.values(state.sessions)) {
-    if (s.cloneId !== cloneId || s.status === 'gone') continue
-    if (!best || s.lastSeen > best.lastSeen) best = s
+    if (s.cloneId !== cloneId) continue
+    if (s.status === 'gone') {
+      if (!bestGone || s.lastSeen > bestGone.lastSeen) bestGone = s
+    } else {
+      if (!best || s.lastSeen > best.lastSeen) best = s
+    }
   }
-  return best
+  // A cleanly-ended session is still the clone's identity for MCP until a new one
+  // starts — a human finishing up (release, revert, notes) after the agent exits is
+  // a legitimate caller, and one-shot `claude -p` runs end between every prompt.
+  return best ?? bestGone
 }
 
 export function registerSession(store: Store, body: SessionStartBody, now: number): Session {
@@ -95,8 +104,46 @@ export function registerSession(store: Store, body: SessionStartBody, now: numbe
       },
       now,
     )
+  } else {
+    inheritCloneLeases(store, session, now)
   }
   return session
+}
+
+/**
+ * A successor session in the same clone takes over its predecessor's held leases
+ * and in-progress task: same working tree, so the §5 per-clone disjointness
+ * invariant is untouched. Without this, every one-shot `claude -p` run would be
+ * blocked for a lease TTL by its own clone's previous session.
+ */
+function inheritCloneLeases(store: Store, session: Session, now: number): void {
+  for (const lease of Object.values(store.state.leases)) {
+    if (lease.status !== 'held' || lease.expiresAt <= now) continue
+    if (lease.sessionId === session.id) continue
+    const holder = store.state.sessions[lease.sessionId]
+    if (!holder || holder.cloneId !== session.cloneId) continue
+    if (holder.status === 'active' || holder.status === 'idle') continue
+    store.mutate('lease.reassign', { leaseId: lease.id, sessionId: session.id, humanId: session.humanId }, now)
+    if (lease.taskId) {
+      const task = store.state.tasks[lease.taskId]
+      if (task && task.status === 'in_progress' && task.claimedBy === holder.id) {
+        store.mutate('task.update', { taskId: task.id, patch: { claimedBy: session.id } }, now)
+        store.mutate('session.task', { sessionId: session.id, taskId: task.id }, now)
+      }
+    }
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at: now,
+          text: `${session.humanName}'s new session inherited the lease on ${lease.paths.join(', ')} from this clone's previous session.`,
+          sessionId: session.id,
+          severity: 'info',
+        },
+      },
+      now,
+    )
+  }
 }
 
 export function capturePrompt(store: Store, sessionId: string, prompt: string, now: number): void {
@@ -128,6 +175,70 @@ export function touchSession(store: Store, sessionId: string, now: number): void
       now,
     )
     store.mutate('activity.add', { entry: { at: now, text: message, sessionId, severity: 'info' } }, now)
+  }
+}
+
+/**
+ * Hub restart: WAL replay leaves every session's lastSeen at registration time
+ * (session.touch is volatile), which would walk live sessions straight to gone on
+ * the first sweep tick. Clamping lastSeen to boot time restores the full liveness
+ * ladder — genuinely dead sessions still walk down idle → stale → gone, with a
+ * grace window (45s) longer than one heartbeat interval (20s) before any demotion.
+ * The touch is volatile, so the clamp itself never lands in the WAL.
+ */
+export function clampLivenessToBoot(store: Store, bootAt: number): void {
+  for (const session of Object.values(store.state.sessions)) {
+    if (session.status === 'gone') continue
+    store.mutate('session.touch', { sessionId: session.id, at: bootAt }, bootAt)
+  }
+}
+
+/**
+ * Terminal wind-down for a session — the gone path of the sweep and a clean
+ * SessionEnd share it: status 'gone', held leases expired (draining deferred edits
+ * into sequencing notices — the defer promise survives the holder disappearing),
+ * in-progress tasks returned to the open pool with micro-commits preserved (§22).
+ */
+export function windDownSession(store: Store, session: Session, now: number, newId: () => string): void {
+  if (session.status !== 'gone') {
+    store.mutate('session.status', { sessionId: session.id, status: 'gone' }, now)
+  }
+  for (const lease of Object.values(store.state.leases)) {
+    if (lease.sessionId !== session.id || lease.status !== 'held') continue
+    store.mutate('lease.status', { leaseId: lease.id, status: 'expired' }, now)
+    const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+    if (task && task.status === 'in_progress') {
+      store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
+    }
+    if (lease.deferredEdits.length > 0) {
+      emitExpiredDeferredNotices(store, newId, lease, session, task, now, now)
+    }
+    const message = leaseExpired({ lease, holder: session, task })
+    queueNotice(
+      store,
+      {
+        id: newId(),
+        toSessionId: 'dashboard',
+        kind: 'info',
+        severity: 'info',
+        message,
+        relatedSessionId: session.id,
+        relatedPaths: lease.paths,
+        at: now,
+        delivered: false,
+      },
+      now,
+    )
+    store.mutate('activity.add', { entry: { at: now, text: message, sessionId: session.id, severity: 'info' } }, now)
+  }
+  // An in-progress task claimed without a live lease (e.g. the lease already
+  // TTL-expired) still returns to the pool, and the session's pointer clears.
+  const current = session.currentTaskId ? store.state.tasks[session.currentTaskId] : undefined
+  if (current && current.status === 'in_progress' && current.claimedBy === session.id) {
+    store.mutate('task.update', { taskId: current.id, patch: { status: 'open', claimedBy: null } }, now)
+  }
+  if (session.currentTaskId) {
+    store.mutate('session.task', { sessionId: session.id, taskId: null }, now)
   }
 }
 
@@ -166,32 +277,7 @@ export function livenessSweep(store: Store, now: number, newId: () => string): v
       store.mutate('activity.add', { entry: { at: now, text: message, sessionId: session.id, severity: 'warn' } }, now)
     }
     if (session.status === 'stale' && quiet > GONE_AFTER_MS) {
-      store.mutate('session.status', { sessionId: session.id, status: 'gone' }, now)
-      for (const lease of Object.values(store.state.leases)) {
-        if (lease.sessionId !== session.id || lease.status !== 'held') continue
-        store.mutate('lease.status', { leaseId: lease.id, status: 'expired' }, now)
-        const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
-        if (task && task.status === 'in_progress') {
-          store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
-        }
-        const message = leaseExpired({ lease, holder: session, task })
-        queueNotice(
-          store,
-          {
-            id: newId(),
-            toSessionId: 'dashboard',
-            kind: 'info',
-            severity: 'info',
-            message,
-            relatedSessionId: session.id,
-            relatedPaths: lease.paths,
-            at: now,
-            delivered: false,
-          },
-          now,
-        )
-        store.mutate('activity.add', { entry: { at: now, text: message, sessionId: session.id, severity: 'info' } }, now)
-      }
+      windDownSession(store, session, now, newId)
     }
   }
 }

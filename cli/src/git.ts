@@ -6,10 +6,19 @@ import path from 'node:path'
 
 export type GitResult = { ok: boolean; out: string }
 
-export function git(root: string, ...args: string[]): GitResult {
-  const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 15_000 })
+/**
+ * Like git() but with an explicit timeout — for network git ops that run inside
+ * a platform hook window, where an overrun must degrade to a skip (§21), never
+ * blow the whole hook. A timed-out spawn reports ok:false like any failure.
+ */
+export function gitTimed(root: string, timeoutMs: number, ...args: string[]): GitResult {
+  const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: timeoutMs })
   if (r.error || r.status !== 0) return { ok: false, out: ((r.stderr ?? '') + (r.stdout ?? '')).trim() }
   return { ok: true, out: (r.stdout ?? '').trim() }
+}
+
+export function git(root: string, ...args: string[]): GitResult {
+  return gitTimed(root, 15_000, ...args)
 }
 
 export function currentBranch(root: string): string | null {
@@ -34,6 +43,19 @@ export function mergeBaseWithLive(root: string, liveBranch: string): string | nu
   if (!remoteLiveExists(root, liveBranch)) return null
   const r = git(root, 'merge-base', 'HEAD', `origin/${liveBranch}`)
   return r.ok ? r.out : null
+}
+
+/**
+ * True when HEAD is the given commit or an ancestor of it — i.e. every local
+ * commit is already contained in that tip. An unknown sha (not fetched, garbage)
+ * reports false so callers keep the conservative path.
+ */
+export function headContainedIn(root: string, sha: string): boolean {
+  if (!git(root, 'cat-file', '-e', `${sha}^{commit}`).ok) return false
+  const head = headSha(root)
+  if (head === null) return false
+  if (head === sha) return true
+  return git(root, 'merge-base', '--is-ancestor', head, sha).ok
 }
 
 export function gitUserName(root: string): string | null {

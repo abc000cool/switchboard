@@ -11,7 +11,7 @@ import type { Store } from '../state.ts'
 import { ownLease, releaseLease } from '../leases.ts'
 import { toRoom, toSession } from '../routing.ts'
 import { buildGateRed, buildGateTimeout, sequencingFreed, syncEventLine } from '../messages.ts'
-import { mergedSummary } from './strings.ts'
+import { behindOrigin, mergedSummary } from './strings.ts'
 import { NO_CHANGES, type HubRepo } from './git.ts'
 import type { runGate } from './buildgate.ts'
 
@@ -21,7 +21,13 @@ export type SyncDeps = {
   store: Store
   repo: HubRepo
   gate: typeof runGate
-  config: { buildCmd?: string; testCmd?: string; gateTimeoutMs: number }
+  config: {
+    buildCmd?: string
+    testCmd?: string
+    gateTimeoutMs: number
+    /** Delay between tip-freshness re-fetches while an in-flight bg push lands (default 2s). */
+    refetchDelayMs?: number
+  }
   enqueue: (job: { kind: string; payload: unknown }) => void
   newId: () => string
   now: () => number
@@ -116,8 +122,45 @@ export async function performSync(
   }
 
   const branch = session.sync.workBranch
-  const branchTip = await repo.tipOf(branch)
+  let branchTip = await repo.tipOf(branch)
   if (!branchTip) return { result: 'error', reason: `origin/${branch} not found` }
+
+  // Tip-freshness guard (§5 step 3): the session branch is pushed by a best-effort
+  // detached bg-sync, so origin can lag the last micro-commit the hooks reported
+  // (lease.commitRange.to). Merging a stale tip would flip the task done with
+  // commits missing. Runs BEFORE the noop check so the gate-bypassing noop path is
+  // covered too. Bounded re-fetches let an in-flight push land; still behind → error
+  // (the mcp error branch retains the lease and the task, so the release retries).
+  const containsReported = async (tip: string, reported: string): Promise<boolean> =>
+    reported === tip || (await repo.isAncestor(reported, tip))
+  const reported = ownLease(store.state, sessionId, deps.now())?.commitRange?.to
+  if (reported && !(await containsReported(branchTip, reported))) {
+    const delayMs = deps.config.refetchDelayMs ?? 2_000
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      if (!(await repo.fetch())) break
+      const tip = await repo.tipOf(branch)
+      if (tip) branchTip = tip
+      if (await containsReported(branchTip, reported)) break
+    }
+    if (!(await containsReported(branchTip, reported))) {
+      const at = deps.now()
+      store.mutate(
+        'activity.add',
+        {
+          entry: {
+            at,
+            text: `Sync for ${gateLabel} (${trigger}): origin/${branch} is behind the last reported micro-commit ${reported.slice(0, 8)}; the sync was not attempted.`,
+            sessionId,
+            severity: 'warn',
+          },
+        },
+        at,
+      )
+      return { result: 'error', reason: behindOrigin({ branch, reportedSha: reported }) }
+    }
+  }
+
   const liveTipBefore = await repo.tipOf(repo.liveBranch)
   if (!liveTipBefore) return { result: 'error', reason: `${repo.liveBranch} not found` }
   if (branchTip === liveTipBefore || (await repo.isAncestor(branchTip, liveTipBefore))) {
@@ -241,9 +284,27 @@ export async function performSync(
     }
   }
 
+  // The merged branch tip's content is on live now. The completing clone's next
+  // safe-point pull must reset onto live instead of rebasing its already-squashed
+  // micro-commits back on top (self-conflict); syncedTip rides its hook responses
+  // until the clone reports a baseSha equal to the live tip (hooks.ts clears it).
+  store.mutate('session.divergence', { sessionId, syncedTip: branchTip }, at)
+
   const lease = ownLease(store.state, sessionId, at)
   if (lease) {
-    store.mutate('lease.commitRange', { leaseId: lease.id, commitRange: { from: liveTipBefore, to: branchTip } }, at)
+    // Never move commitRange.to backwards: a micro-commit reported while the gate
+    // ran can be newer than the fetched branchTip — keep the newer reported sha so
+    // the next boundary's freshness guard still sees it.
+    const reportedNow = lease.commitRange?.to
+    const keepReported =
+      reportedNow !== undefined &&
+      reportedNow !== branchTip &&
+      !(await repo.isAncestor(reportedNow, branchTip))
+    store.mutate(
+      'lease.commitRange',
+      { leaseId: lease.id, commitRange: { from: liveTipBefore, to: keepReported ? reportedNow : branchTip } },
+      at,
+    )
     const { deferredEdits } = releaseLease(store, lease.id, at)
     emitSequencingNotices(store, deps.newId, session, task ? (store.state.tasks[task.id] ?? null) : null, deferredEdits, at)
   }

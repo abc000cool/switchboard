@@ -36,6 +36,8 @@ export type StopBody = HookCommon & {
   baseSha?: string
   /** CLI-side extension: set on the follow-up Stop POST after a failed auto-pull rebase. */
   pullFailed?: boolean
+  /** Set after a safe-point pull succeeded: hub clears the degraded badge, updates lastPullAt. */
+  pullOk?: boolean
 }
 
 export type LeaseSnapshotEntry = { sessionId: string; humanName: string; expiresAt: number }
@@ -48,4 +50,8 @@ export type HookResponse = {
   leaseSnapshot?: LeaseSnapshot
   pullAdvised?: boolean
   liveTip?: string
+  /** Session-branch tip already landed on live via this session's own squash merge. */
+  syncedTip?: string
+  /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
+  unknownSession?: boolean
 }

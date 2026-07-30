@@ -106,7 +106,7 @@ test('expireLeases frees paths and returns the claimed task to the pool', () => 
   const session = addSession(store, 'sess-a', 'Maya')
   createTask(store, { id: 'T-01', title: 'Cart', area: 'backend', suggestedPaths: ['a.ts'] }, T0)
   claimTask(store, session.id, 'T-01', T0, newId)
-  const expired = expireLeases(store, T0 + LEASE_TTL_MS + 1)
+  const expired = expireLeases(store, T0 + LEASE_TTL_MS + 1, newId)
   assert.equal(expired.length, 1)
   assert.equal(store.state.tasks['T-01']?.status, 'open')
   assert.equal(findBlockingLease(store.state, 'a.ts', 'other', T0 + LEASE_TTL_MS + 2), null)

@@ -117,14 +117,18 @@
     <h2>Quickstart</h2>
     <div class="quick">
       <div class="quick-bar"><span>terminal</span><button class="copy" id="copy">Copy</button></div>
-      <pre id="cmds"><span class="c"># 1 — one teammate starts the hub</span>
-<span class="p">$</span> <b>switchboard-hub start</b> --repo &lt;url&gt;
+      <pre id="cmds"><span class="c"># 0 — once: get switchboard, put the CLI on PATH</span>
+<span class="p">$</span> <b>git clone</b> https://github.com/ychackathon-coder/switchboard
+<span class="p">$</span> cd switchboard/cli &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; <b>npm link</b>
 
-<span class="c"># 2 — wire the repo to the hub</span>
-<span class="p">$</span> <b>switchboard init</b> --hub http://&lt;host&gt;:7420
+<span class="c"># 1 — one teammate starts the hub</span>
+<span class="p">$</span> cd ../hub &amp;&amp; npm install &amp;&amp; npx tsx src/index.ts <b>start</b> --repo &lt;url&gt;
+
+<span class="c"># 2 — wire your repo to the hub</span>
+<span class="p">$</span> cd ~/work/your-repo &amp;&amp; <b>switchboard init</b> --hub http://&lt;host&gt;:7420
 
 <span class="c"># 3 — commit the config</span>
-<span class="p">$</span> <b>git commit</b> -am "add switchboard"
+<span class="p">$</span> <b>git add</b> -A &amp;&amp; git commit -m "add switchboard" &amp;&amp; git push
 
 <span class="c"># 4 — teammates clone and just run claude</span>
 <span class="p">$</span> <b>claude</b></pre>

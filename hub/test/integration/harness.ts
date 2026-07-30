@@ -26,6 +26,7 @@ import { HubRepo } from '../../src/sync/git.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../../src/sync/engine.ts'
 import { performRevert } from '../../src/sync/revert.ts'
+import { createGitLock } from '../../src/sync/lock.ts'
 import { refreshContracts, contractsTouchedBy } from '../../src/contracts/registry.ts'
 import { onDefinerLeaseGranted, markImplemented } from '../../src/contracts/lifecycle.ts'
 import { createSlowPath, type SlowPath } from '../../src/slowpath/queue.ts'
@@ -299,34 +300,46 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     now,
   }
 
-  // Mirrors index.ts doSync: refresh tree/tip/contracts on green, mark implemented,
-  // run the direct stale check and flip heavily-invalidated sessions to waiting_sync.
+  // Mirrors index.ts: one promise-chain lock serializes every git-touching
+  // operation (sync, revert, and their post-green refreshes) in the one clone.
+  const withGitLock = createGitLock()
+
+  // Mirrors index.ts doSync: refresh tree/tip/contracts on green, mark implemented
+  // (definer-only, §10.5), run the direct stale check and flip heavily-invalidated
+  // sessions to waiting_sync.
   async function doSync(args: { sessionId: string; taskId: string | null; trigger: string }) {
-    const result = await performSync(syncDeps, args as never)
-    if (result.result === 'green') {
-      repoTree = await repo.listTree()
-      liveTip = await repo.tipOf(LIVE_BRANCH)
-      refreshContracts(store, repo.dir, repoTree, now())
-      const latest = store.state.syncLog[store.state.syncLog.length - 1]
-      if (latest?.contractsTouched.length) markImplemented(store, latest.contractsTouched, now(), newId)
-      if (latest) {
-        const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
-        for (const sid of flaggedSessions) {
-          store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+    return withGitLock(async () => {
+      const result = await performSync(syncDeps, args as never)
+      if (result.result === 'green') {
+        repoTree = await repo.listTree()
+        liveTip = await repo.tipOf(LIVE_BRANCH)
+        refreshContracts(store, repo.dir, repoTree, now())
+        const latest = store.state.syncLog[store.state.syncLog.length - 1]
+        if (latest) {
+          const defined = contractsTouchedBy(store.state, latest.files).map((c) => c.name)
+          if (defined.length > 0) markImplemented(store, defined, now(), newId)
+        }
+        if (latest) {
+          const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
+          for (const sid of flaggedSessions) {
+            store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+          }
         }
       }
-    }
-    return result
+      return result
+    })
   }
 
   async function doRevert(args: { taskId: string; invoker: string; reason: string }) {
-    const result = await performRevert({ ...syncDeps }, args as never)
-    if (result.result === 'green') {
-      repoTree = await repo.listTree()
-      liveTip = await repo.tipOf(LIVE_BRANCH)
-      refreshContracts(store, repo.dir, repoTree, now())
-    }
-    return result
+    return withGitLock(async () => {
+      const result = await performRevert({ ...syncDeps }, args as never)
+      if (result.result === 'green') {
+        repoTree = await repo.listTree()
+        liveTip = await repo.tipOf(LIVE_BRANCH)
+        refreshContracts(store, repo.dir, repoTree, now())
+      }
+      return result
+    })
   }
 
   // Mirrors index.ts resyncSummary (deterministic, model-free).

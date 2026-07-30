@@ -50,8 +50,10 @@ stalls.
 The spec's "<50 ms" is **hub processing time** on the PreToolUse fast path
 (in-memory lookups only; nothing awaited). End-to-end, a gated edit costs
 node-spawn for the parallel L1 hook (~50–80 ms) + HTTP RTT + hub time — target
-<300 ms on a LAN. Hooks carry explicit 3–5 s timeouts; a slower hub degrades to
-L1 (below) rather than freezing an agent.
+<300 ms on a LAN. Hooks carry explicit per-event timeouts (3 s on the gating
+PreToolUse/UserPromptSubmit hooks; 8 s PostToolUse/Stop; 10 s SessionStart; 5 s
+SessionEnd; the hook bundle's own hub calls cap at 2.5 s); a slower hub degrades
+to L1 (below) rather than freezing an agent.
 
 ## Enforcement tiers (what happens when things fail)
 
@@ -81,7 +83,7 @@ secrets), and the `.gitignore` entries for per-clone state.
 
 Every clone joins itself on first `claude` run: the SessionStart hook creates
 `.switchboard/local.json` (cloneId + machine token), registers with the hub,
-checks out a `switchboard/<sid>` work branch, installs the pre-commit guard,
+checks out a `switchboard/<sid8>` work branch, installs the pre-commit guard,
 starts the heartbeat daemon, and registers the hub MCP server at local scope
 (effective from the *next* session — noted in the seed context). The one manual
 step is the platform's **workspace trust dialog** for project hooks/MCP on a

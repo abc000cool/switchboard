@@ -74,6 +74,16 @@ export function syncErrorLine(reason: string): string {
   return `The task-boundary sync did not complete: ${reason}.`
 }
 
+/** Claim-next boundary sync (§5 step 1) came back red/error: the claim does not proceed. */
+export function claimRefusedBySync(newTaskId: string, prevTaskId: string, syncLine: string): string {
+  return `${newTaskId} was not claimed: claiming a task is a task boundary, so a sync for ${prevTaskId} ran first. ${syncLine} ${prevTaskId} remains in progress and its lease remains held.`
+}
+
+/** hub_resync's pull is delivered as an advisory the clone consumes at its next safe point. */
+export function resyncPullQueued(liveBranch: string): string {
+  return `A pull of ${liveBranch} is advised for this session; the clone performs it at its next safe point (the Stop hook).`
+}
+
 export function leaseRetained(paths: string[]): string {
   return paths.length > 0
     ? `The lease on ${paths.join(', ')} remains held and the task remains in progress (spec §6: red work stays with its author).`

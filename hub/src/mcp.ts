@@ -17,9 +17,11 @@ import { isHeld, ownLease, releaseLease } from './leases.ts'
 import { pendingFor } from './notices.ts'
 import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toRoom, toSession } from './routing.ts'
 import { findingRelay, helpWanted, noteRelay, sequencingFreed } from './messages.ts'
+import { emitSequencingNotices } from './sync/engine.ts'
 import { claimTask } from './tasks.ts'
 import { proposeContract, respondContract } from './contracts/lifecycle.ts'
 import {
+  claimRefusedBySync,
   contractFacts,
   contractNotFound,
   findingQueuedLine,
@@ -28,6 +30,7 @@ import {
   leaseReleased,
   leaseRetained,
   noHeldLease,
+  resyncPullQueued,
   syncErrorLine,
   syncGreenLine,
   syncNoopLine,
@@ -214,7 +217,56 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
     },
     async ({ taskId }) => {
       const now = deps.now()
-      if (!session()) return fail(sessionNotRegistered(sessionId))
+      const sess = session()
+      if (!sess) return fail(sessionNotRegistered(sessionId))
+
+      // Claiming a new task IS a task boundary (spec §5 step 1): a previous task
+      // still in progress syncs first, so its micro-commits land under its own id
+      // and its lease never has the next task's paths glued onto it.
+      const prevTaskId = ownLease(deps.store.state, sessionId, now)?.taskId ?? sess.currentTaskId
+      const prevTask = prevTaskId ? deps.store.state.tasks[prevTaskId] : undefined
+      if (
+        prevTaskId &&
+        prevTaskId !== taskId &&
+        prevTask?.status === 'in_progress' &&
+        prevTask.claimedBy === sessionId
+      ) {
+        const sync = await deps.performSync({ sessionId, taskId: prevTaskId, trigger: 'claim_next' })
+        if (sync.result === 'noop') {
+          // Nothing new to merge (investigation work): close the boundary here,
+          // mirroring the release-with-taskDone noop branch.
+          const prevLease = ownLease(deps.store.state, sessionId, now)
+          if (prevLease) {
+            const { deferredEdits } = releaseLease(deps.store, prevLease.id, now)
+            emitSequencingNotices(
+              deps.store,
+              deps.newId,
+              sess,
+              deps.store.state.tasks[prevTaskId] ?? null,
+              deferredEdits,
+              now,
+            )
+            deps.store.mutate(
+              'activity.add',
+              { entry: { at: now, text: releasedActivity(sess.humanName, prevLease.paths), sessionId, severity: 'info' } },
+              now,
+            )
+          }
+          deps.store.mutate('task.update', { taskId: prevTaskId, patch: { status: 'done' } }, now)
+          deps.store.mutate('session.task', { sessionId, taskId: null }, now)
+        } else if (sync.result !== 'green') {
+          // Red or error: everything stays held with this session (§6).
+          const line =
+            sync.result === 'red'
+              ? syncRedLine()
+              : syncErrorLine((sync as { reason?: string }).reason ?? sync.result)
+          const detail = claimRefusedBySync(taskId, prevTaskId, line)
+          return ok(detail, { claimed: false, detail })
+        }
+        // Green: the engine flipped the previous task done, released its lease,
+        // and drained its deferred edits — the boundary is closed.
+      }
+
       const result = claimTask(deps.store, sessionId, taskId, now, deps.newId)
       if (!result.ok) return ok(result.detail, { claimed: false, detail: result.detail })
       if (result.preLeasedPaths.length > 0) {
@@ -327,7 +379,9 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         } else if (sync.result === 'red') {
           parts.push(syncRedLine(), leaseRetained(freedPaths))
         } else {
-          parts.push(syncErrorLine(sync.result), leaseRetained(freedPaths))
+          // Surface the engine's factual reason (e.g. the behind-origin facts when a
+          // bg push has not landed) — the result token alone hides the remedy.
+          parts.push(syncErrorLine((sync as { reason?: string }).reason ?? sync.result), leaseRetained(freedPaths))
         }
       } else if (lease) {
         releaseHere()
@@ -597,7 +651,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
     {
       title: 'Pause and resync',
       description:
-        'Runs pause-and-resync for this session: the clone pulls switchboard/live fully and a compacted summary of everything changed since its last sync is returned.',
+        'Runs pause-and-resync for this session: a pull of the live branch is advised for the clone at its next safe point, and a compacted summary of everything changed since its last sync is returned.',
       inputSchema: {},
       outputSchema: { summary: z.string() },
     },
@@ -605,7 +659,10 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       const now = deps.now()
       if (!session()) return fail(sessionNotRegistered(sessionId))
       deps.store.mutate('session.health', { sessionId, state: 'waiting_sync' }, now)
-      const summary = await deps.resyncSummary(sessionId)
+      // One-shot pull advisory: the next hook response carries pullAdvised even if
+      // the divergence meter reads zero, so the clone actually pulls (§9 steps 1–2).
+      deps.store.mutate('session.divergence', { sessionId, pullRequested: true }, now)
+      const summary = [await deps.resyncSummary(sessionId), resyncPullQueued(deps.store.state.repo.liveBranch)].join('\n')
       return ok(summary, { summary })
     },
   )

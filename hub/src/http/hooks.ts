@@ -10,16 +10,17 @@ import type {
   HookResponse,
   PostToolUseBody,
   ScopeLease,
+  Session,
   SessionStartBody,
   StopBody,
 } from '../types.ts'
 import { decidePreToolUse } from '../fastpath.ts'
 import { drainForSession, needsCompaction } from '../notices.ts'
-import { activeLeases, ownLease } from '../leases.ts'
-import { capturePrompt, registerSession, touchSession } from '../sessions.ts'
+import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
+import { capturePrompt, registerSession, touchSession, windDownSession } from '../sessions.ts'
 import { createTask } from '../tasks.ts'
-import { toDashboard } from '../routing.ts'
-import { agentErrorLine } from '../messages.ts'
+import { toDashboard, toSession } from '../routing.ts'
+import { agentErrorLine, bashOverlapFinding } from '../messages.ts'
 
 export type HookDeps = {
   store: Store
@@ -77,12 +78,37 @@ function drainWithCompaction(deps: HookDeps, sessionId: string): string | undefi
   return drainForSession(deps.store, sessionId, deps.now()).context
 }
 
-function pullAdvice(deps: HookDeps, sessionId: string): { pullAdvised?: boolean; liveTip?: string } {
+function pullAdvice(
+  deps: HookDeps,
+  sessionId: string,
+): { pullAdvised?: boolean; liveTip?: string; syncedTip?: string } {
   const tip = deps.liveTip()
   const session = deps.store.state.sessions[sessionId]
   if (!tip || !session) return {}
-  if (session.sync.baseSha && session.sync.baseSha !== tip) return { pullAdvised: true, liveTip: tip }
-  return {}
+  const requested = session.sync.pullRequested === true
+  const behind = !!session.sync.baseSha && session.sync.baseSha !== tip
+  if (!requested && !behind) return {}
+  if (requested) {
+    // hub_resync's one-shot advisory: consumed by this response, then cleared.
+    deps.store.mutate('session.divergence', { sessionId, pullRequested: false }, deps.now())
+  }
+  return {
+    pullAdvised: true,
+    liveTip: tip,
+    // After this session's own squash merge, the clone's pull is a reset onto live
+    // (rebasing already-squashed micro-commits self-conflicts); syncedTip rides
+    // every advisory until the clone reports a baseSha equal to the live tip.
+    ...(session.sync.syncedTip ? { syncedTip: session.sync.syncedTip } : {}),
+  }
+}
+
+/** The clone caught up to live: the post-sync reset marker has served its purpose. */
+function clearSyncedTipIfCaughtUp(deps: HookDeps, sessionId: string, baseSha: string, at: number): void {
+  const session = deps.store.state.sessions[sessionId]
+  if (!session?.sync.syncedTip) return
+  if (deps.liveTip() === baseSha) {
+    deps.store.mutate('session.divergence', { sessionId, syncedTip: null }, at)
+  }
 }
 
 export function createHookHandlers(deps: HookDeps) {
@@ -165,7 +191,45 @@ export function createHookHandlers(deps: HookDeps) {
 
     postToolUse(body: PostToolUseBody): HookResponse {
       const at = now()
+      const session = store.state.sessions[body.sessionId]
+      if (!session) {
+        // A missed SessionStart POST (hub down at start, hook timeout) must not
+        // leave the session ungated for life: the CLI re-POSTs session-start on
+        // this flag. No ghost session is created server-side.
+        return { unknownSession: true }
+      }
       touchSession(store, body.sessionId, at)
+
+      // Bash retro-grant (§3): Bash commands are not path-gated up front, so the
+      // micro-commit sweep's paths are attributed after the fact — added to this
+      // session's lease so the files are leased like any edit. Paths held by
+      // ANOTHER session are never stolen; the overlap is stated as a finding to
+      // both sessions and the dashboard.
+      if (body.toolName === 'Bash' && body.paths.length > 0) {
+        const grantable: string[] = []
+        const overlaps = new Map<string, { holder: Session; lease: ScopeLease; paths: string[] }>()
+        for (const p of body.paths) {
+          const blocker = findBlockingLease(store.state, p, body.sessionId, at)
+          const holder = blocker ? store.state.sessions[blocker.sessionId] : undefined
+          if (!blocker || !holder) {
+            // No live blocker (or a ghost holder the sweep will expire): grant.
+            grantable.push(p)
+            continue
+          }
+          const entry = overlaps.get(blocker.id) ?? { holder, lease: blocker, paths: [] }
+          entry.paths.push(p)
+          overlaps.set(blocker.id, entry)
+        }
+        if (grantable.length > 0) {
+          ensureLease(store, session, grantable, session.lastPrompt, at, newId())
+        }
+        for (const { holder, lease, paths } of overlaps.values()) {
+          const message = bashOverlapFinding({ editor: session, holder, lease, paths })
+          const base = { kind: 'finding' as const, severity: 'warn' as const, message, relatedPaths: paths, at }
+          toSession(store, body.sessionId, { ...base, id: newId(), relatedSessionId: holder.id }, at)
+          toSession(store, holder.id, { ...base, id: newId(), relatedSessionId: body.sessionId }, at)
+        }
+      }
 
       if (body.commit) {
         const lease = ownLease(store.state, body.sessionId, at)
@@ -184,7 +248,9 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
       // Renames/deletes count as edits to both old and new paths (§5 edge rules).
-      if (body.renames?.length) {
+      // Bash sweeps already carry both sides in body.paths and went through the
+      // no-steal retro-grant above, so only non-Bash renames add paths here.
+      if (body.renames?.length && body.toolName !== 'Bash') {
         const lease = ownLease(store.state, body.sessionId, at)
         if (lease) {
           store.mutate(
@@ -196,6 +262,7 @@ export function createHookHandlers(deps: HookDeps) {
       }
       if (body.baseSha) {
         store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
+        clearSyncedTipIfCaughtUp(deps, body.sessionId, body.baseSha, at)
       }
 
       // Integration signal (§2): Bash exit codes feed build status + agent_error inference.
@@ -238,10 +305,17 @@ export function createHookHandlers(deps: HookDeps) {
       touchSession(store, body.sessionId, at)
       if (body.baseSha) {
         store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
+        clearSyncedTipIfCaughtUp(deps, body.sessionId, body.baseSha, at)
+      }
+      if (body.pullOk) {
+        // A safe-point pull succeeded: the degraded badge clears and lastPullAt
+        // records the last SUCCESSFUL pull (§8 — the meter recovers).
+        store.mutate('session.divergence', { sessionId: body.sessionId, lastPullOk: true, lastPullAt: at }, at)
       }
       if (body.pullFailed) {
-        // Safe-point pull failed on the clone (§5 edge rules): degraded sync badge, human notified.
-        store.mutate('session.divergence', { sessionId: body.sessionId, lastPullOk: false, lastPullAt: at }, at)
+        // Safe-point pull failed on the clone (§5 edge rules): degraded sync badge,
+        // human notified. lastPullAt is untouched — it means last successful pull.
+        store.mutate('session.divergence', { sessionId: body.sessionId, lastPullOk: false }, at)
         const session = store.state.sessions[body.sessionId]
         if (session) {
           store.mutate(
@@ -267,6 +341,11 @@ export function createHookHandlers(deps: HookDeps) {
     },
 
     heartbeat(body: { sessionId: string }): HookResponse {
+      if (!store.state.sessions[body.sessionId]) {
+        // Missed SessionStart: the CLI re-registers on this flag (§21 — degradation
+        // resumes when the hub returns). No ghost session is created server-side.
+        return { unknownSession: true }
+      }
       touchSession(store, body.sessionId, now())
       return {}
     },
@@ -275,7 +354,13 @@ export function createHookHandlers(deps: HookDeps) {
       const at = now()
       const session = store.state.sessions[body.sessionId]
       if (session) {
-        store.mutate('session.status', { sessionId: body.sessionId, status: 'idle' }, at)
+        // Clean end: mark gone so the liveness sweep (which only walks active/idle/
+        // stale) never fires a false peer_disconnected warning — but leases keep
+        // their natural TTL and tasks stay claimed. One-shot `claude -p` sessions
+        // end after every prompt; a successor session in the same clone inherits the
+        // leases at its SessionStart, and true abandonment is what the TTL sweep and
+        // the 5-minute-quiet gone path (windDownSession) are for.
+        store.mutate('session.status', { sessionId: body.sessionId, status: 'gone' }, at)
         store.mutate(
           'activity.add',
           { entry: { at, text: `${session.humanName}'s session on ${session.machine} ended.`, sessionId: session.id, severity: 'info' } },

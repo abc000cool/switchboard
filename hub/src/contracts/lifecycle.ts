@@ -187,9 +187,25 @@ export function respondContract(store: Store, args: RespondContractArgs): Respon
   }
   const responder = sessionRef(store.state, sessionId)
 
+  // An explicit response IS receipt of the proposal: the responder's pending
+  // contract_proposed notice for this contract counts as delivered for the
+  // all-heard settle rule (notice.delivered is WAL-logged, so this replays).
+  const markResponderHeard = () => {
+    const ids = store.state.notices
+      .filter(
+        (n) =>
+          !n.delivered &&
+          n.kind === 'contract_proposed' &&
+          n.contractName === contract.name &&
+          n.toSessionId === sessionId,
+      )
+      .map((n) => n.id)
+    if (ids.length > 0) store.mutate('notice.delivered', { ids }, now)
+  }
+
   if (response === 'accept') {
-    // session.touch marks the party as heard for the all-heard settle rule. It is a
-    // volatile mutation (not WAL-logged); after a replay, window expiry settles instead.
+    markResponderHeard()
+    // The response is engagement, so the session is touched too (volatile liveness).
     store.mutate('session.touch', { sessionId, at: now }, now)
     addActivity(store, contractAccepted({ contract, responder }), sessionId, 'info', now)
     return { ok: true, contract: store.state.contracts[contract.id] as Contract }
@@ -224,14 +240,22 @@ export function respondContract(store: Store, args: RespondContractArgs): Respon
     now,
     newId,
   )
+  // The amender authored the amendment: their own re-broadcast copy (queued just
+  // above) counts as heard, so only the OTHER parties can park the reset window.
+  markResponderHeard()
   addActivity(store, message, sessionId, 'info', now)
   return { ok: true, contract: updated }
 }
 
 /**
  * Settling sweep (§10.4, ~1s cadence). A proposal settles to `agreed` when its window
- * closed OR every party that is currently engaging has had a hook fire since the
- * proposal — silence is consent; sessions that are stale/gone never park a proposal.
+ * closed OR every party that is currently engaging has actually RECEIVED the
+ * proposal — its own contract_proposed notice drained into a real hook response
+ * (notice.delivered), or an explicit hub_respond_contract. Heartbeats bump lastSeen
+ * without delivering anything, so lastSeen is NOT receipt — silence is consent only
+ * after the party heard the proposal. Sessions that are stale/gone never park a
+ * proposal, and a notice lost to the push budget falls back to window expiry.
+ * notice.delivered is WAL-logged, so the rule is replay-safe.
  */
 export function settleSweep(store: Store, now: number, newId: () => string): Contract[] {
   const settled: Contract[] = []
@@ -245,7 +269,14 @@ export function settleSweep(store: Store, now: number, newId: () => string): Con
         if (pid === contract.lastChangedBy) return true // the proposer authored the proposal
         const s = store.state.sessions[pid]
         if (!s || s.status === 'stale' || s.status === 'gone') return true // not engaging
-        return s.lastSeen > proposedAt
+        return store.state.notices.some(
+          (n) =>
+            n.kind === 'contract_proposed' &&
+            n.contractName === contract.name &&
+            n.toSessionId === pid &&
+            n.at >= proposedAt &&
+            n.delivered,
+        )
       })
     }
     if (!windowClosed && !allHeard) continue
@@ -419,7 +450,13 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
         now,
       )
     }
-    if (contract.lifecycle !== 'proposed') {
+    // Implementing an agreed contract is the expected §10.5 step, not drift: a
+    // party to the agreement already did the handshake, so its definer edit never
+    // folds back into a new proposal. Non-parties editing an 'agreed' contract,
+    // and any edit to 'implemented'/'changed' ones, still re-enter negotiation (§12).
+    const negotiatedByEditor =
+      contract.lifecycle === 'agreed' && contract.parties.includes(lease.sessionId)
+    if (contract.lifecycle !== 'proposed' && !negotiatedByEditor) {
       openImplicitProposal(store, contract, lease.sessionId, now, newId)
     }
   }

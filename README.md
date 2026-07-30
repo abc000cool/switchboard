@@ -55,10 +55,20 @@ must never be able to brick a team.
 
 ## Quickstart
 
+**One-time install** — clone this repo and put the `switchboard` CLI on PATH:
+
+```bash
+git clone https://github.com/ychackathon-coder/switchboard
+cd switchboard/cli && npm install && npm run build && npm link
+```
+
+(Prefer not to `npm link`? Every `switchboard <command>` below also runs as
+`node <switchboard>/cli/dist/switchboard.mjs <command>`.)
+
 **One person runs the hub** (any machine the team can reach):
 
 ```bash
-cd hub && npm install
+cd <switchboard>/hub && npm install
 npx tsx src/index.ts start --repo git@github.com:you/your-repo.git \
   --base main --test "npm test" --port 7420
 # prints the board URL: http://<host>:7420/board#k=<key>
@@ -68,7 +78,7 @@ npx tsx src/index.ts start --repo git@github.com:you/your-repo.git \
 
 ```bash
 cd ~/work/your-repo
-node <switchboard>/cli/dist/switchboard.mjs init --hub http://<hub-host>:7420
+switchboard init --hub http://<hub-host>:7420
 git add -A && git commit -m "Add switchboard" && git push
 ```
 
@@ -103,10 +113,10 @@ notices, and the board never depend on a model.
 ## Verify
 
 ```bash
-cd hub && npm test                 # 69 unit tests: leases, fast path, notices, sync, contracts, MCP, board
+cd hub && npm test                 # offline unit suites: leases, fast path, notices, sync, contracts, MCP, board
 npm run test:integration           # full offline loop: real git origin, two simulated agents, deny/defer/sync/revert
 node scripts/e2e-live.mjs          # two REAL Claude Code sessions colliding via installed hooks (needs `claude`)
-cd ../cli && npm test              # 19 tests: settings generation, L1 cache guard, micro-commits, pre-commit tier
+cd ../cli && npm test              # offline CLI suites: settings generation, L1 cache guard, micro-commits, pre-commit tier
 ```
 
 ## Layout

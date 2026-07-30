@@ -11,7 +11,20 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { HubState } from '../types.ts'
 import type { Store } from '../state.ts'
 
-const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../board/dist')
+/** First existing candidate wins; none existing falls back to the first (503s per file). */
+export function firstExistingDir(candidates: string[]): string {
+  return candidates.find((dir) => fs.existsSync(dir)) ?? (candidates[0] as string)
+}
+
+// Two layouts serve the board: running from source (hub/src/http → hub/board/dist)
+// and the esbuild bundle (hub/dist/switchboard-hub.mjs → hub/dist/board, copied
+// there by scripts/build.mjs). Resolving against both keeps the documented
+// `node dist/switchboard-hub.mjs start` path from serving a dead board.
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const DIST_DIR = firstExistingDir([
+  path.resolve(HERE, '../../board/dist'), // source layout
+  path.resolve(HERE, 'board'), // bundle layout
+])
 const SNAPSHOT_THROTTLE_MS = 250
 const HEARTBEAT_MS = 15_000
 const MAX_ACTION_BODY = 64 * 1024

@@ -8,7 +8,7 @@ import { Wal, replayWal } from './wal.ts'
 import { createHookHandlers } from './http/hooks.ts'
 import { createServer } from './http/server.ts'
 import { expireLeases } from './leases.ts'
-import { livenessSweep } from './sessions.ts'
+import { clampLivenessToBoot, livenessSweep } from './sessions.ts'
 import { leaseExpired, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { toRoom, toSession } from './routing.ts'
@@ -16,6 +16,7 @@ import { HubRepo } from './sync/git.ts'
 import { runGate } from './sync/buildgate.ts'
 import { performSync } from './sync/engine.ts'
 import { performRevert } from './sync/revert.ts'
+import { createGitLock } from './sync/lock.ts'
 import { updateDivergence } from './sync/divergence.ts'
 import { refreshContracts, contractsTouchedBy } from './contracts/registry.ts'
 import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts/lifecycle.ts'
@@ -42,6 +43,11 @@ async function start(): Promise<void> {
   )
   const replayed = await replayWal(config.walPath, (e) => store.applyReplay(e))
   if (replayed > 0) console.log(`[hub] replayed ${replayed} WAL entries (rev ${store.state.rev})`)
+  // session.touch is volatile (never WAL-logged), so replay leaves lastSeen at
+  // registration time. Clamp liveness to boot BEFORE any timer fires, or the first
+  // sweep tick would walk every live session straight to gone (leases freed, tasks
+  // returned) while its owner is mid-edit.
+  clampLivenessToBoot(store, now())
 
   const repo = new HubRepo({
     remote: config.remote,
@@ -69,34 +75,50 @@ async function start(): Promise<void> {
     now,
   }
 
+  // One clone, one lock: sync and revert (checkout/merge/gate/push AND the
+  // post-green listTree/tipOf/refreshContracts refresh) never interleave, so the
+  // gate always tests the tree it will push. Read-only timers stay outside.
+  const withGitLock = createGitLock()
+
   async function doSync(args: { sessionId: string; taskId: string | null; trigger: string }) {
-    const result = await performSync(syncDeps, args as never)
-    if (result.result === 'green') {
-      repoTree = await repo.listTree()
-      liveTip = await repo.tipOf(config.liveBranch)
-      refreshContracts(store, config.clonePath, repoTree, now())
-      const latest = store.state.syncLog[store.state.syncLog.length - 1]
-      if (latest?.contractsTouched.length) markImplemented(store, latest.contractsTouched, now(), newId)
-      // §13 severity scaling: a heavily-invalidated session gets pause-and-resync advised,
-      // not just a warning — runStaleCheck queues the notices and reports who scored high.
-      if (latest) {
-        const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
-        for (const sid of flaggedSessions) {
-          store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+    return withGitLock(async () => {
+      const result = await performSync(syncDeps, args as never)
+      if (result.result === 'green') {
+        repoTree = await repo.listTree()
+        liveTip = await repo.tipOf(config.liveBranch)
+        refreshContracts(store, config.clonePath, repoTree, now())
+        const latest = store.state.syncLog[store.state.syncLog.length - 1]
+        if (latest) {
+          // §10.5: only landing the DEFINING code implements a contract. A sync
+          // touching just consumers must not flip lifecycles or close someone
+          // else's settling window; SyncEvent.contractsTouched stays broad for
+          // notices and the stale check.
+          const defined = contractsTouchedBy(store.state, latest.files).map((c) => c.name)
+          if (defined.length > 0) markImplemented(store, defined, now(), newId)
+        }
+        // §13 severity scaling: a heavily-invalidated session gets pause-and-resync advised,
+        // not just a warning — runStaleCheck queues the notices and reports who scored high.
+        if (latest) {
+          const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
+          for (const sid of flaggedSessions) {
+            store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
+          }
         }
       }
-    }
-    return result
+      return result
+    })
   }
 
   async function doRevert(args: { taskId: string; invoker: string; reason: string }) {
-    const result = await performRevert({ ...syncDeps }, args as never)
-    if (result.result === 'green') {
-      repoTree = await repo.listTree()
-      liveTip = await repo.tipOf(config.liveBranch)
-      refreshContracts(store, config.clonePath, repoTree, now())
-    }
-    return result
+    return withGitLock(async () => {
+      const result = await performRevert({ ...syncDeps }, args as never)
+      if (result.result === 'green') {
+        repoTree = await repo.listTree()
+        liveTip = await repo.tipOf(config.liveBranch)
+        refreshContracts(store, config.clonePath, repoTree, now())
+      }
+      return result
+    })
   }
 
   /** Compacted change summary for hub_resync (§9): deterministic, model-free. */
@@ -209,7 +231,10 @@ async function start(): Promise<void> {
   const timers = [
     setInterval(() => {
       const at = now()
-      for (const lease of expireLeases(store, at)) {
+      // expireLeases drains each expired lease's deferredEdits into sequencing
+      // notices itself (the defer promise survives a TTL lapse); this loop adds
+      // the dashboard bookkeeping line.
+      for (const lease of expireLeases(store, at, newId)) {
         const holder = store.state.sessions[lease.sessionId] ?? null
         const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
         queueNotice(
