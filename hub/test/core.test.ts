@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { emptyState, Store } from '../src/state.ts'
+import { loadEnvFile } from '../src/config.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import {
   ensureLease,
@@ -475,4 +476,32 @@ test('agent-facing string modules contain no imperatives, no second person, no p
       assert.doesNotMatch(content, pattern, `${path.basename(file)} violates §16: ${pattern}`)
     }
   }
+})
+
+// ---- env file loading (model keys never live in the repo) ----
+
+test('loadEnvFile fills missing keys, never overrides an exported variable, and tolerates junk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-env-'))
+  fs.writeFileSync(
+    path.join(dir, '.env'),
+    [
+      '# a comment',
+      '',
+      'ANTHROPIC_API_KEY=sk-ant-from-file',
+      'export SWITCHBOARD_MODEL="claude-quoted"',
+      "SWITCHBOARD_MODEL_SMALL='haiku-quoted'",
+      'ALREADY_SET=from-file',
+      'malformed-line-without-equals',
+      '=novalue',
+    ].join('\n'),
+  )
+  const env: NodeJS.ProcessEnv = { ALREADY_SET: 'from-environment' }
+  const used = loadEnvFile(env, dir)
+
+  assert.equal(used, path.join(dir, '.env'))
+  assert.equal(env.ANTHROPIC_API_KEY, 'sk-ant-from-file')
+  assert.equal(env.SWITCHBOARD_MODEL, 'claude-quoted', 'export prefix and quotes are stripped')
+  assert.equal(env.SWITCHBOARD_MODEL_SMALL, 'haiku-quoted')
+  assert.equal(env.ALREADY_SET, 'from-environment', 'a real exported variable outranks the file')
+  assert.equal(loadEnvFile({}, path.join(dir, 'nope')), null, 'a missing file is not an error')
 })

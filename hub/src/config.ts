@@ -5,6 +5,39 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+/**
+ * Load KEY=VALUE lines from an env file into process.env, without a dependency and
+ * without ever throwing. Real environment variables always win, so an exported key
+ * overrides the file. Model keys are the reason this exists: they must never be
+ * committed, and `hub/.env` is gitignored.
+ *
+ * Looked for at SWITCHBOARD_ENV_FILE, else `.env` in the working directory.
+ */
+export function loadEnvFile(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string | null {
+  const candidate = env.SWITCHBOARD_ENV_FILE ?? path.join(cwd, '.env')
+  let raw: string
+  try {
+    if (!fs.existsSync(candidate)) return null
+    raw = fs.readFileSync(candidate, 'utf8')
+  } catch {
+    return null
+  }
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+    if (!key || key in env) continue // an exported variable outranks the file
+    let value = trimmed.slice(eq + 1).trim()
+    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.slice(1, -1)
+    }
+    env[key] = value
+  }
+  return candidate
+}
+
 export type HubConfig = {
   port: number
   /** Git remote URL (or local path) of the team repo the hub coordinates. */

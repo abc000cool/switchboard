@@ -103,7 +103,7 @@ the hub's MCP tools (`hub_claim_task`, `hub_release_scope`, `hub_get_board`,
 
 ## Model intelligence (optional, degradable)
 
-Set `ANTHROPIC_API_KEY` on the hub for the slow-path model calls (adjudication,
+Put `ANTHROPIC_API_KEY` in `hub/.env` (gitignored; copy `hub/.env.example`) for the slow-path model calls (adjudication,
 semantic conflicts, stale-context, notice compaction, handoff packets); an
 OpenAI-compatible endpoint (`HQ_API_KEY`/`NVIDIA_API_KEY`) works as a fallback
 provider. **With no key at all, every model path degrades to a deterministic

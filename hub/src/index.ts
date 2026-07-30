@@ -2,7 +2,7 @@
 // slow path, MCP, board, hook endpoints, and the timers — then listen.
 
 import crypto from 'node:crypto'
-import { loadConfig } from './config.ts'
+import { loadConfig, loadEnvFile } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import { createHookHandlers } from './http/hooks.ts'
@@ -23,10 +23,14 @@ import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts
 import { createSlowPath } from './slowpath/queue.ts'
 import { runStaleCheck } from './slowpath/stale.ts'
 import { ask, askJson } from './model/ask.ts'
+import { providerLabel } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createBoardRoutes } from './http/board.ts'
 
 async function start(): Promise<void> {
+  // Before anything reads process.env: model keys live in a gitignored .env so a
+  // public checkout can never carry them. Exported variables still win.
+  const envFile = loadEnvFile()
   const config = loadConfig(process.argv.slice(2))
   const newId = () => crypto.randomUUID()
   const now = () => Date.now()
@@ -263,6 +267,11 @@ async function start(): Promise<void> {
     console.log(`[hub] repo: ${config.remote} (base ${config.baseBranch} → ${config.liveBranch})`)
     console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
     console.log(`[hub] agents join with: switchboard init --hub http://<this-host>:${config.port}`)
+    console.log(
+      providerLabel() === 'none'
+        ? '[hub] model: none — adjudication, semantic conflicts and packets use their deterministic fallbacks'
+        : `[hub] model: ${providerLabel()}${envFile ? ` (key from ${envFile})` : ''}`,
+    )
   })
 
   const shutdown = () => {
