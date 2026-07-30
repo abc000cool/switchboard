@@ -7,6 +7,7 @@
 import path from 'node:path'
 import type { Store } from '../state.ts'
 import type {
+  FastPathLatency,
   HookResponse,
   PostToolUseBody,
   ScopeLease,
@@ -15,7 +16,9 @@ import type {
   StopBody,
 } from '../types.ts'
 import { decidePreToolUse } from '../fastpath.ts'
+import { createLatencyWindow } from '../latency.ts'
 import { drainForSession, needsCompaction } from '../notices.ts'
+import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, touchSession, windDownSession } from '../sessions.ts'
 import { createTask } from '../tasks.ts'
@@ -117,6 +120,11 @@ export function createHookHandlers(deps: HookDeps) {
    *  design — after a hub restart the next pile-up simply re-enqueues. */
   const compactInFlight = new Map<string, number>()
 
+  // Fast-path instrumentation and the §18 progress inference both live for the life of
+  // the handler set: neither is state anyone can act on, so neither touches HubState.
+  const latency = createLatencyWindow()
+  const progress = createProgressTracker()
+
   /**
    * Drain this session's pending notices, letting §17 compaction precede delivery:
    * a pile over the threshold is held for one hook while the compact job runs, and
@@ -142,8 +150,15 @@ export function createHookHandlers(deps: HookDeps) {
   }
 
   return {
+    /** Rolling hub-side fast-path decision latency (ARCHITECTURE §2), for /healthz and the board. */
+    latency(): FastPathLatency {
+      return latency.stats()
+    },
+
     /** Fast path. Returns the platform hookSpecificOutput JSON. */
     preToolUse(body: PlatformHookBody): Record<string, unknown> {
+      // Monotonic either side of the decision; wall time can step backwards.
+      const startedAt = performance.now()
       const at = now()
       const sessionId = body.session_id ?? ''
       touchSession(store, sessionId, at)
@@ -190,6 +205,7 @@ export function createHookHandlers(deps: HookDeps) {
         out.permissionDecisionReason = result.reason
       }
       if (additionalContext) out.additionalContext = additionalContext
+      latency.record(performance.now() - startedAt)
       return Object.keys(out).length > 1 ? { hookSpecificOutput: out } : {}
     },
 
@@ -334,6 +350,11 @@ export function createHookHandlers(deps: HookDeps) {
           }
         }
       }
+
+      // §18 progress: derived here, after the edit's lease bookkeeping and the build
+      // signal above have landed, from edit counts and the recorded build status alone.
+      // Throttled per task and routed to the dashboard only — never into a hook response.
+      progress.observe(store, { sessionId: body.sessionId, now: at, newId })
 
       return {
         context: drainWithCompaction(body.sessionId),

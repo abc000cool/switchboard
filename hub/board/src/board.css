@@ -245,13 +245,21 @@ button {
   pointer-events: none;
 }
 
+/* The backdrop is what makes a label survive an edge crossing behind it; the text keeps
+   a thin stroke halo as well so it stays readable against the backdrop's own edge. */
+.label-bg {
+  fill: rgba(11, 11, 15, 0.74);
+  stroke: rgba(255, 255, 255, 0.06);
+  stroke-width: 1;
+}
+
 .node-label {
   fill: var(--ink);
   font-size: 17px;
   font-weight: 600;
   paint-order: stroke;
-  stroke: rgba(13, 13, 17, 0.95);
-  stroke-width: 4px;
+  stroke: rgba(11, 11, 15, 0.8);
+  stroke-width: 3px;
   stroke-linejoin: round;
 }
 
@@ -267,8 +275,8 @@ button {
   font-size: 16px;
   letter-spacing: 0.05em;
   paint-order: stroke;
-  stroke: rgba(13, 13, 17, 0.95);
-  stroke-width: 4px;
+  stroke: rgba(11, 11, 15, 0.8);
+  stroke-width: 3px;
   stroke-linejoin: round;
 }
 
@@ -320,6 +328,7 @@ button {
   white-space: nowrap;
   max-width: calc(100vw - 24px);
   overflow: hidden;
+  z-index: 4;
 }
 
 /* ---- top bar ---- */
@@ -331,18 +340,23 @@ button {
   right: 0;
   height: 52px;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 18px;
   padding: 0 14px;
   background: linear-gradient(180deg, rgba(13, 13, 17, 0.92) 0%, rgba(13, 13, 17, 0.55) 70%, rgba(13, 13, 17, 0) 100%);
   backdrop-filter: var(--blur);
   pointer-events: none;
+  overflow: hidden;
   z-index: 6;
 }
 
+/* Nothing on the rail may shrink: a shrunk flex item is what let the build chip land on
+   top of the session count. Items that do not fit are removed by the queries below. */
 .topbar > * {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -351,7 +365,11 @@ button {
 
 .topbar-mid {
   color: var(--ink-3);
-  overflow: hidden;
+  gap: 14px;
+}
+
+.topbar > * > * {
+  flex: 0 0 auto;
 }
 
 .brand {
@@ -359,11 +377,15 @@ button {
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--accent);
+  white-space: nowrap;
 }
 
 .repo {
   color: var(--ink-2);
   white-space: nowrap;
+  max-width: 26ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .repo.dimmed {
@@ -386,6 +408,7 @@ button {
   border-radius: 8px;
   padding: 5px 11px;
   font-size: 16px;
+  white-space: nowrap;
 }
 
 .toggle.on {
@@ -401,6 +424,7 @@ button {
   background: rgba(255, 255, 255, 0.07);
   color: var(--ink-2);
   border: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 .chip.accent2 {
@@ -482,7 +506,7 @@ button {
 .feed {
   left: 12px;
   bottom: 62px;
-  width: 440px;
+  width: 420px;
   max-height: 38vh;
 }
 
@@ -490,13 +514,18 @@ button {
   top: 62px;
   right: 12px;
   bottom: 62px;
-  width: 400px;
+  width: 380px;
 }
 
 .legend {
-  right: 424px;
+  right: 12px;
   bottom: 62px;
-  width: 380px;
+  width: 360px;
+}
+
+/* The legend stands down beside the notifications column when both are open. */
+.notices + .legend {
+  right: 404px;
 }
 
 /* contracts */
@@ -1055,15 +1084,39 @@ input[type='text']:focus {
   }
 }
 
-/* Narrow projectors and laptop mirroring: the legend yields first, then panel widths. */
-@media (max-width: 1180px) {
+/* Narrow projectors and laptop mirroring. The rail drops its lowest-priority pieces
+   whole rather than letting anything clip; panels keep their floating geometry and only
+   give back width. Nothing here changes a font size — 16px is the floor everywhere. */
+
+@media (max-width: 1500px) {
+  .topbar .prio-3 {
+    display: none;
+  }
+}
+
+@media (max-width: 1240px) {
+  .topbar .prio-2 {
+    display: none;
+  }
   .notices {
     width: 340px;
   }
   .feed {
     width: 360px;
   }
+  .notices + .legend {
+    right: 364px;
+  }
+}
+
+@media (max-width: 1000px) {
+  .topbar-mid {
+    display: none;
+  }
   .legend {
+    display: none;
+  }
+  .hint-text {
     display: none;
   }
 }

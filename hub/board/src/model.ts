@@ -68,12 +68,6 @@ export function serverNow(frame: SnapshotFrame, receivedAt: number, clientNow: n
   return frame.at + (clientNow - receivedAt)
 }
 
-export function sessionsSorted(snapshot: BoardSnapshot): Session[] {
-  return Object.values(snapshot.sessions).sort(
-    (a, b) => a.humanName.localeCompare(b.humanName) || a.id.localeCompare(b.id),
-  )
-}
-
 export function laneColor(snapshot: BoardSnapshot, sessionId: string | undefined): string {
   if (!sessionId) return FALLBACK_LANE_COLOR
   return snapshot.sessions[sessionId]?.color ?? FALLBACK_LANE_COLOR
@@ -84,11 +78,6 @@ export function heldLeasesFor(snapshot: BoardSnapshot, sessionId: string, nowSrv
   return Object.values(snapshot.leases)
     .filter((l) => l.sessionId === sessionId && l.status === 'held' && l.expiresAt > nowSrv)
     .sort((a, b) => b.expiresAt - a.expiresAt)
-}
-
-/** The session's currently held lease, if any. */
-export function heldLease(snapshot: BoardSnapshot, sessionId: string, nowSrv: number): ScopeLease | null {
-  return heldLeasesFor(snapshot, sessionId, nowSrv)[0] ?? null
 }
 
 /** The live lease covering `repoPath`, if any. */

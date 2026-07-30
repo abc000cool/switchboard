@@ -2,9 +2,11 @@
 // no framework in the way: read body, dispatch, write JSON.
 
 import http from 'node:http'
+import type { FastPathLatency } from '../types.ts'
+import { capabilityKeyMatches } from './capability.ts'
 import type { createHookHandlers } from './hooks.ts'
 
-/** What /healthz answers: readiness the hub established at startup plus two live counters. */
+/** What /healthz answers: readiness the hub established at startup plus live counters. */
 export type HubHealth = {
   /** True only when the clone and the live branch are both established. */
   ok: boolean
@@ -13,6 +15,21 @@ export type HubHealth = {
   /** Sessions the hub currently tracks as live (gone sessions excluded). */
   sessions: number
   rev: number
+  /** Rolling hub-side fast-path decision latency — the spec's sub-50ms claim, measured. */
+  fastPath: FastPathLatency
+}
+
+export type OpsResponse = { ok: true; detail: string } | { ok: false; error: string }
+
+/**
+ * Operator escape hatches (ops.ts), gated by the same capability key as the board.
+ * Not part of the hook surface and not an MCP tool: only a human at the board frees
+ * another session's scope.
+ */
+export type OpsDeps = {
+  key: string
+  forceRelease: (args: { sessionId: string; reason: string }) => OpsResponse
+  cancelTask: (args: { taskId: string; reason: string }) => OpsResponse
 }
 
 export type ServerDeps = {
@@ -23,6 +40,45 @@ export type ServerDeps = {
   mcpHandle?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<void>
   /** Board static + SSE + actions; returns false when the url is not board-related. */
   boardHandle?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => boolean
+  /** POST /v1/ops; absent means the endpoint 404s. */
+  ops?: OpsDeps
+}
+
+export type OpsBody = {
+  kind?: string
+  sessionId?: string
+  taskId?: string
+  reason?: string
+}
+
+function nonEmpty(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+/** Both actions require a reason: the activity feed and the notices quote it verbatim. */
+export function handleOps(ops: OpsDeps, body: OpsBody): { status: number; payload: OpsResponse } {
+  if (!nonEmpty(body.reason)) {
+    return { status: 400, payload: { ok: false, error: 'An operator action carries a non-empty reason.' } }
+  }
+  const reason = body.reason.trim().slice(0, 500)
+  switch (body.kind) {
+    case 'force_release': {
+      if (!nonEmpty(body.sessionId)) {
+        return { status: 400, payload: { ok: false, error: 'A force_release action carries a sessionId.' } }
+      }
+      const result = ops.forceRelease({ sessionId: body.sessionId, reason })
+      return { status: result.ok ? 200 : 409, payload: result }
+    }
+    case 'cancel_task': {
+      if (!nonEmpty(body.taskId)) {
+        return { status: 400, payload: { ok: false, error: 'A cancel_task action carries a taskId.' } }
+      }
+      const result = ops.cancelTask({ taskId: body.taskId, reason })
+      return { status: result.ok ? 200 : 409, payload: result }
+    }
+    default:
+      return { status: 400, payload: { ok: false, error: 'Operator action kinds are force_release and cancel_task.' } }
+  }
 }
 
 const MAX_BODY = 1 * 1024 * 1024
@@ -101,6 +157,14 @@ export function createServer(deps: ServerDeps): http.Server {
         case '/v1/tasks': {
           const created = deps.hooks.taskCreate(body)
           return json(res, created.ok ? 200 : 400, created)
+        }
+        case '/v1/ops': {
+          if (!deps.ops) return json(res, 404, { error: 'not_found' })
+          if (!capabilityKeyMatches(url, deps.ops.key)) {
+            return json(res, 401, { ok: false, error: 'The provided key does not match this hub board key.' })
+          }
+          const { status, payload } = handleOps(deps.ops, body as OpsBody)
+          return json(res, status, payload)
         }
         default:
           return json(res, 404, { error: 'not_found' })

@@ -2,7 +2,7 @@
 // factual statements of state — no commands, no policy language, no second person.
 // The tone-lint unit test scans this module; new agent-facing text belongs in it.
 
-import type { Contract, ScopeLease, Session, SyncEvent, Task } from './types.ts'
+import type { Contract, HubState, ScopeLease, Session, SyncEvent, Task } from './types.ts'
 
 export function clock(at: number): string {
   const d = new Date(at)
@@ -222,4 +222,89 @@ export function taskReturnedToPool(args: { task: Task; commitsPreserved: boolean
 
 export function noLeaseForPath(path: string, sessionId: string): string {
   return `No lease exists for ${path} under session ${sessionId.slice(0, 8)}.`
+}
+
+/**
+ * Inferred task progress (§18 `progress`): edit counts and the recorded build signal,
+ * never a self-report. Dashboard-only by routing, so this text never spends an agent's
+ * push budget (§19).
+ */
+export function taskProgress(args: {
+  task: Task
+  session: Session
+  editCount: number
+  paths: string[]
+  buildStatus: HubState['buildStatus']
+  since: number
+}): string {
+  const { task, session, editCount, paths, buildStatus, since } = args
+  const parts = [
+    `${task.id} (${task.title}) in ${session.humanName}'s session: ${editCount} gated edit${editCount === 1 ? '' : 's'} across ${paths.length} path${paths.length === 1 ? '' : 's'} since ${clock(since)}.`,
+  ]
+  parts.push(
+    buildStatus === 'unknown'
+      ? 'No build or test exit code has been recorded on this board yet.'
+      : `The most recent build signal recorded on this board is ${buildStatus}.`,
+  )
+  return parts.join(' ')
+}
+
+// ---- Operator escape hatches (§24 controls; board-authenticated, never agent-callable) ----
+
+/** The holder's copy: its own lease was released by a human at the board. */
+export function leaseForceReleasedToHolder(args: {
+  paths: string[]
+  reason: string
+  task: Task | null
+  sequencingNotices: number
+}): string {
+  const { paths, reason, task, sequencingNotices } = args
+  const parts = [`The lease on ${list(paths)} held by this session was released from the board. Reason given: ${reason}.`]
+  if (task) parts.push(`${task.id} (${task.title}) returned to the open pool.`)
+  parts.push(`Those paths are unleased now.`)
+  if (sequencingNotices > 0) {
+    parts.push(
+      `${sequencingNotices} session${sequencingNotices === 1 ? '' : 's'} with edits queued behind the lease received a sequencing notice.`,
+    )
+  }
+  return parts.join(' ')
+}
+
+/** The room's copy of the same event. */
+export function leaseForceReleasedToRoom(args: {
+  paths: string[]
+  holder: Session
+  reason: string
+  task: Task | null
+}): string {
+  const { paths, holder, reason, task } = args
+  const parts = [
+    `The lease on ${list(paths)} held by ${holder.humanName}'s session was released from the board. Reason given: ${reason}.`,
+  ]
+  if (task) parts.push(`${task.id} (${task.title}) returned to the open pool.`)
+  parts.push('Those paths are unleased now.')
+  return parts.join(' ')
+}
+
+/**
+ * A cancelled task returns to the open pool — the operator semantic is "unclaim and
+ * free", never "mark done": nothing was merged, so no sync, no branch and no commit
+ * is touched. The notice states exactly that.
+ */
+export function taskCancelled(args: {
+  task: Task
+  reason: string
+  claimant: Session | null
+  freedPaths: string[]
+}): string {
+  const { task, reason, claimant, freedPaths } = args
+  const parts = [`${task.id} (${task.title}) was cancelled from the board. Reason given: ${reason}.`]
+  parts.push(
+    claimant
+      ? `The task returned to the open pool from ${claimant.humanName}'s session.`
+      : 'The task is in the open pool.',
+  )
+  if (freedPaths.length > 0) parts.push(`Its lease on ${list(freedPaths)} was released.`)
+  parts.push('No branch, commit or merge was changed by the cancellation; micro-commits stay on the session branch.')
+  return parts.join(' ')
 }

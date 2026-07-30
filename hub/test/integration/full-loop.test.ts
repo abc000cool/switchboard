@@ -120,7 +120,7 @@ test('1. session-start registers A and B; the seed context carries board state; 
   assert.equal(sessions[SESSION_A]?.sync.workBranch, agentA.branch)
 
   // /healthz reports real readiness, not a constant: clone + live branch established,
-  // and the two live counters.
+  // the two live counters, and the fast-path latency window (nothing decided yet).
   const health = await fetch(`${hub.baseUrl}/healthz`)
   assert.equal(health.status, 200)
   assert.deepEqual(await health.json(), {
@@ -129,6 +129,7 @@ test('1. session-start registers A and B; the seed context carries board state; 
     liveBranch: H.LIVE_BRANCH,
     sessions: 2,
     rev: hub.store.state.rev,
+    fastPath: { count: 0, total: 0, p50: 0, p95: 0, max: 0 },
   })
 })
 
