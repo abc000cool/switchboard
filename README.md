@@ -58,7 +58,7 @@ must never be able to brick a team.
 **One-time install** — clone this repo and put the `switchboard` CLI on PATH:
 
 ```bash
-git clone https://github.com/ychackathon-coder/switchboard
+git clone https://github.com/abc000cool/roster
 cd switchboard/cli && npm install && npm run build && npm link
 ```
 
