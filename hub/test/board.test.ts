@@ -37,12 +37,15 @@ type Harness = {
   base: string
   server: http.Server
   calls: { resync: string[]; revert: [string, string][]; note: [string, string | undefined][] }
+  /** What the stubbed revert action answers next: a SyncResult shape, or an Error to throw. */
+  revertResult: { value: { result: string; reason?: string } | Error }
   close: () => Promise<void>
 }
 
 function startHarness(): Promise<Harness> {
   const store = makeStore()
   const calls: Harness['calls'] = { resync: [], revert: [], note: [] }
+  const revertResult: Harness['revertResult'] = { value: { result: 'green' } }
   const deps: BoardDeps = {
     store,
     boardKey: BOARD_KEY,
@@ -52,6 +55,8 @@ function startHarness(): Promise<Harness> {
       },
       revert: async (taskId, reason) => {
         calls.revert.push([taskId, reason])
+        if (revertResult.value instanceof Error) throw revertResult.value
+        return revertResult.value
       },
       note: (text, toSessionId) => {
         calls.note.push([text, toSessionId])
@@ -75,6 +80,7 @@ function startHarness(): Promise<Harness> {
         base: `http://127.0.0.1:${port}`,
         server,
         calls,
+        revertResult,
         close: () =>
           new Promise<void>((done) => {
             server.closeAllConnections()
@@ -154,6 +160,48 @@ test('actions 401 on a bad key and 400 on a revert without reason', async () => 
     })
     assert.equal(resync.status, 200)
     assert.deepEqual(h.calls.resync, ['s-1'])
+  } finally {
+    await h.close()
+  }
+})
+
+test('a revert that does not land answers ok:false with the engine reason, never a silent 200 ok:true', async () => {
+  const h = await startHarness()
+  const postRevert = (taskId: string) =>
+    fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'revert', taskId, reason: 'agent is off the rails' }),
+    })
+  try {
+    // 'error' (bogus/not-done task, fetch/push failure): 409 with the reason.
+    h.revertResult.value = { result: 'error', reason: 'T-77 has no synced commits on switchboard/live' }
+    const err = await postRevert('T-77')
+    assert.equal(err.status, 409)
+    const errBody = (await err.json()) as { ok: boolean; error?: string }
+    assert.equal(errBody.ok, false)
+    assert.equal(errBody.error, 'T-77 has no synced commits on switchboard/live')
+
+    // 'red' (build gate held the revert; its own notices already queued): ok:false.
+    h.revertResult.value = { result: 'red' }
+    const red = await postRevert('T-01')
+    assert.equal(red.status, 200)
+    const redBody = (await red.json()) as { ok: boolean; error?: string }
+    assert.equal(redBody.ok, false)
+    assert.match(redBody.error ?? '', /did not land/)
+
+    // A rejecting revert action still surfaces as a 500.
+    h.revertResult.value = new Error('git exploded')
+    const thrown = await postRevert('T-01')
+    assert.equal(thrown.status, 500)
+    const thrownBody = (await thrown.json()) as { ok: boolean; error?: string }
+    assert.equal(thrownBody.ok, false)
+    assert.equal(thrownBody.error, 'git exploded')
+
+    // 'green' stays ok:true.
+    h.revertResult.value = { result: 'green' }
+    const ok = await postRevert('T-01')
+    assert.equal(ok.status, 200)
+    assert.deepEqual(await ok.json(), { ok: true })
   } finally {
     await h.close()
   }

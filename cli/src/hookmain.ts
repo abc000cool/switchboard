@@ -15,6 +15,7 @@ import path from 'node:path'
 import {
   bgSyncPidPath,
   heartbeatPidPath,
+  PRE_COMMIT_MARKER,
   readCache,
   readConfig,
   readLocal,
@@ -39,8 +40,6 @@ import { hubPost } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { commitBlockedByLeases } from './strings.ts'
 import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody } from './wire.ts'
-
-const PRE_COMMIT_MARKER = '# installed by switchboard (L2 lease guard)'
 
 /**
  * The Stop hook runs inside an 8s platform window (settings.ts); the fetch is
@@ -202,7 +201,11 @@ function ensureLocal(root: string, sessionId: string): LocalState {
 function ensureWorkBranch(root: string, config: SwitchboardConfig, sessionId: string): string {
   const branch = currentBranch(root)
   if (branch === null) return 'unknown'
-  if (branch !== config.baseBranch) return branch
+  // 'HEAD' is rev-parse's spelling of a detached HEAD (a checked-out tag or
+  // sha). Staying detached would strand every micro-commit — bg-sync only
+  // pushes switchboard/ branches — so branch off here too; `checkout -b` from a
+  // detached HEAD keeps the checked-out commit as the branch point.
+  if (branch !== config.baseBranch && branch !== 'HEAD') return branch
   const work = `switchboard/${sessionId.slice(0, 8)}`
   if (!git(root, 'checkout', '-b', work).ok) {
     // The branch may exist from a previous session in this clone.
@@ -495,8 +498,14 @@ async function modeStop(input: HookStdin): Promise<void> {
       // tip's net work (hub reports it as syncedTip). Rebasing would replay the
       // individual micro-commits onto their squashed result and self-conflict;
       // the correct pull is a hard reset onto live. Local commits made after the
-      // synced tip keep the rebase path — a reset would discard them.
-      const resetSafe = res.syncedTip !== undefined && headContainedIn(root, res.syncedTip)
+      // synced tip keep the rebase path — a reset would discard them. So does a
+      // dirty tracked tree (a tool interrupted before its micro-commit, a human
+      // hand-edit): a hard reset would silently destroy the uncommitted edits,
+      // while the rebase path refuses on a dirty tree without starting and
+      // reports pullFailed — the pull is re-advised at the next safe point.
+      const status = git(root, 'status', '--porcelain', '--untracked-files=no')
+      const treeClean = status.ok && status.out === ''
+      const resetSafe = treeClean && res.syncedTip !== undefined && headContainedIn(root, res.syncedTip)
       const pulled = resetSafe
         ? git(root, 'reset', '--hard', `origin/${config.liveBranch}`).ok
         : git(root, 'rebase', `origin/${config.liveBranch}`).ok

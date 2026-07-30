@@ -320,7 +320,96 @@ test('revert red path: failing gate holds the revert, live and task state unchan
   assert.match(notice!.message, /held/)
 })
 
-test('divergence: behindLive counts against live tip; failed pulls collect as degraded', async () => {
+test('rename lands as delete+add: both paths in event.files, the old-path contract flagged', async () => {
+  const fx = makeFixture()
+  // A contract-defining file exists on main (and thus on live) before the sync.
+  git(fx.seed, 'checkout', 'main')
+  fs.mkdirSync(path.join(fx.seed, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(fx.seed, 'src', 'old.ts'), 'export type OldExport = { a: number }\n')
+  git(fx.seed, 'add', '.')
+  git(fx.seed, 'commit', '-m', 'add old.ts')
+  git(fx.seed, 'push', 'origin', 'main')
+  // The session branch renames it verbatim — R100 under git's default rename detection,
+  // which used to collapse the pair to the destination path alone.
+  git(fx.seed, 'checkout', fx.sessionBranch)
+  git(fx.seed, 'merge', '--no-edit', 'main')
+  git(fx.seed, 'mv', 'src/old.ts', 'src/new.ts')
+  git(fx.seed, 'commit', '-m', '[switchboard] session=sessA task=T-01 rename old to new')
+  git(fx.seed, 'push', 'origin', fx.sessionBranch)
+
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  store.mutate(
+    'contract.upsert',
+    {
+      contract: {
+        id: 'c-old',
+        kind: 'type',
+        name: 'OldExport',
+        definedIn: 'src/old.ts',
+        consumedBy: ['src/ui.tsx'],
+        version: 1,
+        lastChangedBy: null,
+        lifecycle: 'implemented',
+        parties: [],
+      },
+    },
+    T0,
+  )
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(out.result, 'green')
+  const sha = out.result === 'green' ? out.sha : ''
+
+  // Both sides of the rename are in the event, so consumers of the renamed-away
+  // definer get their contract notices and stale flags.
+  const event = store.state.syncLog.at(-1)!
+  assert.deepEqual([...event.files].sort(), ['src/a.ts', 'src/b.ts', 'src/new.ts', 'src/old.ts'])
+  assert.ok(event.contractsTouched.includes('OldExport'))
+
+  // changedFiles (resync summaries, stale checks) reports both paths too.
+  const liveTipBefore = git(fx.repo.dir, 'rev-parse', `${sha}^`)
+  assert.deepEqual((await fx.repo.changedFiles(liveTipBefore, sha)).sort(), ['src/a.ts', 'src/b.ts', 'src/new.ts', 'src/old.ts'])
+})
+
+test('revert push failure: the error carries the reason and an activity entry records it', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const synced = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(synced.result, 'green')
+  const activityBefore = store.state.activity.length
+
+  // Origin goes read-only (deploy-token expiry, branch protection): the push fails.
+  execFileSync('chmod', ['-R', 'a-w', fx.origin])
+  let out
+  try {
+    out = await performRevert(deps, { taskId: 'T-01', invoker: 'Maya (board)', reason: 'wrong data model' })
+  } finally {
+    execFileSync('chmod', ['-R', 'u+w', fx.origin])
+  }
+  assert.equal(out.result, 'error')
+  assert.equal(out.result === 'error' ? out.reason : '', 'push failed')
+
+  // The failure left a trace: an activity entry states the push failed and live is unchanged.
+  const added = store.state.activity.slice(activityBefore)
+  assert.ok(
+    added.some((e) => e.text.includes('Revert of T-01') && e.text.includes('push') && e.text.includes('failed')),
+    `no push-failure activity entry in: ${JSON.stringify(added.map((e) => e.text))}`,
+  )
+  // Task stays done (retryable), the hub clone is reset clean.
+  assert.equal(store.state.tasks['T-01']!.status, 'done')
+  assert.equal(git(fx.repo.dir, 'status', '--porcelain'), '')
+})
+
+test('divergence: behindLive counts against live tip; degraded lists stale sessions, not failed pulls', async () => {
   const fx = makeFixture()
   await readyRepo(fx)
   const store = makeStore()
@@ -336,9 +425,23 @@ test('divergence: behindLive counts against live tip; failed pulls collect as de
   assert.equal(store.state.sessions['sessB']!.sync.behindLive, 1)
   assert.deepEqual(store.state.hubHealth.degradedSessions, [])
 
+  // A failed pull is the sync-failed signal — it does NOT mark the hook tiers
+  // degraded (before this the two board badges were the same bit).
   store.mutate('session.divergence', { sessionId: 'sessB', lastPullOk: false }, T0 + 61_000)
   await updateDivergence(store, fx.repo, T0 + 62_000)
+  assert.deepEqual(store.state.hubHealth.degradedSessions, [])
+
+  // L0/L1 degraded means the hook tiers: a stale session (no hook or heartbeat
+  // traffic for 90s+) is ungated by the hub and past the L1 cache trust window.
+  store.mutate('session.status', { sessionId: 'sessB', status: 'stale' }, T0 + 63_000)
+  await updateDivergence(store, fx.repo, T0 + 64_000)
   assert.deepEqual(store.state.hubHealth.degradedSessions, ['sessB'])
+
+  // Contact resumes: the badge clears; gone sessions never appear.
+  store.mutate('session.status', { sessionId: 'sessB', status: 'active' }, T0 + 65_000)
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, T0 + 65_000)
+  await updateDivergence(store, fx.repo, T0 + 66_000)
+  assert.deepEqual(store.state.hubHealth.degradedSessions, [])
 })
 
 test('build gate: skipped commands count green', async () => {
@@ -358,4 +461,143 @@ test('build gate: timeout retries once, then reports timeout', async () => {
   assert.equal(r.result, 'timeout')
   assert.ok(Date.now() - started >= 450, 'both attempts must have run')
   assert.match(r.output, /retry/)
+})
+
+test('revert of an already-reverted task: factual reason, no raw git sequencer noise, task stays done', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const synced = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(synced.result, 'green')
+  const squashSha = synced.result === 'green' ? synced.sha : ''
+
+  // A human reverts the squash commit directly on live and pushes.
+  git(fx.seed, 'fetch', 'origin')
+  git(fx.seed, 'checkout', '-B', 'live-work', 'origin/switchboard/live')
+  git(fx.seed, 'revert', '--no-edit', squashSha)
+  git(fx.seed, 'push', 'origin', 'live-work:switchboard/live')
+
+  const out = await performRevert(deps, { taskId: 'T-01', invoker: 'Maya (board)', reason: 'dup work' })
+  assert.equal(out.result, 'error')
+  const reason = out.result === 'error' ? out.reason : ''
+  assert.match(reason, /was already reverted on switchboard\/live/)
+  assert.match(reason, /deliberately remains done/)
+  // No imperative git plumbing leaks through (§16).
+  assert.doesNotMatch(reason, /git revert --skip|--abort|hint:|use "git/)
+
+  // Retry is identical, state consistent: task done, clone clean, live untouched.
+  assert.equal(store.state.tasks['T-01']!.status, 'done')
+  assert.equal(git(fx.repo.dir, 'status', '--porcelain'), '')
+  const again = await performRevert(deps, { taskId: 'T-01', invoker: 'Maya (board)', reason: 'again' })
+  assert.equal(again.result, 'error')
+  assert.match(again.result === 'error' ? again.reason : '', /already reverted/)
+})
+
+test('revert conflicting with later work on live: factual reason names the dependency, no git hints', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const synced = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(synced.result, 'green')
+
+  // A later task rewrites src/a.ts on top of T-01's landed work.
+  git(fx.seed, 'fetch', 'origin')
+  git(fx.seed, 'checkout', '-B', 'live-work', 'origin/switchboard/live')
+  fs.writeFileSync(path.join(fx.seed, 'src', 'a.ts'), 'export const a = 42 // rewritten by T-02\n')
+  git(fx.seed, 'add', '.')
+  git(fx.seed, 'commit', '-m', 'T-02 builds on a.ts')
+  git(fx.seed, 'push', 'origin', 'live-work:switchboard/live')
+
+  const out = await performRevert(deps, { taskId: 'T-01', invoker: 'Maya (board)', reason: 'wrong model' })
+  assert.equal(out.result, 'error')
+  const reason = out.result === 'error' ? out.reason : ''
+  assert.match(reason, /later commits on switchboard\/live build on/)
+  assert.match(reason, /deliberately remains done/)
+  assert.doesNotMatch(reason, /hint:|after resolving|git add/)
+
+  assert.equal(store.state.tasks['T-01']!.status, 'done')
+  assert.equal(git(fx.repo.dir, 'status', '--porcelain'), '')
+  // The activity feed carries the same factual reason, not sequencer output.
+  const entry = store.state.activity.find((e) => /Revert of T-01 did not complete/.test(e.text))
+  assert.ok(entry)
+  assert.doesNotMatch(entry!.text, /hint:/)
+})
+
+test('freshness guard: a force-pushed session branch skips the retry stall, states the rewrite, and clears at the next attempt', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx) // the hub clone fetched fx.branchTip here — the object is in its store
+
+  // The agent amends the tip micro-commit and force-pushes: origin's history rewrites.
+  git(fx.seed, 'commit', '--amend', '-m', '[switchboard] session=sessA task=T-01 add b (amended)')
+  git(fx.seed, 'push', '--force', 'origin', fx.sessionBranch)
+  const amendedTip = git(fx.seed, 'rev-parse', 'HEAD')
+
+  const store = makeStore()
+  seedBoard(store, fx)
+  // The lease still reports the pre-amend sha as the last micro-commit.
+  const leaseId = Object.values(store.state.leases)[0]!.id
+  store.mutate('lease.commitRange', { leaseId, commitRange: { from: fx.mainSha, to: fx.branchTip } }, T0)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = { ...makeDeps(store, fx.repo, 'exit 0', jobs), config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 1_500 } }
+  const started = Date.now()
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  const elapsed = Date.now() - started
+  assert.equal(out.result, 'error')
+  const reason = out.result === 'error' ? out.reason : ''
+  assert.match(reason, /history of origin\/switchboard\/sessA000 changed/)
+  assert.match(reason, /next release attempt syncs from the fetched tip/)
+  assert.doesNotMatch(reason, /push has not reached origin/, 'the push DID reach origin; the old remedy misled')
+  assert.ok(elapsed < 1_500, `rewrite detection must skip the ${1_500}ms-per-attempt retry loop (took ${elapsed}ms)`)
+
+  // Task and lease unchanged; the freshness floor moved to the fetched tip.
+  assert.equal(store.state.tasks['T-01']!.status, 'in_progress')
+  assert.equal(store.state.leases[leaseId]!.status, 'held')
+  assert.equal(store.state.leases[leaseId]!.commitRange!.to, amendedTip)
+
+  // The next release attempt proceeds with the fetched tip and goes green.
+  const retry = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(retry.result, 'green')
+  assert.equal(store.state.tasks['T-01']!.status, 'done')
+})
+
+test('freshness guard: a reported sha absent from origin retries briefly, states both possibilities, and clears at the next attempt', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  // A micro-commit that exists only on the agent clone — its bg push never lands.
+  fs.writeFileSync(path.join(fx.seed, 'src', 'c.ts'), 'export const c = 3\n')
+  git(fx.seed, 'add', '.')
+  git(fx.seed, 'commit', '-m', '[switchboard] session=sessA task=T-01 add c (never pushed)')
+  const unpushedSha = git(fx.seed, 'rev-parse', 'HEAD')
+  git(fx.seed, 'reset', '--hard', 'HEAD~1')
+
+  const leaseId = Object.values(store.state.leases)[0]!.id
+  store.mutate('lease.commitRange', { leaseId, commitRange: { from: fx.mainSha, to: unpushedSha } }, T0)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = { ...makeDeps(store, fx.repo, 'exit 0', jobs), config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 25 } }
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(out.result, 'error')
+  const reason = out.result === 'error' ? out.reason : ''
+  assert.match(reason, /does not contain the last reported micro-commit/)
+  assert.match(reason, /push has not reached origin, or the branch history changed/)
+  assert.match(reason, /next release attempt syncs from the fetched tip/)
+
+  // The floor moved to what origin actually has; the retry goes green from there.
+  assert.equal(store.state.leases[leaseId]!.commitRange!.to, fx.branchTip)
+  const activityLine = store.state.activity.find((e) => /was not attempted/.test(e.text))
+  assert.ok(activityLine, 'the skipped sync is stated in the activity feed')
+  const retry = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(retry.result, 'green')
 })

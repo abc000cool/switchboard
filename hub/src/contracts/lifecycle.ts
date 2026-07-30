@@ -121,7 +121,18 @@ export function proposeContract(store: Store, args: ProposeContractArgs): Contra
         parties: [],
       }
   store.mutate('contract.upsert', { contract }, now)
-  const parties = [...new Set([...sessionsOnContract(store.state, id), sessionId])]
+  // Greenfield proposal (§10's flagship case — agreeing on the interface before
+  // either side writes code): no definer or consumer exists yet, so the code
+  // graph names nobody. Every live session is party to it — the broadcast reaches
+  // the room and the all-heard settle rule is no longer vacuously true for a
+  // parties list of one.
+  const greenfield = contract.definedIn === '' && contract.consumedBy.length === 0
+  const roomParties = greenfield
+    ? Object.values(store.state.sessions)
+        .filter((s) => s.status !== 'gone')
+        .map((s) => s.id)
+    : []
+  const parties = [...new Set([...sessionsOnContract(store.state, id), ...roomParties, sessionId])]
   store.mutate('contract.update', { contractId: id, patch: { parties } }, now)
   const updated = store.state.contracts[id] as Contract
 
@@ -212,9 +223,14 @@ export function respondContract(store: Store, args: RespondContractArgs): Respon
   }
 
   const settleSeconds = DEFAULT_SETTLE_SECONDS
+  // The amender now authors the live proposal content: lastChangedBy moves to it,
+  // so the settle sweep's authored-it exemption applies to the amender and the
+  // ORIGINAL proposer must actually hear the amendment (or the window must expire)
+  // before all-heard can settle — otherwise every amendment self-settles on the
+  // next 1s sweep with the pushback still undelivered.
   store.mutate(
     'contract.update',
-    { contractId: contract.id, patch: { settlesAt: now + settleSeconds * 1000 } },
+    { contractId: contract.id, patch: { settlesAt: now + settleSeconds * 1000, lastChangedBy: sessionId } },
     now,
   )
   store.mutate('session.touch', { sessionId, at: now }, now)
@@ -245,6 +261,64 @@ export function respondContract(store: Store, args: RespondContractArgs): Respon
   markResponderHeard()
   addActivity(store, message, sessionId, 'info', now)
   return { ok: true, contract: updated }
+}
+
+export type JoinOpenProposalsArgs = {
+  sessionId: string
+  /** Paths the joiner's new work touches (a claimed task's suggestedPaths); empty for a bare registration. */
+  paths: string[]
+  /** A newly-registered live session joins open greenfield proposals (room-wide parties). */
+  newSession?: boolean
+  now: number
+  newId: () => string
+}
+
+/**
+ * Late joiner (§11): a session whose newly-claimed task touches an open proposal's
+ * definer or a consumer — or a session registering mid-window, for greenfield
+ * proposals whose parties are the whole room — becomes a party and receives the
+ * proposal with the remaining window stated. Its undelivered copy parks the
+ * all-heard settle until it is drained, exactly like any original party's.
+ */
+export function joinOpenProposals(store: Store, args: JoinOpenProposalsArgs): void {
+  const { sessionId, paths, now, newId } = args
+  if (!store.state.sessions[sessionId]) return
+  for (const contract of Object.values(store.state.contracts)) {
+    if (contract.lifecycle !== 'proposed') continue
+    if (contract.parties.includes(sessionId)) continue
+    const greenfield = contract.definedIn === '' && contract.consumedBy.length === 0
+    const touches = paths.some((p) => p === contract.definedIn || contract.consumedBy.includes(p))
+    if (!touches && !(greenfield && args.newSession)) continue
+    store.mutate(
+      'contract.update',
+      { contractId: contract.id, patch: { parties: [...contract.parties, sessionId] } },
+      now,
+    )
+    const updated = store.state.contracts[contract.id] as Contract
+    const remainingSeconds =
+      updated.settlesAt !== undefined
+        ? Math.max(0, Math.round((updated.settlesAt - now) / 1000))
+        : DEFAULT_SETTLE_SECONDS
+    toSession(
+      store,
+      sessionId,
+      {
+        id: newId(),
+        kind: 'contract_proposed',
+        severity: 'warn',
+        message: contractProposed({
+          contract: updated,
+          proposer: sessionRef(store.state, updated.lastChangedBy ?? ''),
+          settleSeconds: remainingSeconds,
+        }),
+        relatedSessionId: updated.lastChangedBy ?? undefined,
+        contractName: updated.name,
+        relatedPaths: [updated.definedIn, ...updated.consumedBy].filter((p) => p !== ''),
+        at: now,
+      },
+      now,
+    )
+  }
 }
 
 /**
@@ -279,6 +353,9 @@ export function settleSweep(store: Store, now: number, newId: () => string): Con
         )
       })
     }
+    // With no party other than the author, all-heard is vacuous (a solo session,
+    // or a gap in party computation): only window expiry settles such a proposal.
+    if (contract.parties.every((pid) => pid === contract.lastChangedBy)) allHeard = false
     if (!windowClosed && !allHeard) continue
 
     store.mutate('contract.update', { contractId: contract.id, patch: { lifecycle: 'agreed' } }, now)

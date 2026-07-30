@@ -14,6 +14,7 @@ import path from "node:path";
 function switchboardDir(root) {
   return path.join(root, ".switchboard");
 }
+var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
 function readJsonFile(file) {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
@@ -133,7 +134,7 @@ var PROTOCOL_VERSION = 2;
 
 // src/hub.ts
 var HUB_TIMEOUT_MS = 2500;
-async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
+async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
   try {
     const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
       method: "POST",
@@ -144,11 +145,21 @@ async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs)
     });
-    if (!res.ok) return null;
-    return await res.json();
+    let parsed = null;
+    try {
+      parsed = await res.json();
+    } catch {
+      parsed = null;
+    }
+    return { status: res.status, body: parsed };
   } catch {
     return null;
   }
+}
+async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
+  const reply = await hubPostRaw(hubUrl, pathName, body, timeoutMs);
+  if (reply === null || reply.status < 200 || reply.status >= 300) return null;
+  return reply.body;
 }
 
 // src/strings.ts
@@ -177,6 +188,9 @@ function cacheIsFresh(cache, now) {
 function heldByOther(cache, relPath, now, ownSessionIds2) {
   const entry = cache.leases?.[relPath];
   if (!entry) return null;
+  if (typeof entry.sessionId !== "string" || typeof entry.humanName !== "string" || typeof entry.expiresAt !== "number" || !Number.isFinite(entry.expiresAt)) {
+    return null;
+  }
   if (entry.expiresAt <= now) return null;
   if (ownSessionIds2.includes(entry.sessionId)) return null;
   return { path: relPath, holderName: entry.humanName, expiresAt: entry.expiresAt };
@@ -201,7 +215,6 @@ function stagedLeaseViolations(args) {
 }
 
 // src/hookmain.ts
-var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
 var STOP_FETCH_TIMEOUT_MS = 3e3;
 var HEARTBEAT_INTERVAL_MS = (() => {
   const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
@@ -324,7 +337,7 @@ function ensureLocal(root, sessionId) {
 function ensureWorkBranch(root, config, sessionId) {
   const branch = currentBranch(root);
   if (branch === null) return "unknown";
-  if (branch !== config.baseBranch) return branch;
+  if (branch !== config.baseBranch && branch !== "HEAD") return branch;
   const work = `switchboard/${sessionId.slice(0, 8)}`;
   if (!git(root, "checkout", "-b", work).ok) {
     if (!git(root, "checkout", work).ok) return branch;
@@ -549,7 +562,9 @@ async function modeStop(input) {
   if (res?.pullAdvised) {
     const fetched = gitTimed(root, STOP_FETCH_TIMEOUT_MS, "fetch", "origin", config.liveBranch).ok;
     if (fetched) {
-      const resetSafe = res.syncedTip !== void 0 && headContainedIn(root, res.syncedTip);
+      const status = git(root, "status", "--porcelain", "--untracked-files=no");
+      const treeClean = status.ok && status.out === "";
+      const resetSafe = treeClean && res.syncedTip !== void 0 && headContainedIn(root, res.syncedTip);
       const pulled = resetSafe ? git(root, "reset", "--hard", `origin/${config.liveBranch}`).ok : git(root, "rebase", `origin/${config.liveBranch}`).ok;
       if (!pulled) {
         if (!resetSafe) git(root, "rebase", "--abort");

@@ -275,7 +275,10 @@ but flagged on the board, and MCP binding follows the most recent active session
   the revert commit for the (session, task) commitRange, runs the same build gate, pushes,
   broadcasts, returns task to open, frees lease, fires stale-context flags at dependents.
 - **First run:** `switchboard-hub start --repo <git-url> --base main` clones, creates
-  `switchboard/live` from base if missing, pushes it, parses contracts.
+  `switchboard/live` from base if missing, pushes it, parses contracts. The contract
+  parser's consumer graph resolves one import hop: a file importing through a barrel
+  (an `index.ts` re-export) is recorded as consuming the barrel file, so drift notices
+  for barrel-routed contracts land on the barrel rather than its transitive importers.
 
 Origin note: `switchboard/*` branches are namespaced on the team's real remote; the hub
 needs push access to `switchboard/live` only (a fine-grained deploy token or the operator's

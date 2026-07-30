@@ -54,7 +54,8 @@ export type BoardDeps = {
   boardKey: string
   actions: {
     resync: (sessionId: string) => Promise<void>
-    revert: (taskId: string, reason: string) => Promise<void>
+    /** Returns the sync engine's outcome; anything but 'green' is surfaced as ok:false. */
+    revert: (taskId: string, reason: string) => Promise<{ result: string; reason?: string }>
     note: (text: string, toSessionId?: string) => void
   }
 }
@@ -186,7 +187,18 @@ export function createBoardRoutes(deps: BoardDeps): {
             sendJson(res, 400, { ok: false, error: 'A revert action carries a non-empty reason.' })
             return
           }
-          await deps.actions.revert(body.taskId, body.reason.trim())
+          // A revert that did not land is not a success: performRevert answers
+          // 'error' (bad task, not-done task, fetch/push failure) or 'red' (the
+          // build gate held it, with its own notices already queued) — both reach
+          // the operator as ok:false instead of a silent no-op.
+          const result = await deps.actions.revert(body.taskId, body.reason.trim())
+          if (result.result !== 'green') {
+            sendJson(res, result.result === 'error' ? 409 : 200, {
+              ok: false,
+              error: result.reason ?? `The revert did not land: the build gate result was ${result.result}.`,
+            })
+            return
+          }
           break
         }
         case 'note': {

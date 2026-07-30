@@ -14,7 +14,22 @@ export function mergedSummary(args: { fileCount: number; liveBranch: string; sha
   return `${args.fileCount} file${args.fileCount === 1 ? '' : 's'} merged to ${args.liveBranch} at ${args.sha.slice(0, 8)}.`
 }
 
-/** The fetched session-branch tip is missing the last hook-reported micro-commit (§5). */
-export function behindOrigin(args: { branch: string; reportedSha: string }): string {
-  return `origin/${args.branch} does not contain the last reported micro-commit ${args.reportedSha.slice(0, 8)}; the session-branch push has not reached origin. The lease and the task are unchanged; a later release retries the sync`
+/** The reported micro-commit is in the hub clone yet origin's ref no longer contains it (§5): rewritten history. */
+export function branchHistoryRewritten(args: { branch: string; reportedSha: string; tipSha: string }): string {
+  return `the history of origin/${args.branch} changed: the last reported micro-commit ${args.reportedSha.slice(0, 8)} is no longer contained in the fetched tip ${args.tipSha.slice(0, 8)}. The lease and the task are unchanged; the next release attempt syncs from the fetched tip`
+}
+
+/** The reported micro-commit is absent from origin after re-fetches (§5): a lagging push or a rewritten branch — indistinguishable from the hub side. */
+export function reportedShaMissing(args: { branch: string; reportedSha: string; tipSha: string }): string {
+  return `origin/${args.branch} does not contain the last reported micro-commit ${args.reportedSha.slice(0, 8)} after repeated fetches: the session-branch push has not reached origin, or the branch history changed. The lease and the task are unchanged; the next release attempt syncs from the fetched tip ${args.tipSha.slice(0, 8)}`
+}
+
+/** git revert came back empty (§7): the commit's changes are already absent from live. */
+export function revertAlreadyUndone(args: { taskId: string; sha: string; liveBranch: string }): string {
+  return `commit ${args.sha.slice(0, 8)} (the ${args.taskId} squash) was already reverted on ${args.liveBranch}, so a new revert produces no changes. ${args.liveBranch} is unchanged, and ${args.taskId} deliberately remains done — its sync landed and stays on the record`
+}
+
+/** git revert conflicted (§7): later commits on live build on the reverted work. */
+export function revertConflictsWithLaterWork(args: { taskId: string; sha: string; liveBranch: string }): string {
+  return `later commits on ${args.liveBranch} build on commit ${args.sha.slice(0, 8)} (the ${args.taskId} squash), and reverting it conflicts with them. The hub clone was reset clean; ${args.liveBranch} is unchanged, and ${args.taskId} deliberately remains done`
 }

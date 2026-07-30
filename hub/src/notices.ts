@@ -32,18 +32,44 @@ export const PRIORITY: Record<NoticeKind, number> = {
 }
 
 /**
+ * State-warning kinds where §17 rule-3 newest-wins dedup applies on the bare
+ * (kind, relatedSessionId, contractName) key: the facts in a newer notice
+ * supersede an older one with the same key. Content-carrying kinds — 'info',
+ * 'finding', 'help_wanted', fed by hub_send_note / hub_report_finding / board
+ * notes — share a key WITHOUT sharing content, so for them the message text
+ * joins the key: two distinct notes both queue; only a literal repeat collapses.
+ */
+const NEWEST_WINS = new Set<NoticeKind>([
+  'overlap_denied',
+  'semantic_conflict',
+  'stale_context',
+  'peer_disconnected',
+  'peer_reconnected',
+  'contract_proposed',
+  'contract_changed',
+  'sequencing',
+  'sync_event',
+  'agent_error',
+  'progress',
+])
+
+/**
  * Queue a notice with §17 rule-3 dedup: an undelivered notice with the same
  * (kind, relatedSessionId, contractName) for the same recipient is replaced —
- * the same contract warning never ships twice; newest wins.
+ * the same contract warning never ships twice; newest wins. For content-carrying
+ * kinds (everything outside NEWEST_WINS) the key also includes the message text,
+ * so distinct free-form messages are never destroyed by a later one.
  */
 export function queueNotice(store: Store, notice: Notice, now: number): void {
+  const contentKeyed = !NEWEST_WINS.has(notice.kind)
   const dup = store.state.notices.find(
     (n) =>
       !n.delivered &&
       n.toSessionId === notice.toSessionId &&
       n.kind === notice.kind &&
       n.relatedSessionId === notice.relatedSessionId &&
-      n.contractName === notice.contractName,
+      n.contractName === notice.contractName &&
+      (!contentKeyed || n.message === notice.message),
   )
   if (dup) {
     store.mutate('notice.replace', { removeIds: [dup.id], notice }, now)

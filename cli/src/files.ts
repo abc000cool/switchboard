@@ -35,6 +35,13 @@ export function switchboardDir(root: string): string {
   return path.join(root, '.switchboard')
 }
 
+/**
+ * Marker line in the .git/hooks/pre-commit file the session-start hook installs.
+ * Install (hookmain) and removal (uninstall) both key on it, so a pre-commit
+ * hook that belongs to somebody else is never overwritten or deleted.
+ */
+export const PRE_COMMIT_MARKER = '# installed by switchboard (L2 lease guard)'
+
 export function readJsonFile<T>(file: string): T | null {
   try {
     return JSON.parse(readFileSync(file, 'utf8')) as T

@@ -11,7 +11,7 @@ import type { Contract, SyncEvent } from '../types.ts'
 import { activeSessions } from '../sessions.ts'
 import { toSession } from '../routing.ts'
 import { staleContext } from '../messages.ts'
-import { sessionIntent, type SlowPathDeps } from './queue.ts'
+import { heldPathsOf, sessionIntent, type SlowPathDeps } from './queue.ts'
 import { resyncAdvisory, staleContractDetail } from './strings.ts'
 
 export type StaleCheckPayload = { syncEventId: string }
@@ -40,9 +40,14 @@ export async function runStaleCheck(deps: SlowPathDeps, payload: StaleCheckPaylo
     const now = deps.now()
     const intent = sessionIntent(state, session.id, now)
     const task = session.currentTaskId ? state.tasks[session.currentTaskId] : undefined
+    // Held paths per §13: a live lease on a consumer file is the strongest signal a
+    // session builds on the contract — task-less sessions (or tasks whose suggested
+    // paths omit the file) are still covered. heldPathsOf excludes expired leases.
+    const held = heldPathsOf(state, session.id, now)
     const consumes = (c: Contract) => task?.suggestedPaths.some((p) => c.consumedBy.includes(p)) ?? false
+    const holds = (c: Contract) => held.some((p) => c.consumedBy.includes(p))
     const mentions = (c: Contract) => intent !== '' && intent.toLowerCase().includes(c.name.toLowerCase())
-    const hits = changedContracts.filter((c) => consumes(c) || mentions(c))
+    const hits = changedContracts.filter((c) => consumes(c) || holds(c) || mentions(c))
 
     for (const contract of hits) queueStaleNotice(deps, event, session.id, contract)
 

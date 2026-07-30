@@ -104,6 +104,8 @@ const store = new Store(
 
 const syncCalls: { sessionId: string; taskId: string | null; trigger: string }[] = []
 const revertCalls: { taskId: string; invoker: string; reason: string }[] = []
+/** One-shot override for the next performRevert call (engine outcome shapes). */
+let nextRevertOutcome: { result: string; reason?: string } | null = null
 // The fake honors the real engine contract: typed results, and on green the ENGINE
 // releases the lease and drains deferred edits (sync/engine.ts does this in prod).
 let nextSyncOutcome: 'green' | 'red' = 'green'
@@ -138,6 +140,11 @@ const deps: McpDeps = {
   },
   performRevert: async (args) => {
     revertCalls.push(args)
+    if (nextRevertOutcome) {
+      const out = nextRevertOutcome
+      nextRevertOutcome = null
+      return out
+    }
     return { result: `${args.taskId} was reverted by ${args.invoker}. Reason given: ${args.reason}.` }
   },
   resyncSummary: async (sessionId) => `Since the last sync for session ${sessionId.slice(0, 8)}: 3 files changed, 1 contract agreed, T-09 done.`,
@@ -468,4 +475,171 @@ test('hub_respond_contract accept is recorded; settling stays with the sweep', a
     arguments: { contractName: 'GET /nope', response: 'accept' },
   })
   assert.equal((missing.structuredContent as { ok: boolean }).ok, false)
+})
+
+test('a refused hub_claim_task runs no boundary sync and leaves the in-progress task untouched (§5)', async () => {
+  // From the red-gate test: SESS_A is in_progress on T-RED with lease-red held.
+  assert.equal(store.state.tasks['T-RED']?.status, 'in_progress')
+  assert.equal(sessionOf(SESS_A).currentTaskId, 'T-RED')
+  const syncsBefore = syncCalls.length
+
+  // Nonexistent target.
+  const missing = await client.callTool({ name: 'hub_claim_task', arguments: { taskId: 'T-99' } })
+  const missingStructured = missing.structuredContent as { claimed: boolean; detail: string }
+  assert.equal(missingStructured.claimed, false)
+  assert.match(missingStructured.detail, /No task T-99 on the board/)
+
+  // Done target.
+  const done = await client.callTool({ name: 'hub_claim_task', arguments: { taskId: 'T-01' } })
+  assert.equal((done.structuredContent as { claimed: boolean }).claimed, false)
+  assert.match((done.structuredContent as { detail: string }).detail, /T-01 is done/)
+
+  // Target blocked by a dependency that is NOT the caller's own in-progress task.
+  createTask(store, { id: 'T-X', title: 'Open dep', area: 'backend' }, clockNow)
+  createTask(store, { id: 'T-Y', title: 'Blocked work', area: 'backend', dependsOn: ['T-X'] }, clockNow)
+  const blocked = await client.callTool({ name: 'hub_claim_task', arguments: { taskId: 'T-Y' } })
+  assert.equal((blocked.structuredContent as { claimed: boolean }).claimed, false)
+  assert.match((blocked.structuredContent as { detail: string }).detail, /T-Y depends on T-X/)
+
+  // No refusal force-completed, published, or released anything.
+  assert.equal(syncCalls.length, syncsBefore, 'no boundary sync ran for a refused claim')
+  assert.equal(store.state.tasks['T-RED']?.status, 'in_progress')
+  assert.equal(store.state.tasks['T-RED']?.claimedBy, SESS_A)
+  assert.equal(sessionOf(SESS_A).currentTaskId, 'T-RED')
+  assert.equal(store.state.leases['lease-red']?.status, 'held')
+})
+
+test('claiming a task whose only unmet dep is the caller\'s own in-progress task closes the boundary and succeeds', async () => {
+  createTask(store, { id: 'T-NEXT', title: 'Follow-on work', area: 'backend', dependsOn: ['T-RED'] }, clockNow)
+  const syncsBefore = syncCalls.length
+
+  const result = await client.callTool({ name: 'hub_claim_task', arguments: { taskId: 'T-NEXT' } })
+  const structured = result.structuredContent as { claimed: boolean }
+  assert.equal(structured.claimed, true)
+
+  // The boundary sync ran for the previous task, which is now genuinely done.
+  assert.equal(syncCalls.length, syncsBefore + 1)
+  assert.deepEqual(syncCalls.at(-1), { sessionId: SESS_A, taskId: 'T-RED', trigger: 'claim_next' })
+  assert.equal(store.state.tasks['T-RED']?.status, 'done')
+  assert.equal(store.state.tasks['T-NEXT']?.status, 'in_progress')
+  assert.equal(store.state.tasks['T-NEXT']?.claimedBy, SESS_A)
+  assert.equal(sessionOf(SESS_A).currentTaskId, 'T-NEXT')
+})
+
+test('hub_revert_session_task maps engine error and red outcomes to factual lines, never bare tokens', async () => {
+  nextRevertOutcome = { result: 'error', reason: 'T-02 has no synced commits on switchboard/live' }
+  const errored = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: 'T-02', reason: 'trying to roll back my own wip' },
+  })
+  const erroredStructured = errored.structuredContent as { result: string }
+  assert.equal(erroredStructured.result, 'The revert did not complete: T-02 has no synced commits on switchboard/live.')
+  const text = String((errored.content as { text: string }[])[0]?.text)
+  assert.match(text, /has no synced commits on switchboard\/live/)
+  assert.notEqual(text, 'error')
+
+  nextRevertOutcome = { result: 'red' }
+  const red = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: 'T-02', reason: 'second attempt' },
+  })
+  assert.match((red.structuredContent as { result: string }).result, /failed the build gate and is held/)
+})
+
+test('hub_get_contract on a name shared across kinds returns every match, kind-qualified', async () => {
+  for (const [id, kind, lifecycle, version, shape] of [
+    ['c-dup-type', 'type', 'implemented', 2, '{ id: string; qty: number }'],
+    ['c-dup-env', 'env_var', 'proposed', 1, 'CART_ITEM_LIMIT: number'],
+  ] as const) {
+    store.mutate(
+      'contract.upsert',
+      {
+        contract: {
+          id,
+          kind,
+          name: 'CartItem',
+          definedIn: kind === 'type' ? 'src/types.ts' : '',
+          consumedBy: [],
+          version,
+          lastChangedBy: null,
+          lifecycle,
+          proposedShape: shape,
+          parties: [],
+        },
+      },
+      clockNow,
+    )
+  }
+
+  const res = await client.callTool({ name: 'hub_get_contract', arguments: { name: 'CartItem' } })
+  const structured = res.structuredContent as {
+    found: boolean
+    matches?: { kind: string; lifecycle: string; version: number }[]
+  }
+  assert.equal(structured.found, true)
+  assert.equal(structured.matches?.length, 2, 'both contracts sharing the name are returned')
+  assert.deepEqual(structured.matches!.map((m) => m.kind).sort(), ['env_var', 'type'])
+
+  const text = String((res.content as { text: string }[])[0]?.text)
+  assert.match(text, /2 contracts share the name CartItem: type, env_var/)
+  assert.match(text, /\(type\) is implemented/)
+  assert.match(text, /\(env_var\) is proposed/, 'the open proposal is reachable by name, not hidden')
+})
+
+test('hub_revert_session_task refuses an empty or whitespace reason before any engine call', async () => {
+  const callsBefore = revertCalls.length
+
+  const blank = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: 'T-01', reason: '   ' },
+  })
+  const blankText = (blank.structuredContent as { result: string }).result
+  assert.match(blankText, /The revert did not run: the reason given is empty/)
+  assert.match(blankText, /what was reverted and why/)
+
+  // The zod schema refuses '' at the boundary — an MCP-level error, never a revert.
+  const empty = await client
+    .callTool({ name: 'hub_revert_session_task', arguments: { taskId: 'T-01', reason: '' } })
+    .catch((err: unknown) => err)
+  const refusedAtSchema =
+    empty instanceof Error || (empty as { isError?: boolean }).isError === true
+  assert.ok(refusedAtSchema, 'an empty reason never reaches the tool body')
+
+  assert.equal(revertCalls.length, callsBefore, 'no revert ran for an empty reason')
+})
+
+test('hub_send_note to a gone session states it is gone and lands on the dashboard only', async () => {
+  const SESS_C = 'cccccccc-1111-2222-3333-444444444444'
+  registerSession(
+    store,
+    { sessionId: SESS_C, cloneId: 'clone-c', machine: 'c-mbp', at: clockNow, humanName: 'Bela', cwd: '/repo', workBranch: 'switchboard/cccccccc', baseSha: 'abc1234', agentKind: 'claude-code' },
+    clockNow,
+  )
+  store.mutate('session.status', { sessionId: SESS_C, status: 'gone' }, clockNow)
+  const dashBefore = store.state.notices.filter((n) => n.toSessionId === 'dashboard').length
+
+  const res = await client.callTool({
+    name: 'hub_send_note',
+    arguments: { text: 'heads up on the cart types', toSessionId: SESS_C },
+  })
+  const structured = res.structuredContent as {
+    queued: boolean
+    recipientSessionIds: string[]
+    room: boolean
+    detail?: string
+  }
+  assert.equal(structured.queued, true)
+  assert.deepEqual(structured.recipientSessionIds, [], 'never reported as queued for the gone session')
+  assert.match(String(structured.detail), /Bela's session is gone/)
+  assert.match(String(structured.detail), /dashboard only/)
+
+  assert.equal(
+    noticesFor(SESS_C).filter((n) => /cart types/.test(n.message)).length,
+    0,
+    'nothing sits undeliverable in the gone session queue',
+  )
+  const dashboard = store.state.notices.filter((n) => n.toSessionId === 'dashboard')
+  assert.ok(dashboard.length > dashBefore)
+  assert.ok(dashboard.some((n) => /cart types/.test(n.message)), 'the note itself reached the dashboard')
+  assert.ok(store.state.activity.some((e) => /cart types/.test(e.text)), 'the exchange stays visible (§20)')
 })

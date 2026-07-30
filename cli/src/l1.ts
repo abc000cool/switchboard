@@ -21,6 +21,17 @@ function heldByOther(
 ): LeaseViolation | null {
   const entry = cache.leases?.[relPath]
   if (!entry) return null
+  // A malformed entry (hub-side shape bug, protocol skew) is untrustworthy cache
+  // data and fails OPEN like every other corruption in this tier (§21) — never a
+  // deny that reads "leased by undefined's session until NaN:NaN".
+  if (
+    typeof entry.sessionId !== 'string' ||
+    typeof entry.humanName !== 'string' ||
+    typeof entry.expiresAt !== 'number' ||
+    !Number.isFinite(entry.expiresAt)
+  ) {
+    return null
+  }
   if (entry.expiresAt <= now) return null
   if (ownSessionIds.includes(entry.sessionId)) return null
   return { path: relPath, holderName: entry.humanName, expiresAt: entry.expiresAt }

@@ -10,6 +10,7 @@ import path from "node:path";
 function switchboardDir(root) {
   return path.join(root, ".switchboard");
 }
+var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
 function readJsonFile(file) {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
@@ -51,7 +52,7 @@ var PROTOCOL_VERSION = 2;
 
 // src/hub.ts
 var HUB_TIMEOUT_MS = 2500;
-async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
+async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
   try {
     const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
       method: "POST",
@@ -62,8 +63,13 @@ async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs)
     });
-    if (!res.ok) return null;
-    return await res.json();
+    let parsed = null;
+    try {
+      parsed = await res.json();
+    } catch {
+      parsed = null;
+    }
+    return { status: res.status, body: parsed };
   } catch {
     return null;
   }
@@ -209,8 +215,14 @@ function runInit(args) {
   writeJsonFile(configPath(root), config);
   mkdirSync2(switchboardDir(root), { recursive: true });
   copyFileSync(hookBundle, path2.join(switchboardDir(root), "hook.mjs"));
-  const existing = readJsonFile(settingsPath(root));
-  writeJsonFile(settingsPath(root), mergeSettings(existing, config.hubUrl));
+  const settingsFile = settingsPath(root);
+  const existing = readJsonFile(settingsFile);
+  if (existing === null && existsSync(settingsFile)) {
+    const backupFile = `${settingsFile}.switchboard-backup`;
+    copyFileSync(settingsFile, backupFile);
+    console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
+  }
+  writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl));
   appendGitignore(root);
   console.log(`switchboard installed in ${root}`);
   console.log(`  hub:        ${config.hubUrl}`);
@@ -236,7 +248,20 @@ function runUninstall(root) {
     }
   }
   rmSync(switchboardDir(root), { recursive: true, force: true });
+  let guardRemoved = false;
+  const gitDir = git(root, "rev-parse", "--git-dir");
+  if (gitDir.ok) {
+    const hookFile = path2.resolve(root, gitDir.out, "hooks", "pre-commit");
+    try {
+      if (readFileSync2(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
+        rmSync(hookFile, { force: true });
+        guardRemoved = true;
+      }
+    } catch {
+    }
+  }
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`);
+  if (guardRemoved) console.log("The switchboard pre-commit guard was removed from .git/hooks/.");
   console.log("The .gitignore entries and any switchboard/* git branches were left in place.");
   return 0;
 }
@@ -294,7 +319,7 @@ async function cmdInit(argv) {
 }
 async function cmdProfile(argv) {
   const hubFlagAt = argv.indexOf("--hub");
-  const positional = argv.filter((a, i) => !a.startsWith("--") && i !== hubFlagAt + 1);
+  const positional = argv.filter((a, i) => !a.startsWith("--") && (hubFlagAt < 0 || i !== hubFlagAt + 1));
   const raw = positional.join(" ").trim();
   if (raw.length === 0) {
     console.error('profile needs the freeform text: switchboard profile "backend, owns the API layer, ..."');
@@ -307,9 +332,14 @@ async function cmdProfile(argv) {
     return 1;
   }
   const humanName = gitUserName(root) ?? os.userInfo().username;
-  const res = await hubPost(hubUrl, "/v1/profile", { humanName, raw }, 5e3);
+  const res = await hubPostRaw(hubUrl, "/v1/profile", { humanName, raw }, 5e3);
   if (res === null) {
-    console.error(`the hub at ${hubUrl} did not accept the profile (unreachable or non-2xx)`);
+    console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`);
+    return 1;
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const detail = res.body?.detail ?? res.body?.error;
+    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`);
     return 1;
   }
   console.log(`profile stored for ${humanName}`);
@@ -340,12 +370,17 @@ async function cmdTask(argv) {
     suggestedPaths: (flagValue(argv, "paths") ?? "").split(",").map((p) => p.trim()).filter(Boolean),
     dependsOn: (flagValue(argv, "depends") ?? "").split(",").map((p) => p.trim()).filter(Boolean)
   };
-  const res = await hubPost(hubUrl, "/v1/tasks", body, 5e3);
-  if (res === null || !res.ok) {
-    console.error(res?.detail ?? `the hub at ${hubUrl} did not accept the task (unreachable or non-2xx)`);
+  const res = await hubPostRaw(hubUrl, "/v1/tasks", body, 5e3);
+  if (res === null) {
+    console.error(`the hub at ${hubUrl} is unreachable; the task was not created`);
     return 1;
   }
-  console.log(`created ${res.taskId}: ${title}`);
+  if (res.status < 200 || res.status >= 300 || !res.body?.ok) {
+    const detail = res.body?.detail ?? res.body?.error;
+    console.error(detail ?? `the hub at ${hubUrl} did not accept the task (HTTP ${res.status})`);
+    return 1;
+  }
+  console.log(`created ${res.body.taskId}: ${title}`);
   return 0;
 }
 async function cmdStatus() {

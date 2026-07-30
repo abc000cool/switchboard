@@ -11,7 +11,7 @@ import type { Store } from '../state.ts'
 import { ownLease, releaseLease } from '../leases.ts'
 import { toRoom, toSession } from '../routing.ts'
 import { buildGateRed, buildGateTimeout, sequencingFreed, syncEventLine } from '../messages.ts'
-import { behindOrigin, mergedSummary } from './strings.ts'
+import { branchHistoryRewritten, mergedSummary, reportedShaMissing } from './strings.ts'
 import { NO_CHANGES, type HubRepo } from './git.ts'
 import type { runGate } from './buildgate.ts'
 
@@ -25,7 +25,7 @@ export type SyncDeps = {
     buildCmd?: string
     testCmd?: string
     gateTimeoutMs: number
-    /** Delay between tip-freshness re-fetches while an in-flight bg push lands (default 2s). */
+    /** Delay between tip-freshness re-fetches while an in-flight bg push lands (default 1s). */
     refetchDelayMs?: number
   }
   enqueue: (job: { kind: string; payload: unknown }) => void
@@ -129,35 +129,62 @@ export async function performSync(
   // detached bg-sync, so origin can lag the last micro-commit the hooks reported
   // (lease.commitRange.to). Merging a stale tip would flip the task done with
   // commits missing. Runs BEFORE the noop check so the gate-bypassing noop path is
-  // covered too. Bounded re-fetches let an in-flight push land; still behind → error
-  // (the mcp error branch retains the lease and the task, so the release retries).
+  // covered too.
   const containsReported = async (tip: string, reported: string): Promise<boolean> =>
     reported === tip || (await repo.isAncestor(reported, tip))
   const reported = ownLease(store.state, sessionId, deps.now())?.commitRange?.to
   if (reported && !(await containsReported(branchTip, reported))) {
-    const delayMs = deps.config.refetchDelayMs ?? 2_000
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs))
-      if (!(await repo.fetch())) break
-      const tip = await repo.tipOf(branch)
-      if (tip) branchTip = tip
-      if (await containsReported(branchTip, reported)) break
+    // Two shapes reach here. (a) The reported commit is in the clone's object store
+    // (an earlier fetch had it) yet the fetched ref no longer contains it: origin's
+    // branch history was rewritten (amend + force-push) — re-fetching cannot help,
+    // so the retry loop is skipped. (b) The commit is absent entirely: most often an
+    // in-flight bg push, so bounded re-fetches (2 x 1s — shortened from 3 x 2s; this
+    // loop runs inside the git lock and stalls every other session's sync) give it a
+    // window to land.
+    let rewritten = await repo.hasCommit(reported)
+    if (!rewritten) {
+      const delayMs = deps.config.refetchDelayMs ?? 1_000
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+        if (!(await repo.fetch())) break
+        const tip = await repo.tipOf(branch)
+        if (tip) branchTip = tip
+        if (await containsReported(branchTip, reported)) break
+      }
+      // A retry fetch can reveal the rewrite: the object arrives yet stays outside the ref.
+      rewritten = await repo.hasCommit(reported)
     }
     if (!(await containsReported(branchTip, reported))) {
       const at = deps.now()
+      // The guard cannot clear itself by waiting (before this, a force-pushed branch
+      // re-failed on every release until a NEW micro-commit report): the freshness
+      // floor moves to the fetched tip so the next release attempt proceeds from what
+      // origin actually has. A push landing later still merges in full — the merge
+      // always takes origin's tip; the floor only protects against merging a stale ref.
+      const lease = ownLease(store.state, sessionId, at)
+      if (lease?.commitRange) {
+        store.mutate(
+          'lease.commitRange',
+          { leaseId: lease.id, commitRange: { from: lease.commitRange.from, to: branchTip } },
+          at,
+        )
+      }
+      const reason = rewritten
+        ? branchHistoryRewritten({ branch, reportedSha: reported, tipSha: branchTip })
+        : reportedShaMissing({ branch, reportedSha: reported, tipSha: branchTip })
       store.mutate(
         'activity.add',
         {
           entry: {
             at,
-            text: `Sync for ${gateLabel} (${trigger}): origin/${branch} is behind the last reported micro-commit ${reported.slice(0, 8)}; the sync was not attempted.`,
+            text: `Sync for ${gateLabel} (${trigger}) was not attempted: ${reason}.`,
             sessionId,
             severity: 'warn',
           },
         },
         at,
       )
-      return { result: 'error', reason: behindOrigin({ branch, reportedSha: reported }) }
+      return { result: 'error', reason }
     }
   }
 

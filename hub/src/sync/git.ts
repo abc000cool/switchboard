@@ -126,6 +126,12 @@ export class HubRepo {
     return r.ok
   }
 
+  /** True when the sha names a commit present in the clone's object store (fetched at some point). */
+  async hasCommit(sha: string): Promise<boolean> {
+    const r = await this.exec(['cat-file', '-e', `${sha}^{commit}`])
+    return r.ok
+  }
+
   /** Repo-relative paths at the live tip. */
   async listTree(): Promise<string[]> {
     const tip = await this.tipOf(this.liveBranch)
@@ -135,7 +141,9 @@ export class HubRepo {
   }
 
   async changedFiles(fromSha: string, toSha: string): Promise<string[]> {
-    const r = await this.exec(['diff', '--name-only', fromSha, toSha])
+    // --no-renames: a rename reports as delete(old)+add(new), so contracts defined
+    // in the old path stay flagged (ARCHITECTURE §3 treats renames as edits to both).
+    const r = await this.exec(['diff', '--no-renames', '--name-only', fromSha, toSha])
     return r.ok ? lines(r.stdout) : []
   }
 
@@ -196,7 +204,8 @@ export class HubRepo {
   private async headCommit(): Promise<CommitResult> {
     const sha = await this.exec(['rev-parse', 'HEAD'])
     if (!sha.ok) return this.fail(reasonOf(sha))
-    const files = await this.exec(['show', '--pretty=format:', '--name-only', 'HEAD'])
+    // --no-renames: both sides of a rename enter the commit's file list (see changedFiles).
+    const files = await this.exec(['show', '--no-renames', '--pretty=format:', '--name-only', 'HEAD'])
     return { ok: true, sha: sha.stdout.trim(), files: files.ok ? lines(files.stdout) : [] }
   }
 }

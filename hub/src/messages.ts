@@ -202,6 +202,11 @@ export function overflowPointer(count: number): string {
   return `Switchboard: ${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
 }
 
+/** Overflow tail for the capped SessionStart seed lists (§11): the full board stays one tool call away. */
+export function moreOnBoard(count: number, noun: string): string {
+  return `+${count} more ${noun}${count === 1 ? '' : 's'} on the board (hub_get_board).`
+}
+
 export function revertLanded(args: { task: Task; by: string; reason: string }): string {
   return `${args.task.id} (${args.task.title}) was reverted by ${args.by}. Reason given: ${args.reason}. The task returned to the open pool and its paths are free.`
 }

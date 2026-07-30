@@ -72,8 +72,22 @@ function Lane({
         </div>
         <div className="badges">
           <span className="badge">{session.status}</span>
-          {degraded && <span className="badge warn">L1 degraded</span>}
-          {!session.sync.lastPullOk && <span className="badge alarm">sync failed</span>}
+          {degraded && (
+            <span
+              className="badge warn"
+              title="No hook or heartbeat traffic from this clone for 90s+: the hub is not gating its edits (L0) and its local lease snapshot is past the 90s trust window (L1). Both tiers fail open."
+            >
+              L0/L1 degraded
+            </span>
+          )}
+          {!session.sync.lastPullOk && (
+            <span
+              className="badge alarm"
+              title="The clone's last safe-point pull of the live branch failed; it retries at the next safe point. Divergence keeps counting until a pull succeeds."
+            >
+              sync failed
+            </span>
+          )}
         </div>
       </header>
 

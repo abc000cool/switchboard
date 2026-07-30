@@ -429,9 +429,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
           at,
         )
       },
-      revert: async (taskId: string, reason: string) => {
-        await doRevert({ taskId, invoker: 'the board', reason })
-      },
+      revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
       note: (text: string, toSessionId?: string) => {
         const at = now()
         const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }

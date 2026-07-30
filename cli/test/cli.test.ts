@@ -52,6 +52,23 @@ function runCli(cwd: string, ...args: string[]) {
 
 type RunResult = { status: number | null; stdout: string; stderr: string }
 
+/** Async CLI spawn for hub-touching commands (profile) — same rationale as runHook. */
+function runCliAsync(cwd: string, ...args: string[]): Promise<RunResult> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [distCli, ...args], { cwd, env: { ...process.env } })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (d: Buffer) => (stdout += d.toString()))
+    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ status: code, stdout, stderr })
+    })
+    child.stdin.end()
+  })
+}
+
 /**
  * Async spawn — spawnSync would freeze this process's event loop and with it
  * the in-test mock hub, so every hub-touching hook run must be awaited instead.
@@ -252,6 +269,31 @@ describe('pre-l1 decision logic', () => {
     const stale = { ...cache, fetchedAt: now - CACHE_MAX_AGE_MS - 1 }
     assert.deepEqual(stagedLeaseViolations({ staged, cache: stale, now, ownSessionIds: ['sess-mine'] }), [])
   })
+
+  test('malformed lease entries fail open in both tiers — never a "leased by undefined until NaN:NaN" deny', () => {
+    // Shapes a hub-side bug or protocol skew could write: missing fields, a
+    // non-numeric or non-finite expiresAt. Untrustworthy cache data fails open (§21).
+    const malformed = {
+      fetchedAt: now - 10_000,
+      leases: {
+        'src/empty.ts': {},
+        'src/never.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: 'never' },
+        'src/nan.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Number.NaN },
+        'src/noname.ts': { sessionId: 'sess-other', expiresAt: now + 300_000 },
+        'src/ok.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: now + 300_000 },
+      },
+    } as never
+    for (const relPath of ['src/empty.ts', 'src/never.ts', 'src/nan.ts', 'src/noname.ts']) {
+      assert.equal(decidePreL1({ relPath, cache: malformed, now, ownSessionIds: ['sess-mine'] }), null)
+    }
+    // A well-formed entry in the same cache still denies — validation is per entry.
+    const reason = decidePreL1({ relPath: 'src/ok.ts', cache: malformed, now, ownSessionIds: ['sess-mine'] })
+    assert.ok(reason !== null)
+    assert.doesNotMatch(reason, /undefined|NaN/)
+    // The L2 pre-commit guard shares the shape check.
+    const staged = ['src/empty.ts', 'src/never.ts', 'src/nan.ts', 'src/noname.ts']
+    assert.deepEqual(stagedLeaseViolations({ staged, cache: malformed, now, ownSessionIds: ['sess-mine'] }), [])
+  })
 })
 
 /* ------------------------------ integration ------------------------------- */
@@ -315,6 +357,53 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     const settings = readJson(settingsFile)
     assert.equal(settings.model, 'opus')
     assert.deepEqual(settings.hooks, switchboardHookConfig(hub.url)) // replaced, not duplicated
+  })
+
+  test('init preserves an unparseable settings.json as a .switchboard-backup instead of wiping it', () => {
+    const settingsFile = path.join(repo, '.claude', 'settings.json')
+    const backupFile = `${settingsFile}.switchboard-backup`
+    const broken = '{ "permissions": { "allow": ["Bash"] }, "model": "opus", }' // trailing comma
+    writeFileSync(settingsFile, broken)
+
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(readFileSync(backupFile, 'utf8'), broken, 'the original bytes are preserved next to the file')
+    assert.match(r.stdout, /not parseable JSON/)
+    assert.match(r.stdout, /switchboard-backup/)
+    const settings = readJson(settingsFile)
+    assert.deepEqual(settings.hooks, switchboardHookConfig(hub.url))
+    rmSync(backupFile, { force: true })
+  })
+
+  test('task surfaces the hub 4xx detail instead of a generic unreachable error', async () => {
+    const srv = http.createServer((_req, res) => {
+      res.statusCode = 400
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ ok: false, detail: 'A task title is 3-200 characters.' }))
+    })
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const r = await runCliAsync(repo, 'task', 'xx', '--hub', `http://127.0.0.1:${port}`)
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /A task title is 3-200 characters\./)
+      assert.doesNotMatch(r.stderr, /unreachable/)
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()))
+    }
+  })
+
+  test('profile without --hub posts the full text via the configured hub', async () => {
+    responses.set('/v1/profile', { ok: true })
+    const mark = hub.requests.length
+    const text = 'backend, owns the API layer, prefers small PRs'
+    const r = await runCliAsync(repo, 'profile', text)
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /profile stored for Test Human/)
+    const post = hub.requests.slice(mark).find((q) => q.path === '/v1/profile')
+    assert.ok(post, 'expected a POST to /v1/profile')
+    assert.equal(post.body.raw, text) // the full text — index 0 is not a flag value
+    assert.equal(post.body.humanName, 'Test Human')
   })
 
   test('session-start auto-joins: branch, local.json, L2 guard, cache seed, context', async () => {
@@ -589,6 +678,80 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(stops[1]!.body.pullOk, true)
   })
 
+  test('stop with a dirty tracked tree skips the hard reset — uncommitted work survives', async () => {
+    // Same green-sync shape as the hard-reset test above: the branch tip's net
+    // work already landed on live via its own squash merge…
+    const file = path.join(repo, 'src', 'dirty.ts')
+    writeFileSync(file, 'export const d = 1\n')
+    gitOut(repo, 'add', 'src/dirty.ts')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'd1')
+    const branchTip = gitOut(repo, 'rev-parse', 'HEAD')
+    const liveTip = gitOut(repo, 'rev-parse', 'origin/switchboard/live')
+    const squashed = gitOut(repo, 'commit-tree', `${branchTip}^{tree}`, '-p', liveTip, '-m', 'T-02 squashed')
+    gitOut(repo, 'push', 'origin', `${squashed}:refs/heads/switchboard/live`)
+
+    // …but an uncommitted tracked edit (interrupted tool, human hand-edit) is
+    // sitting in the working tree. A hard reset would silently destroy it.
+    writeFileSync(file, 'export const d = 2\n')
+
+    responses.set('/v1/hooks/stop', { pullAdvised: true, syncedTip: branchTip })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+
+    // The edit survived, HEAD did not move, and the hub was told the pull failed
+    // (re-advised at the next safe point) — never a false pullOk.
+    assert.equal(readFileSync(file, 'utf8'), 'export const d = 2\n')
+    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), branchTip)
+    const stops = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/stop')
+    assert.equal(stops.length, 2)
+    assert.equal(stops[1]!.body.pullFailed, true)
+    assert.equal(stops[1]!.body.pullOk, undefined)
+
+    // leave a clean tree for the tests that follow
+    gitOut(repo, 'add', 'src/dirty.ts')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'd2')
+  })
+
+  test('session-start on a detached HEAD branches off the checked-out sha', async () => {
+    const SID2 = 'sess-detach00-0000'
+    const work = `switchboard/${SID2.slice(0, 8)}`
+    const detachedSha = gitOut(repo, 'rev-parse', 'HEAD')
+    gitOut(repo, 'checkout', '--detach', 'HEAD')
+    responses.set('/v1/hooks/session-start', {})
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'session-start', { session_id: SID2, cwd: repo, hook_event_name: 'SessionStart' })
+    assert.equal(r.status, 0, r.stderr)
+    killHeartbeat(repo)
+
+    // No longer detached: a switchboard/ branch at the user's chosen sha.
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), work)
+    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), detachedSha)
+    const reg = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')
+    assert.ok(reg)
+    assert.equal(reg.body.workBranch, work)
+
+    // Micro-commits land on the pushable branch and bg-sync pushes it, so the
+    // session's work reaches origin instead of being orphaned on a detached HEAD.
+    const file = path.join(repo, 'src', 'detached.ts')
+    writeFileSync(file, 'export const det = 1\n')
+    const pr = await runHook(repo, 'post-tool-use', {
+      session_id: SID2,
+      cwd: repo,
+      tool_name: 'Write',
+      tool_input: { file_path: file, content: 'export const det = 1\n' },
+      tool_response: { success: true },
+    })
+    assert.equal(pr.status, 0, pr.stderr)
+    const report = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
+    assert.equal(report.body.commit.branch, work)
+    await waitFor(() => sh(repo, 'git', ['rev-parse', '--verify', '--quiet', `origin/${work}`]).status === 0)
+    assert.equal(gitOut(repo, 'rev-parse', `origin/${work}`), gitOut(repo, 'rev-parse', 'HEAD'))
+
+    // back to the branch the rest of the suite runs on
+    gitOut(repo, 'checkout', `switchboard/${SID.slice(0, 8)}`)
+  })
+
   test('session-end notifies the hub and stops the heartbeat', async () => {
     writeFileSync(path.join(repo, '.switchboard', 'heartbeat.pid'), '999999999\n')
     const r = await runHook(repo, 'session-end', { session_id: SID, cwd: repo })
@@ -697,14 +860,30 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     }
   })
 
-  test('uninstall strips hooks and deletes .switchboard/', () => {
+  test('uninstall strips hooks, deletes .switchboard/, and removes the L2 git guard', () => {
     const settingsFile = path.join(repo, '.claude', 'settings.json')
     writeFileSync(settingsFile, JSON.stringify({ ...readJson(settingsFile), model: 'opus' }))
+    const guardFile = path.join(repo, '.git', 'hooks', 'pre-commit')
+    assert.ok(existsSync(guardFile)) // installed by the session-start above
     const r = runCli(repo, 'uninstall')
     assert.equal(r.status, 0, r.stderr)
     const settings = readJson(settingsFile)
     assert.equal(settings.model, 'opus')
     assert.equal('hooks' in settings, false)
     assert.equal(existsSync(path.join(repo, '.switchboard')), false)
+    // The guard exec's .switchboard/hook.mjs — orphaned it would fail every
+    // later git commit with MODULE_NOT_FOUND.
+    assert.equal(existsSync(guardFile), false)
+    const commit = sh(repo, 'git', ['commit', '--allow-empty', '-m', 'post-uninstall commit'])
+    assert.equal(commit.status, 0, commit.stderr)
+  })
+
+  test('uninstall leaves a foreign pre-commit hook in place', () => {
+    const guardFile = path.join(repo, '.git', 'hooks', 'pre-commit')
+    const foreign = '#!/bin/sh\nexec my-linter --staged\n'
+    writeFileSync(guardFile, foreign, { mode: 0o755 })
+    const r = runCli(repo, 'uninstall')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(readFileSync(guardFile, 'utf8'), foreign)
   })
 })

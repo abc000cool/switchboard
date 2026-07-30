@@ -15,11 +15,12 @@ const COLUMNS: { key: TaskStatus; label: string }[] = [
 
 type Edge = { key: string; d: string }
 
-function revertTask(task: Task): void {
+async function revertTask(task: Task): Promise<void> {
   if (!window.confirm(`Revert ${task.id} (${task.title})? This rolls its commits out of switchboard/live.`)) return
   const reason = window.prompt(`Reason for reverting ${task.id} (required):`)
   if (!reason || reason.trim() === '') return
-  void postAction({ kind: 'revert', taskId: task.id, reason: reason.trim() })
+  const res = await postAction({ kind: 'revert', taskId: task.id, reason: reason.trim() })
+  if (!res.ok) window.alert(`Revert of ${task.id} failed: ${res.error ?? 'unknown error'}`)
 }
 
 export function TaskBoard({ snapshot }: { snapshot: BoardSnapshot }) {
@@ -96,8 +97,9 @@ export function TaskBoard({ snapshot }: { snapshot: BoardSnapshot }) {
                       </div>
                     )}
                     {t.dependsOn.length > 0 && <div className="task-deps">after {t.dependsOn.join(', ')}</div>}
-                    {(t.status === 'in_progress' || t.status === 'done') && (
-                      <button className="btn danger" onClick={() => revertTask(t)}>
+                    {/* Only a green-synced task has commits on live to revert (revert.ts's guard). */}
+                    {t.status === 'done' && t.liveSha !== undefined && (
+                      <button className="btn danger" onClick={() => void revertTask(t)}>
                         revert
                       </button>
                     )}
