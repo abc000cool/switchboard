@@ -40,8 +40,11 @@ Today: one process = one team+repo (`hub/src/config.ts`).
 
 ## 3. Real authentication
 
-Today: hook endpoints trust the network (documented in OPERATIONS.md), MCP binds by
-machine token in the URL, the board uses a capability key.
+Today: hook endpoints trust the network (documented in OPERATIONS.md); MCP binds by
+machine token in the URL **or, when no token is presented, by the `sessionId` argument
+each tool accepts** (the committed `.mcp.json` cannot carry a per-clone secret — see
+ARCHITECTURE §5b); the board and the operator endpoint use a capability key. The
+session-id path is the weakest link on this list and the reason §3 is not optional.
 
 - **Hooks:** issue per-clone signed tokens at join (the flow already exists —
   `.switchboard/local.json` machineToken, registered at SessionStart). Move it into
@@ -53,8 +56,11 @@ machine token in the URL, the board uses a capability key.
 - **Board:** replace the capability key with session-cookie SSO for the SaaS UI;
   keep the capability-key mode as "projector mode" (read-only, expiring link).
 - **MCP:** move the machine token from the URL query to the `Authorization` header
-  (`.mcp.json` supports `headers`); rotate on join, revoke server-side (the
-  `machineTokens` table already exists in state).
+  (`.mcp.json` supports `headers` with `${VAR}` expansion); rotate on join, revoke
+  server-side (the `machineTokens` table already exists in state). That is also what
+  retires the `sessionId` fallback: once a committed `.mcp.json` can reference an env
+  var the join step exports, the tools can be present in the first session *and*
+  strongly bound.
 
 ## 4. Hosted hub + TLS
 
@@ -95,14 +101,22 @@ machine has.
 
 ## 7. Measure what the spec says to measure
 
-Spec Part VIII, open problem 3: the false-denial rate is unmeasured and decides
-whether finer-grained leases are the next investment.
+Spec Part VIII, open problem 3: the false-denial rate decides whether finer-grained
+leases are the next investment.
 
-- Log every denial with (path, both intents, adjudication verdict when available).
-- Weekly per-tenant report: denials, defers, adjudicated-as-compatible ratio,
-  gate failure rate, mean divergence at pull time.
-- Only after those numbers exist, consider the roadmap items (symbol-level leases,
-  contention-aware dispatch) — the spec explicitly defers them until measured.
+- **Done, single-tenant:** every denial is WAL-logged with path, both intents and both
+  tasks, and the adjudicator's `incompatible | co_located` verdict is attached when it
+  lands (`hub/src/denials.ts`). `hub/scripts/denial-report.mjs` turns a WAL into totals,
+  adjudication coverage, the rate and the top contended paths; the board shows the same
+  counts per session. Fast-path decision latency is likewise measured rather than
+  claimed (`hub/src/latency.ts`, surfaced on `/healthz` and the board's top rail).
+- **Still to do at SaaS grade:** run the same reduction per tenant on a schedule rather
+  than by hand over a local WAL, and widen it — denials, defers, adjudicated-as-compatible
+  ratio, gate failure rate, mean divergence at pull time — into a weekly per-tenant
+  report. Once the WAL is a database (§1), that is a query, not a script.
+- Only after those numbers exist across real teams, consider the roadmap items
+  (symbol-level leases, contention-aware dispatch) — the spec explicitly defers them
+  until measured, and one team's sample is not the answer.
 
 ## 8. What deliberately stays out
 

@@ -40,6 +40,17 @@ heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
 | `.switchboard/local.json` | no (ignored) | Per-clone `cloneId` + machine token + last session id. Created by the SessionStart hook. |
 | `.switchboard/cache.json` | no (ignored) | L1 lease snapshot `{fetchedAt, leases}`; refreshed by every hub hook response. |
 
+Hook timeouts, as installed: PreToolUse 3 s (both parallel hooks) · UserPromptSubmit
+3 s · PostToolUse 8 s · Stop 8 s · SessionStart 10 s · SessionEnd 5 s. The bundle's
+own hub calls cap at 2.5 s inside those.
+
+If `.mcp.json` matches a `.gitignore` rule already in the repo — a common default —
+init says so and keeps going: the file holds no secret, and a clone without it has
+no `hub_*` tools in its first session, so `git add -f .mcp.json` is the fix. An
+existing `.claude/settings.json` that does not parse as JSON is copied to
+`.claude/settings.json.switchboard-backup` before the hook config is written; user
+config is never silently discarded.
+
 ## Hook modes (`node .switchboard/hook.mjs <mode>`)
 
 - `pre-l1` — L1 guard: denies an edit to a path the ≤90s-old local snapshot shows

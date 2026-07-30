@@ -45,6 +45,18 @@
   .btn-ghost:hover{border-color:var(--faint)}
   .how{margin:64px 0 0}
   h2{font-size:14px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:16px}
+  .board{margin:58px 0 0}
+  .board figure{margin:0}
+  .board img{display:block;width:100%;height:auto;border:1px solid var(--line);
+    border-radius:12px;background:#0a0d13;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+  .board figcaption{margin:14px auto 0;font-size:14px;color:var(--dim);max-width:74ch}
+  .board figcaption b{color:var(--ink);font-weight:600}
+  /* Break the shot out of the 832px text column where there is room: a node graph
+     read from across a room is the point, so give it the pixels. */
+  @media (min-width:1000px){
+    .board figure{width:min(1120px,calc(100vw - 48px));
+      margin-left:calc((832px - min(1120px,calc(100vw - 48px))) / 2)}
+  }
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:20px 0 56px}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 18px 16px}
   .card h3{font-size:15px;font-weight:650;margin-bottom:6px}
@@ -99,6 +111,21 @@
       <a class="btn btn-primary" href="#quickstart">Get started</a>
       <a class="btn btn-ghost" href="https://github.com/abc000cool/roster">View the code</a>
     </div>
+  </section>
+
+  <section class="board">
+    <h2>The board</h2>
+    <figure>
+      <img src="board.png" width="1760" height="990" loading="lazy"
+        alt="The Switchboard board: a dark force-directed graph. Coloured discs are agent sessions, rounded squares are tasks, diamonds are contracts and small pills are repo files, joined by edges for claims, task dependencies, held leases and contract definitions. A red dashed edge links two sessions that just collided. Panels around the graph show contracts, an activity feed and notifications; the top rail reads 'fast path p95 0.46ms'.">
+      <figcaption>
+        A live hub, not a mockup — three agent sessions on three machines, four tasks,
+        three contracts under negotiation, the files each session holds, and the
+        <b>red dashed conflict edge</b> from a denial that had just happened.
+        The top rail carries the measured fast-path p95, because a sub-50ms claim
+        should be a number on screen rather than a promise.
+      </figcaption>
+    </figure>
   </section>
 
   <section class="how">
