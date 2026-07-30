@@ -10,7 +10,7 @@
 // hatch, not a control panel (spec §24). Both hatches ask for a typed reason and a
 // second click, exactly as revert does.
 
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { GraphNode } from '../graph.ts'
 import {
@@ -32,6 +32,19 @@ const GAP = 20
 const MARGIN = 10
 /** The card floats over the graph but never over the rail — those toggles stay reachable. */
 const TOP_MARGIN = 60
+
+/**
+ * The card body scrolls, so anything a click reveals can open below the fold — a control
+ * you have to go looking for is a control you did not offer. Whatever this ref is on
+ * brings itself into the card's own scroll box the moment it appears.
+ */
+function useRevealed(open: boolean) {
+  const ref = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (open) ref.current?.scrollIntoView({ block: 'nearest' })
+  }, [open])
+  return ref
+}
 
 function Row({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
   return (
@@ -89,6 +102,7 @@ function ConfirmAction({
   const [reason, setReason] = useState('')
   const [state, setState] = useState<'idle' | 'sending' | 'done' | 'failed'>('idle')
   const [message, setMessage] = useState('')
+  const confirmRef = useRevealed(open)
 
   if (!open) {
     return (
@@ -102,7 +116,7 @@ function ConfirmAction({
     )
   }
   return (
-    <div className="card-confirm">
+    <div className="card-confirm" ref={confirmRef}>
       <div className="card-note bad">{warning}</div>
       <input
         type="text"
@@ -195,9 +209,10 @@ function CancelTaskControl({ taskId }: { taskId: string }) {
 /** The fold the escape hatches live behind — closed until an operator asks for it. */
 function OperatorActions({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false)
+  const ref = useRevealed(open)
   return (
-    <div className="card-ops">
-      <button className="ops-toggle" onClick={() => setOpen((cur) => !cur)}>
+    <div className="card-ops" ref={ref}>
+      <button className="ops-toggle" onClick={() => setOpen((cur) => !cur)} aria-expanded={open}>
         <span className="ops-caret">{open ? '▾' : '▸'}</span> operator actions
       </button>
       {open && <div className="card-ops-body">{children}</div>}

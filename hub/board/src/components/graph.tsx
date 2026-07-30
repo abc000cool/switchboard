@@ -731,7 +731,8 @@ export function GraphSurface({
         </div>
       )}
 
-      <div className="graph-hint">
+      {/* Instructions for handling nodes are noise on a board that has none. */}
+      <div className="graph-hint" hidden={graph.nodes.length === 0}>
         <span className="hint-text">drag a node to pin it · double-click to release · drag the background to pan · wheel to zoom</span>
         <button
           className="btn ghost"

@@ -462,9 +462,15 @@ button {
   font-family: var(--mono);
 }
 
+/* Nothing measured yet is a sentence, not a number: it drops the figures' typeface. */
 .metric.unmeasured .metric-v {
   color: var(--ink-3);
   font-weight: 400;
+  font-family: inherit;
+}
+
+.graph-hint[hidden] {
+  display: none;
 }
 
 .toggle {
@@ -898,8 +904,9 @@ input[type='text']:focus {
   background: rgba(167, 139, 250, 0.16);
 }
 
+/* Dim enough to read as unavailable, not so dim it drops under 4.5:1 on a projector. */
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.55;
   cursor: default;
 }
 
@@ -969,7 +976,9 @@ input[type='text']:focus {
   z-index: 8;
   width: 360px;
   max-width: calc(100vw - 24px);
-  max-height: 62vh;
+  /* Tall enough that a card with its operator fold open fits on a 720p projector without
+     scrolling; the body still scrolls when a handoff packet makes it taller than that. */
+  max-height: 74vh;
   display: flex;
   flex-direction: column;
   border-radius: 14px;

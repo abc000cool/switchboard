@@ -13,16 +13,21 @@ work fitting together while it is being built.
 ## Setup (about five minutes, do it before the room fills)
 
 ```bash
-# 0. once per machine that will run an agent
+# 0. once: dependencies for both halves. demo.mjs runs the CLI bundle and starts
+#    the hub with the hub's own tsx, so both need installing.
 cd <switchboard>/cli && npm install && npm run build
+cd ../hub && npm install
 
 # 1. stand the whole demo up (fixture repo + hub + clones + tasks)
 cd <switchboard> && node scripts/demo.mjs --clones 2
 ```
 
 That prints a board URL and one `cd … && claude` line per clone. It creates a
-self-contained fixture repo on a local bare origin, so nothing touches GitHub and
-nothing can fail on network credentials.
+self-contained fixture repo (a small cart service) on a local bare origin under
+`$TMPDIR/switchboard-demo`, so nothing touches GitHub and nothing can fail on
+network credentials. Four tasks with overlapping suggested paths are already on
+the board. `--dir <path>` puts it somewhere else, `--port` moves the hub, and
+`node scripts/demo.mjs --stop` stops the hub it started.
 
 Then, **before the audience is watching**:
 
@@ -66,8 +71,8 @@ both intents and says so in one factual sentence. (Needs `ANTHROPIC_API_KEY` in
 
 **Beat 4 — it lands, green.** Have A finish and release: the task flips done, the
 build gate runs, the squash merge lands on `switchboard/live`, and every other
-lane's divergence counter converges back to zero. Say: *the shared branch is green
-by construction — red work stays with its author.*
+session's divergence counter converges back to zero. Say: *the shared branch is
+green by construction — red work stays with its author.*
 
 ## Pre-flight checklist
 
@@ -85,7 +90,8 @@ by construction — red work stays with its author.*
 | No denial happens | The second agent probably edited a different file. Name the exact path in the prompt. |
 | Board is empty | Check the hub is up: `curl <hub>/healthz`. It reports clone and live-branch readiness, not just liveness. |
 | An agent says the `hub_*` tools are missing | It is the first session in a clone that predates the committed `.mcp.json`. Restart that session. |
-| A lane is stuck on the degraded badge | Its pull failed; the work is safe. Use the lane's resync control, or carry on — it is honest UI, not a crash. |
+| A session is stuck on the degraded badge | Its pull failed; the work is safe. Use the resync control on its card, or carry on — it is honest UI, not a crash. |
+| A dead agent is holding the file you need | Click its node, force-release with a reason. It is on the board because it happens. |
 | Everything is wedged | `node scripts/demo.mjs` rebuilds the whole thing in under a minute. Practise this once so you can do it while talking. |
 
 ## What to say if asked the hard questions
@@ -101,4 +107,11 @@ by construction — red work stays with its author.*
   freshness, never correctness.
 - **"Does it scale?"** Honestly: it is most valuable on a large codebase with wide
   separation, and a dense small one produces denial storms. The measurement that
-  decides the next move — the false-denial rate — is now instrumented and shipping.
+  decides the next move — the false-denial rate — is instrumented, not asserted:
+  every denial is logged with both intents and the adjudicator's verdict, and
+  `cd hub && node scripts/denial-report.mjs` prints the rate from the WAL. Run it
+  after the demo if someone pushes; the honest answer today is that the sample is
+  small.
+- **"Is the sub-50ms claim real?"** It is on the board. The top rail's `fast path
+  p95` is the measured hub-side decision time over the last 512 decisions, and
+  `curl <hub>/healthz | jq .fastPath` says the same thing.

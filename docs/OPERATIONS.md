@@ -8,24 +8,52 @@ npx tsx src/index.ts start --repo <git-url-or-path> [flags]
 # or: npm run build && node dist/switchboard-hub.mjs start --repo <...>
 ```
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--repo` | (required) | Git remote of the team repo the hub coordinates |
-| `--base` | `main` | Branch `switchboard/live` is created from |
-| `--live` | `switchboard/live` | The always-green shared branch |
-| `--port` | `7420` | HTTP port (hooks, MCP, board) |
-| `--build` / `--test` | none | Build-gate commands run in the hub's clone at every sync; empty = that step skipped (green) |
-| `--gate-timeout-ms` | `300000` | Per-gate timeout; one automatic retry on timeout, then red |
-| `--data-dir` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
+| Flag | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `--repo` | `SWITCHBOARD_REPO` | (required) | Git remote **or local path** of the team repo the hub coordinates |
+| `--base` | — | `main` | Branch `switchboard/live` is created from |
+| `--live` | — | `switchboard/live` | The always-green shared branch |
+| `--port` | `SWITCHBOARD_PORT` | `7420` | HTTP port (hooks, MCP, board, ops) |
+| `--build` / `--test` | `SWITCHBOARD_BUILD_CMD` / `SWITCHBOARD_TEST_CMD` | none | Build-gate commands run in the hub's clone at every sync; empty = that step skipped (green) |
+| `--gate-timeout-ms` | — | `300000` | Per-gate timeout; one automatic retry on a red exit **or** a timeout, then red |
+| `--data-dir` | `SWITCHBOARD_DATA_DIR` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
+
+Flags outrank environment variables. `repoKey` is `<repo-name>-<8 hex of the
+remote's sha256>`, so two remotes ending in the same name never share a data dir —
+which is why the real directory looks like `~/.switchboard-hub/your-repo-1a2b3c4d/`.
 
 State lives in `<data-dir>/wal.jsonl` (every mutation, replayed on restart) and
 `<data-dir>/repo/` (the hub's own clone — never a human working tree). The board
-key persists in `<data-dir>/board.key`, so the projector URL survives restarts.
-Deleting the data dir is a full factory reset.
+key persists in `<data-dir>/board.key` (mode 0600), so the projector URL survives
+restarts. Deleting the data dir is a full factory reset.
 
 The hub needs push access to `switchboard/*` on the remote (the operator's own
 git credentials, or a scoped deploy key — see SAAS_UPGRADE.md §5 for the
-GitHub-App shape).
+GitHub-App shape). Every git call the hub makes is bounded by a 20-second timeout
+and runs non-interactively, so a credential prompt or an unreachable remote fails
+that one operation instead of hanging the queue behind it.
+
+### What startup prints, and when it refuses
+
+The hub **exits non-zero** if it cannot clone `--repo` or cannot establish the
+live branch from the base — a hub that is up but cannot merge or gate is worse
+than one that is down, because the board looks healthy. On success it prints, in
+order: the port; the repo and branch pair; how many files and derived contracts
+the clone yielded; the board URL on `localhost`; **the same URL on every
+non-internal IPv4 address of this machine**; the `switchboard init --hub
+http://<lan-ip>:<port>` line teammates should use; and the resolved model provider
+(naming the env file the key came from) or a line stating that every model path is
+on its deterministic fallback.
+
+Use the LAN address, not `localhost`. `switchboard init` bakes the hub URL into
+files that get committed, so a `localhost` URL there is a broken install for every
+machine but one.
+
+`GET /healthz` is open and answers readiness, not just liveness:
+`{ok, clone, liveBranch, sessions, rev, fastPath}` — `ok` is true only once the
+clone and live branch are both established. `fastPath` carries the measured
+hub-side decision latency (see below). It never shells out to git, so it is safe
+to poll.
 
 ## Model provider (slow path only)
 
@@ -54,7 +82,7 @@ context pack → default profile. `SWITCHBOARD_MODEL_TIMEOUT_MS` (default 20000)
 caps every call; `maxRetries` is 0 by design — a slow provider degrades, never
 stalls.
 
-## Latency budget, honestly
+## Latency budget, honestly — and measured
 
 The spec's "<50 ms" is **hub processing time** on the PreToolUse fast path
 (in-memory lookups only; nothing awaited). End-to-end, a gated edit costs
@@ -64,6 +92,52 @@ PreToolUse/UserPromptSubmit hooks; 8 s PostToolUse/Stop; 10 s SessionStart; 5 s
 SessionEnd; the hook bundle's own hub calls cap at 2.5 s); a slower hub degrades
 to L1 (below) rather than freezing an agent.
 
+The hub-side number is instrumented rather than asserted. Every fast-path decision
+records its duration into a fixed 512-sample ring; percentiles are computed only
+when someone reads them. Two places read them:
+
+```bash
+curl -s http://<hub>:7420/healthz | jq .fastPath
+# {"p50":…,"p95":…,"max":…,"total":…}  ms, over the last 512 decisions
+```
+
+and the board's top rail, which shows the p95 permanently and drops every other
+readout before it as the viewport narrows. If p95 is not comfortably under 50 ms,
+that is the claim failing, not the network.
+
+## Measuring false denials
+
+File-level leases refuse some work that would have been safe. The spec (Part VIII,
+open problem 3) makes that rate the first post-v2 measurement, because it decides
+whether finer-grained leases are the next investment. It is now instrumented:
+every Tier-1 denial is WAL-logged with both sides' intents, tasks and the path,
+and the slow-path adjudicator's verdict for that pair (`incompatible` or
+`co_located`) is attached to the record when it lands. `co_located` means the two
+workstreams were merely in the same file — the denial refused safe work.
+
+```bash
+cd hub
+node scripts/denial-report.mjs                       # newest WAL under ~/.switchboard-hub
+node scripts/denial-report.mjs <data-dir>/wal.jsonl --top 20
+node scripts/denial-report.mjs --json                # same numbers, machine-readable
+```
+
+It reports total denials, how many were adjudicated (coverage), the false-denial
+rate over the adjudicated ones, the top contended paths, and the top colliding
+intent pairs. It is offline and read-only — a stopped hub is fine, and a torn
+final WAL line after a crash is skipped rather than fatal. Note that adjudication
+needs a model provider; with no key, coverage is 0 % and the rate is `n/a`
+honestly rather than 0.
+
+Defers are not counted: only refusals are denials. In-process the log keeps the
+newest 500 records; the WAL keeps every one, which is why the report reads the WAL
+rather than the board.
+
+The board carries the same signal live: a session's hover card counts the edits
+refused *at* it, the edits refused *behind* its lease, and how many of those the
+adjudicator later judged co-located — that last line says, in the room, that the
+denial refused work which would have been safe.
+
 ## Enforcement tiers (what happens when things fail)
 
 | Tier | Mechanism | Active when | Guarantee |
@@ -71,7 +145,6 @@ to L1 (below) rather than freezing an agent.
 | L0 | `http` hook → hub | normal | authoritative leases, notices, sync |
 | L1 | `command` hook → `.switchboard/cache.json` | hub unreachable | denies edits to paths known-held in the last 90 s; never grants; stale cache fails open |
 | L2 | git pre-commit guard | always | refuses commits touching another session's leased paths (fresh cache only) |
-| L3 | the demo video | presentations | the demo runs regardless |
 
 L0 and L1 run in parallel on every PreToolUse; platform precedence
 (deny > defer > ask > allow) means either can block. Hub down mid-task: sessions
@@ -85,10 +158,18 @@ same clone is registered but flagged on the board).
 
 ## Repo setup and joining
 
-`switchboard init --hub <url>` (once per repo, committed) writes
-`.claude/settings.json` (the hook config), `.switchboard/hook.mjs` (the bundled
-hook), `.switchboard/config.json` (hub URL, branches, gate commands — no
-secrets), a `CLAUDE.md` section, and the `.gitignore` entries for per-clone state.
+`switchboard init --hub <url>` (once per repo, committed) writes six things:
+`.claude/settings.json` (the hook config, plus the entries that pre-approve the
+MCP server), `.mcp.json` (the project-scope MCP registration), `.switchboard/hook.mjs`
+(the bundled hook), `.switchboard/config.json` (hub URL, branches, gate commands —
+no secrets), a `CLAUDE.md` section, and the `.gitignore` entries for per-clone
+state (`local.json`, `*.pid`, `cache.json`). Commit all six. `.mcp.json` is
+deliberately **not** ignored; if the repo's own rules ignore it anyway, init says
+so and `git add -f .mcp.json` is the fix — a clone without that file has no
+`hub_*` tools in its first session.
+
+Full per-file detail, and every hook mode the bundle implements, is in
+`cli/README.md`.
 
 The **`CLAUDE.md` section** is what makes sync happen at all. The sync engine has
 no timer: a merge to `switchboard/live` only runs when a model calls
@@ -108,31 +189,37 @@ starts the heartbeat daemon, and registers the hub MCP server at local scope. Th
 one manual step is the platform's **workspace trust dialog** for project
 hooks/MCP on a fresh clone.
 
-### The first-session MCP caveat (known, unavoidable)
+### The first-session MCP gap (closed — what changed and what remains)
 
-Claude Code reads its MCP server list when the session starts, *before* any hook
-runs. The SessionStart hook is what runs `claude mcp add`, so **the very first
-session in a fresh clone has no `hub_*` tools** — they appear from the second
-session onward. That session is told so: after a successful registration the hook
-appends a factual line to the hub's seed context saying the tools load from the
-next session in this clone and that the `switchboard` CLI reaches the same hub
-meanwhile. If the `claude mcp add` call itself fails (no binary on PATH, name
-already registered, timeout), the appended line says only that the command did
-not complete — it never claims the tools are missing, because an earlier session
-start in the same clone may have registered them.
+Claude Code reads its MCP server list when a session starts, *before* any hook
+runs. Registration used to happen inside the SessionStart hook (`claude mcp add
+--scope local`), so the very first session in a fresh clone had no `hub_*` tools —
+and that session is precisely the one that claims a task and calls
+`hub_release_scope`, without which its work never merges.
 
-A committed project-scope `.mcp.json` would be covered by the trust dialog and
-would otherwise close this gap, but it **cannot carry the identity**: the hub
-binds MCP callers by the per-clone machine token in the URL query
-(`/v1/mcp?t=<token>` — no token, HTTP 401), and that token is gitignored
-per-clone state generated by the same hook. A committed file cannot hold it, and
-a `${VAR}`-expanded one would need every teammate to export a value that does not
-exist until after their first session. Local scope therefore stays, and the
-residual gap is exactly one session per clone.
+The committed project-scope `.mcp.json` closes this: Claude Code reads it at
+startup, the workspace trust dialog already covers it, and the tools are present
+in the **first** session. The reason this took a change on the hub side is
+identity: a committed file cannot carry the per-clone machine token the hub used
+as its only MCP binding. So every `hub_*` tool now also accepts an optional
+`sessionId`, and the hub falls back to it when no valid token is presented; the
+SessionStart seed context states the session's own id. A valid `?t=<token>` still
+wins outright, so clones initialised before `.mcp.json` existed keep working — and
+for those, and only those, SessionStart still runs the local-scope `claude mcp add`
+and tells that session plainly that the tools arrive next session.
 
-**Practical consequence:** run `claude` once in each clone before the demo (see
-the checklist below). Everything else — gating, micro-commits, notices, sync
-advisories — works in that first session; only the pull-channel tools are absent.
+Trust posture, stated plainly: on the token-less path, anyone who can reach the
+hub port and knows a live session id can act as that session. That is the same
+boundary the hook endpoints already sit behind — a POST to
+`/v1/hooks/pre-tool-use` with a guessed session id is exactly as powerful — so it
+is not a new exposure, and it is not SaaS grade. `SAAS_UPGRADE.md` §3 owns the
+path to per-session auth.
+
+**What remains:** the one-time **workspace trust dialog**. Project hooks and the
+`permissions.allow` entry both depend on it, so until a human accepts it once in a
+clone, Claude Code prints `Ignoring 1 permissions.allow entry … this workspace has
+not been trusted` and prompts before each `hub_*` call. The tools themselves are
+there either way. Accept it once per clone, ideally before an audience.
 
 ## Operator views and reset
 
@@ -167,49 +254,124 @@ are not one clone's business: the committed install, `origin`'s `switchboard/*`
 branches (`git push origin --delete <branch>`), and the hub's data dir — a full
 hub reset is stop the hub, `rm -rf <data-dir>`, start it again.
 
+## Operator escape hatches
+
+Two situations the lease registry cannot resolve on its own: a session that died
+holding a lease with a long TTL left on it, and a task claimed by a clone that is
+never coming back. Before these, the only remedies were waiting out the TTL or
+deleting the clone. Both now live on the board — click the session or task node,
+then the control on its card — and both are also available directly:
+
+```bash
+curl -X POST "http://<hub>:7420/v1/ops?k=<board-key>" -H 'content-type: application/json' \
+  -d '{"kind":"force_release","sessionId":"<id>","reason":"laptop closed mid-task"}'
+
+curl -X POST "http://<hub>:7420/v1/ops?k=<board-key>" -H 'content-type: application/json' \
+  -d '{"kind":"cancel_task","taskId":"T-03","reason":"superseded by T-07"}'
+```
+
+- **force_release** frees every path the session holds, drains the edits queued
+  behind those leases into sequencing notices exactly as a voluntary release does,
+  and returns an in-progress task to the open pool with its micro-commits intact.
+- **cancel_task** returns the task to the open pool and frees any lease tagged with
+  it. It touches no git at all, and it **refuses on a task that is already done** —
+  a landed task is unmade by the revert control, which rebuilds the commit and
+  re-runs the build gate. "Done without a sync" would be a lie the sync log and
+  every dependent task would then read as landed code.
+
+Both require a non-empty reason, land in the activity feed attributed to the
+board, and state themselves to the affected session and to the room. Both are
+gated by the same capability key as the board, and neither is an MCP tool — an
+agent that can force-release a lease can take scope from a peer, which is the one
+thing the lease registry exists to prevent.
+
+## What the hub forgets
+
+Nothing else in the model shrinks, so a 5-second sweep drops what the board no
+longer shows: **gone sessions** and **ended (released or expired) leases**, both
+after 30 minutes. A session still holding a lease or an in-progress task is never
+pruned. Tasks, the sync log and the activity feed are kept on purpose — they are
+the board's memory of what happened. Without the sweep, every departed session
+rides every board payload, every SSE frame and every WAL replay forever.
+
 ## Sync, gate, and recovery
 
 - Sync triggers: `hub_release_scope {taskDone: true}`, claiming the next task,
   or `hub_resync`. Never on a timer, never mid-task. All three are *model* calls,
   which is why the committed `CLAUDE.md` section (above) is load-bearing rather
-  than decorative: an agent that never releases never merges. The board's
-  per-lane resync and `hub_resync` are the human-side overrides.
+  than decorative: an agent that never releases never merges. The resync control
+  on a session's card and `hub_resync` are the human-side overrides.
 - **Red gate:** the merge is held, the task stays in progress, the lease is
   retained, and the author's session receives the failure output verbatim. Fix,
   then release again. The live branch never goes red.
 - **Revert:** `hub_revert_session_task {taskId, reason}` or the board button
   (confirm + reason required). Reverts go through the same gate; dependents get
   stale-context flags.
-- **Divergence:** each lane shows commits-behind-live and time-since-pull. A
-  failed auto-pull flips the lane to the degraded badge; the clone keeps working
-  on held paths and retries at the next safe point.
+- **Divergence:** each session's card shows commits-behind-live and
+  time-since-pull. A failed auto-pull flips it to the degraded badge; the clone
+  keeps working on held paths and retries at the next safe point.
 - Merging `switchboard/live` back to `main` is a human PR, on the team's
   schedule — the hub stops at live by design.
 
 ## The board
 
-`http://<host>:<port>/board#k=<key>` — key printed at hub start, persisted in
-the data dir. SSE stream + actions are key-gated (timing-safe compare); the
-static bundle is not (it contains nothing but the UI). Human controls are
-deliberately three: per-lane pause-and-resync, confirmed revert with a reason,
-and a one-line note into the room. Build the bundle with `npm run build:board`
-after UI changes.
+`http://<host>:<port>/board#k=<key>` — key printed at hub start (on localhost and
+on every LAN address), persisted in the data dir. The key rides the URL *hash*, so
+the page load itself does not carry it; the SPA reads it and passes it as `?k=` on
+the SSE stream, the board actions and `/v1/ops`, all compared in constant time.
+The static bundle is ungated — it contains nothing but the UI.
+
+**The board is a graph, not a row of lanes.** Sessions are discs in each human's
+colour, tasks rounded squares, contracts diamonds, leased files small pills; the
+edges are the couplings — claims, task dependencies, held leases, contract
+defines/consumes, and a red dashed conflict edge that appears between the two
+sessions a denial or semantic conflict just named and fades ~25 s later. State is
+carried by shape plus a badge word, never by colour alone, so it survives a
+projector and a colourblind viewer. Hover any node for a card of facts (a session
+card: human, machine, their own words, held paths, lease countdown, divergence,
+health); drag to pin, double-click to release, drag the background to pan, wheel
+to zoom, `fit` to reframe. The layout anneals and then sleeps — a settled board
+schedules no frames and costs the projector machine nothing.
+
+Around the map: a one-line top rail (repo, build status, the measured fast-path
+p95, node counts, panel toggles, full-bleed) and four floating panels — activity
+feed, notifications with a severity filter and the note box, contracts, legend.
+Panels float *over* the graph and the graph refits itself into what is left; under
+1400 px wide the board opens graph-first and the panels wait for a toggle. The
+flash zone is unchanged: a denial, semantic conflict or contract proposal takes
+over a large region for three seconds in its severity colour.
+
+Controls: pause-and-resync on a session card, confirmed revert-with-reason on a
+done task's card, the note box in the notifications panel, plus the two operator
+escape hatches above. `board/dist` is committed, so a fresh clone serves the board
+with no build step; after UI changes run `npm run build:board` and commit the
+result (CI fails if it drifts from source).
 
 ## Testing
 
 | Command | What | Needs |
 | --- | --- | --- |
-| `cd hub && npm test` | unit suites (core, sync, slowpath, contracts, mcp, board) | nothing |
+| `cd hub && npm run typecheck` | strict TS over the hub and board sources | nothing |
+| `cd hub && npm test` | unit suites: core (+ §16 tone lint), hooks, sync, contracts, slowpath, mcp, board, ops, instrumentation | nothing |
 | `cd hub && npm run test:integration` | full offline loop against a local bare origin | git |
 | `cd hub && node scripts/e2e-live.mjs` | two real Claude Code sessions colliding via installed hooks | signed-in `claude`; ~5 min; `SWITCHBOARD_E2E_SKIP=1` to skip |
-| `cd cli && npm test` | CLI + hook bundle suites | nothing |
+| `cd cli && npm test` | builds the bundles, then the CLI + hook suites | nothing |
 
-CI (GitHub Actions) runs everything except the live e2e.
+CI (GitHub Actions) runs everything except the live e2e, and additionally asserts
+that the committed bundles — `hub/board/dist` and `cli/dist` — still match their
+sources. Both are committed on purpose (a fresh clone serves the board and runs
+the hook without a build), so drift has to fail loudly instead of shipping a stale
+UI or hook.
 
 ## Demo-day checklist
 
-Pre-flight, in order. Every step here exists because of a sharp edge that has
-actually bitten a run.
+`docs/DEMO.md` is the script for the room — the four beats, what to say, and the
+failure playbook. This is the pre-flight. For a self-contained demo,
+`node scripts/demo.mjs --clones 2` does steps 1, 2 and 8 for you against a fixture
+repo on a local bare origin; the list below is what you still owe a demo on a
+**real** repo.
+
+Every step exists because of a sharp edge that has actually bitten a run.
 
 1. **Wipe the hub state.** Stop the hub, `rm -rf ~/.switchboard-hub/<repoKey>-*`,
    start it again. A hub replaying an old WAL shows yesterday's sessions, leases
@@ -224,21 +386,22 @@ actually bitten a run.
    `switchboard status` inside its clone. LAN firewalls and a hub bound to a
    laptop that changed networks are the two usual failures. `switchboard init`
    must have been run with the hub's LAN address, never `localhost`.
-4. **Run `claude` once per clone before the audience is watching**, then exit.
-   That first session registers the MCP server; the demo session is then the
-   second one and has the `hub_*` tools (see the MCP caveat above). Confirm with
-   `claude mcp list` in the clone.
+4. **Run `claude` once per clone before the audience is watching**, then exit —
+   and accept the workspace trust dialog. The `hub_*` tools are present from the
+   first session now (the committed `.mcp.json`), but until that dialog is
+   accepted Claude Code prompts before every one of them, which is a terrible
+   thing to discover on stage. Confirm with `claude mcp list` in the clone.
 5. **Reset each clone between runs:** `switchboard reset --yes`. Commit or stash
    any real work first — reset refuses on a dirty tree by design.
-6. **Keep to ~3 lanes.** The board's readable ceiling; more sessions than that on
-   one repo mostly demonstrates queueing. One active session per clone is the
+6. **Keep to ~3 sessions.** More than that on one repo mostly demonstrates
+   queueing, and the graph gets busy. One active session per clone is the
    supported shape — a second session in the same working tree gets registered
    but flagged, because two sessions cannot sit on separate git branches in one
    tree.
 7. **Open the board on the projector** from the URL the hub printed
-   (`http://<host>:<port>/board#k=<key>`), and keep a terminal with
-   `switchboard status --sessions` as the fallback view if the projector or the
-   SSE stream misbehaves.
+   (`http://<host>:<port>/board#k=<key>` — the LAN one if the projector machine is
+   not the hub), and keep a terminal with `switchboard status --sessions` as the
+   fallback view if the projector or the SSE stream misbehaves.
 8. **Seed 2–3 tasks with overlapping suggested paths** (`switchboard task "..."
    --paths a.ts,b.ts`) so the first collision happens on cue rather than by luck.
 
@@ -249,11 +412,17 @@ same file, and a red gate needs a test command that actually fails.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
+| Hub exits at startup naming the clone or live branch | `--repo` unreachable, no push access, or the base branch does not exist | fix the remote/credentials; the hub refuses to run half-working on purpose |
 | Edits never denied anywhere | hooks not trusted / not installed | accept the trust dialog; check `.claude/settings.json` exists in the clone |
-| `hub_*` tools missing in a session | MCP registers at first session start, effective next session | restart the session; or check `claude mcp list` |
-| Agent finishes a task but nothing merges | `hub_release_scope {taskDone:true}` never called — the only sync trigger | check the `CLAUDE.md` switchboard section survived in that clone; `hub_resync` or the board's per-lane resync forces it |
+| `hub_*` tools missing in a session | that clone predates the committed `.mcp.json` | pull the commit that added `.mcp.json`; on an old clone the SessionStart fallback registers it and the tools arrive next session |
+| Claude Code prompts before every `hub_*` call | the workspace trust dialog has not been accepted in that clone | accept it once; the `permissions.allow` entry is inert until then |
+| Agent finishes a task but nothing merges | `hub_release_scope {taskDone:true}` never called — the only sync trigger | check the `CLAUDE.md` switchboard section survived in that clone; `hub_resync` or the resync control on the session's card forces it |
 | `status --sessions` says no key was found | board.key lives in the hub's data dir, on the hub machine only | pass `--key <k>` from the board URL, or set `SWITCHBOARD_BOARD_KEY` |
-| Lane stuck on degraded badge | auto-pull rebase failed | the clone's work continues safely; `hub_resync` from the agent or the lane button, worst case delete the clone and re-clone |
+| A session is stuck on the degraded badge | auto-pull rebase failed | the clone's work continues safely; `hub_resync` from the agent or the card's resync control, worst case delete the clone and re-clone |
+| A dead session still holds a file everyone needs | its lease TTL has not lapsed and liveness has not walked it to gone | force-release it from its card (or `POST /v1/ops`) with a reason |
+| A task is claimed by a clone that is not coming back | claim outlives the session | cancel it from its card (or `POST /v1/ops`); a *done* task needs revert instead |
 | Session shows stale but is working | heartbeat daemon died | it restarts on the next session start; hook traffic alone also revives the session |
 | Sync reports red but tests pass locally | gate commands differ from local ones | gate runs `--build`/`--test` from *hub* flags in the *hub's* clone |
+| A git step hangs, then reports a timeout | the hub's git hit a credential prompt or an unreachable remote | every git call caps at 20 s and fails as a normal red; fix credentials on the hub machine |
 | Everything gone after hub restart | wrong `--data-dir` | state follows the data dir; point it back |
+| Old sessions vanished from the board | the 30-minute retention sweep dropped gone sessions and ended leases | expected; tasks, the sync log and the activity feed are kept |

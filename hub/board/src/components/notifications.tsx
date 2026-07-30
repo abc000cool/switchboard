@@ -87,7 +87,12 @@ export function NotificationsPanel({
         )}
       </div>
       <div className="notice-rows">
-        {rows.length === 0 && <div className="empty">No notices match the current filters.</div>}
+        {/* An empty stream and a filtered-out stream are different facts. */}
+        {rows.length === 0 && (
+          <div className="empty">
+            {all.length === 0 ? 'No notices yet.' : 'No notices match the current filters.'}
+          </div>
+        )}
         {rows.map((n) => (
           <div className={noticeRowClass(n)} key={n.id}>
             <div className="notice-head">
