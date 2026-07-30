@@ -5,7 +5,7 @@
 
 import type { HubState, Session, SessionStartBody } from './types.ts'
 import type { Store } from './state.ts'
-import { emitExpiredDeferredNotices } from './leases.ts'
+import { emitExpiredDeferredNotices, isHeld } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
 import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
@@ -13,6 +13,8 @@ import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
 export const IDLE_AFTER_MS = 45_000
 export const STALE_AFTER_MS = 90_000
 export const GONE_AFTER_MS = 5 * 60_000
+/** How long a gone session stays in state before the sweep drops it. */
+export const SESSION_RETENTION_MS = 30 * 60_000
 
 // Per-human lane colors (board §24): deterministic from humanId so lanes are stable
 // across restarts. Palette chosen for dark-background contrast.
@@ -240,6 +242,41 @@ export function windDownSession(store: Store, session: Session, now: number, new
   if (session.currentTaskId) {
     store.mutate('session.task', { sessionId: session.id, taskId: null }, now)
   }
+}
+
+/**
+ * Drop sessions gone for longer than the retention window that still hold nothing:
+ * no held lease, and no in_progress task claimed in their name. What a departed
+ * session did stays in the tasks, the sync log and the activity feed — its own row
+ * is bookkeeping, and unbounded bookkeeping costs every board payload, every SSE
+ * frame and every WAL replay. Returns the pruned ids.
+ */
+export function pruneSessions(store: Store, now: number): string[] {
+  const state = store.state
+  const ids: string[] = []
+  for (const session of Object.values(state.sessions)) {
+    if (session.status !== 'gone') continue
+    if (now - session.lastSeen <= SESSION_RETENTION_MS) continue
+    if (Object.values(state.leases).some((l) => l.sessionId === session.id && isHeld(l, now))) continue
+    const claims = Object.values(state.tasks).some(
+      (t) => t.status === 'in_progress' && t.claimedBy === session.id,
+    )
+    if (claims) continue
+    ids.push(session.id)
+  }
+  if (ids.length > 0) store.mutate('session.prune', { sessionIds: ids }, now)
+  return ids
+}
+
+/**
+ * Pause-and-resync advisory for one session (§9, §13, §24). Two facts of state: the
+ * lane reads waiting_sync, and the next hook response for this session carries the
+ * one-shot pull advisory that actually makes the clone pull.
+ */
+export function requestResync(store: Store, sessionId: string, now: number): void {
+  if (!store.state.sessions[sessionId]) return
+  store.mutate('session.health', { sessionId, state: 'waiting_sync' }, now)
+  store.mutate('session.divergence', { sessionId, pullRequested: true }, now)
 }
 
 /**

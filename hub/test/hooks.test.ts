@@ -21,6 +21,7 @@ const newId = () => `hid-${++idCounter}`
 
 function makeHarness(liveTip: string | null = null) {
   const store = new Store(emptyState({ ...REPO }), null)
+  const jobs: { kind: string; payload: unknown }[] = []
   let clockNow = T0
   const handlers = createHookHandlers({
     store,
@@ -28,14 +29,25 @@ function makeHarness(liveTip: string | null = null) {
     now: () => clockNow,
     repoTree: () => [],
     liveTip: () => liveTip,
-    enqueue: () => {},
+    enqueue: (job) => jobs.push(job),
   })
   return {
     store,
     handlers,
+    jobs,
     setNow: (t: number) => {
       clockNow = t
     },
+  }
+}
+
+/** Platform-shaped PreToolUse stdin JSON (native http hook dialect). */
+function platformEdit(sessionId: string, repoRelPath: string): Record<string, unknown> {
+  return {
+    session_id: sessionId,
+    cwd: '/repo',
+    tool_name: 'Edit',
+    tool_input: { file_path: `/repo/${repoRelPath}` },
   }
 }
 
@@ -60,6 +72,58 @@ function addSession(store: Store, id: string, humanName: string, baseSha = 'base
 function wire(id: string): { sessionId: string; cloneId: string; machine: string; at: number } {
   return { sessionId: id, cloneId: `clone-${id}`, machine: 'mbp', at: T0 }
 }
+
+// ---- adjudication enqueue on a blocked edit (§2 slow path) ----
+
+test('a denied edit enqueues exactly one adjudication job carrying both session ids and the path', () => {
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  addSession(h.store, 'sess-b', 'Dev')
+
+  // A's silent grant enqueues the semantic sweep only — no collision to adjudicate.
+  h.handlers.preToolUse(platformEdit('sess-a', 'src/cart.ts'))
+  assert.equal(h.jobs.filter((j) => j.kind === 'adjudicate').length, 0)
+
+  const denied = h.handlers.preToolUse(platformEdit('sess-b', 'src/cart.ts')) as {
+    hookSpecificOutput?: { permissionDecision?: string }
+  }
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny')
+
+  const adjudications = h.jobs.filter((j) => j.kind === 'adjudicate')
+  assert.equal(adjudications.length, 1, 'one denial, one adjudication job')
+  // Field names are AdjudicatePayload's: sessionA is the blocked session, sessionB the holder.
+  assert.deepEqual(adjudications[0]!.payload, {
+    sessionA: 'sess-b',
+    sessionB: 'sess-a',
+    path: 'src/cart.ts',
+  })
+})
+
+test('a deferred edit enqueues the same adjudication job; an allowed edit enqueues none', () => {
+  const h = makeHarness()
+  const a = addSession(h.store, 'sess-a', 'Maya')
+  const b = addSession(h.store, 'sess-b', 'Dev')
+  createTask(h.store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api.ts'] }, T0)
+  createTask(h.store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+  h.store.mutate('task.update', { taskId: 'T-01', patch: { status: 'in_progress', claimedBy: a.id } }, T0)
+  h.store.mutate('session.task', { sessionId: a.id, taskId: 'T-01' }, T0)
+  h.store.mutate('task.update', { taskId: 'T-02', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
+  h.store.mutate('session.task', { sessionId: b.id, taskId: 'T-02' }, T0)
+
+  h.handlers.preToolUse(platformEdit('sess-a', 'api.ts'))
+  h.jobs.length = 0
+  h.handlers.preToolUse(platformEdit('sess-b', 'api.ts')) // coupled tasks → defer
+
+  assert.equal(h.store.state.sessions['sess-b']!.health.state, 'blocked', 'the defer branch ran')
+  const adjudications = h.jobs.filter((j) => j.kind === 'adjudicate')
+  assert.equal(adjudications.length, 1)
+  assert.deepEqual(adjudications[0]!.payload, { sessionA: 'sess-b', sessionB: 'sess-a', path: 'api.ts' })
+
+  // B's own unblocked file: a silent grant, nothing to adjudicate.
+  h.jobs.length = 0
+  h.handlers.preToolUse(platformEdit('sess-b', 'ui.ts'))
+  assert.equal(h.jobs.filter((j) => j.kind === 'adjudicate').length, 0)
+})
 
 // ---- unknown-session re-registration (missed SessionStart) ----
 

@@ -1,13 +1,15 @@
 // switchboard — the per-machine CLI (spec §§21–22, ARCHITECTURE §5).
-// Commands: init | profile | status | uninstall. Hook execution lives in the
-// separate hook.mjs bundle that `init` copies into the target repo.
+// Commands: init | task | profile | status | reset | uninstall. Hook execution
+// lives in the separate hook.mjs bundle that `init` copies into the target repo.
 
 import os from 'node:os'
 
+import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
 import { readConfig } from './files.ts'
 import { gitUserName } from './git.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
+import { runReset } from './reset.ts'
 
 const USAGE = `switchboard — multi-machine agent coordination for one repo
 
@@ -22,8 +24,15 @@ usage:
   switchboard profile "<freeform text about yourself>"
       Sends your context-pack profile to the hub.
 
-  switchboard status
-      Hub reachability plus the local switchboard config.
+  switchboard status [--sessions] [--key <board-key>]
+      Hub reachability plus the local switchboard config. --sessions also prints the
+      hub's live session table; it reads the key-gated board stream, so it needs
+      --key, SWITCHBOARD_BOARD_KEY, or the hub's board.key on this machine.
+
+  switchboard reset [--yes]
+      Clears this clone's switchboard state for a fresh run: local.json, cache.json,
+      the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
+      tree. The hub's own data dir is not touched (it is printed instead).
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
@@ -131,7 +140,46 @@ async function cmdTask(argv: string[]): Promise<number> {
   return 0
 }
 
-async function cmdStatus(): Promise<number> {
+/**
+ * Session view. The hub publishes board state on one surface only — the
+ * key-gated SSE stream — and this CLI deliberately does not ask for a new
+ * unauthenticated endpoint, so the key has to come from the operator or from the
+ * hub's own board.key file, which exists only on the hub machine.
+ */
+async function printSessions(hubUrl: string, repoKey: string, explicitKey?: string): Promise<number> {
+  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os.homedir() })
+  if (resolved === null) {
+    console.error('')
+    console.error('--sessions reads the hub board stream, which is gated by the hub capability key.')
+    console.error('No key was found on this machine: it lives in the hub data dir as board.key')
+    console.error('(default ~/.switchboard-hub/<repoKey>-<hash>/board.key), readable only there.')
+    console.error('Pass --key <key> (the k= value in the board URL the hub prints at start), or set')
+    console.error('SWITCHBOARD_BOARD_KEY, or run this on the hub machine.')
+    return 1
+  }
+  const snapshot = await fetchBoardSnapshot(hubUrl, resolved.key, 6000)
+  if (!snapshot.ok) {
+    // Every failure names the key source: on a machine hosting one hub for a
+    // differently-named repo, board.key resolves by fallback, and the operator
+    // can only tell a wrong-key from a down-hub if the source is on screen.
+    console.error('')
+    if (snapshot.reason === 'unauthorized') console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`)
+    else if (snapshot.reason === 'unreachable') {
+      console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`)
+    } else {
+      console.error(
+        `the board stream at ${hubUrl} sent no snapshot${snapshot.detail ? ` (${snapshot.detail})` : ''} (board key from ${resolved.from})`,
+      )
+    }
+    return 1
+  }
+  console.log('')
+  console.log(`sessions (board key from ${resolved.from}):`)
+  for (const line of formatSessionsTable(snapshot.snapshot, Date.now())) console.log(line)
+  return 0
+}
+
+async function cmdStatus(argv: string[]): Promise<number> {
   const root = process.cwd()
   const config = readConfig(root)
   if (config === null) {
@@ -144,7 +192,13 @@ async function cmdStatus(): Promise<number> {
   console.log(`test:   ${config.testCmd}`)
   const health = await hubGet<Record<string, unknown>>(config.hubUrl, '/healthz', 3000)
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : 'health: unreachable')
-  return health !== null ? 0 : 1
+  if (!argv.includes('--sessions')) return health !== null ? 0 : 1
+  const sessions = await printSessions(config.hubUrl, config.repoKey, flagValue(argv, 'key'))
+  return health !== null && sessions === 0 ? 0 : 1
+}
+
+async function cmdReset(argv: string[]): Promise<number> {
+  return runReset({ root: process.cwd(), yes: argv.includes('--yes') || argv.includes('-y') })
 }
 
 async function main(): Promise<void> {
@@ -160,7 +214,10 @@ async function main(): Promise<void> {
       process.exit(await cmdTask(rest))
       break
     case 'status':
-      process.exit(await cmdStatus())
+      process.exit(await cmdStatus(rest))
+      break
+    case 'reset':
+      process.exit(await cmdReset(rest))
       break
     case 'uninstall':
       process.exit(runUninstall(process.cwd()))

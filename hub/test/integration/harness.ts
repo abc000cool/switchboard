@@ -34,7 +34,8 @@ import { runStaleCheck } from '../../src/slowpath/stale.ts'
 import { ask, askJson, setProvider } from '../../src/model/ask.ts'
 import { resolveProvider } from '../../src/model/provider.ts'
 import { toRoom, toSession } from '../../src/routing.ts'
-import { syncEventLine } from '../../src/messages.ts'
+import { requestResync } from '../../src/sessions.ts'
+import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 
 // Fully offline, no model keys: unset every key the provider resolution reads, then pin
 // the resolved provider to what a key-free environment yields — 'none'. Every slow-path
@@ -321,9 +322,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
         }
         if (latest) {
           const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
-          for (const sid of flaggedSessions) {
-            store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
-          }
+          for (const sid of flaggedSessions) requestResync(store, sid, now())
         }
       }
       return result
@@ -415,7 +414,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     actions: {
       resync: async (sessionId: string) => {
         const at = now()
-        store.mutate('session.health', { sessionId, state: 'waiting_sync' }, at)
+        requestResync(store, sessionId, at)
         toSession(
           store,
           sessionId,
@@ -423,7 +422,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
             id: newId(),
             kind: 'sync_event',
             severity: 'info',
-            message: `A pause-and-resync was requested for this session from the board. The hub_resync tool returns the compacted change summary.`,
+            message: resyncRequestedFromBoard(LIVE_BRANCH),
             at,
           },
           at,
@@ -441,6 +440,15 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
 
   const server = createServer({
     hooks,
+    // Mirrors index.ts: readiness is established at boot and cached, never re-derived
+    // from git on the request path.
+    health: () => ({
+      ok: true,
+      clone: true,
+      liveBranch: LIVE_BRANCH,
+      sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
+      rev: store.state.rev,
+    }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
   })

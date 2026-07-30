@@ -27,6 +27,10 @@ jobs:
       - run: npm run test:integration
       - run: npm run build:board
       - run: npm run build
+      # board/dist is committed so a fresh clone serves the board without a build
+      # step. If it drifts from board/src, the hub ships a stale UI silently.
+      - name: committed board bundle matches source
+        run: git diff --exit-code -- board/dist
 
   cli:
     runs-on: ubuntu-latest
@@ -43,3 +47,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # dist/ is committed (it is what `node cli/dist/switchboard.mjs` runs and what
+      # init copies into a repo as the hook bundle) — keep it honest.
+      - name: committed cli bundles match source
+        run: git diff --exit-code -- dist

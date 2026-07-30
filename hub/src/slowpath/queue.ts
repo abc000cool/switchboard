@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import type { HubState } from '../types.ts'
 import type { Store } from '../state.ts'
 import { isHeld, ownLease } from '../leases.ts'
+import { requestResync } from '../sessions.ts'
 import type { AskFn, AskJsonFn } from '../model/ask.ts'
 import { runAdjudication, type AdjudicatePayload } from './adjudicate.ts'
 import { runSemanticSweep } from './semantic.ts'
@@ -89,9 +90,15 @@ async function dispatch(deps: SlowPathDeps, job: SlowJob): Promise<void> {
     case 'semantic_sweep':
       return runSemanticSweep(deps)
     case 'stale_check':
-    case 'stale_context': // the sync engine enqueues under this name
-      await runStaleCheck(deps, job.payload as StaleCheckPayload)
+    case 'stale_context': {
+      // 'stale_context' is the name the sync engine enqueues under. §13 severity
+      // scaling: a heavily-invalidated session gets pause-and-resync advised, which
+      // is only real once the pull advisory is set — the queued advisory notice
+      // alone changes no hook response.
+      const { flaggedSessions } = await runStaleCheck(deps, job.payload as StaleCheckPayload)
+      for (const sessionId of flaggedSessions) requestResync(deps.store, sessionId, deps.now())
       return
+    }
     case 'handoff':
       return runHandoff(deps, job.payload as HandoffPayload)
     case 'compact':

@@ -7,9 +7,9 @@ import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import { createHookHandlers } from './http/hooks.ts'
 import { createServer } from './http/server.ts'
-import { expireLeases } from './leases.ts'
-import { clampLivenessToBoot, livenessSweep } from './sessions.ts'
-import { leaseExpired, syncEventLine } from './messages.ts'
+import { expireLeases, pruneLeases } from './leases.ts'
+import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync } from './sessions.ts'
+import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
@@ -62,8 +62,24 @@ async function start(): Promise<void> {
     baseBranch: config.baseBranch,
     liveBranch: config.liveBranch,
   })
-  await repo.ensureClone()
-  await repo.ensureLiveBranch()
+  // What /healthz reports. Set once here, read on every request: the health path
+  // never shells out to git.
+  const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
+
+  // A misconfigured --repo used to print a healthy banner over a hub that could
+  // neither merge nor gate anything. Startup states the failure and stops.
+  const cloned = await repo.ensureClone()
+  if (!cloned.ok) {
+    console.error(`[hub] fatal: the clone of ${config.remote} at ${config.clonePath} could not be established: ${cloned.reason}`)
+    process.exit(1)
+  }
+  readiness.clone = true
+  const live = await repo.ensureLiveBranch()
+  if (!live.ok) {
+    console.error(`[hub] fatal: ${config.liveBranch} could not be established from ${config.baseBranch} in ${config.clonePath}: ${live.reason}`)
+    process.exit(1)
+  }
+  readiness.liveBranch = config.liveBranch
   let repoTree = await repo.listTree()
   let liveTip = await repo.tipOf(config.liveBranch)
   refreshContracts(store, config.clonePath, repoTree, now())
@@ -107,9 +123,9 @@ async function start(): Promise<void> {
         // not just a warning — runStaleCheck queues the notices and reports who scored high.
         if (latest) {
           const { flaggedSessions } = await runStaleCheck(slowDeps, { syncEventId: latest.id })
-          for (const sid of flaggedSessions) {
-            store.mutate('session.health', { sessionId: sid, state: 'waiting_sync' }, now())
-          }
+          // requestResync sets the one-shot pull advisory too: without it the lane
+          // reads waiting_sync while the clone is never told to pull.
+          for (const sid of flaggedSessions) requestResync(store, sid, now())
         }
       }
       return result
@@ -203,7 +219,7 @@ async function start(): Promise<void> {
     actions: {
       resync: async (sessionId: string) => {
         const at = now()
-        store.mutate('session.health', { sessionId, state: 'waiting_sync' }, at)
+        requestResync(store, sessionId, at)
         toSession(
           store,
           sessionId,
@@ -211,7 +227,7 @@ async function start(): Promise<void> {
             id: newId(),
             kind: 'sync_event',
             severity: 'info',
-            message: `A pause-and-resync was requested for this session from the board. The hub_resync tool returns the compacted change summary.`,
+            message: resyncRequestedFromBoard(config.liveBranch),
             at,
           },
           at,
@@ -229,6 +245,13 @@ async function start(): Promise<void> {
 
   const server = createServer({
     hooks,
+    health: () => ({
+      ok: readiness.clone && readiness.liveBranch !== null,
+      clone: readiness.clone,
+      liveBranch: readiness.liveBranch,
+      sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
+      rev: store.state.rev,
+    }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
   })
@@ -259,6 +282,11 @@ async function start(): Promise<void> {
         )
       }
       livenessSweep(store, at, newId)
+      // Nothing else in the model shrinks: without this, every departed session and
+      // every ended lease rides the board payload, the SSE frames and the WAL replay
+      // forever. Tasks are kept on purpose — they are the board's memory.
+      pruneSessions(store, at)
+      pruneLeases(store, at)
     }, 5_000),
     setInterval(() => settleSweep(store, now(), newId), 1_000),
     setInterval(() => void updateDivergence(store, repo, now()), 30_000),

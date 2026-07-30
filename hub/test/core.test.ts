@@ -3,6 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -15,14 +16,25 @@ import {
   expireLeases,
   findBlockingLease,
   freeSiblings,
+  LEASE_RETENTION_MS,
   LEASE_TTL_MS,
+  pruneLeases,
   releaseLease,
 } from '../src/leases.ts'
 import { decidePreToolUse, tasksCoupled } from '../src/fastpath.ts'
 import { drainForSession, pendingFor, PUSH_BUDGET, queueNotice } from '../src/notices.ts'
 import { dependentSessionIds, toRoom } from '../src/routing.ts'
 import { claimTask, createTask } from '../src/tasks.ts'
-import { GONE_AFTER_MS, livenessSweep, registerSession, STALE_AFTER_MS, touchSession } from '../src/sessions.ts'
+import {
+  GONE_AFTER_MS,
+  livenessSweep,
+  pruneSessions,
+  registerSession,
+  requestResync,
+  SESSION_RETENTION_MS,
+  STALE_AFTER_MS,
+  touchSession,
+} from '../src/sessions.ts'
 import type { Contract, Notice, Session } from '../src/types.ts'
 
 const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
@@ -443,6 +455,109 @@ test('a quiet session touching again becomes active with a reconnect notice', ()
   assert.ok(pendingFor(store.state, 'dashboard').some((n) => n.kind === 'peer_reconnected'))
 })
 
+// ---- pruning: the only shrinking path in the model ----
+
+test('pruneSessions drops a gone session past the retention boundary, never one holding work', () => {
+  const store = freshStore()
+  const gone = addSession(store, 'sess-gone', 'Maya')
+  const holder = addSession(store, 'sess-holder', 'Dev')
+  const claimant = addSession(store, 'sess-claimant', 'Ana')
+  addSession(store, 'sess-live', 'Sam')
+
+  // All three depart cleanly; the sweep's wind-down is not what is under test here.
+  for (const id of ['sess-gone', 'sess-holder', 'sess-claimant']) {
+    store.mutate('session.status', { sessionId: id, status: 'gone' }, T0)
+  }
+  const holderLeaseId = ensureLease(store, holder, ['held.ts'], 'work', T0, newId())
+  // The lease must still be held when the retention window closes: a TTL that lapsed
+  // first is not held, and its session is prunable like any other.
+  store.mutate('lease.refresh', { leaseId: holderLeaseId, expiresAt: T0 + SESSION_RETENTION_MS + LEASE_TTL_MS }, T0)
+  createTask(store, { id: 'T-01', title: 'API', area: 'backend' }, T0)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'in_progress', claimedBy: claimant.id } }, T0)
+
+  // Boundary: exactly the retention window is still inside it.
+  assert.deepEqual(pruneSessions(store, T0 + SESSION_RETENTION_MS), [])
+  assert.ok(store.state.sessions['sess-gone'])
+
+  const at = T0 + SESSION_RETENTION_MS + 1
+  assert.deepEqual(pruneSessions(store, at), ['sess-gone'])
+  assert.equal(store.state.sessions['sess-gone'], undefined)
+  assert.ok(store.state.sessions['sess-holder'], 'a held lease keeps its gone session')
+  assert.ok(store.state.sessions['sess-claimant'], 'an in_progress claim keeps its gone session')
+  assert.ok(store.state.sessions['sess-live'], 'a live session is never pruned')
+  assert.equal(gone.id, 'sess-gone')
+
+  // The lease lapses and the task returns to the pool: both holders become prunable.
+  store.mutate('lease.status', { leaseId: holderLeaseId, status: 'expired' }, at)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'open', claimedBy: null } }, at)
+  assert.deepEqual(pruneSessions(store, at + 1).sort(), ['sess-claimant', 'sess-holder'])
+  assert.deepEqual(Object.keys(store.state.sessions), ['sess-live'])
+})
+
+test('pruneLeases drops ended leases past the retention boundary and never a held one', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  const releasedId = ensureLease(store, session, ['a.ts'], 'work', T0, newId())
+  releaseLease(store, releasedId, T0 + 1_000)
+  const heldId = ensureLease(store, session, ['b.ts'], 'work', T0 + 2_000, newId())
+  // A lease that lapsed on its TTL: expiresAt is the reference point for both.
+  const expiredLease = Object.values(store.state.leases).find((l) => l.id === releasedId)!
+
+  const horizon = Math.max(expiredLease.expiresAt, expiredLease.grantedAt)
+  assert.deepEqual(pruneLeases(store, horizon + LEASE_RETENTION_MS), [], 'the boundary itself is inside the window')
+  assert.ok(store.state.leases[releasedId])
+
+  assert.deepEqual(pruneLeases(store, horizon + LEASE_RETENTION_MS + 1), [releasedId])
+  assert.equal(store.state.leases[releasedId], undefined)
+  assert.equal(store.state.leases[heldId]?.status, 'held', 'the held lease survives regardless of age')
+
+  // Once it expires, the same window applies to it.
+  store.mutate('lease.status', { leaseId: heldId, status: 'expired' }, T0 + 3_000)
+  const heldHorizon = store.state.leases[heldId]!.expiresAt
+  assert.deepEqual(pruneLeases(store, heldHorizon + LEASE_RETENTION_MS), [])
+  assert.deepEqual(pruneLeases(store, heldHorizon + LEASE_RETENTION_MS + 1), [heldId])
+  assert.deepEqual(Object.keys(store.state.leases), [])
+})
+
+test('pruning replays from the WAL: ids alone rebuild the same shrunken state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-prune-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+
+  const session = addSession(store, 'sess-a', 'Maya')
+  const leaseId = ensureLease(store, session, ['a.ts'], 'work', T0, newId())
+  releaseLease(store, leaseId, T0 + 1)
+  store.mutate('session.status', { sessionId: 'sess-a', status: 'gone' }, T0 + 2)
+  const at = T0 + LEASE_TTL_MS + LEASE_RETENTION_MS + SESSION_RETENTION_MS
+  assert.deepEqual(pruneSessions(store, at), ['sess-a'])
+  assert.deepEqual(pruneLeases(store, at), [leaseId])
+  wal.close()
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  assert.deepEqual(Object.keys(replayed.state.sessions), [])
+  assert.deepEqual(Object.keys(replayed.state.leases), [])
+  assert.equal(replayed.state.rev, store.state.rev)
+})
+
+// ---- pause-and-resync advisory (§9, §13, §24) ----
+
+test('requestResync marks the lane waiting_sync and sets the one-shot pull advisory', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  requestResync(store, 'sess-a', T0)
+  assert.equal(store.state.sessions['sess-a']?.health.state, 'waiting_sync')
+  assert.equal(
+    store.state.sessions['sess-a']?.sync.pullRequested,
+    true,
+    'without this flag the next hook response advises no pull and the control is decorative',
+  )
+  // An unknown session is a no-op, never a ghost.
+  requestResync(store, 'nobody', T0 + 1)
+  assert.equal(store.state.sessions['nobody'], undefined)
+})
+
 // ---- §16 tone lint ----
 
 test('agent-facing string modules contain no imperatives, no second person, no policy language', () => {
@@ -508,6 +623,25 @@ test('loadEnvFile fills missing keys, never overrides an exported variable, and 
 })
 
 // ---- clone path wiring (the parser and the clone must be the same directory) ----
+
+test('a --repo that cannot be cloned exits non-zero with the reason, never a healthy banner', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-badrepo-'))
+  const bogus = path.join(dir, 'does-not-exist.git')
+  const entry = path.join(import.meta.dirname, '..', 'src', 'index.ts')
+  const tsx = path.join(import.meta.dirname, '..', 'node_modules', '.bin', 'tsx')
+
+  const run = spawnSync(tsx, [entry, 'start', '--repo', bogus, '--data-dir', path.join(dir, 'data'), '--port', '0'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 60_000,
+  })
+
+  assert.notEqual(run.status, 0, `startup must fail; stdout was: ${run.stdout}`)
+  assert.match(run.stderr, /could not be established/)
+  assert.match(run.stderr, new RegExp(bogus.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.doesNotMatch(run.stdout, /listening on/, 'a hub with no clone never claims to be listening')
+  assert.doesNotMatch(run.stdout, /clone ready/)
+})
 
 test('the hub-side clone directory and config.clonePath are the same path', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-clone-'))

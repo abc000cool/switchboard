@@ -326,6 +326,35 @@ test('stale-context deterministic pass flags the right session and scales severi
   assert.ok((advisory[0]?.message ?? '').includes('pause-and-resync'))
 })
 
+test('the queued stale check turns a flagged session into a real pull advisory (§13)', async () => {
+  const store = newStore()
+  addContract(store, 'c1', 'POST /api/cart/items', 'api/routes/cart.ts', ['web/cart.tsx'])
+  addContract(store, 'c2', 'CartItemInput', 'api/types.ts', ['web/cart.tsx'])
+  addSession(store, 's0', 'Sam')
+  addTask(store, 'T-10', 'Cart page UI', { suggestedPaths: ['web/cart.tsx'], status: 'in_progress', claimedBy: 's1' })
+  addSession(store, 's1', 'Maya', { taskId: 'T-10' })
+  addSyncEvent(store, 'E1', {
+    sessionId: 's0',
+    files: ['api/routes/cart.ts', 'api/types.ts'],
+    contractsTouched: ['POST /api/cart/items', 'CartItemInput'],
+  })
+
+  const deps = makeDeps(store)
+  const slowpath = createSlowPath(deps)
+  slowpath.enqueue({ kind: 'stale_context', payload: { syncEventId: 'E1' } })
+  await slowpath.idle()
+
+  const flagged = store.state.sessions['s1']
+  assert.equal(flagged?.health.state, 'waiting_sync')
+  assert.equal(
+    flagged?.sync.pullRequested,
+    true,
+    'the advisory notice alone changes no hook response; the pull flag is what makes the clone pull',
+  )
+  // The syncing session is never advised to resync against its own merge.
+  assert.equal(store.state.sessions['s0']?.sync.pullRequested, undefined)
+})
+
 test('stale-context: one touched contract warns without flagging; a revert flags', async () => {
   // Single contract, merge → warn only.
   const merge = newStore()

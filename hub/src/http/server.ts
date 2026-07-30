@@ -4,8 +4,21 @@
 import http from 'node:http'
 import type { createHookHandlers } from './hooks.ts'
 
+/** What /healthz answers: readiness the hub established at startup plus two live counters. */
+export type HubHealth = {
+  /** True only when the clone and the live branch are both established. */
+  ok: boolean
+  clone: boolean
+  liveBranch: string | null
+  /** Sessions the hub currently tracks as live (gone sessions excluded). */
+  sessions: number
+  rev: number
+}
+
 export type ServerDeps = {
   hooks: ReturnType<typeof createHookHandlers>
+  /** Readiness reporter. Reads cached state only — /healthz never touches git. */
+  health: () => HubHealth
   /** Streamable HTTP MCP endpoint handler (all methods on /v1/mcp). */
   mcpHandle?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<void>
   /** Board static + SSE + actions; returns false when the url is not board-related. */
@@ -44,7 +57,7 @@ export function createServer(deps: ServerDeps): http.Server {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://internal')
     try {
-      if (url.pathname === '/healthz') return json(res, 200, { ok: true })
+      if (url.pathname === '/healthz') return json(res, 200, deps.health())
 
       if (url.pathname === '/v1/mcp' && deps.mcpHandle) {
         await deps.mcpHandle(req, res, url)

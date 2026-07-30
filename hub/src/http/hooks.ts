@@ -161,6 +161,17 @@ export function createHookHandlers(deps: HookDeps) {
         newId,
       })
 
+      if (result.decision !== 'allow' && result.blockedBy && rel) {
+        // §2 slow path: the Tier-1 decision already shipped in this response.
+        // Adjudication reads both intents afterwards and reports whether the two
+        // workstreams are genuinely incompatible or merely co-located; its verdict
+        // reaches both sessions on their next hooks.
+        deps.enqueue({
+          kind: 'adjudicate',
+          payload: { sessionA: sessionId, sessionB: result.blockedBy, path: rel },
+        })
+      }
+
       if (result.decision === 'allow' && rel) {
         const lease = ownLease(store.state, sessionId, at)
         // Drift + Tier-3 fire on lease GRANT (creation or path accretion), never on a

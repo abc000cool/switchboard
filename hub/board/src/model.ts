@@ -1,9 +1,10 @@
-// Client-side helpers. All rendering derives from the latest SSE snapshot; the
-// only client state anywhere is UI filters and flash bookkeeping (spec §24).
+// Client-side helpers. All rendering derives from the latest SSE snapshot; the only
+// client state anywhere is the camera, node pins, hover/focus, panel toggles, filters,
+// and flash bookkeeping (spec §24).
 
 import { useEffect, useState } from 'react'
 import type { BoardSnapshot, SnapshotFrame } from '../../src/http/board.ts'
-import type { Notice, Session } from '../../src/types.ts'
+import type { Notice, ScopeLease, Session } from '../../src/types.ts'
 
 export type { BoardSnapshot, SnapshotFrame }
 
@@ -48,17 +49,16 @@ export function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
-/** Wall clock advanced by requestAnimationFrame — drives TTL bars and ago-counters. */
+/**
+ * Wall clock at one-second resolution. Everything it feeds (TTL countdowns, ago-counters)
+ * reads in whole seconds, so a timer costs the projector laptop nothing — the graph's own
+ * frame loop is the only thing allowed near requestAnimationFrame, and it sleeps.
+ */
 export function useNow(): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    let raf = 0
-    const tick = (): void => {
-      setNow(Date.now())
-      raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
+    const t = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(t)
   }, [])
   return now
 }
@@ -79,11 +79,23 @@ export function laneColor(snapshot: BoardSnapshot, sessionId: string | undefined
   return snapshot.sessions[sessionId]?.color ?? FALLBACK_LANE_COLOR
 }
 
+/** Every live lease this session holds, newest expiry first. */
+export function heldLeasesFor(snapshot: BoardSnapshot, sessionId: string, nowSrv: number): ScopeLease[] {
+  return Object.values(snapshot.leases)
+    .filter((l) => l.sessionId === sessionId && l.status === 'held' && l.expiresAt > nowSrv)
+    .sort((a, b) => b.expiresAt - a.expiresAt)
+}
+
 /** The session's currently held lease, if any. */
-export function heldLease(snapshot: BoardSnapshot, sessionId: string, nowSrv: number) {
+export function heldLease(snapshot: BoardSnapshot, sessionId: string, nowSrv: number): ScopeLease | null {
+  return heldLeasesFor(snapshot, sessionId, nowSrv)[0] ?? null
+}
+
+/** The live lease covering `repoPath`, if any. */
+export function leaseOnPath(snapshot: BoardSnapshot, repoPath: string, nowSrv: number): ScopeLease | null {
   return (
     Object.values(snapshot.leases).find(
-      (l) => l.sessionId === sessionId && l.status === 'held' && l.expiresAt > nowSrv,
+      (l) => l.status === 'held' && l.expiresAt > nowSrv && l.paths.includes(repoPath),
     ) ?? null
   )
 }

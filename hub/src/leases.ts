@@ -184,6 +184,26 @@ export function expireLeases(store: Store, now: number, newId: () => string): Sc
   return expired
 }
 
+/** How long an ended lease stays in state before the sweep drops it. */
+export const LEASE_RETENTION_MS = 30 * 60_000
+
+/**
+ * Drop released/expired leases the board no longer shows. A lease carries no end
+ * timestamp, so its TTL horizon (expiresAt, floored at grantedAt) is the reference
+ * point: an early release is therefore kept longer than the retention window, never
+ * shorter. Held and deferred leases are never touched. Returns the pruned ids.
+ */
+export function pruneLeases(store: Store, now: number): string[] {
+  const ids: string[] = []
+  for (const lease of Object.values(store.state.leases)) {
+    if (lease.status !== 'released' && lease.status !== 'expired') continue
+    if (now - Math.max(lease.expiresAt, lease.grantedAt) <= LEASE_RETENTION_MS) continue
+    ids.push(lease.id)
+  }
+  if (ids.length > 0) store.mutate('lease.prune', { leaseIds: ids }, now)
+  return ids
+}
+
 /** Paths in the same directory as `path` that exist in the repo and are not under any held lease. */
 export function freeSiblings(state: HubState, repoTree: string[], path: string, now: number, cap = 3): string[] {
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
