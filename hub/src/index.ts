@@ -2,6 +2,7 @@
 // slow path, MCP, board, hook endpoints, and the timers — then listen.
 
 import crypto from 'node:crypto'
+import os from 'node:os'
 import { loadConfig, loadEnvFile } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
@@ -27,6 +28,17 @@ import { ask, askJson } from './model/ask.ts'
 import { providerLabel } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createBoardRoutes } from './http/board.ts'
+
+/** Non-internal IPv4 addresses, so the banner can print a URL another machine can use. */
+function lanAddresses(): string[] {
+  const out: string[] = []
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const e of entries ?? []) {
+      if (e.family === 'IPv4' && !e.internal) out.push(e.address)
+    }
+  }
+  return out
+}
 
 async function start(): Promise<void> {
   // Before anything reads process.env: model keys live in a gitignored .env so a
@@ -321,7 +333,14 @@ async function start(): Promise<void> {
     console.log(`[hub] switchboard-hub listening on :${config.port}`)
     console.log(`[hub] repo: ${config.remote} (base ${config.baseBranch} → ${config.liveBranch})`)
     console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
-    console.log(`[hub] agents join with: switchboard init --hub http://<this-host>:${config.port}`)
+    // Teammates on other machines cannot reach localhost, and the hub URL is baked
+    // into files `switchboard init` commits — so the reachable address is printed
+    // here rather than left for someone to work out mid-demo.
+    for (const addr of lanAddresses()) {
+      console.log(`[hub]   from another machine: http://${addr}:${config.port}/board#k=${config.boardKey}`)
+    }
+    const joinHost = lanAddresses()[0] ?? '<this-host>'
+    console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
     console.log(
       providerLabel() === 'none'
         ? '[hub] model: none — adjudication, semantic conflicts and packets use their deterministic fallbacks'
