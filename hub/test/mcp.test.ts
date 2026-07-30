@@ -118,10 +118,19 @@ const fakeBoard = {
   buildStatus: 'unknown',
 }
 
-// Mirrors index.ts: one HMAC secret behind every session's MCP key. The seed states
-// a session its own key; `keyOf` is the test's stand-in for reading that seed.
-const sessionIdentity = createSessionIdentity('mcp-test-session-secret')
-const keyOf = (sessionId: string): string => sessionIdentity.keyFor(sessionId)
+// Mirrors index.ts: one HMAC secret, each session's key derived from its own binding
+// (registration epoch + the fingerprint of its clone's machine token), read out of live
+// state on every check. The seed states a session its own key; `keyOf` is the test's
+// stand-in for reading that seed.
+const sessionIdentity = createSessionIdentity(
+  'mcp-test-session-secret',
+  (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
+)
+const keyOf = (sessionId: string): string => {
+  const key = sessionIdentity.keyFor(sessionId)
+  assert.ok(key, `session ${sessionId} carries no key binding`)
+  return key
+}
 
 const deps: McpDeps = {
   store,
@@ -179,15 +188,19 @@ before(async () => {
   const { createMcp } = await import('../src/mcp.ts')
   const mcp = createMcp(deps)
 
+  // Both register the way a real SessionStart does — with their clone's machine
+  // token — because that binding is what a session's key is derived from.
   registerSession(
     store,
     { sessionId: SESS_A, cloneId: 'clone-a', machine: 'mba', at: T0, humanName: 'Ansh', cwd: '/repo', workBranch: 'switchboard/aaaaaaaa', baseSha: 'abc1234', agentKind: 'claude-code' },
     T0,
+    sessionIdentity.fingerprint('tok-a'),
   )
   registerSession(
     store,
     { sessionId: SESS_B, cloneId: 'clone-b', machine: 'dev-mbp', at: T0, humanName: 'Maya', cwd: '/repo', workBranch: 'switchboard/bbbbbbbb', baseSha: 'abc1234', agentKind: 'claude-code' },
     T0,
+    sessionIdentity.fingerprint('tok-b'),
   )
   store.mutate('machineToken.add', { token: { token: 'tok-a', cloneId: 'clone-a', machine: 'mba', createdAt: T0 } }, T0)
   createTask(store, { id: 'T-01', title: 'Cart API route', area: 'backend', suggestedPaths: ['src/api/cart.ts'] }, T0)
@@ -604,6 +617,7 @@ test('hub_send_note to a gone session states it is gone and lands on the dashboa
     store,
     { sessionId: SESS_C, cloneId: 'clone-c', machine: 'c-mbp', at: clockNow, humanName: 'Bela', cwd: '/repo', workBranch: 'switchboard/cccccccc', baseSha: 'abc1234', agentKind: 'claude-code' },
     clockNow,
+    sessionIdentity.fingerprint('tok-c'),
   )
   store.mutate('session.status', { sessionId: SESS_C, status: 'gone' }, clockNow)
   const dashBefore = store.state.notices.filter((n) => n.toSessionId === 'dashboard').length
@@ -797,6 +811,69 @@ test('a peer session id alone takes nothing: no key, wrong key and a peer key ar
   }
 })
 
+// REGRESSION: hub_revert_session_task took a taskId and nothing else — it never compared
+// the caller to the task's claimant. Any agent could therefore revert any peer's
+// completed task: a revert commit pushed to the live branch, the peer's work rolled off
+// it, the peer's task back in the open pool. That is a superset of force-release and
+// cancel-task, which ops.ts deliberately keeps off the agent surface and /v1/ops gates
+// behind the board key. An agent reverts what its own session completed; the board's
+// revert control (board-key gated, invoker 'the board') still reverts anything.
+test("hub_revert_session_task refuses a task another session completed and names the control that runs it", async () => {
+  const T_OTHER = 'T-OTHER'
+  createTask(store, { id: T_OTHER, title: 'Maya work', area: 'backend' }, clockNow)
+  store.mutate(
+    'task.update',
+    { taskId: T_OTHER, patch: { status: 'done', claimedBy: SESS_B, liveSha: 'feedface' } },
+    clockNow,
+  )
+  const callsBefore = revertCalls.length
+
+  // The token path is an agent path too: what is refused is whose task it is, not how
+  // the caller identified itself.
+  const bound = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: T_OTHER, reason: 'rolling back a peer' },
+  })
+  const boundText = (bound.structuredContent as { result: string }).result
+  assert.match(boundText, /claimed by Maya's session, not by this session/)
+  assert.match(boundText, /board's revert control, which the capability key gates/)
+  assert.doesNotMatch(boundText, /\byou\b|please|do not/i)
+
+  // Same on the token-less path, where the caller names and proves its own identity.
+  const tokenless = new Client({ name: 'mcp-test-revert', version: '1.0.0' })
+  await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
+  try {
+    const named = await tokenless.callTool({
+      name: 'hub_revert_session_task',
+      arguments: { sessionId: SESS_A, sessionKey: keyOf(SESS_A), taskId: T_OTHER, reason: 'same attempt' },
+    })
+    assert.match((named.structuredContent as { result: string }).result, /not by this session/)
+  } finally {
+    await tokenless.close()
+  }
+
+  // A task nobody claims is nobody's to revert either.
+  store.mutate('task.update', { taskId: T_OTHER, patch: { claimedBy: null } }, clockNow)
+  const unclaimed = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: T_OTHER, reason: 'orphan' },
+  })
+  assert.match((unclaimed.structuredContent as { result: string }).result, /claimed by no session on this board/)
+
+  assert.equal(revertCalls.length, callsBefore, "a peer's task reached the revert engine")
+  assert.equal(store.state.tasks[T_OTHER]?.status, 'done', "the peer's task moved")
+
+  // The session's OWN completed task still reverts: the fix closes an escalation, not
+  // the tool.
+  store.mutate('task.update', { taskId: T_OTHER, patch: { claimedBy: SESS_A } }, clockNow)
+  const own = await client.callTool({
+    name: 'hub_revert_session_task',
+    arguments: { taskId: T_OTHER, reason: 'wrong data model' },
+  })
+  assert.match((own.structuredContent as { result: string }).result, /T-OTHER was reverted by Ansh/)
+  assert.equal(revertCalls.length, callsBefore + 1)
+})
+
 // The key is what a caller POSSESSES, so it must never be reachable by reading: it is
 // derived rather than stored, so it is in no snapshot, no notice and no activity entry.
 test('no session key appears anywhere in hub state or in a board snapshot', async () => {
@@ -819,6 +896,7 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
     store,
     { sessionId: SESS_GONE, cloneId: 'clone-d', machine: 'd-mbp', at: clockNow, humanName: 'Rui', cwd: '/repo', workBranch: 'switchboard/dddddddd', baseSha: 'abc1234', agentKind: 'claude-code' },
     clockNow,
+    sessionIdentity.fingerprint('tok-d'),
   )
   store.mutate('session.status', { sessionId: SESS_GONE, status: 'gone' }, clockNow)
 

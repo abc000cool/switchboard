@@ -6,14 +6,17 @@
 //
 // IDENTITY — two paths, strongest first:
 //
-//  1. `?t=<machine token>` → clone → that clone's active session. Unchanged: when
-//     a valid token is presented it wins outright and any sessionId argument is
+//  1. `?t=<machine token>` → clone → that clone's active session, and that session
+//     must be BOUND to the same token (identity.ts): clone ids are self-declared on an
+//     unauthenticated endpoint, so the binding decides rather than the declaration.
+//     When a valid token resolves, it wins outright and any sessionId argument is
 //     ignored. `switchboard init` registered this way at local scope, and every
 //     clone initialised before the project-scope switch still does.
 //  2. No valid token → the `sessionId` AND `sessionKey` arguments each tool accepts.
 //     `sessionId` must name a registered, non-gone session; `sessionKey` must be
-//     that session's own key (identity.ts, derived HMAC — never in HubState, never
-//     in a board snapshot, never in a notice). This path exists because the tools
+//     that session's own key (identity.ts: HMAC over id, registration epoch and the
+//     fingerprint of the clone's machine token — never in HubState, never in a board
+//     snapshot, never in a notice). This path exists because the tools
 //     have to be present in the FIRST Claude Code session in a fresh clone: Claude
 //     Code reads its MCP server list before any hook runs, so a `claude mcp add`
 //     performed inside SessionStart cannot reach the session that performed it. The
@@ -32,12 +35,20 @@
 // and no /v1/hooks/* endpoint can do any of it — so the fallback was a strictly
 // larger authority than the LAN-trust hook surface, not the same one.
 //
+// The key is only as good as where it is published, which is the fix an adversarial
+// audit forced: `/v1/hooks/session-start` is unauthenticated (§21 fail-open) and used
+// to answer a POST naming ANY registered session with that session's own seed, key
+// included, so "possess" meant "ask for it by name". The key now derives from the
+// machine token the real clone holds, and the seed states it only to a POST that
+// presented that token; the registration epoch in the derivation kills it when the
+// session ends (hub/src/identity.ts, sessions.ts).
+//
 // Trust posture, stated plainly: the key rides in one agent's context window and
 // dies with that session. Anyone who can read a session's context can act as that
-// session; nobody who can only reach the port can. That is a demo-grade binding on
-// a LAN-trust surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3 owns per-session
-// auth. The board key still gates the board and /v1/ops, and the token path above
-// stays the strong binding.
+// session while it lives; nobody who can only reach the port can. That is a demo-grade
+// binding on a LAN-trust surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3 owns
+// per-session auth. The board key still gates the board and /v1/ops, and the token
+// path above stays the strong binding.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -67,6 +78,7 @@ import {
   resyncPullQueued,
   revertErrorLine,
   revertHeldLine,
+  revertNotThisSessionsTask,
   syncErrorLine,
   syncGreenLine,
   syncNoopLine,
@@ -86,9 +98,10 @@ import {
   sessionKeyUnmatched,
   sessionNotRegistered,
   taskClaimedLine,
+  tokenNotBoundToSession,
   unknownMachineToken,
 } from './mcp-strings.ts'
-import type { SessionIdentity } from './identity.ts'
+import { constantTimeEquals, type SessionIdentity } from './identity.ts'
 
 export type McpDeps = {
   store: Store
@@ -161,12 +174,23 @@ function mostRecentLiveSessionOf(state: HubState, humanId: string, excludeSessio
 /** How this connection identifies its caller (see the identity note in the header). */
 type Identity = { bound: true; sessionId: string } | { bound: false; tokenReason: string }
 
-function resolveIdentity(state: HubState, token: string | null): Identity {
+function resolveIdentity(deps: McpDeps, token: string | null): Identity {
+  const state = deps.store.state
   if (!token) return { bound: false, tokenReason: noTokenPresented() }
   const record = state.machineTokens[token]
   if (!record) return { bound: false, tokenReason: unknownMachineToken() }
   const session = sessionForClone(state, record.cloneId)
   if (!session) return { bound: false, tokenReason: noLiveSessionForToken(record.machine) }
+  // The cloneId in a registration is caller-supplied and /v1/hooks/session-start is
+  // unauthenticated (§21), so "registered under the same clone id" is a claim rather
+  // than a proof — without this check, registering a session that names someone else's
+  // clone id would hand this path their session. A session bound to a machine token
+  // (identity.ts) therefore resolves for THAT token only; a session with no binding
+  // still resolves by clone, which is the pre-binding behavior for older clones.
+  const binding = session.keyBinding
+  if (binding && !constantTimeEquals(binding.tokenFp, deps.sessionIdentity.fingerprint(token))) {
+    return { bound: false, tokenReason: tokenNotBoundToSession(record.machine) }
+  }
   return { bound: true, sessionId: session.id }
 }
 
@@ -879,6 +903,19 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         const text = revertReasonRequired()
         return ok(text, { result: text })
       }
+      // §7 revert is the sharpest thing on the agent surface: it rewrites the live
+      // branch, pushes it to origin, and returns a task to the pool. Taking a PEER's
+      // completed task that way is a superset of force-release and cancel-task, which
+      // ops.ts deliberately keeps off the agent surface and /v1/ops gates behind the
+      // board key — so an agent reverts what its own session completed, and the board
+      // control (board-key gated) is where anything else runs. An unknown task id is
+      // left to the engine, which states that fact without needing an owner.
+      const target = deps.store.state.tasks[taskId] ?? null
+      if (target && target.claimedBy !== sess.id) {
+        const claimant = target.claimedBy ? (deps.store.state.sessions[target.claimedBy] ?? null) : null
+        const text = revertNotThisSessionsTask(target.id, claimant?.humanName ?? null)
+        return ok(text, { result: text })
+      }
       const result = await deps.performRevert({ taskId, invoker: sess.humanName, reason: trimmedReason })
       // §16: outcome tokens carry no facts on their own. The error branch surfaces
       // the engine's runtime reason (fetch/push failure, no synced commits); red
@@ -907,7 +944,7 @@ export function createMcp(deps: McpDeps): {
       // connection-level 401 would hide the whole surface from the very sessions
       // this path exists for, and the refusal text has to reach the agent as a
       // tool result to be readable at all.
-      const identity = resolveIdentity(deps.store.state, parsedUrl.searchParams.get('t'))
+      const identity = resolveIdentity(deps, parsedUrl.searchParams.get('t'))
 
       // Stateless per-request server: no MCP session state survives the response.
       const server = buildServer(deps, identity)

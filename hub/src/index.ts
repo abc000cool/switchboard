@@ -82,9 +82,15 @@ async function start(): Promise<void> {
     gitNetworkTimeoutMs: config.gitNetworkTimeoutMs,
     gitMergeTimeoutMs: config.gitMergeTimeoutMs,
   })
-  // One HMAC secret, one derived key per session id: the token-less MCP path's
-  // credential (identity.ts). Never in HubState, so it cannot ride a board frame.
-  const sessionIdentity = createSessionIdentity(config.sessionSecret)
+  // One HMAC secret; each session's key derives from its id, its registration epoch
+  // and the fingerprint of its clone's machine token — the token-less MCP path's
+  // credential (identity.ts). The binding is read from state on every check, so an
+  // ended session's key stops matching immediately. No key is ever in HubState, so
+  // none can ride a board frame.
+  const sessionIdentity = createSessionIdentity(
+    config.sessionSecret,
+    (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
+  )
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
@@ -201,7 +207,7 @@ async function start(): Promise<void> {
     liveTip: () => liveTip,
     enqueue: slowpath.enqueue,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
-    sessionKeyFor: sessionIdentity.keyFor,
+    identity: sessionIdentity,
   })
 
   const mcp = createMcp({

@@ -41,10 +41,14 @@ Today: one process = one team+repo (`hub/src/config.ts`).
 ## 3. Real authentication
 
 Today: hook endpoints trust the network (documented in OPERATIONS.md); MCP binds by
-machine token in the URL **or, when no token is presented, by the `sessionId` argument
-each tool accepts** (the committed `.mcp.json` cannot carry a per-clone secret — see
-ARCHITECTURE §5b); the board and the operator endpoint use a capability key. The
-session-id path is the weakest link on this list and the reason §3 is not optional.
+machine token in the URL **or, when no token is presented, by the `sessionId` +
+`sessionKey` pair each tool accepts** (the committed `.mcp.json` cannot carry a per-clone
+secret — see ARCHITECTURE §5b); the board and the operator endpoint use a capability key.
+The session key is derived from the clone's machine token and the session's registration
+epoch and is published only into that session's own context, so it is a real possession
+check — but it is possession at SessionStart, proven once and then carried in a context
+window, and the hook endpoints under it are unauthenticated. That combination is the
+weakest link on this list and the reason §3 is not optional.
 
 - **Hooks:** issue per-clone signed tokens at join (the flow already exists —
   `.switchboard/local.json` machineToken, registered at SessionStart). Move it into

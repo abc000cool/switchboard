@@ -40,7 +40,10 @@ export type StopBody = HookCommon & {
   pullOk?: boolean
 }
 
-export type LeaseSnapshotEntry = { sessionId: string; humanName: string; expiresAt: number }
+/** `sessionId` is present only where the holder is THIS session: the hub reports a
+ *  peer's held path by the holder's human name and never by the peer's session id,
+ *  which is half of the token-less MCP identity (hub/src/http/hooks.ts). */
+export type LeaseSnapshotEntry = { sessionId?: string; humanName: string; expiresAt: number }
 export type LeaseSnapshot = Record<string, LeaseSnapshotEntry>
 
 export type HookResponse = {

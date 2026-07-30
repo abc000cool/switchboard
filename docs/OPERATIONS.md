@@ -202,18 +202,26 @@ startup, the workspace trust dialog already covers it, and the tools are present
 in the **first** session. The reason this took a change on the hub side is
 identity: a committed file cannot carry the per-clone machine token the hub used
 as its only MCP binding. So every `hub_*` tool now also accepts an optional
-`sessionId`, and the hub falls back to it when no valid token is presented; the
-SessionStart seed context states the session's own id. A valid `?t=<token>` still
-wins outright, so clones initialised before `.mcp.json` existed keep working — and
-for those, and only those, SessionStart still runs the local-scope `claude mcp add`
-and tells that session plainly that the tools arrive next session.
+`sessionId` **and `sessionKey`**, and the hub falls back to the pair when no valid
+token is presented; the SessionStart seed states the session's own id, and states
+its key only when the POST that registered it carried that clone's machine token.
+A valid `?t=<token>` still wins outright, so clones initialised before `.mcp.json`
+existed keep working — and for those, and only those, SessionStart still runs the
+local-scope `claude mcp add` and tells that session plainly that the tools arrive
+next session.
 
-Trust posture, stated plainly: on the token-less path, anyone who can reach the
-hub port and knows a live session id can act as that session. That is the same
-boundary the hook endpoints already sit behind — a POST to
-`/v1/hooks/pre-tool-use` with a guessed session id is exactly as powerful — so it
-is not a new exposure, and it is not SaaS grade. `SAAS_UPGRADE.md` §3 owns the
-path to per-session auth.
+Trust posture, stated plainly: the id is a name any peer can read, so it
+authorises nothing on its own; the key is `HMAC(secret, sessionId:epoch:tokenFp)`,
+derived from the clone's machine token, published only into that session's own
+context, and dead once the session ends (the epoch bumps at SessionEnd, and only
+that clone's token revives a gone session). Anyone who can read an agent's context
+window can act as that session while it lives — that is the honest limit, and it
+is not SaaS grade. `SAAS_UPGRADE.md` §3 owns the path to per-session auth.
+
+Operationally: the derivation secret is `session.key` in the hub data dir (0600,
+generated at first boot, same handling as `board.key`). Deleting it invalidates
+every session key at once — the blunt revocation. Per-session revocation is
+ordinary: end the session.
 
 **What remains:** the one-time **workspace trust dialog**. Project hooks and the
 `permissions.allow` entry both depend on it, so until a human accepts it once in a

@@ -217,10 +217,14 @@ committed so a fresh clone serves the board and runs the hook with no build step
   network they run on (a LAN or tunnel) — the documented demo-grade tradeoff,
   with the hardening path in `docs/SAAS_UPGRADE.md`.
 - Because `.mcp.json` is committed it cannot carry a per-clone token, so MCP
-  callers may identify themselves with a `sessionId` when no token is present.
-  On that path, anyone who can reach the hub port and knows a live session id can
-  act as that session — which is exactly as powerful as posting to an unauthenticated
-  hook endpoint with the same id. It is the same LAN-trust boundary, not a new one.
+  callers identify themselves with a `sessionId` **and** a `sessionKey` when no
+  token is present. The id is a name (peers can read it); the key is derived from
+  the clone's machine token and the session's registration epoch, is stated only in
+  that session's own SessionStart context and only to the clone that presented the
+  token, and stops working when the session ends. Reading a session id therefore
+  takes nothing. What the key cannot defend against is a reader of the agent's own
+  context — it is a LAN-trust binding, with the hardening path in
+  `docs/SAAS_UPGRADE.md`.
 - The hub pushes only `switchboard/*` branches. `main` merges stay human.
 - Enforcement is honest about its limits: it degrades (never silently), and the
   spec's Part VIII lists what is deliberately unmeasured or unbuilt.

@@ -241,9 +241,12 @@ generates `cloneId` + machine token into `.switchboard/local.json` (gitignored),
 with the hub, installs the L2 pre-commit hook, and spawns the heartbeat daemon (SessionEnd
 kills it) — so teammate onboarding is: clone → `claude` → accept the trust dialog. MCP
 identity has two paths, strongest first (see §5b): `?t=<machine token>` → clone → that
-clone's active session, else the `sessionId` argument every `hub_*` tool accepts. Hook
-endpoints trust the LAN (documented; SaaS-grade auth is in SAAS_UPGRADE.md). Board access
-and the operator endpoint always require the capability key.
+clone's active session **bound to that token**, else the `sessionId` + `sessionKey` pair
+every `hub_*` tool accepts, where the key is derived from the clone's machine token and
+the session's registration epoch and is stated only in that session's own SessionStart
+seed, only to the clone that presented the token. Hook endpoints trust the LAN
+(documented; SaaS-grade auth is in SAAS_UPGRADE.md). Board access and the operator
+endpoint always require the capability key.
 
 **Session liveness:** hook traffic touches the session; a detached per-session heartbeat
 daemon (20s interval) covers think-time gaps. Thresholds: idle 45s, stale 90s (fires
@@ -357,19 +360,37 @@ That is not a cosmetic gap: the first session is the one that claims a task and 
 The fix is the committed project-scope `.mcp.json` (§5 item 4), which Claude Code reads at
 startup and which the workspace trust dialog already covers. A committed file cannot carry
 a per-clone secret, so it cannot carry the machine token the hub previously used as its
-only MCP identity. Hence the second identity path: **every `hub_*` tool takes an optional
-`sessionId` argument**, and the hub falls back to it whenever no valid token is presented.
-The SessionStart seed context states the session's own id. A valid `?t=<token>` still wins
-outright, so clones initialised before `.mcp.json` existed are unaffected — and for those,
-and only those, SessionStart still runs the local-scope `claude mcp add` and tells that
-session in plain terms that the tools arrive next session.
+only MCP identity. Hence the second identity path: **every `hub_*` tool takes optional
+`sessionId` and `sessionKey` arguments**, and the hub falls back to the pair whenever no
+valid token is presented. A valid `?t=<token>` still wins outright, so clones initialised
+before `.mcp.json` existed are unaffected — and for those, and only those, SessionStart
+still runs the local-scope `claude mcp add` and tells that session in plain terms that the
+tools arrive next session.
 
-Trust posture, stated plainly: on the token-less path, anyone who can reach the hub port
-and knows a live session id can act as that session. That is the same boundary the hook
-endpoints already sit behind — a POST to `/v1/hooks/pre-tool-use` with a guessed session
-id is exactly as powerful — so it is not a new trust boundary, and it is not SaaS grade.
-`docs/SAAS_UPGRADE.md` §3 owns the path to per-session auth. The board key still gates the
-board and the operator endpoint.
+Why a pair and not just the id: a session id is a NAME. Every agent is handed its own at
+SessionStart and `hub_get_board` reports peers' ids, so an id that authorised by itself
+let any reachable client run `hub_release_scope{sessionId: peer, taskDone: true}` — the
+peer's branch squash-merged onto `switchboard/live` and pushed, its task flipped done, its
+lease freed. That is the capability `/v1/ops` gates behind the board key. The key is the
+half of the pair a caller must POSSESS: `HMAC(secret, sessionId:epoch:tokenFp)`, where
+`tokenFp` fingerprints the clone's machine token (`.switchboard/local.json`, gitignored)
+and `epoch` is the registration epoch, bumped at SessionEnd. Two consequences that are the
+whole point: `/v1/hooks/session-start` states a key only to a POST that presents that
+session's machine token — naming a registered session gets the board seed and no key, and
+re-binds nothing — and a key stops matching the moment its session ends, so a key that
+leaked out of a context window cannot be re-armed by reviving the session (reviving a gone
+session also requires its clone's token). The `?t=` path checks the same binding: a
+self-declared `cloneId` is a claim, so a session that bound a token resolves for that
+token only.
+
+Trust posture, stated plainly: the key rides in one agent's context window and dies with
+that session, so anyone who can READ that context can act as that session while it lives;
+nobody who can only reach the port can. Hook endpoints remain LAN-trust — a POST to
+`/v1/hooks/pre-tool-use` with a guessed session id still touches liveness and can still be
+denied a lease — but no hook endpoint can publish a branch, complete a task or free a
+peer's lease, so the token-less MCP path is no longer a strictly larger authority than the
+surface it sits beside. This is demo-grade, not SaaS grade: `docs/SAAS_UPGRADE.md` §3 owns
+per-session auth. The board key still gates the board and the operator endpoint.
 
 Residual cost, honestly: the `permissions.allow` entry and project hooks both need the
 one-time workspace trust dialog. Until a human accepts it once in a clone, Claude Code

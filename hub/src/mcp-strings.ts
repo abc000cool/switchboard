@@ -19,6 +19,15 @@ export function noLiveSessionForToken(machine: string): string {
   return `No live session exists for the clone bound to this token (machine ${machine}). A session registers with the hub at SessionStart.`
 }
 
+/**
+ * The token is registered, and a session claims its clone id, but that session is bound
+ * to a different token (identity.ts). Clone ids arrive on an unauthenticated endpoint,
+ * so the binding is what decides, not the claim.
+ */
+export function tokenNotBoundToSession(machine: string): string {
+  return `The session registered for the clone bound to this token (machine ${machine}) was registered with a different machine token. A session resolves for the token its own clone presented at SessionStart.`
+}
+
 export function sessionNotRegistered(sessionId: string): string {
   return `No session ${sessionId.slice(0, 8)} is registered with this hub.`
 }
@@ -127,6 +136,18 @@ export function revertErrorLine(reason: string): string {
 /** hub_revert_session_task red outcome: the gate held the revert; the failure output ships as a notice. */
 export function revertHeldLine(): string {
   return `The revert failed the build gate and is held; the live branch is unchanged and the failure output was delivered as a notice.`
+}
+
+/**
+ * hub_revert_session_task on a task another session completed. The revert rewrites the
+ * live branch and returns the task to the pool, which is more authority over a peer
+ * than force-release or cancel-task — both of which live behind the board key and are
+ * absent from the agent surface entirely (ops.ts). The line states whose task it is and
+ * which control does run it.
+ */
+export function revertNotThisSessionsTask(taskId: string, claimantName: string | null): string {
+  const owner = claimantName ? `${claimantName}'s session` : 'no session on this board'
+  return `${taskId} is recorded as claimed by ${owner}, not by this session. hub_revert_session_task reverts a task this session itself completed; the revert of any other task runs from the board's revert control, which the capability key gates.`
 }
 
 /** Spec §7: the reason is a mandatory audit field — the room-wide finding reports what was reverted and why. */
