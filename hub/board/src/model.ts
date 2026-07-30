@@ -27,6 +27,31 @@ export async function postAction(body: Record<string, unknown>): Promise<{ ok: b
   }
 }
 
+/**
+ * The operator escape hatches (hub/src/ops.ts) behind POST /v1/ops. Separate endpoint,
+ * same capability key: force-release and cancel move scope between sessions, so they are
+ * board-only — no agent surface has them — and each one carries a typed reason that the
+ * activity feed and the affected session's notice quote verbatim.
+ */
+export type OpsRequest =
+  | { kind: 'force_release'; sessionId: string; reason: string }
+  | { kind: 'cancel_task'; taskId: string; reason: string }
+
+export type OpsResult = { ok: boolean; detail?: string; error?: string }
+
+export async function postOps(body: OpsRequest): Promise<OpsResult> {
+  try {
+    const res = await fetch(`/v1/ops?k=${encodeURIComponent(boardKey())}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return (await res.json()) as OpsResult
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 export function fmtClock(at: number): string {
   const d = new Date(at)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`

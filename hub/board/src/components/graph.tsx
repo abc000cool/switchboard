@@ -20,6 +20,15 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { neighborhood, type EdgeKind, type Graph, type GraphNode, type NodeKind } from '../graph.ts'
 import {
+  LABEL_ASCENT,
+  LABEL_LINE,
+  LABEL_PAD_Y,
+  placeLabels,
+  type Disc,
+  type LabelMeasure,
+  type PlacedLabel,
+} from '../labels.ts'
+import {
   ALPHA_MIN,
   MAX_STEP_S,
   boundsOf,
@@ -37,10 +46,6 @@ import { FloatingCard } from './card.tsx'
 const MIN_ZOOM = 0.25
 const MAX_ZOOM = 3.2
 const LABEL_ZOOM = 0.45
-/** Below this zoom a path node is a glyph only; its label would cost more than it says. */
-const PATH_LABEL_ZOOM = 0.82
-/** Below this zoom the state word under a label is dropped and the glyph carries state. */
-const BADGE_ZOOM = 0.7
 const CLICK_SLOP_PX = 4
 const FIT_PAD = 30
 /** Resizing re-seeds the force field, so the target area is quantised to avoid churn. */
@@ -58,13 +63,9 @@ const STIFFNESS: Record<EdgeKind, number> = {
   conflict: 0.25,
 }
 
-/** Placement order: whoever goes first gets the clear ground. */
-const KIND_RANK: Record<NodeKind, number> = { session: 0, task: 1, contract: 2, path: 3 }
-
 export type Insets = { left: number; right: number; top: number; bottom: number }
 
 type Camera = { cx: number; cy: number; k: number }
-type Rect = { x: number; y: number; w: number; h: number }
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v
@@ -74,21 +75,11 @@ function graphSignature(graph: Graph): string {
   return `${graph.nodes.map((n) => n.id).join(',')}|${graph.edges.map((e) => e.id).join(',')}`
 }
 
-// ---- label typography and measurement ----
-
-const LABEL_FONT = '600 17px system-ui, -apple-system, "Segoe UI", sans-serif'
-const LABEL_MONO_FONT = '500 16px ui-monospace, "SF Mono", Menlo, Consolas, monospace'
-const BADGE_FONT = '16px system-ui, -apple-system, "Segoe UI", sans-serif'
-const LABEL_PAD_X = 9
-const LABEL_PAD_Y = 5
-const LABEL_ASCENT = 16
-const LABEL_LINE = 20
-
 let measureCtx: CanvasRenderingContext2D | null = null
 const textWidths = new Map<string, number>()
 
 /** Real text widths — a label box guessed from character counts would still collide. */
-function textWidth(text: string, font: string): number {
+const canvasMeasure: LabelMeasure = (text, font) => {
   const key = `${font}|${text}`
   const cached = textWidths.get(key)
   if (cached !== undefined) return cached
@@ -102,121 +93,36 @@ function textWidth(text: string, font: string): number {
   return w
 }
 
-function ellipsize(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
-}
-
-/** The basename alone once a two-segment path would be more pixels than information. */
-function shorten(node: GraphNode, k: number): string {
-  if (node.kind !== 'path') return ellipsize(node.label, 26)
-  if (k >= 1.05) return ellipsize(node.label, 24)
-  const slash = node.label.lastIndexOf('/')
-  return ellipsize(slash === -1 ? node.label : node.label.slice(slash + 1), 20)
-}
-
-type Disc = { id: string; x: number; y: number; r: number }
-
-export type PlacedLabel = {
-  node: GraphNode
-  text: string
-  badge: string
-  box: Rect
-  /** Where the text itself anchors inside the box. */
-  tx: number
-  anchor: 'start' | 'middle' | 'end'
-}
-
-/** Eight directions, nearest ring first: below reads best, so it is tried first. */
-const DIRS: { dx: number; dy: number }[] = [
-  { dx: 0, dy: 1 },
-  { dx: 0, dy: -1 },
-  { dx: 1, dy: 0 },
-  { dx: -1, dy: 0 },
-  { dx: 0.72, dy: 0.72 },
-  { dx: -0.72, dy: 0.72 },
-  { dx: 0.72, dy: -0.72 },
-  { dx: -0.72, dy: -0.72 },
-]
-const GAPS = [11, 38]
-
-function rectsOverlap(a: Rect, b: Rect): boolean {
-  return a.x < b.x + b.w + 3 && b.x < a.x + a.w + 3 && a.y < b.y + b.h + 3 && b.y < a.y + a.h + 3
-}
-
-function rectHitsDisc(r: Rect, d: Disc): boolean {
-  const cx = clamp(d.x, r.x, r.x + r.w)
-  const cy = clamp(d.y, r.y, r.y + r.h)
-  return Math.hypot(d.x - cx, d.y - cy) < d.r
-}
-
-function rectInside(r: Rect, area: Rect): boolean {
-  return r.x >= area.x && r.y >= area.y && r.x + r.w <= area.x + area.w && r.y + r.h <= area.y + area.h
-}
+/** Past this many nodes the halos would merge into one cloud, so they stand down. */
+const DENSE_NODE_COUNT = 26
+/**
+ * Gap between glyph edge and label box past which the label gets a leader line. The
+ * label solver's nearest ring sits at 11px and reads as attached; only the rings it
+ * falls back to when the neighbourhood is full need to say what they belong to.
+ */
+const LEADER_MIN_PX = 34
 
 /**
- * Screen-space label layout. Sessions and tasks are placed first and keep their slot;
- * everything after them takes the best remaining position out of eight directions at two
- * distances. A candidate that would sit on a node glyph is scored out of reach, so the
- * loser of a crowded neighbourhood is a *missing* label rather than an illegible one —
- * and the losers are the small nodes, never a session or a task.
+ * When a crowd pushes a label off the slot under its node, the label stops obviously
+ * belonging to anything. A hairline from the glyph to the nearest corner of the box puts
+ * the ownership back without adding a second thing to read.
  */
-export function placeLabels(
-  nodes: GraphNode[],
-  pos: Map<string, { x: number; y: number }>,
-  discs: Disc[],
+function leaderLine(
+  label: PlacedLabel,
+  at: { x: number; y: number } | undefined,
   k: number,
-  area: Rect,
-  keepIds: ReadonlySet<string>,
-): PlacedLabel[] {
-  const ordered = nodes
-    .slice()
-    .sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  const placed: PlacedLabel[] = []
-  const boxes: Rect[] = []
-
-  for (const node of ordered) {
-    const p = pos.get(node.id)
-    if (!p) continue
-    const kept = keepIds.has(node.id)
-    if (node.kind === 'path' && !kept && k < PATH_LABEL_ZOOM && node.state !== 'held') continue
-
-    const text = shorten(node, k)
-    const badge = k < BADGE_ZOOM || (node.kind === 'path' && k < 1.05 && !kept) ? '' : node.badge
-    const font = node.kind === 'path' ? LABEL_MONO_FONT : LABEL_FONT
-    const w = Math.max(textWidth(text, font), badge === '' ? 0 : textWidth(badge, BADGE_FONT)) + LABEL_PAD_X * 2
-    const h = LABEL_PAD_Y * 2 + (badge === '' ? LABEL_ASCENT + 4 : LABEL_ASCENT + 4 + LABEL_LINE)
-    const rs = node.radius * k
-
-    let best: { box: Rect; anchor: PlacedLabel['anchor']; tx: number; score: number } | null = null
-    for (const gap of GAPS) {
-      for (let i = 0; i < DIRS.length; i += 1) {
-        const dir = DIRS[i] as { dx: number; dy: number }
-        const ax = p.x + dir.dx * (rs + gap)
-        const ay = p.y + dir.dy * (rs + gap)
-        const box: Rect = {
-          x: dir.dx > 0.3 ? ax : dir.dx < -0.3 ? ax - w : ax - w / 2,
-          y: dir.dy > 0.3 ? ay : dir.dy < -0.3 ? ay - h : ay - h / 2,
-          w,
-          h,
-        }
-        const anchor: PlacedLabel['anchor'] = dir.dx > 0.3 ? 'start' : dir.dx < -0.3 ? 'end' : 'middle'
-        let score = i * 2 + (gap === GAPS[0] ? 0 : 26)
-        if (!rectInside(box, area)) score += 400
-        for (const other of boxes) if (rectsOverlap(box, other)) score += 900
-        for (const d of discs) if (d.id !== node.id && rectHitsDisc(box, d)) score += 4000
-        if (best === null || score < best.score) {
-          best = { box, anchor, tx: anchor === 'start' ? box.x + LABEL_PAD_X : anchor === 'end' ? box.x + w - LABEL_PAD_X : box.x + w / 2, score }
-        }
-        if (score === 0) break
-      }
-      if (best !== null && best.score < 400) break
-    }
-    // Every direction sat on a glyph: drawing it anyway is the defect, so it is dropped.
-    if (best === null || best.score >= 4000) continue
-    placed.push({ node, text, badge, box: best.box, tx: best.tx, anchor: best.anchor })
-    boxes.push(best.box)
-  }
-  return placed
+): { x1: number; y1: number; x2: number; y2: number } | null {
+  if (!at) return null
+  const nx = clamp(at.x, label.box.x, label.box.x + label.box.w)
+  const ny = clamp(at.y, label.box.y, label.box.y + label.box.h)
+  const dx = nx - at.x
+  const dy = ny - at.y
+  const d = Math.hypot(dx, dy)
+  // Measured from the glyph's edge: a big node and a small one are equally "next to"
+  // their label at the same gap, and the line starts where it will actually be drawn.
+  const start = label.node.radius * k + 2
+  if (d - start < LEADER_MIN_PX) return null
+  return { x1: at.x + (dx / d) * start, y1: at.y + (dy / d) * start, x2: nx, y2: ny }
 }
 
 /**
@@ -605,7 +511,19 @@ export function GraphSurface({
   if (hoverId !== null) keepIds.add(hoverId)
   if (focusSet !== null) for (const id of focusSet) keepIds.add(id)
   const labels =
-    cam.k > LABEL_ZOOM ? placeLabels(graph.nodes, screenPos, discs, cam.k, free, keepIds) : []
+    cam.k > LABEL_ZOOM
+      ? placeLabels({
+          nodes: graph.nodes,
+          pos: screenPos,
+          discs,
+          k: cam.k,
+          area: free,
+          keepIds,
+          measure: canvasMeasure,
+        })
+      : []
+
+  const sessionCount = Object.keys(snapshot.sessions).length
 
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
@@ -619,7 +537,7 @@ export function GraphSurface({
     <div className="graph-wrap" ref={wrapRef}>
       <svg
         ref={svgRef}
-        className="graph-svg"
+        className={`graph-svg${graph.nodes.length >= DENSE_NODE_COUNT ? ' dense' : ''}`}
         width={viewport.w}
         height={viewport.h}
         onPointerDown={(e) => {
@@ -762,8 +680,13 @@ export function GraphSurface({
           {labels.map((l) => {
             const faded = focusSet !== null && !focusSet.has(l.node.id)
             const y1 = l.box.y + LABEL_PAD_Y + LABEL_ASCENT
+            const leader = leaderLine(l, screenPos.get(l.node.id), cam.k)
             return (
               <g key={l.node.id} className={`label${faded ? ' faded' : ''}${l.node.ghost ? ' ghost' : ''}`}>
+                {/* A label pushed off its default slot by a crowd has to say whose it is. */}
+                {leader && (
+                  <line className="label-leader" x1={leader.x1} y1={leader.y1} x2={leader.x2} y2={leader.y2} />
+                )}
                 <rect className="label-bg" x={l.box.x} y={l.box.y} width={l.box.w} height={l.box.h} rx={7} />
                 <text
                   x={l.tx}
@@ -785,12 +708,26 @@ export function GraphSurface({
         </g>
       </svg>
 
+      {/* An empty hub is a state, not a failure: it says what it has and what would fill
+          it, so a blank map is never mistaken for a broken board. */}
       {graph.nodes.length === 0 && (
         <div className="graph-empty">
           <div className="graph-empty-title">No sessions have registered with this hub.</div>
           <div className="graph-empty-sub">
-            Nodes appear here as sessions register, tasks are claimed, leases are taken, and contracts are parsed.
+            Nodes appear here as sessions register, tasks are claimed, leases are taken, and contracts are parsed from{' '}
+            {snapshot.repo.liveBranch}.
           </div>
+          <div className="graph-empty-meta mono">
+            {snapshot.repo.name} · rev {snapshot.rev} · build {snapshot.buildStatus} · the snapshot stream is connected
+          </div>
+        </div>
+      )}
+
+      {/* Contracts parse at hub start, so a map with nodes but nobody on it is a real
+          state too — one line rather than a placeholder covering a populated graph. */}
+      {graph.nodes.length > 0 && sessionCount === 0 && (
+        <div className="graph-note">
+          No sessions have registered. The map shows the contracts parsed from {snapshot.repo.liveBranch}.
         </div>
       )}
 

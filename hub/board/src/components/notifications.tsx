@@ -1,10 +1,16 @@
 // Notifications panel (spec §24): the operational stream — every notice addressed
 // to the dashboard, filterable by severity, with per-session drill-down driven by the
 // focused graph node. Hosts the one-line note input (the third and last human control).
+//
+// Two lanes, not one. Event notices (a denial, a conflict, a sync) are news and read at
+// full contrast; `progress` notices are inferred ambient status on a throttle (§18), so
+// they take a quieter lane with their own caret and can be muted outright — that way an
+// hour of "Maya's session: 14 edits" never buries the one denial that matters.
 
 import { useState } from 'react'
 import type { NoticeSeverity } from '../../../src/types.ts'
 import { dashboardNotices, fmtClock, laneColor, postAction, type BoardSnapshot } from '../model.ts'
+import { ambientCount, isAmbient, noticeMark, noticeRowClass } from '../readouts.ts'
 
 const SEVERITIES: NoticeSeverity[] = ['block', 'warn', 'info']
 
@@ -12,12 +18,16 @@ export function NotificationsPanel({
   snapshot,
   sevFilter,
   onToggleSev,
+  showProgress,
+  onToggleProgress,
   drillId,
   onClearDrill,
 }: {
   snapshot: BoardSnapshot
   sevFilter: ReadonlySet<NoticeSeverity>
   onToggleSev: (sev: NoticeSeverity) => void
+  showProgress: boolean
+  onToggleProgress: () => void
   drillId: string | null
   onClearDrill: () => void
 }) {
@@ -27,8 +37,12 @@ export function NotificationsPanel({
   const all = dashboardNotices(snapshot)
   const counts = { block: 0, warn: 0, info: 0 } as Record<NoticeSeverity, number>
   for (const n of all) counts[n.severity] += 1
+  const progress = ambientCount(all)
   const rows = all.filter(
-    (n) => sevFilter.has(n.severity) && (drillId === null || n.relatedSessionId === drillId),
+    (n) =>
+      sevFilter.has(n.severity) &&
+      (showProgress || !isAmbient(n)) &&
+      (drillId === null || n.relatedSessionId === drillId),
   )
   const drillName = drillId ? (snapshot.sessions[drillId]?.humanName ?? drillId.slice(0, 8)) : null
 
@@ -57,6 +71,15 @@ export function NotificationsPanel({
             {sev} {counts[sev]}
           </button>
         ))}
+        {progress > 0 && (
+          <button
+            className={`sev-btn progress${showProgress ? ' on' : ''}`}
+            onClick={onToggleProgress}
+            title="Progress notices are inferred from edit counts and build signals; the hub routes them to this board alone."
+          >
+            ▸ progress {progress}
+          </button>
+        )}
         {drillName && (
           <button className="drill-chip" onClick={onClearDrill}>
             focused: {drillName} ✕
@@ -66,10 +89,14 @@ export function NotificationsPanel({
       <div className="notice-rows">
         {rows.length === 0 && <div className="empty">No notices match the current filters.</div>}
         {rows.map((n) => (
-          <div className={`notice-row ${n.severity}`} key={n.id}>
+          <div className={noticeRowClass(n)} key={n.id}>
             <div className="notice-head">
+              {/* Shape first: severity never reaches the room as color alone. */}
+              <span className={`notice-mark ${n.severity}`} title={n.severity}>
+                {noticeMark(n)}
+              </span>
               <span>{fmtClock(n.at)}</span>
-              <span>{n.kind}</span>
+              <span className="notice-kind">{n.kind.replace(/_/g, ' ')}</span>
               {n.relatedSessionId && (
                 <span style={{ color: laneColor(snapshot, n.relatedSessionId) }}>
                   {snapshot.sessions[n.relatedSessionId]?.humanName ?? n.relatedSessionId.slice(0, 8)}

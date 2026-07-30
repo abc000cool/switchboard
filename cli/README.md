@@ -19,7 +19,7 @@ Then install the hooks into the target repo:
 ```sh
 cd ~/work/your-repo            # the repo your team's agents work in
 switchboard init --hub http://<hub-host>:7420 [--base main] [--build "npm run build"] [--test "npm test"]
-git add .claude/settings.json .switchboard/config.json .switchboard/hook.mjs CLAUDE.md .gitignore
+git add .claude/settings.json .mcp.json .switchboard/config.json .switchboard/hook.mjs CLAUDE.md .gitignore
 git commit -m "switchboard: install hooks"
 ```
 
@@ -31,7 +31,8 @@ heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
 
 | File | Committed | Contents |
 | --- | --- | --- |
-| `.claude/settings.json` | yes | Hook config (merged into any existing settings): PreToolUse = hub HTTP fast path + local L1 cache guard in parallel; PostToolUse / SessionStart / Stop / SessionEnd = `node .switchboard/hook.mjs <mode>`; UserPromptSubmit = hub HTTP intent capture. All with explicit short timeouts. |
+| `.claude/settings.json` | yes | Hook config (merged into any existing settings): PreToolUse = hub HTTP fast path + local L1 cache guard in parallel; PostToolUse / SessionStart / Stop / SessionEnd = `node .switchboard/hook.mjs <mode>`; UserPromptSubmit = hub HTTP intent capture. All with explicit short timeouts. Plus `enabledMcpjsonServers: ["switchboard"]` and `permissions.allow: ["mcp__switchboard"]`, which pre-approve the server below and its tools — both are appended to whatever is already there. |
+| `.mcp.json` | yes | `{mcpServers: {switchboard: {type: "http", url: "<hub>/v1/mcp"}}}`, merged into any existing file. Project scope, so Claude Code reads it at startup and the `hub_*` tools exist in the **first** session in a fresh clone. Carries no secret — see below. |
 | `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. |
 | `.switchboard/hook.mjs` | yes | Self-contained node bundle (zero deps) executing every hook mode. |
 | `CLAUDE.md` | yes | A marked section (`<!-- switchboard:start/end -->`) telling this repo's agents when to claim, release (the only sync trigger), talk to peers, and how to read a denial. Appended to an existing file; replaced in place on re-init; removed by `uninstall`. |
@@ -46,8 +47,9 @@ heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
 - `session-start` — auto-join: ensures `local.json`, creates/switches to the
   `switchboard/<sid8>` work branch when on the base branch, records the live
   merge-base, installs the L2 git pre-commit guard, starts the heartbeat daemon,
-  registers the hub MCP server once per clone, registers the session with the hub,
-  seeds the L1 cache, and injects the hub's board-state context.
+  registers the session with the hub, seeds the L1 cache, injects the hub's
+  board-state context, and — only for clones that predate the committed
+  `.mcp.json` — registers the hub MCP server at local scope once per clone.
 - `post-tool-use` — micro-commit: stages + commits the edited file
   (`[switchboard] session=<sid> <tool>: <path>`), reports the commit / Bash exit
   code / renames to the hub, refreshes the L1 cache, then spawns `bg-sync` detached.
@@ -87,11 +89,40 @@ local `switchboard/*` branches. It refuses on a dirty tree, requires `--yes` or 
 interactive confirm, and never touches the hub's data dir or `origin` — it prints
 what to run for those.
 
-The one-session MCP caveat: the SessionStart hook is what registers the MCP
-server, and Claude Code has already read its server list by then, so the `hub_*`
-tools exist from the *next* session in a fresh clone. That session's context says
-so in plain terms. A committed project-scope `.mcp.json` cannot fix it — the hub
-identifies MCP callers by the gitignored per-clone machine token in the URL.
+## MCP registration and identity
+
+The `hub_*` tools have to work in the **first** session in a fresh clone — that
+session is the one that claims a task and calls `hub_release_scope`, and without
+those calls its work never syncs to `switchboard/live`. Claude Code reads its MCP
+server list before any hook runs, so the `claude mcp add --scope local` the
+SessionStart hook performs cannot reach the session that performs it. Hence the
+committed project-scope `.mcp.json`, which is read at startup.
+
+That file is committed, so it can carry no secret — including the per-clone
+machine token the hub used as its only MCP identity. So every `hub_*` tool now
+takes an optional **`sessionId`** argument, and the hub falls back to it whenever
+no valid token is presented; the SessionStart context states the session's own id.
+The token path is unchanged and still wins when a token *is* present.
+
+Trust posture, stated plainly: on the token-less path, anyone who can reach the
+hub port and knows a live session id can act as that session. That is the same
+boundary the hook endpoints already sit behind — they are unauthenticated by
+design at demo grade (ARCHITECTURE §3b, "hook endpoints trust the LAN"), and a
+POST to `/v1/hooks/pre-tool-use` with a guessed session id is exactly as
+powerful. It is not a new trust boundary. `docs/SAAS_UPGRADE.md` owns the path to
+per-session auth; the board key still gates the board.
+
+Two things are still gated by Claude Code's **one-time workspace trust dialog**
+(the honest cost of zero-config join, ARCHITECTURE §3b — the same dialog project
+hooks already need): the `permissions.allow` entry above, and project hooks. Until
+a human accepts it once in a clone, Claude Code prints `Ignoring 1
+permissions.allow entry ... this workspace has not been trusted` and prompts before
+each `hub_*` call. The tools themselves are present either way.
+
+`claude mcp add --scope local` still runs from SessionStart for clones initialised
+before `.mcp.json` existed, and only then: with the project file in play nothing is
+registered and nothing is caveated. When the fallback does run, the session that
+ran it is told in plain terms that the tools arrive next session.
 
 ## Development
 

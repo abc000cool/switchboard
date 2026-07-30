@@ -30,6 +30,14 @@ const WIDE_PANELS_PX = 1400
 const TOP_INSET = 62
 const BOTTOM_INSET = 58
 const PANEL_GAP = 14
+/** What the unreachable banner adds to the top inset while it is up. */
+const BANNER_INSET = 38
+/**
+ * EventSource fires `error` on every reconnect attempt, including the ones it wins
+ * immediately. A banner raised on the first of those would accuse a healthy hub, so the
+ * board waits out one reconnect cycle before saying anything.
+ */
+const BANNER_GRACE_MS = 3500
 
 const BARE_INSETS: Insets = { left: 0, right: 0, top: TOP_INSET, bottom: BOTTOM_INSET }
 
@@ -38,8 +46,9 @@ const BARE_INSETS: Insets = { left: 0, right: 0, top: TOP_INSET, bottom: BOTTOM_
  * than duplicated from the stylesheet — a media query that narrows a panel is then
  * something the graph fit already knows about.
  */
-function measureInsets(): Insets {
+function measureInsets(bannerUp: boolean): Insets {
   const vw = window.innerWidth
+  const top = bannerUp ? TOP_INSET + BANNER_INSET : TOP_INSET
   let left = 0
   let right = 0
   for (const el of document.querySelectorAll('.panel')) {
@@ -48,7 +57,7 @@ function measureInsets(): Insets {
     if (r.left + r.width / 2 < vw / 2) left = Math.max(left, r.right + PANEL_GAP)
     else right = Math.max(right, vw - r.left + PANEL_GAP)
   }
-  return { left, right, top: TOP_INSET, bottom: BOTTOM_INSET }
+  return { left, right, top, bottom: BOTTOM_INSET }
 }
 
 function sameInsets(a: Insets, b: Insets): boolean {
@@ -62,6 +71,9 @@ function App() {
   const [flashes, setFlashes] = useState<Notice[]>([])
   const seenFlashIds = useRef<Set<string> | null>(null)
   const [sevFilter, setSevFilter] = useState<ReadonlySet<NoticeSeverity>>(new Set(['block', 'warn', 'info']))
+  // The ambient `progress` lane starts visible — it is the hum that proves work is
+  // happening — and mutes with one click when the room needs the event stream alone.
+  const [showProgress, setShowProgress] = useState(true)
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null)
   const [panels, setPanels] = useState<ReadonlySet<PanelKey>>(
     () => new Set(window.innerWidth >= WIDE_PANELS_PX ? DEFAULT_PANELS : []),
@@ -75,19 +87,26 @@ function App() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
+  const now = useNow()
+  // The banner is only raised once the drop has outlasted a reconnect cycle; `frame` is
+  // in the deps because a stream that reopens re-lays the panels under it.
+  const bannerUp = unreachableSince !== null && now - unreachableSince >= BANNER_GRACE_MS
+
   // Measured after commit so the panels that just mounted are the ones being measured;
   // the equality guard is what stops measure → setState → measure from looping.
   useLayoutEffect(() => {
     setInsets((cur) => {
-      const next = measureInsets()
+      const next = measureInsets(bannerUp)
       return sameInsets(cur, next) ? cur : next
     })
-  }, [panels, winW, frame])
+  }, [panels, winW, frame, bannerUp])
 
   useEffect(() => {
-    // EventSource reconnects on its own after a drop; the banner stays up until the
-    // next frame lands, so an unreachable hub is never mistaken for a quiet one.
+    // EventSource reconnects on its own after a drop; the hub answers every fresh
+    // connection with a full snapshot, so a won reconnect clears the banner by itself
+    // and only a hub that stays away keeps it up.
     const es = new EventSource(`/v1/board/stream?k=${encodeURIComponent(boardKey())}`)
+    es.onopen = () => setUnreachableSince(null)
     es.addEventListener('snapshot', (ev) => {
       const next = JSON.parse((ev as MessageEvent<string>).data) as SnapshotFrame
       setUnreachableSince(null)
@@ -118,7 +137,6 @@ function App() {
     return () => window.clearTimeout(t)
   }, [currentFlashId])
 
-  const now = useNow()
   const nowSrv = frame ? serverNow(frame, receivedAt, now) : now
   const snapshot = frame?.snapshot ?? null
   const graph = useMemo(() => (snapshot ? buildGraph(snapshot, nowSrv) : { nodes: [], edges: [] }), [snapshot, nowSrv])
@@ -126,7 +144,7 @@ function App() {
   if (!frame || !snapshot) {
     return (
       <div className="boot">
-        {unreachableSince === null
+        {!bannerUp || unreachableSince === null
           ? 'connecting to hub…'
           : `hub unreachable since ${fmtClock(unreachableSince)}`}
       </div>
@@ -144,7 +162,7 @@ function App() {
   const drillId = focusNodeId !== null && focusNodeId.startsWith('s:') ? focusNodeId.slice(2) : null
 
   return (
-    <div className="board">
+    <div className={`board${bannerUp ? ' banner-up' : ''}`}>
       <GraphSurface
         graph={graph}
         snapshot={snapshot}
@@ -162,7 +180,7 @@ function App() {
         onAllOff={() => setPanels(new Set())}
       />
 
-      {unreachableSince !== null && (
+      {bannerUp && unreachableSince !== null && (
         <div className="banner-down">hub unreachable since {fmtClock(unreachableSince)}</div>
       )}
 
@@ -180,6 +198,8 @@ function App() {
               return next
             })
           }
+          showProgress={showProgress}
+          onToggleProgress={() => setShowProgress((cur) => !cur)}
           drillId={drillId}
           onClearDrill={() => setFocusNodeId(null)}
         />

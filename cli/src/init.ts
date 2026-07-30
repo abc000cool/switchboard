@@ -9,9 +9,14 @@ import { claudeMdPath, removeClaudeMd, writeClaudeMd } from './claudemd.ts'
 import { configPath, heartbeatPidPath, PRE_COMMIT_MARKER, readJsonFile, switchboardDir, writeJsonFile } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
+import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
+import type { McpJson } from './mcpjson.ts'
 import { mergeSettings, stripSwitchboardHooks } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
 
+// .mcp.json is deliberately NOT here: it is meant to be committed (mcpjson.ts —
+// it holds no secret, and a clone that does not have it has no hub_* tools in
+// its first session). Only per-clone state is ignored.
 const GITIGNORE_LINES = ['.switchboard/local.json', '.switchboard/*.pid', '.switchboard/cache.json']
 
 function settingsPath(root: string): string {
@@ -92,7 +97,17 @@ export function runInit(args: {
   }
   writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl))
 
+  // Project-scope MCP: the only registration that reaches the FIRST session in a
+  // fresh clone (mcpjson.ts). Merged, so a repo's own committed MCP servers survive.
+  const mcpFile = mcpJsonPath(root)
+  writeJsonFile(mcpFile, mergeMcpJson(readJsonFile<McpJson>(mcpFile), config.hubUrl))
+
   appendGitignore(root)
+
+  // A repo that ignores .mcp.json (a common default) would commit everything else
+  // and still leave teammates without the tools — silently. Stated, not fixed:
+  // the ignore rule is the repo owner's.
+  const ignoredMcp = git(root, 'check-ignore', '-q', '.mcp.json').ok
 
   // Nothing else tells the agent WHEN to call the tools, and the sync engine has
   // no timer: without hub_release_scope{taskDone} or hub_claim_task, finished
@@ -105,11 +120,18 @@ export function runInit(args: {
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`)
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
   console.log(`  CLAUDE.md:  ${claudeMd} (${path.relative(root, claudeMdPath(root))})`)
+  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`)
   console.log('')
   console.log('Next steps:')
-  console.log('  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')
+  console.log('  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')
   console.log('  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.')
   console.log('     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.')
+  if (ignoredMcp) {
+    console.log('')
+    console.log('  .mcp.json matches a .gitignore rule in this repo. It carries no secret and is')
+    console.log('  the only registration the FIRST session in a fresh clone can see, so a clone')
+    console.log('  without it starts with no hub_* tools. `git add -f .mcp.json` commits it anyway.')
+  }
   return 0
 }
 
@@ -117,6 +139,18 @@ export function runUninstall(root: string): number {
   const file = settingsPath(root)
   const existing = readJsonFile<SettingsJson>(file)
   if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing))
+
+  // The project MCP registration goes the same way as the hooks. Another team's
+  // servers in the same file survive; a file that held only ours is removed.
+  const mcpFile = mcpJsonPath(root)
+  const mcpExisting = readJsonFile<McpJson>(mcpFile)
+  let mcpRemoved = false
+  if (mcpExisting !== null) {
+    const stripped = stripMcpJson(mcpExisting)
+    if (stripped === null) rmSync(mcpFile, { force: true })
+    else writeJsonFile(mcpFile, stripped)
+    mcpRemoved = true
+  }
 
   // Stop a live heartbeat daemon before removing its pidfile with the directory.
   const pid = Number(readPidRaw(heartbeatPidPath(root)))
@@ -150,6 +184,7 @@ export function runUninstall(root: string): number {
   const sectionRemoved = removeClaudeMd(root)
 
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`)
+  if (mcpRemoved) console.log(`The switchboard MCP server was removed from ${mcpFile}.`)
   if (guardRemoved) console.log('The switchboard pre-commit guard was removed from .git/hooks/.')
   if (sectionRemoved) console.log('The switchboard section was removed from CLAUDE.md.')
   console.log('The .gitignore entries and any switchboard/* git branches were left in place.')

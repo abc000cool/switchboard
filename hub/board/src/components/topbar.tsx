@@ -1,14 +1,18 @@
-// The top rail: what repo this is, the live build status (spec §24), the population of
-// the graph, and the panel toggles that let the map go full-bleed for a demo.
+// The top bar: what repo this is, the live build status (spec §24), the measured fast
+// path, the population of the graph, and the panel toggles that let the map go full-bleed
+// for a demo.
 //
 // One line, never two — the panels below it are positioned against a fixed rail height.
 // Everything on it is therefore nowrap and unshrinkable, and the pieces carry a priority
 // class so the stylesheet can drop the least useful ones as the viewport narrows instead
 // of letting them clip or collide. `prio-3` goes first, then `prio-2`; the brand, the
-// build status and the panel toggles survive to the narrowest supported width.
+// build status, the fast-path readout and the panel toggles survive to the narrowest
+// supported width — the sub-50ms hub decision is the product's headline claim, so the
+// number that either proves or disproves it outranks every count beside it.
 
 import type { BoardSnapshot } from '../model.ts'
 import type { Graph } from '../graph.ts'
+import { denialTally, fastPathReadout } from '../readouts.ts'
 
 export type PanelKey = 'feed' | 'notices' | 'contracts' | 'legend'
 
@@ -35,6 +39,8 @@ export function TopBar({
   const counts = { session: 0, task: 0, contract: 0, path: 0 }
   for (const n of graph.nodes) counts[n.kind] += 1
   const live = Object.values(snapshot.sessions).filter((s) => s.status === 'active').length
+  const fast = fastPathReadout(snapshot.hubHealth.fastPath)
+  const denials = denialTally(snapshot)
 
   return (
     <header className="topbar">
@@ -43,6 +49,11 @@ export function TopBar({
         <span className="repo mono prio-2">{snapshot.repo.name}</span>
         <span className="repo mono dimmed prio-3">{snapshot.repo.liveBranch}</span>
         <span className={`chip build-${snapshot.buildStatus}`}>build: {snapshot.buildStatus}</span>
+        {/* Calm by construction: a label, a number, no border, no color until it is slow. */}
+        <span className={`metric${fast.measured ? '' : ' unmeasured'}`} title={fast.detail}>
+          <span className="metric-k">fast path</span>
+          <b className="metric-v">{fast.value}</b>
+        </span>
       </div>
       <div className="topbar-mid">
         <span className="count">
@@ -54,6 +65,19 @@ export function TopBar({
         <span className="count prio-2">
           <b>{counts.contract}</b> contracts
         </span>
+        {/* Only there once there is something to state, and unprioritised because a
+            refusal is the one thing on this rail a room actually reacts to. The
+            co-located half is the honest one: those denials refused work that would
+            have been safe. */}
+        {denials.total > 0 && (
+          <span
+            className="count"
+            title={`Tier-1 denials recorded since hub start: ${denials.total}. Later judged co-located by the adjudicator: ${denials.coLocated}.`}
+          >
+            <b>{denials.total}</b> {denials.total === 1 ? 'denial' : 'denials'}
+            {denials.coLocated > 0 && <> · {denials.coLocated} co-located</>}
+          </span>
+        )}
         <span className="count prio-3">
           <b>{counts.path}</b> paths
         </span>

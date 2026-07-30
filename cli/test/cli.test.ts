@@ -20,6 +20,7 @@ import {
   upsertClaudeMdText,
 } from '../src/claudemd.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
+import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
 import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
 import { clock, mcpRegistrationIncomplete, mcpToolsFromNextSession } from '../src/strings.ts'
 
@@ -206,7 +207,9 @@ describe('settings.json generation', () => {
       },
     }
     const merged = mergeSettings(existing as any, hub)
-    assert.deepEqual(merged.permissions, { allow: ['Bash(ls:*)'] })
+    // The MCP pre-approval is appended to the human's allow list, never replacing it.
+    assert.deepEqual(merged.permissions, { allow: ['Bash(ls:*)', 'mcp__switchboard'] })
+    assert.deepEqual(merged.enabledMcpjsonServers, ['switchboard'])
     const hooks = merged.hooks as any
     // foreign PreToolUse group survives ahead of ours
     assert.equal(hooks.PreToolUse.length, 2)
@@ -235,6 +238,61 @@ describe('settings.json generation', () => {
     // stripping a switchboard-only settings drops the hooks key entirely
     const bare = stripSwitchboardHooks(mergeSettings(null, hub))
     assert.equal('hooks' in bare, false)
+    assert.deepEqual(bare, {}, 'the MCP pre-approval keys go the same way as the hooks')
+  })
+
+  test('the project MCP pre-approval is added on merge and removed on strip, without touching foreign entries', () => {
+    // Without these two keys the committed .mcp.json server would prompt on first
+    // connect and every hub_* call would prompt again — the trust dialog is the
+    // one gate this design accepts (ARCHITECTURE §3b), not three.
+    const fresh = mergeSettings(null, hub)
+    assert.deepEqual(fresh.enabledMcpjsonServers, ['switchboard'])
+    assert.deepEqual(fresh.permissions, { allow: ['mcp__switchboard'] })
+
+    const withOthers = mergeSettings(
+      { enabledMcpjsonServers: ['linear'], permissions: { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] } } as any,
+      hub,
+    )
+    assert.deepEqual(withOthers.enabledMcpjsonServers, ['linear', 'switchboard'])
+    assert.deepEqual(withOthers.permissions, {
+      allow: ['Bash(ls:*)', 'mcp__switchboard'],
+      deny: ['Read(./.env)'],
+    })
+    assert.deepEqual(mergeSettings(withOthers, hub), withOthers, 're-running init duplicates nothing')
+
+    const stripped = stripSwitchboardHooks(withOthers)
+    assert.deepEqual(stripped.enabledMcpjsonServers, ['linear'])
+    assert.deepEqual(stripped.permissions, { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] })
+  })
+})
+
+/* ------------------------------- .mcp.json -------------------------------- */
+
+describe('project-scope .mcp.json', () => {
+  const hub = 'http://hub.local:7420/'
+
+  test('merge adds our http server, preserves foreign servers, and is idempotent', () => {
+    const fresh = mergeMcpJson(null, hub)
+    assert.deepEqual(fresh, {
+      mcpServers: { switchboard: { type: 'http', url: 'http://hub.local:7420/v1/mcp' } },
+    })
+    // No token in the URL: this file is committed, so it can carry no secret.
+    assert.doesNotMatch(JSON.stringify(fresh), /\?t=|machineToken/)
+
+    const existing = { mcpServers: { linear: { type: 'sse', url: 'https://mcp.linear.app/sse' } }, note: 'ours' }
+    const merged = mergeMcpJson(existing as any, hub)
+    assert.deepEqual((merged.mcpServers as any).linear, existing.mcpServers.linear)
+    assert.equal(merged.note, 'ours')
+    assert.deepEqual(mergeMcpJson(merged, hub), merged)
+  })
+
+  test('strip removes only our server, and reports an emptied file as deletable', () => {
+    const onlyOurs = mergeMcpJson(null, hub)
+    assert.equal(stripMcpJson(onlyOurs), null, 'a file that held only our server is removed, not left empty')
+
+    const shared = mergeMcpJson({ mcpServers: { linear: { type: 'sse', url: 'x' } } } as any, hub)
+    assert.deepEqual(stripMcpJson(shared), { mcpServers: { linear: { type: 'sse', url: 'x' } } })
+    assert.equal(stripMcpJson(null), null)
   })
 })
 
@@ -563,6 +621,27 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.ok(ignore.includes('.switchboard/local.json'))
     assert.ok(ignore.includes('.switchboard/*.pid'))
     assert.ok(ignore.includes('.switchboard/cache.json'))
+    // .mcp.json is committed on purpose: it is the only MCP registration the FIRST
+    // session in a fresh clone can see, and it holds no secret.
+    assert.ok(!ignore.includes('.mcp.json'))
+  })
+
+  test('init writes a committed .mcp.json that points at the hub, and reports it', () => {
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(projectMcpUrl(repo), `${hub.url}/v1/mcp`)
+    assert.deepEqual(readJson(path.join(repo, '.mcp.json')), {
+      mcpServers: { switchboard: { type: 'http', url: `${hub.url}/v1/mcp` } },
+    })
+    assert.match(r.stdout, /\.mcp\.json/)
+    // git agrees the file is committable — the fix is worthless if it is ignored.
+    const ignored = spawnSync('git', ['check-ignore', '-q', '.mcp.json'], { cwd: repo })
+    assert.notEqual(ignored.status, 0, '.mcp.json must not match a .gitignore rule')
+
+    // The committed settings pre-approve exactly this server and its tools.
+    const settings = readJson(path.join(repo, '.claude', 'settings.json'))
+    assert.deepEqual(settings.enabledMcpjsonServers, ['switchboard'])
+    assert.deepEqual(settings.permissions.allow, ['mcp__switchboard'])
   })
 
   test('init writes the CLAUDE.md switchboard section, once, alongside existing content', () => {
@@ -679,12 +758,18 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     killHeartbeat(repo)
   })
 
-  test('session-start states the MCP timing fact for the session that registered it', async () => {
-    // The hub seed names the hub_* tools as present. In the session whose own
-    // SessionStart ran `claude mcp add`, they are not — Claude Code reads its MCP
-    // list before hooks run. A stub `claude` on PATH stands in for the real one.
+  test('session-start: the committed .mcp.json is the whole registration; the local-scope add is the fallback', async () => {
+    // A stub `claude` on PATH stands in for the real binary and logs every call,
+    // so "no shell-out happened" is an assertion and not an assumption.
     const binDir = mkdtempSync(path.join(os.tmpdir(), 'swb-bin-'))
     const stub = path.join(binDir, 'claude')
+    const callLog = path.join(binDir, 'calls.log')
+    const writeStub = (exit: number) =>
+      writeFileSync(stub, `#!/bin/sh\necho "$@" >> ${callLog}\nexit ${exit}\n`, { mode: 0o755 })
+    const calls = (): string => (existsSync(callLog) ? readFileSync(callLog, 'utf8') : '')
+
+    const mcpFile = path.join(repo, '.mcp.json')
+    const mcpJson = readFileSync(mcpFile, 'utf8')
     const localFile = path.join(repo, '.switchboard', 'local.json')
     const clearMarker = () => {
       const { mcpRegistered: _drop, ...rest } = readJson(localFile)
@@ -702,8 +787,30 @@ describe('init + hook bundle against a real repo and mock hub', () => {
 
     responses.set('/v1/hooks/session-start', { context: 'Board state: T-01 open.' })
     try {
+      // 0. The committed .mcp.json declares this hub: the tools are already in
+      // this session, so nothing is registered and nothing is caveated. This is
+      // the path that fixes the first session in a fresh clone.
+      writeStub(0)
+      clearMarker()
+      const withProjectFile = await start()
+      killHeartbeat(repo)
+      assert.equal(withProjectFile.status, 0, withProjectFile.stderr)
+      assert.equal(contextOf(withProjectFile), 'Board state: T-01 open.')
+      assert.equal(calls(), '', 'no `claude mcp add` runs when the project file is in play')
+      assert.equal(readJson(localFile).mcpRegistered, undefined)
+
+      // A .mcp.json pointing at some other hub is not ours: the fallback runs.
+      writeFileSync(mcpFile, JSON.stringify({ mcpServers: { switchboard: { type: 'http', url: 'http://elsewhere:1/v1/mcp' } } }))
+      const otherHub = await start()
+      killHeartbeat(repo)
+      assert.equal(contextOf(otherHub), `Board state: T-01 open.\n\n${mcpToolsFromNextSession()}`)
+      assert.match(calls(), /mcp add --transport http --scope local switchboard/)
+
+      // ---- clones initialised before .mcp.json existed: the fallback path ----
+      rmSync(mcpFile, { force: true })
+
       // 1. registration command fails: the string never claims the tools are absent.
-      writeFileSync(stub, '#!/bin/sh\nexit 3\n', { mode: 0o755 })
+      writeStub(3)
       clearMarker()
       const failed = await start()
       killHeartbeat(repo)
@@ -712,7 +819,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       assert.equal(readJson(localFile).mcpRegistered, undefined, 'a failed add is retried next session')
 
       // 2. registration succeeds: this session is told the tools arrive next time.
-      writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      writeStub(0)
       const registered = await start()
       killHeartbeat(repo)
       assert.equal(contextOf(registered), `Board state: T-01 open.\n\n${mcpToolsFromNextSession()}`)
@@ -723,6 +830,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       killHeartbeat(repo)
       assert.equal(contextOf(already), 'Board state: T-01 open.')
     } finally {
+      writeFileSync(mcpFile, mcpJson)
       rmSync(binDir, { recursive: true, force: true })
       responses.set('/v1/hooks/session-start', {
         context: 'Board state: T-01 open.',

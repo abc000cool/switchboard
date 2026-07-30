@@ -2,8 +2,16 @@
 // translucent blurred panel of that node's live facts beside it; clicking pins the same
 // panel and enables its controls. Position is clamped on both axes so the card flips
 // side rather than leaving the viewport (spec §24: nothing important off-screen).
+//
+// Controls come in two tiers. The three §24 human controls (resync, revert, note) sit in
+// the open on the pinned card, because the board is meant to offer them. The operator
+// escape hatches — force-release and cancel — take another session's scope away, so they
+// live folded behind one small line: the board stays a window that happens to have a
+// hatch, not a control panel (spec §24). Both hatches ask for a typed reason and a
+// second click, exactly as revert does.
 
 import { useLayoutEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import type { GraphNode } from '../graph.ts'
 import {
   divergenceLevel,
@@ -14,12 +22,16 @@ import {
   laneColor,
   leaseOnPath,
   postAction,
+  postOps,
   truncate,
   type BoardSnapshot,
 } from '../model.ts'
+import { denialsForSession, denialsOnPath } from '../readouts.ts'
 
 const GAP = 20
 const MARGIN = 10
+/** The card floats over the graph but never over the rail — those toggles stay reachable. */
+const TOP_MARGIN = 60
 
 function Row({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
   return (
@@ -54,27 +66,44 @@ function ResyncControl({ sessionId, humanName }: { sessionId: string; humanName:
   )
 }
 
-function RevertControl({ taskId }: { taskId: string }) {
+/**
+ * One irreversible action: a button, then a stated consequence plus a required reason,
+ * then a confirm. Every destructive control on the board is an instance of this — the
+ * reason is not optional because the hub quotes it verbatim into the activity feed and
+ * into the notice the affected session reads.
+ */
+function ConfirmAction({
+  label,
+  warning,
+  confirmLabel,
+  successText,
+  run,
+}: {
+  label: string
+  warning: string
+  confirmLabel: string
+  successText: string
+  run: (reason: string) => Promise<{ ok: boolean; detail?: string; error?: string }>
+}) {
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
   const [state, setState] = useState<'idle' | 'sending' | 'done' | 'failed'>('idle')
-  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+
   if (!open) {
     return (
       <div className="card-actions">
         <button className="btn danger" onClick={() => setOpen(true)}>
-          revert {taskId}
+          {label}
         </button>
-        {state === 'done' && <span className="card-note ok">{taskId} is reverted out of the live branch.</span>}
-        {state === 'failed' && <span className="card-note bad">{error}</span>}
+        {state === 'done' && <span className="card-note ok">{message || successText}</span>}
+        {state === 'failed' && <span className="card-note bad">{message}</span>}
       </div>
     )
   }
   return (
     <div className="card-confirm">
-      <div className="card-note bad">
-        Confirming rolls {taskId}'s commits out of the live branch through the build gate.
-      </div>
+      <div className="card-note bad">{warning}</div>
       <input
         type="text"
         autoFocus
@@ -88,9 +117,9 @@ function RevertControl({ taskId }: { taskId: string }) {
           disabled={reason.trim() === '' || state === 'sending'}
           onClick={() => {
             setState('sending')
-            void postAction({ kind: 'revert', taskId, reason: reason.trim() }).then((res) => {
+            void run(reason.trim()).then((res) => {
               setState(res.ok ? 'done' : 'failed')
-              setError(res.error ?? 'The revert did not land.')
+              setMessage(res.ok ? (res.detail ?? successText) : (res.error ?? 'The hub did not accept the action.'))
               if (res.ok) {
                 setOpen(false)
                 setReason('')
@@ -98,7 +127,7 @@ function RevertControl({ taskId }: { taskId: string }) {
             })
           }}
         >
-          confirm revert
+          {confirmLabel}
         </button>
         <button
           className="btn"
@@ -110,6 +139,84 @@ function RevertControl({ taskId }: { taskId: string }) {
           cancel
         </button>
       </div>
+    </div>
+  )
+}
+
+function RevertControl({ taskId }: { taskId: string }) {
+  return (
+    <ConfirmAction
+      label={`revert ${taskId}`}
+      warning={`Confirming rolls ${taskId}'s commits out of the live branch through the build gate.`}
+      confirmLabel="confirm revert"
+      successText={`${taskId} is reverted out of the live branch.`}
+      run={(reason) => postAction({ kind: 'revert', taskId, reason })}
+    />
+  )
+}
+
+/**
+ * Force-release is a session-level action even when it is reached from a path: ops.ts
+ * frees everything the holder holds, so the warning states that rather than implying the
+ * one path under the cursor is all that moves.
+ */
+function ForceReleaseControl({
+  sessionId,
+  humanName,
+  pathCount,
+}: {
+  sessionId: string
+  humanName: string
+  pathCount: number
+}) {
+  return (
+    <ConfirmAction
+      label="force-release lease"
+      warning={`Confirming frees all ${pathCount} path(s) ${humanName}'s session holds, drains any edits queued behind them into sequencing notices, and returns an in-progress task to the open pool. ${humanName}'s agent learns this as a notice on its next hook.`}
+      confirmLabel="confirm force-release"
+      successText={`${humanName}'s lease is released.`}
+      run={(reason) => postOps({ kind: 'force_release', sessionId, reason })}
+    />
+  )
+}
+
+function CancelTaskControl({ taskId }: { taskId: string }) {
+  return (
+    <ConfirmAction
+      label={`cancel ${taskId}`}
+      warning={`Confirming returns ${taskId} to the open pool and frees the leases tagged with it. No git runs: the micro-commits already on the session branch stay where they are.`}
+      confirmLabel="confirm cancel"
+      successText={`${taskId} is back in the open pool.`}
+      run={(reason) => postOps({ kind: 'cancel_task', taskId, reason })}
+    />
+  )
+}
+
+/** The fold the escape hatches live behind — closed until an operator asks for it. */
+function OperatorActions({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="card-ops">
+      <button className="ops-toggle" onClick={() => setOpen((cur) => !cur)}>
+        <span className="ops-caret">{open ? '▾' : '▸'}</span> operator actions
+      </button>
+      {open && <div className="card-ops-body">{children}</div>}
+    </div>
+  )
+}
+
+/** The denial log, from both ends: refusals this session took and refusals it caused. */
+function DenialBlock({ snapshot, sessionId }: { snapshot: BoardSnapshot; sessionId: string }) {
+  const d = denialsForSession(snapshot, sessionId)
+  if (d.denied + d.blocked === 0) return null
+  return (
+    <div className="card-denials">
+      <b>{d.denied}</b> edit(s) refused here · <b>{d.blocked}</b> refused behind this lease
+      {d.coLocated > 0 && (
+        <div className="card-note bad">
+          {d.coLocated} of them the adjudicator later judged co-located: that work would have been safe.
+        </div>
+      )}
     </div>
   )
 }
@@ -156,6 +263,7 @@ function SessionBody({
         <b>{s.sync.behindLive}</b> commits behind live · {fmtAgo(nowSrv - s.sync.lastPullAt)} since last pull
         {!s.sync.lastPullOk && <div>the last safe-point pull failed</div>}
       </div>
+      <DenialBlock snapshot={snapshot} sessionId={sessionId} />
       {degraded && (
         <div className="card-note bad">
           No hook or heartbeat traffic for 90s+: L0 gating and the L1 snapshot are both failing open.
@@ -163,6 +271,15 @@ function SessionBody({
       )}
       {s.health.lastError !== undefined && <div className="card-note bad">{truncate(s.health.lastError, 160)}</div>}
       {interactive && <ResyncControl sessionId={sessionId} humanName={s.humanName} />}
+      {interactive && (
+        <OperatorActions>
+          {paths.length > 0 ? (
+            <ForceReleaseControl sessionId={sessionId} humanName={s.humanName} pathCount={paths.length} />
+          ) : (
+            <div className="card-note">{s.humanName}'s session holds no lease to release.</div>
+          )}
+        </OperatorActions>
+      )}
     </>
   )
 }
@@ -204,6 +321,18 @@ function TaskBody({
       )}
       {/* Only a green-synced task has commits on live to revert (revert.ts's guard). */}
       {interactive && t.status === 'done' && t.liveSha !== undefined && <RevertControl taskId={t.id} />}
+      {interactive && (
+        <OperatorActions>
+          {t.status === 'done' ? (
+            <div className="card-note">
+              {t.id} is done: its work is on {snapshot.repo.liveBranch}, so revert is what unmakes it — the revert
+              commit goes through the build gate, and cancel touches no git at all.
+            </div>
+          ) : (
+            <CancelTaskControl taskId={t.id} />
+          )}
+        </OperatorActions>
+      )}
     </>
   )
 }
@@ -251,11 +380,23 @@ function ContractBody({ snapshot, contractId, nowSrv }: { snapshot: BoardSnapsho
   )
 }
 
-function PathBody({ snapshot, repoPath, nowSrv }: { snapshot: BoardSnapshot; repoPath: string; nowSrv: number }) {
+function PathBody({
+  snapshot,
+  repoPath,
+  nowSrv,
+  interactive,
+}: {
+  snapshot: BoardSnapshot
+  repoPath: string
+  nowSrv: number
+  interactive: boolean
+}) {
   const lease = leaseOnPath(snapshot, repoPath, nowSrv)
   const holder = lease ? snapshot.sessions[lease.sessionId] : undefined
   const defines = Object.values(snapshot.contracts).filter((c) => c.definedIn === repoPath)
   const consumes = Object.values(snapshot.contracts).filter((c) => c.consumedBy.includes(repoPath))
+  const denials = denialsOnPath(snapshot, repoPath)
+  const holderPaths = holder ? heldLeasesFor(snapshot, holder.id, nowSrv).flatMap((l) => l.paths).length : 0
   return (
     <>
       <div className="card-paths">
@@ -276,8 +417,18 @@ function PathBody({ snapshot, repoPath, nowSrv }: { snapshot: BoardSnapshot; rep
       ) : (
         <Row k="lease" v="no live lease on this path" />
       )}
+      {denials.length > 0 && (
+        <div className="card-denials">
+          <b>{denials.length}</b> edit(s) refused on this path · last at {fmtClock(denials[0]!.at)}
+        </div>
+      )}
       {defines.length > 0 && <Row k="defines" v={defines.map((c) => c.name).join(', ')} />}
       {consumes.length > 0 && <Row k="consumes" v={consumes.map((c) => c.name).join(', ')} />}
+      {interactive && lease && holder && (
+        <OperatorActions>
+          <ForceReleaseControl sessionId={holder.id} humanName={holder.humanName} pathCount={holderPaths} />
+        </OperatorActions>
+      )}
     </>
   )
 }
@@ -314,7 +465,10 @@ export function FloatingCard({
   const flipX = sx + GAP + size.w > viewport.w - MARGIN
   const rawLeft = flipX ? sx - GAP - size.w : sx + GAP
   const left = Math.min(Math.max(MARGIN, rawLeft), Math.max(MARGIN, viewport.w - size.w - MARGIN))
-  const top = Math.min(Math.max(MARGIN, sy - size.h / 2), Math.max(MARGIN, viewport.h - size.h - MARGIN))
+  const top = Math.min(
+    Math.max(TOP_MARGIN, sy - size.h / 2),
+    Math.max(TOP_MARGIN, viewport.h - size.h - MARGIN),
+  )
 
   const accent = node.kind === 'session' ? laneColor(snapshot, node.refId) : node.color
 
@@ -343,7 +497,9 @@ export function FloatingCard({
         )}
         {node.kind === 'task' && <TaskBody snapshot={snapshot} taskId={node.refId} interactive={interactive} />}
         {node.kind === 'contract' && <ContractBody snapshot={snapshot} contractId={node.refId} nowSrv={nowSrv} />}
-        {node.kind === 'path' && <PathBody snapshot={snapshot} repoPath={node.refId} nowSrv={nowSrv} />}
+        {node.kind === 'path' && (
+          <PathBody snapshot={snapshot} repoPath={node.refId} nowSrv={nowSrv} interactive={interactive} />
+        )}
       </div>
     </div>
   )
