@@ -1,6 +1,6 @@
 // Notifications panel (spec §24): the operational stream — every notice addressed
-// to the dashboard, filterable by severity, with per-lane drill-down. Hosts the
-// one-line note input (the third and last human control).
+// to the dashboard, filterable by severity, with per-session drill-down driven by the
+// focused graph node. Hosts the one-line note input (the third and last human control).
 
 import { useState } from 'react'
 import type { NoticeSeverity } from '../../../src/types.ts'
@@ -42,8 +42,11 @@ export function NotificationsPanel({
   }
 
   return (
-    <div className="panel notices">
-      <div className="panel-title">notifications</div>
+    <div className="panel notices float-panel">
+      <div className="panel-title">
+        notifications
+        <span className="chip">{all.length}</span>
+      </div>
       <div className="sev-filters">
         {SEVERITIES.map((sev) => (
           <button
@@ -56,7 +59,7 @@ export function NotificationsPanel({
         ))}
         {drillName && (
           <button className="drill-chip" onClick={onClearDrill}>
-            lane: {drillName} ✕
+            focused: {drillName} ✕
           </button>
         )}
       </div>

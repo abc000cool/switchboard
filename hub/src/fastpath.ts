@@ -18,6 +18,10 @@ export type FastPathInput = {
 export type FastPathResult = {
   decision: 'allow' | 'deny' | 'defer'
   reason?: string
+  /** Session whose lease produced a deny/defer. This file stays pure and synchronous,
+   *  so the collision is reported here and the hook endpoint enqueues the §2 slow-path
+   *  adjudication job from it. */
+  blockedBy?: string
 }
 
 /** Are these two tasks coupled — dependency edge either way, or linked through a contract? (§3 Tier 2) */
@@ -134,6 +138,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
       return {
         decision: 'defer',
         reason: deferReason({ path, holder, lease: blocker, holderTask, requesterTask }),
+        blockedBy: holder.id,
       }
     }
 
@@ -176,6 +181,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
         freeSiblings: freeSiblings(state, repoTree, path, now),
         openTasks: openUnassignedTasks(state),
       }),
+      blockedBy: holder.id,
     }
   }
 

@@ -189,5 +189,15 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
     add('env_var', name, definer, readers)
   }
 
+  // A component's props type matches both the component_prop rule and the exported-type
+  // rule, which would register one shape as two contracts sharing a name: duplicate
+  // proposals and drift notices, an inflated panel, and an ambiguous lookup by name.
+  // The more specific kind wins when both name the same definer.
+  for (const c of [...out.values()]) {
+    if (c.kind !== 'component_prop') continue
+    const twin = out.get(contractId('type', c.name))
+    if (twin && twin.definedIn === c.definedIn) out.delete(twin.id)
+  }
+
   return [...out.values()].sort((a, b) => a.id.localeCompare(b.id))
 }

@@ -97,6 +97,13 @@ const mutators = {
     if (p.pullRequested !== undefined) sess.sync.pullRequested = p.pullRequested || undefined
   },
 
+  // Pruning is the only shrinking path in the model. Payloads carry ids alone so a
+  // WAL replay drops exactly the same records without re-deriving any cutoff from a
+  // clock the replay does not have.
+  'session.prune': (s: HubState, p: { sessionIds: string[] }) => {
+    for (const id of p.sessionIds) delete s.sessions[id]
+  },
+
   'lease.create': (s: HubState, p: { lease: ScopeLease }) => {
     s.leases[p.lease.id] = p.lease
   },
@@ -130,6 +137,10 @@ const mutators = {
     if (!l) return
     l.sessionId = p.sessionId
     l.humanId = p.humanId
+  },
+
+  'lease.prune': (s: HubState, p: { leaseIds: string[] }) => {
+    for (const id of p.leaseIds) delete s.leases[id]
   },
 
   'task.create': (s: HubState, p: { task: Task }) => {

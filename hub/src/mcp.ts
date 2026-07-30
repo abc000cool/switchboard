@@ -12,7 +12,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type { Contract, HubState, Session } from './types.ts'
 import type { Store } from './state.ts'
-import { sessionForClone } from './sessions.ts'
+import { requestResync, sessionForClone } from './sessions.ts'
 import { isHeld, ownLease, releaseLease } from './leases.ts'
 import { pendingFor } from './notices.ts'
 import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toRoom, toSession } from './routing.ts'
@@ -729,10 +729,9 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
     async () => {
       const now = deps.now()
       if (!session()) return fail(sessionNotRegistered(sessionId))
-      deps.store.mutate('session.health', { sessionId, state: 'waiting_sync' }, now)
       // One-shot pull advisory: the next hook response carries pullAdvised even if
       // the divergence meter reads zero, so the clone actually pulls (§9 steps 1–2).
-      deps.store.mutate('session.divergence', { sessionId, pullRequested: true }, now)
+      requestResync(deps.store, sessionId, now)
       const summary = [await deps.resyncSummary(sessionId), resyncPullQueued(deps.store.state.repo.liveBranch)].join('\n')
       return ok(summary, { summary })
     },

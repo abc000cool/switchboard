@@ -14,6 +14,25 @@ export type HubRepoConfig = {
   dataDir: string
   baseBranch: string
   liveBranch: string
+  /** Ceiling for network-touching and plumbing git calls (clone, fetch, push, rev-parse). */
+  gitTimeoutMs?: number
+  /** Ceiling for merge and revert, which read and rewrite the whole tree. */
+  gitMergeTimeoutMs?: number
+}
+
+export const DEFAULT_GIT_TIMEOUT_MS = 20_000
+export const DEFAULT_GIT_MERGE_TIMEOUT_MS = 60_000
+
+/**
+ * Credentials are never entered interactively on the hub: a prompt would hold the
+ * single git lock until a human that is not there answers it. With these set, a repo
+ * needing credentials fails immediately with git's own "could not read Username"
+ * instead of hanging the whole demo.
+ */
+const NON_INTERACTIVE_GIT_ENV = {
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_ASKPASS: '',
+  GCM_INTERACTIVE: 'never',
 }
 
 /** squashMergeToLive failure reason when the branch adds nothing over live. */
@@ -41,6 +60,8 @@ export class HubRepo {
   private readonly remote: string
   private readonly baseBranch: string
   private readonly dataDir: string
+  private readonly timeoutMs: number
+  private readonly mergeTimeoutMs: number
 
   constructor(cfg: HubRepoConfig) {
     this.remote = cfg.remote
@@ -48,13 +69,38 @@ export class HubRepo {
     this.dir = path.join(cfg.dataDir, 'repo')
     this.baseBranch = cfg.baseBranch
     this.liveBranch = cfg.liveBranch
+    this.timeoutMs = cfg.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
+    this.mergeTimeoutMs = cfg.gitMergeTimeoutMs ?? DEFAULT_GIT_MERGE_TIMEOUT_MS
   }
 
-  private exec(args: string[], cwd = this.dir): Promise<ExecResult> {
+  /**
+   * Every git call in the hub goes through here: bounded by a timeout and unable to
+   * ask a human anything. A timeout is a plain failure result like any other — the
+   * never-throw contract holds, so the git lock is always released.
+   */
+  private exec(args: string[], cwd = this.dir, timeoutMs = this.timeoutMs): Promise<ExecResult> {
     return new Promise((resolve) => {
-      execFile('git', args, { cwd, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-        resolve({ ok: !err, stdout: String(stdout), stderr: String(stderr) })
-      })
+      execFile(
+        'git',
+        args,
+        {
+          cwd,
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: timeoutMs,
+          killSignal: 'SIGKILL',
+          env: { ...process.env, ...NON_INTERACTIVE_GIT_ENV },
+        },
+        (err, stdout, stderr) => {
+          const timedOut = !!err && (err as { killed?: boolean }).killed === true
+          const timeoutLine = `git ${args[0] ?? 'command'} exceeded its ${Math.round(timeoutMs / 1000)}s hub timeout and was stopped.`
+          const detail = String(stderr).trim()
+          resolve({
+            ok: !err,
+            stdout: String(stdout),
+            stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : String(stderr),
+          })
+        },
+      )
     })
   }
 
@@ -154,7 +200,7 @@ export class HubRepo {
   async squashMergeToLive(args: { sessionBranch: string; message: string }): Promise<CommitResult> {
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.liveBranch}`])
     if (!co.ok) return this.fail(reasonOf(co))
-    const merge = await this.exec(['merge', '--squash', `origin/${args.sessionBranch}`])
+    const merge = await this.exec(['merge', '--squash', `origin/${args.sessionBranch}`], this.dir, this.mergeTimeoutMs)
     if (!merge.ok) return this.fail(reasonOf(merge))
     const staged = await this.exec(['diff', '--cached', '--quiet'])
     if (staged.ok) {
@@ -170,7 +216,11 @@ export class HubRepo {
   async revertShas(args: { shas: string[]; message: string }): Promise<CommitResult> {
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.liveBranch}`])
     if (!co.ok) return this.fail(reasonOf(co))
-    const revert = await this.exec(['revert', '--no-commit', '--no-edit', ...args.shas])
+    const revert = await this.exec(
+      ['revert', '--no-commit', '--no-edit', ...args.shas],
+      this.dir,
+      this.mergeTimeoutMs,
+    )
     if (!revert.ok) {
       await this.exec(['revert', '--abort']) // clears sequencer state if any; harmless otherwise
       return this.fail(reasonOf(revert))

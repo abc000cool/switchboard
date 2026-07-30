@@ -4,29 +4,168 @@ const require = createRequire(import.meta.url);
 // src/index.ts
 import os from "node:os";
 
-// src/files.ts
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// src/board.ts
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+
+// src/wire.ts
+var PROTOCOL_VERSION = 2;
+
+// src/board.ts
+function hubDataDirCandidates(homeDir, repoKey) {
+  const base = path.join(homeDir, ".switchboard-hub");
+  let names = [];
+  try {
+    names = readdirSync(base, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return [];
+  }
+  const withKey = names.filter((n) => existsSync(path.join(base, n, "board.key")));
+  const prefixed = withKey.filter((n) => n === repoKey || n.startsWith(`${repoKey}-`));
+  const chosen = prefixed.length > 0 ? prefixed : withKey.length === 1 ? withKey : [];
+  return chosen.map((n) => path.join(base, n));
+}
+function readKeyFile(file) {
+  try {
+    const key = readFileSync(file, "utf8").trim();
+    return key.length > 0 ? key : null;
+  } catch {
+    return null;
+  }
+}
+function resolveBoardKey(args) {
+  if (args.explicit && args.explicit.trim().length > 0) return { key: args.explicit.trim(), from: "--key" };
+  const fromEnv = args.env.SWITCHBOARD_BOARD_KEY?.trim();
+  if (fromEnv) return { key: fromEnv, from: "SWITCHBOARD_BOARD_KEY" };
+  const dataDir = args.env.SWITCHBOARD_DATA_DIR?.trim();
+  if (dataDir) {
+    const file = path.join(dataDir, "board.key");
+    const key = readKeyFile(file);
+    if (key !== null) return { key, from: file };
+    return null;
+  }
+  for (const dir of hubDataDirCandidates(args.homeDir, args.repoKey)) {
+    const file = path.join(dir, "board.key");
+    const key = readKeyFile(file);
+    if (key !== null) return { key, from: file };
+  }
+  return null;
+}
+function takeSnapshotFrame(buffer) {
+  const lastBreak = buffer.lastIndexOf("\n\n");
+  if (lastBreak < 0) return null;
+  for (const block of buffer.slice(0, lastBreak).split("\n\n")) {
+    if (!block.startsWith("event: snapshot")) continue;
+    const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
+    if (dataLine === void 0) continue;
+    try {
+      return JSON.parse(dataLine.slice("data: ".length));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+var MAX_FRAME_BYTES = 8 * 1024 * 1024;
+async function fetchBoardSnapshot(hubUrl, key, timeoutMs = 6e3) {
+  const url = `${hubUrl.replace(/\/$/, "")}/v1/board/stream?k=${encodeURIComponent(key)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { accept: "text/event-stream", "X-Switchboard-Version": String(PROTOCOL_VERSION) },
+      signal: controller.signal
+    });
+    if (res.status === 401) return { ok: false, reason: "unauthorized" };
+    if (!res.ok || res.body === null) return { ok: false, reason: "no-snapshot", detail: `HTTP ${res.status}` };
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (; ; ) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      const frame = takeSnapshotFrame(buffer);
+      if (frame !== null) return { ok: true, snapshot: frame.snapshot ?? {} };
+      if (buffer.length > MAX_FRAME_BYTES) break;
+    }
+    return { ok: false, reason: "no-snapshot" };
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+function truncate(text, max) {
+  return text.length <= max ? text : text.slice(0, max - 3) + "...";
+}
+var COLUMNS = ["human", "machine", "status", "task", "held paths", "behind"];
+var MAX_TASK = 30;
+var MAX_PATHS = 44;
+function formatSessionsTable(snapshot, now) {
+  const sessions = Object.values(snapshot.sessions ?? {});
+  const tasks = snapshot.tasks ?? {};
+  const leases = Object.values(snapshot.leases ?? {});
+  const rows = sessions.map((s) => {
+    const held = leases.filter((l) => l.sessionId === s.id && l.status === "held" && (l.expiresAt ?? 0) > now).flatMap((l) => l.paths ?? []);
+    const task = s.currentTaskId ? tasks[s.currentTaskId] : void 0;
+    const behind = String(s.sync?.behindLive ?? 0);
+    return [
+      s.humanName ?? "-",
+      s.machine ?? "-",
+      s.status ?? "-",
+      s.currentTaskId ? truncate(`${s.currentTaskId} ${task?.title ?? ""}`.trim(), MAX_TASK) : "-",
+      held.length > 0 ? truncate(held.join(", "), MAX_PATHS) : "-",
+      s.sync?.lastPullOk === false ? `${behind} degraded` : behind
+    ];
+  }).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  if (rows.length === 0) return ["no sessions registered with this hub"];
+  const widths = COLUMNS.map((c, i) => Math.max(c.length, ...rows.map((r) => (r[i] ?? "").length)));
+  const line = (cells) => cells.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join("  ").trimEnd();
+  const openTasks = Object.values(tasks).filter((t) => t.status === "open").length;
+  const heldLeases = leases.filter((l) => l.status === "held" && (l.expiresAt ?? 0) > now).length;
+  return [
+    line(COLUMNS),
+    line(COLUMNS.map((_, i) => "-".repeat(widths[i] ?? 0))),
+    ...rows.map(line),
+    "",
+    `${rows.length} session${rows.length === 1 ? "" : "s"}, ${openTasks} open task${openTasks === 1 ? "" : "s"}, ${heldLeases} held lease${heldLeases === 1 ? "" : "s"}`
+  ];
+}
+
+// src/files.ts
+import { mkdirSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import path2 from "node:path";
 function switchboardDir(root) {
-  return path.join(root, ".switchboard");
+  return path2.join(root, ".switchboard");
 }
 var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
 function readJsonFile(file) {
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    return JSON.parse(readFileSync2(file, "utf8"));
   } catch {
     return null;
   }
 }
 function writeJsonFile(file, value) {
-  mkdirSync(path.dirname(file), { recursive: true });
+  mkdirSync(path2.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
 }
 function configPath(root) {
-  return path.join(switchboardDir(root), "config.json");
+  return path2.join(switchboardDir(root), "config.json");
+}
+function localPath(root) {
+  return path2.join(switchboardDir(root), "local.json");
+}
+function cachePath(root) {
+  return path2.join(switchboardDir(root), "cache.json");
 }
 function heartbeatPidPath(root) {
-  return path.join(switchboardDir(root), "heartbeat.pid");
+  return path2.join(switchboardDir(root), "heartbeat.pid");
+}
+function bgSyncPidPath(root) {
+  return path2.join(switchboardDir(root), "bgsync.pid");
 }
 function readConfig(root) {
   return readJsonFile(configPath(root));
@@ -42,13 +181,14 @@ function gitTimed(root, timeoutMs, ...args) {
 function git(root, ...args) {
   return gitTimed(root, 15e3, ...args);
 }
+function currentBranch(root) {
+  const r = git(root, "rev-parse", "--abbrev-ref", "HEAD");
+  return r.ok ? r.out : null;
+}
 function gitUserName(root) {
   const r = git(root, "config", "user.name");
   return r.ok && r.out.length > 0 ? r.out : null;
 }
-
-// src/wire.ts
-var PROTOCOL_VERSION = 2;
 
 // src/hub.ts
 var HUB_TIMEOUT_MS = 2500;
@@ -89,9 +229,91 @@ async function hubGet(hubUrl, pathName, timeoutMs = HUB_TIMEOUT_MS) {
 }
 
 // src/init.ts
-import { copyFileSync, existsSync, mkdirSync as mkdirSync2, readFileSync as readFileSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
-import path2 from "node:path";
+import { copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync, writeFileSync as writeFileSync3 } from "node:fs";
+import path4 from "node:path";
 import { fileURLToPath } from "node:url";
+
+// src/claudemd.ts
+import { existsSync as existsSync2, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import path3 from "node:path";
+var CLAUDE_MD_START = "<!-- switchboard:start -->";
+var CLAUDE_MD_END = "<!-- switchboard:end -->";
+function claudeMdPath(root) {
+  return path3.join(root, "CLAUDE.md");
+}
+function switchboardClaudeMdSection(args) {
+  return [
+    CLAUDE_MD_START,
+    "## Switchboard (multi-agent coordination)",
+    "",
+    "Several Claude Code sessions on different machines edit this repo at the same time.",
+    `A Switchboard hub at ${args.hubUrl} owns the file leases, the task board, and the`,
+    "shared branch `switchboard/live`. Hooks enforce it; the `hub_*` MCP tools are how you",
+    "take part.",
+    "",
+    "- Read the board first: `hub_get_board` lists open tasks, who holds which paths, and",
+    "  the state of every shared contract.",
+    "- Claim before editing: `hub_claim_task {taskId}` pre-leases the task's paths and syncs",
+    "  whatever task was already in progress.",
+    "- Release when the task is genuinely done:",
+    '  `hub_release_scope {taskDone: true, summary: "..."}`. That call is what triggers the',
+    "  build gate and the merge to `switchboard/live` \u2014 work that is never released never",
+    "  reaches the other machines.",
+    "- Talk to peers: `hub_send_note {text}`, `hub_report_finding {text, relatedPath}`,",
+    "  `hub_request_help {text}`. Each one arrives in the other sessions' next hook.",
+    "- A denial is a fact, not an error: another session holds that path until the time the",
+    "  denial states. Re-plan around it \u2014 a free sibling path, a different task, or the",
+    "  sequencing notice that fires when the lease frees. Retrying the same edit is denied",
+    "  again.",
+    "- `hub_resync` pulls the latest `switchboard/live` at a safe point.",
+    "",
+    "If the `hub_*` tools are missing from this session, registration happened during this",
+    "session's start and they load from the next session in this clone. Meanwhile the CLI",
+    "reaches the same hub: `switchboard status --sessions` reads the board, and",
+    '`switchboard task "<title>"` puts a task on it.',
+    "",
+    `Leave the \`switchboard/*\` branches to the hub \u2014 it merges them, and a human opens the`,
+    `PR from \`switchboard/live\` to \`${args.baseBranch}\`.`,
+    CLAUDE_MD_END
+  ].join("\n");
+}
+function upsertClaudeMdText(current, section) {
+  const start = current.indexOf(CLAUDE_MD_START);
+  const end = current.indexOf(CLAUDE_MD_END);
+  if (start >= 0 && end > start) {
+    return current.slice(0, start) + section + current.slice(end + CLAUDE_MD_END.length);
+  }
+  if (current.trim().length === 0) return section + "\n";
+  const sep = current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : "\n\n";
+  return current + sep + section + "\n";
+}
+function stripClaudeMdText(current) {
+  const start = current.indexOf(CLAUDE_MD_START);
+  const end = current.indexOf(CLAUDE_MD_END);
+  if (start < 0 || end <= start) return current;
+  const before = current.slice(0, start).replace(/\n+$/, "");
+  const after = current.slice(end + CLAUDE_MD_END.length).replace(/^\n+/, "");
+  if (before.length === 0) return after;
+  return after.length === 0 ? before + "\n" : `${before}
+
+${after}`;
+}
+function removeClaudeMd(root) {
+  const file = claudeMdPath(root);
+  if (!existsSync2(file)) return false;
+  const current = readFileSync3(file, "utf8");
+  const stripped = stripClaudeMdText(current);
+  if (stripped === current) return false;
+  writeFileSync2(file, stripped);
+  return true;
+}
+function writeClaudeMd(root, args) {
+  const file = claudeMdPath(root);
+  const existed = existsSync2(file);
+  const current = existed ? readFileSync3(file, "utf8") : "";
+  writeFileSync2(file, upsertClaudeMdText(current, switchboardClaudeMdSection(args)));
+  return existed ? "updated" : "created";
+}
 
 // src/settings.ts
 var HOOK_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash";
@@ -168,7 +390,7 @@ function stripSwitchboardHooks(existing) {
 // src/init.ts
 var GITIGNORE_LINES = [".switchboard/local.json", ".switchboard/*.pid", ".switchboard/cache.json"];
 function settingsPath(root) {
-  return path2.join(root, ".claude", "settings.json");
+  return path4.join(root, ".claude", "settings.json");
 }
 function deriveRepoKey(root) {
   const remote = git(root, "remote", "get-url", "origin");
@@ -181,21 +403,21 @@ function findBundledHook() {
     fileURLToPath(new URL("./hook.mjs", import.meta.url)),
     fileURLToPath(new URL("../dist/hook.mjs", import.meta.url))
   ];
-  for (const c of candidates) if (existsSync(c)) return c;
+  for (const c of candidates) if (existsSync3(c)) return c;
   return null;
 }
 function appendGitignore(root) {
-  const file = path2.join(root, ".gitignore");
-  const current = existsSync(file) ? readFileSync2(file, "utf8") : "";
+  const file = path4.join(root, ".gitignore");
+  const current = existsSync3(file) ? readFileSync4(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
   if (missing.length === 0) return;
   const sep = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  writeFileSync2(file, current + sep + missing.join("\n") + "\n");
+  writeFileSync3(file, current + sep + missing.join("\n") + "\n");
 }
 function runInit(args) {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args;
-  if (!existsSync(path2.join(root, ".git"))) {
+  if (!existsSync3(path4.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
@@ -214,24 +436,26 @@ function runInit(args) {
   };
   writeJsonFile(configPath(root), config);
   mkdirSync2(switchboardDir(root), { recursive: true });
-  copyFileSync(hookBundle, path2.join(switchboardDir(root), "hook.mjs"));
+  copyFileSync(hookBundle, path4.join(switchboardDir(root), "hook.mjs"));
   const settingsFile = settingsPath(root);
   const existing = readJsonFile(settingsFile);
-  if (existing === null && existsSync(settingsFile)) {
+  if (existing === null && existsSync3(settingsFile)) {
     const backupFile = `${settingsFile}.switchboard-backup`;
     copyFileSync(settingsFile, backupFile);
     console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
   }
   writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl));
   appendGitignore(root);
+  const claudeMd = writeClaudeMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch });
   console.log(`switchboard installed in ${root}`);
   console.log(`  hub:        ${config.hubUrl}`);
   console.log(`  repoKey:    ${config.repoKey}`);
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`);
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
+  console.log(`  CLAUDE.md:  ${claudeMd} (${path4.relative(root, claudeMdPath(root))})`);
   console.log("");
   console.log("Next steps:");
-  console.log("  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, .gitignore.");
+  console.log("  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.");
   console.log("  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.");
   console.log("     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.");
   return 0;
@@ -251,26 +475,148 @@ function runUninstall(root) {
   let guardRemoved = false;
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (gitDir.ok) {
-    const hookFile = path2.resolve(root, gitDir.out, "hooks", "pre-commit");
+    const hookFile = path4.resolve(root, gitDir.out, "hooks", "pre-commit");
     try {
-      if (readFileSync2(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
+      if (readFileSync4(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
         rmSync(hookFile, { force: true });
         guardRemoved = true;
       }
     } catch {
     }
   }
+  const sectionRemoved = removeClaudeMd(root);
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`);
   if (guardRemoved) console.log("The switchboard pre-commit guard was removed from .git/hooks/.");
+  if (sectionRemoved) console.log("The switchboard section was removed from CLAUDE.md.");
   console.log("The .gitignore entries and any switchboard/* git branches were left in place.");
   return 0;
 }
 function readPidRaw(file) {
   try {
-    return readFileSync2(file, "utf8").trim();
+    return readFileSync4(file, "utf8").trim();
   } catch {
     return "";
   }
+}
+
+// src/reset.ts
+import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync2 } from "node:fs";
+import { spawnSync as spawnSync2 } from "node:child_process";
+import path5 from "node:path";
+import readline from "node:readline/promises";
+var CONFIRM_PROMPT = "reset deletes this clone's .switchboard/local.json + cache.json, stops the heartbeat,\nand deletes every local switchboard/* branch. Type y to continue: ";
+async function confirmInteractively() {
+  if (!process.stdin.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question(CONFIRM_PROMPT);
+    return /^y(es)?$/i.test(answer.trim());
+  } catch {
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+function killPidFile(file) {
+  let pid;
+  try {
+    pid = Number(readFileSync5(file, "utf8").trim());
+  } catch {
+    return null;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    rmSync2(file, { force: true });
+    return null;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+  }
+  rmSync2(file, { force: true });
+  return pid;
+}
+function localSwitchboardBranches(root) {
+  const r = git(root, "branch", "--list", "switchboard/*", "--format=%(refname:short)");
+  if (!r.ok) return [];
+  return r.out.split("\n").map((b) => b.trim()).filter((b) => b.length > 0);
+}
+async function runReset(args) {
+  const { root } = args;
+  const config = readConfig(root);
+  if (config === null) {
+    console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
+    return 1;
+  }
+  if (!existsSync4(path5.join(root, ".git"))) {
+    console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
+    return 1;
+  }
+  const status = git(root, "status", "--porcelain");
+  if (!status.ok) {
+    console.error("git status failed here; reset needs a readable working tree and changed nothing");
+    return 1;
+  }
+  if (status.out !== "") {
+    const lines = status.out.split("\n");
+    console.error("the working tree has uncommitted changes, so reset stopped before touching anything:");
+    for (const l of lines.slice(0, 10)) console.error(`  ${l}`);
+    if (lines.length > 10) console.error(`  ...and ${lines.length - 10} more`);
+    console.error("commit or discard them, then run reset again");
+    return 1;
+  }
+  const confirmed = args.yes || await (args.confirm ?? confirmInteractively)();
+  if (!confirmed) {
+    console.error('reset was not confirmed (--yes, or "y" at the prompt); nothing was changed');
+    return 1;
+  }
+  const problems = [];
+  const heartbeatPid = killPidFile(heartbeatPidPath(root));
+  console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : "no heartbeat pidfile");
+  const bgSyncPid = killPidFile(bgSyncPidPath(root));
+  if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`);
+  for (const file of [localPath(root), cachePath(root)]) {
+    const existed = existsSync4(file);
+    rmSync2(file, { force: true });
+    console.log(`${existed ? "deleted" : "absent"}  ${path5.relative(root, file)}`);
+  }
+  if (process.env.SWITCHBOARD_SKIP_MCP !== "1") {
+    const r = spawnSync2("claude", ["mcp", "remove", "--scope", "local", "switchboard"], {
+      cwd: root,
+      timeout: 8e3,
+      stdio: "ignore"
+    });
+    console.log(
+      !r.error && r.status === 0 ? "removed the local-scope switchboard MCP registration" : "no local-scope switchboard MCP registration was removed (claude unavailable or not registered)"
+    );
+  }
+  const branch = currentBranch(root);
+  if (branch !== config.baseBranch) {
+    if (git(root, "checkout", config.baseBranch).ok) {
+      console.log(`checked out ${config.baseBranch}`);
+    } else {
+      problems.push(`could not check out ${config.baseBranch} (it may not exist locally); branches were left alone`);
+    }
+  } else {
+    console.log(`already on ${config.baseBranch}`);
+  }
+  if (problems.length === 0) {
+    const branches = localSwitchboardBranches(root);
+    for (const b of branches) {
+      if (git(root, "branch", "-D", b).ok) console.log(`deleted local branch ${b}`);
+      else problems.push(`could not delete local branch ${b}`);
+    }
+    if (branches.length === 0) console.log("no local switchboard/* branches");
+  }
+  console.log("");
+  console.log("Left in place on purpose:");
+  console.log("  .switchboard/config.json + hook.mjs + .claude/settings.json \u2014 the committed install");
+  console.log(`  origin's switchboard/* branches \u2014 shared; \`git push origin --delete <branch>\` removes one`);
+  console.log("  the hub's own state \u2014 it lives on the hub machine. A full hub reset there:");
+  console.log("    1. stop switchboard-hub");
+  console.log("    2. rm -rf <the --data-dir it was started with, default ~/.switchboard-hub/<repoKey>-<hash>>");
+  console.log("    3. start switchboard-hub again (it re-clones and prints a fresh board key)");
+  for (const p of problems) console.error(p);
+  return problems.length === 0 ? 0 : 1;
 }
 
 // src/index.ts
@@ -287,8 +633,15 @@ usage:
   switchboard profile "<freeform text about yourself>"
       Sends your context-pack profile to the hub.
 
-  switchboard status
-      Hub reachability plus the local switchboard config.
+  switchboard status [--sessions] [--key <board-key>]
+      Hub reachability plus the local switchboard config. --sessions also prints the
+      hub's live session table; it reads the key-gated board stream, so it needs
+      --key, SWITCHBOARD_BOARD_KEY, or the hub's board.key on this machine.
+
+  switchboard reset [--yes]
+      Clears this clone's switchboard state for a fresh run: local.json, cache.json,
+      the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
+      tree. The hub's own data dir is not touched (it is printed instead).
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
@@ -383,7 +736,36 @@ async function cmdTask(argv) {
   console.log(`created ${res.body.taskId}: ${title}`);
   return 0;
 }
-async function cmdStatus() {
+async function printSessions(hubUrl, repoKey, explicitKey) {
+  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os.homedir() });
+  if (resolved === null) {
+    console.error("");
+    console.error("--sessions reads the hub board stream, which is gated by the hub capability key.");
+    console.error("No key was found on this machine: it lives in the hub data dir as board.key");
+    console.error("(default ~/.switchboard-hub/<repoKey>-<hash>/board.key), readable only there.");
+    console.error("Pass --key <key> (the k= value in the board URL the hub prints at start), or set");
+    console.error("SWITCHBOARD_BOARD_KEY, or run this on the hub machine.");
+    return 1;
+  }
+  const snapshot = await fetchBoardSnapshot(hubUrl, resolved.key, 6e3);
+  if (!snapshot.ok) {
+    console.error("");
+    if (snapshot.reason === "unauthorized") console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`);
+    else if (snapshot.reason === "unreachable") {
+      console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`);
+    } else {
+      console.error(
+        `the board stream at ${hubUrl} sent no snapshot${snapshot.detail ? ` (${snapshot.detail})` : ""} (board key from ${resolved.from})`
+      );
+    }
+    return 1;
+  }
+  console.log("");
+  console.log(`sessions (board key from ${resolved.from}):`);
+  for (const line of formatSessionsTable(snapshot.snapshot, Date.now())) console.log(line);
+  return 0;
+}
+async function cmdStatus(argv) {
   const root = process.cwd();
   const config = readConfig(root);
   if (config === null) {
@@ -396,7 +778,12 @@ async function cmdStatus() {
   console.log(`test:   ${config.testCmd}`);
   const health = await hubGet(config.hubUrl, "/healthz", 3e3);
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : "health: unreachable");
-  return health !== null ? 0 : 1;
+  if (!argv.includes("--sessions")) return health !== null ? 0 : 1;
+  const sessions = await printSessions(config.hubUrl, config.repoKey, flagValue(argv, "key"));
+  return health !== null && sessions === 0 ? 0 : 1;
+}
+async function cmdReset(argv) {
+  return runReset({ root: process.cwd(), yes: argv.includes("--yes") || argv.includes("-y") });
 }
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -411,7 +798,10 @@ async function main() {
       process.exit(await cmdTask(rest));
       break;
     case "status":
-      process.exit(await cmdStatus());
+      process.exit(await cmdStatus(rest));
+      break;
+    case "reset":
+      process.exit(await cmdReset(rest));
       break;
     case "uninstall":
       process.exit(runUninstall(process.cwd()));

@@ -11,9 +11,17 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 
+import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey, takeSnapshotFrame } from '../src/board.ts'
+import {
+  CLAUDE_MD_END,
+  CLAUDE_MD_START,
+  stripClaudeMdText,
+  switchboardClaudeMdSection,
+  upsertClaudeMdText,
+} from '../src/claudemd.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
 import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
-import { clock } from '../src/strings.ts'
+import { clock, mcpRegistrationIncomplete, mcpToolsFromNextSession } from '../src/strings.ts'
 
 const pkgRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distCli = path.join(pkgRoot, 'dist', 'switchboard.mjs')
@@ -230,6 +238,215 @@ describe('settings.json generation', () => {
   })
 })
 
+/* --------------------------- §16 tone lint (CLI) --------------------------- */
+
+describe('agent-facing strings', () => {
+  test('src/strings.ts carries no imperatives, second person, or policy language', () => {
+    // The hub half of this lint lives in hub/test/core.test.ts and scans
+    // hub/src/**/{messages,strings,mcp-strings}.ts; this is the CLI's copy.
+    const content = readFileSync(path.join(pkgRoot, 'src', 'strings.ts'), 'utf8')
+    const forbidden = [
+      /\byou must\b/i,
+      /\bdo not\b/i,
+      /\bdon['’]t\b/i,
+      /\bplease\b/i,
+      /\byou should\b/i,
+      /\byou need\b/i,
+      /\bclaim scope first\b/i,
+      /\btake task\b/i,
+      /\bwait for\b/i,
+    ]
+    for (const pattern of forbidden) {
+      assert.doesNotMatch(content, pattern, `cli/src/strings.ts violates §16: ${pattern}`)
+    }
+  })
+
+  test('the MCP timing strings state what is true of THIS session', () => {
+    assert.match(mcpToolsFromNextSession(), /next Claude Code session in this clone/)
+    assert.match(mcpToolsFromNextSession(), /absent from this one/)
+    assert.match(mcpToolsFromNextSession(), /switchboard status --sessions/)
+    // The failure string never claims the tools are absent — an earlier session
+    // start in this clone may have registered them successfully.
+    assert.match(mcpRegistrationIncomplete(), /did not complete successfully/)
+    assert.doesNotMatch(mcpRegistrationIncomplete(), /are absent/)
+  })
+})
+
+/* ----------------------------- CLAUDE.md unit ----------------------------- */
+
+describe('CLAUDE.md guidance section', () => {
+  const section = switchboardClaudeMdSection({ hubUrl: 'http://hub.local:7420', baseBranch: 'main' })
+
+  test('names the hub, the sync triggers, and the peer channels, and stays short', () => {
+    assert.ok(section.startsWith(CLAUDE_MD_START))
+    assert.ok(section.endsWith(CLAUDE_MD_END))
+    assert.match(section, /http:\/\/hub\.local:7420/)
+    // The reason this file exists: performSync has no trigger but these calls.
+    assert.match(section, /hub_claim_task/)
+    assert.match(section, /hub_release_scope \{taskDone: true/)
+    assert.match(section, /hub_send_note/)
+    assert.match(section, /hub_report_finding/)
+    assert.match(section, /denial is a fact/)
+    assert.match(section, /`main`/) // the base branch a human PRs live into
+    assert.ok(section.split('\n').length <= 40, `section is ${section.split('\n').length} lines`)
+  })
+
+  test('upsert appends once, replaces in place, and is idempotent', () => {
+    const existing = '# My repo\n\nSome house rules.\n'
+    const once = upsertClaudeMdText(existing, section)
+    assert.ok(once.startsWith('# My repo\n\nSome house rules.\n'))
+    assert.equal(once.split(CLAUDE_MD_START).length - 1, 1)
+
+    const twice = upsertClaudeMdText(once, section)
+    assert.equal(twice, once, 're-running init must not duplicate the section')
+
+    const moved = upsertClaudeMdText(
+      once,
+      switchboardClaudeMdSection({ hubUrl: 'http://elsewhere:7420', baseBranch: 'main' }),
+    )
+    assert.equal(moved.split(CLAUDE_MD_START).length - 1, 1)
+    assert.match(moved, /http:\/\/elsewhere:7420/)
+    assert.doesNotMatch(moved, /hub\.local/)
+    assert.ok(moved.startsWith('# My repo\n\nSome house rules.\n'))
+  })
+
+  test('a lone start marker is not treated as a section (human text is never eaten)', () => {
+    const mangled = `${CLAUDE_MD_START}\n\n## Notes a human kept writing after deleting the end marker\n`
+    const out = upsertClaudeMdText(mangled, section)
+    assert.match(out, /Notes a human kept writing/)
+    assert.equal(out.split(CLAUDE_MD_END).length - 1, 1)
+  })
+
+  test('strip removes the section and leaves the rest', () => {
+    const withSection = upsertClaudeMdText('# My repo\n\nSome house rules.\n', section)
+    const stripped = stripClaudeMdText(withSection)
+    assert.equal(stripped, '# My repo\n\nSome house rules.\n')
+    assert.equal(stripClaudeMdText('# no section here\n'), '# no section here\n')
+  })
+})
+
+/* ------------------------- board snapshot rendering ------------------------ */
+
+describe('board key resolution and the sessions table', () => {
+  test('key precedence: flag, then env, then the hub board.key on this machine', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'swb-home-'))
+    try {
+      const dir = path.join(home, '.switchboard-hub', 'demo-repo-abc12345')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(path.join(dir, 'board.key'), 'from-file\n')
+
+      assert.deepEqual(resolveBoardKey({ explicit: 'from-flag', repoKey: 'demo-repo', env: {}, homeDir: home }), {
+        key: 'from-flag',
+        from: '--key',
+      })
+      assert.deepEqual(
+        resolveBoardKey({ repoKey: 'demo-repo', env: { SWITCHBOARD_BOARD_KEY: 'from-env' }, homeDir: home }),
+        { key: 'from-env', from: 'SWITCHBOARD_BOARD_KEY' },
+      )
+      // The hub's repoKey is <name>-<hash>; the CLI's is the bare name.
+      const fromDir = resolveBoardKey({ repoKey: 'demo-repo', env: {}, homeDir: home })
+      assert.equal(fromDir?.key, 'from-file')
+      assert.equal(fromDir?.from, path.join(dir, 'board.key'))
+
+      // No hub on this machine at all: the caller prints the limitation.
+      const emptyHome = mkdtempSync(path.join(os.tmpdir(), 'swb-home2-'))
+      try {
+        assert.equal(resolveBoardKey({ repoKey: 'demo-repo', env: {}, homeDir: emptyHome }), null)
+      } finally {
+        rmSync(emptyHome, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test('takeSnapshotFrame ignores a half-received frame and parses a complete one', () => {
+    const frame = `event: snapshot\ndata: ${JSON.stringify({ at: 1, snapshot: { sessions: {} } })}`
+    assert.equal(takeSnapshotFrame(frame), null) // no terminating blank line yet
+    const complete = takeSnapshotFrame(frame + '\n\n')
+    assert.deepEqual(complete, { at: 1, snapshot: { sessions: {} } })
+    assert.equal(takeSnapshotFrame(': hb\n\n'), null) // heartbeat comment only
+  })
+
+  test('the table shows human, machine, status, task, held paths and behind-live', () => {
+    const now = 1_800_000_000_000
+    const lines = formatSessionsTable(
+      {
+        sessions: {
+          s1: {
+            id: 's1',
+            humanName: 'Maya',
+            machine: 'maya-mbp',
+            status: 'active',
+            currentTaskId: 'T-01',
+            sync: { behindLive: 0, lastPullOk: true },
+          },
+          s2: {
+            id: 's2',
+            humanName: 'Ansh',
+            machine: 'ansh-air',
+            status: 'idle',
+            currentTaskId: null,
+            sync: { behindLive: 3, lastPullOk: false },
+          },
+        },
+        tasks: {
+          'T-01': { id: 'T-01', title: 'Cart API', status: 'in_progress' },
+          'T-02': { id: 'T-02', title: 'Cart UI', status: 'open' },
+        },
+        leases: {
+          l1: { sessionId: 's1', paths: ['api/cart.ts'], status: 'held', expiresAt: now + 60_000 },
+          l2: { sessionId: 's1', paths: ['api/old.ts'], status: 'held', expiresAt: now - 1 }, // expired
+          l3: { sessionId: 's2', paths: ['ui/cart.tsx'], status: 'released', expiresAt: now + 60_000 },
+        },
+      },
+      now,
+    )
+    assert.match(lines[0]!, /^human +machine +status +task +held paths +behind$/)
+    const ansh = lines.find((l) => l.startsWith('Ansh'))!
+    const maya = lines.find((l) => l.startsWith('Maya'))!
+    assert.ok(lines.indexOf(ansh) < lines.indexOf(maya), 'rows sort by human name')
+    assert.match(maya, /maya-mbp +active +T-01 Cart API +api\/cart\.ts +0$/)
+    assert.doesNotMatch(maya, /api\/old\.ts/) // expired lease is not held
+    assert.match(ansh, /ansh-air +idle +- +- +3 degraded$/) // failed pull shows on the lane
+    assert.equal(lines.at(-1), '2 sessions, 1 open task, 1 held lease')
+
+    assert.deepEqual(formatSessionsTable({}, now), ['no sessions registered with this hub'])
+  })
+
+  test('fetchBoardSnapshot reports unauthorized, unreachable, and the happy path distinctly', async () => {
+    const snapshot = { sessions: { s1: { id: 's1', humanName: 'Maya', machine: 'm', status: 'active' } } }
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (url.searchParams.get('k') !== 'right-key') {
+        res.writeHead(401, { 'content-type': 'text/plain' })
+        res.end('The provided key does not match this hub board key.')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(': hb\n\n')
+      res.write(`event: snapshot\ndata: ${JSON.stringify({ at: Date.now(), snapshot })}\n\n`)
+      // deliberately left open, exactly like the hub's stream
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    try {
+      const ok = await fetchBoardSnapshot(url, 'right-key', 5000)
+      assert.equal(ok.ok, true)
+      assert.deepEqual(ok.ok ? ok.snapshot : null, snapshot)
+
+      const denied = await fetchBoardSnapshot(url, 'wrong-key', 5000)
+      assert.deepEqual(denied, { ok: false, reason: 'unauthorized' })
+
+      const dead = await fetchBoardSnapshot('http://127.0.0.1:9', 'right-key', 2000)
+      assert.deepEqual(dead, { ok: false, reason: 'unreachable' })
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+})
+
 /* -------------------------------- L1 unit --------------------------------- */
 
 describe('pre-l1 decision logic', () => {
@@ -348,6 +565,23 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.ok(ignore.includes('.switchboard/cache.json'))
   })
 
+  test('init writes the CLAUDE.md switchboard section, once, alongside existing content', () => {
+    const file = path.join(repo, 'CLAUDE.md')
+    assert.ok(existsSync(file), 'init writes CLAUDE.md — the only thing that tells an agent when to sync')
+    const first = readFileSync(file, 'utf8')
+    assert.match(first, /hub_release_scope \{taskDone: true/)
+    assert.match(first, new RegExp(hub.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+
+    // A human's own instructions are preserved and the section is not duplicated.
+    writeFileSync(file, '# House rules\n\nUse tabs.\n\n' + first)
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    const second = readFileSync(file, 'utf8')
+    assert.equal(second.split(CLAUDE_MD_START).length - 1, 1)
+    assert.equal(second.split(CLAUDE_MD_END).length - 1, 1)
+    assert.ok(second.startsWith('# House rules\n\nUse tabs.\n'))
+  })
+
   test('init merges into an existing settings.json without clobbering', () => {
     const settingsFile = path.join(repo, '.claude', 'settings.json')
     const withExtra = { ...readJson(settingsFile), model: 'opus' }
@@ -443,6 +677,60 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(reg.body.agentKind, 'claude-code')
     assert.ok(existsSync(path.join(repo, '.switchboard', 'heartbeat.pid')))
     killHeartbeat(repo)
+  })
+
+  test('session-start states the MCP timing fact for the session that registered it', async () => {
+    // The hub seed names the hub_* tools as present. In the session whose own
+    // SessionStart ran `claude mcp add`, they are not — Claude Code reads its MCP
+    // list before hooks run. A stub `claude` on PATH stands in for the real one.
+    const binDir = mkdtempSync(path.join(os.tmpdir(), 'swb-bin-'))
+    const stub = path.join(binDir, 'claude')
+    const localFile = path.join(repo, '.switchboard', 'local.json')
+    const clearMarker = () => {
+      const { mcpRegistered: _drop, ...rest } = readJson(localFile)
+      writeFileSync(localFile, JSON.stringify(rest))
+    }
+    const start = (): Promise<RunResult> =>
+      runHook(
+        repo,
+        'session-start',
+        { session_id: SID, cwd: repo, hook_event_name: 'SessionStart' },
+        { SWITCHBOARD_SKIP_MCP: '0', PATH: `${binDir}:${process.env.PATH ?? ''}` },
+      )
+    const contextOf = (r: RunResult): string =>
+      JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string
+
+    responses.set('/v1/hooks/session-start', { context: 'Board state: T-01 open.' })
+    try {
+      // 1. registration command fails: the string never claims the tools are absent.
+      writeFileSync(stub, '#!/bin/sh\nexit 3\n', { mode: 0o755 })
+      clearMarker()
+      const failed = await start()
+      killHeartbeat(repo)
+      assert.equal(failed.status, 0, failed.stderr)
+      assert.equal(contextOf(failed), `Board state: T-01 open.\n\n${mcpRegistrationIncomplete()}`)
+      assert.equal(readJson(localFile).mcpRegistered, undefined, 'a failed add is retried next session')
+
+      // 2. registration succeeds: this session is told the tools arrive next time.
+      writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      const registered = await start()
+      killHeartbeat(repo)
+      assert.equal(contextOf(registered), `Board state: T-01 open.\n\n${mcpToolsFromNextSession()}`)
+      assert.equal(readJson(localFile).mcpRegistered, true)
+
+      // 3. already registered in this clone: the hub's context is passed through as-is.
+      const already = await start()
+      killHeartbeat(repo)
+      assert.equal(contextOf(already), 'Board state: T-01 open.')
+    } finally {
+      rmSync(binDir, { recursive: true, force: true })
+      responses.set('/v1/hooks/session-start', {
+        context: 'Board state: T-01 open.',
+        leaseSnapshot: {
+          'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 },
+        },
+      })
+    }
   })
 
   test('post-tool-use micro-commits with the attributed message and reports it', async () => {
@@ -885,5 +1173,261 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     const r = runCli(repo, 'uninstall')
     assert.equal(r.status, 0, r.stderr)
     assert.equal(readFileSync(guardFile, 'utf8'), foreign)
+  })
+})
+
+/* ---------------------- status --sessions (operator view) ------------------ */
+
+describe('switchboard status --sessions', () => {
+  let dir: string
+  let home: string
+  let server: http.Server
+  let url: string
+  const KEY = 'board-key-xyz'
+  const snapshot = {
+    sessions: {
+      s1: {
+        id: 's1',
+        humanName: 'Maya',
+        machine: 'maya-mbp',
+        status: 'active',
+        currentTaskId: 'T-01',
+        sync: { behindLive: 2, lastPullOk: true },
+      },
+    },
+    tasks: { 'T-01': { id: 'T-01', title: 'Cart API', status: 'in_progress' } },
+    leases: { l1: { sessionId: 's1', paths: ['api/cart.ts'], status: 'held', expiresAt: Date.now() + 600_000 } },
+  }
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (u.pathname === '/healthz') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (u.pathname === '/v1/board/stream') {
+        if (u.searchParams.get('k') !== KEY) {
+          res.writeHead(401, { 'content-type': 'text/plain' })
+          res.end('The provided key does not match this hub board key.')
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(`event: snapshot\ndata: ${JSON.stringify({ at: Date.now(), snapshot })}\n\n`)
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    url = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    dir = mkdtempSync(path.join(os.tmpdir(), 'swb-status-'))
+    home = mkdtempSync(path.join(os.tmpdir(), 'swb-statushome-'))
+    mkdirSync(path.join(dir, '.switchboard'), { recursive: true })
+    writeFileSync(
+      path.join(dir, '.switchboard', 'config.json'),
+      JSON.stringify({
+        hubUrl: url,
+        repoKey: 'demo-repo',
+        baseBranch: 'main',
+        liveBranch: 'switchboard/live',
+        buildCmd: 'true',
+        testCmd: 'true',
+      }),
+    )
+  })
+
+  after(async () => {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  /** Isolated HOME so the developer's own ~/.switchboard-hub never leaks in. */
+  function runStatus(...args: string[]): Promise<RunResult> {
+    return new Promise((resolve) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: home }
+      delete env.SWITCHBOARD_BOARD_KEY
+      delete env.SWITCHBOARD_DATA_DIR
+      const child = spawn(process.execPath, [distCli, 'status', ...args], { cwd: dir, env })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (d: Buffer) => (stdout += d.toString()))
+      child.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+      const timer = setTimeout(() => child.kill('SIGKILL'), 20_000)
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        resolve({ status: code, stdout, stderr })
+      })
+      child.stdin.end()
+    })
+  }
+
+  test('plain status is unchanged: config plus reachability', async () => {
+    const r = await runStatus()
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /hub: {4}http:\/\/127\.0\.0\.1:/)
+    assert.match(r.stdout, /health: reachable/)
+    assert.doesNotMatch(r.stdout, /sessions/)
+  })
+
+  test('--key prints the session table off the key-gated board stream', async () => {
+    const r = await runStatus('--sessions', '--key', KEY)
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /sessions \(board key from --key\):/)
+    assert.match(r.stdout, /human +machine +status +task +held paths +behind/)
+    assert.match(r.stdout, /Maya +maya-mbp +active +T-01 Cart API +api\/cart\.ts +2/)
+    assert.match(r.stdout, /1 session, 0 open tasks, 1 held lease/)
+  })
+
+  test('a wrong key is reported as a rejection, not as an unreachable hub', async () => {
+    const r = await runStatus('--sessions', '--key', 'nope')
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /board key from --key was rejected/)
+    assert.doesNotMatch(r.stderr, /unreachable/)
+  })
+
+  test('no key anywhere prints the limitation instead of guessing', async () => {
+    const r = await runStatus('--sessions')
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /gated by the hub capability key/)
+    assert.match(r.stderr, /board\.key/)
+    assert.match(r.stderr, /--key/)
+  })
+
+  test('on the hub machine the key is read from the hub data dir', async () => {
+    // Same-machine only: board.key is 0600 in the hub's data dir, whose name is
+    // <repoKey>-<hash of the remote> — matched by prefix against the CLI repoKey.
+    const dataDir = path.join(home, '.switchboard-hub', 'demo-repo-9f8e7d6c')
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(path.join(dataDir, 'board.key'), `${KEY}\n`)
+    try {
+      const r = await runStatus('--sessions')
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stdout, /sessions \(board key from .*demo-repo-9f8e7d6c\/board\.key\):/)
+      assert.match(r.stdout, /Maya +maya-mbp +active/)
+    } finally {
+      rmSync(path.join(home, '.switchboard-hub'), { recursive: true, force: true })
+    }
+  })
+})
+
+/* ------------------------------ switchboard reset -------------------------- */
+
+describe('switchboard reset', () => {
+  let repo: string
+
+  /** The state a clone is in after `init` was committed and one session ran. */
+  function seedCloneState(): void {
+    mkdirSync(path.join(repo, '.switchboard'), { recursive: true })
+    writeFileSync(
+      path.join(repo, '.switchboard', 'config.json'),
+      JSON.stringify({
+        hubUrl: 'http://127.0.0.1:9',
+        repoKey: 'demo-repo',
+        baseBranch: 'main',
+        liveBranch: 'switchboard/live',
+        buildCmd: 'true',
+        testCmd: 'true',
+      }),
+    )
+    writeFileSync(
+      path.join(repo, '.gitignore'),
+      '.switchboard/local.json\n.switchboard/*.pid\n.switchboard/cache.json\n',
+    )
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+    // Per-clone state: gitignored, so it never counts as a dirty tree.
+    writeFileSync(
+      path.join(repo, '.switchboard', 'local.json'),
+      JSON.stringify({ cloneId: 'clone-1', machineToken: 'deadbeef', mcpRegistered: true }),
+    )
+    writeFileSync(path.join(repo, '.switchboard', 'cache.json'), JSON.stringify({ fetchedAt: Date.now(), leases: {} }))
+    gitOut(repo, 'checkout', '-b', 'switchboard/abc12345')
+  }
+
+  function runReset(...args: string[]): RunResult {
+    return spawnSync(process.execPath, [distCli, 'reset', ...args], {
+      cwd: repo,
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { ...process.env, SWITCHBOARD_SKIP_MCP: '1' },
+    }) as RunResult
+  }
+
+  before(() => {
+    repo = makeRepo()
+    seedCloneState()
+  })
+
+  after(() => {
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('refuses without --yes when stdin is not a terminal', () => {
+    const r = runReset()
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /not confirmed/)
+    assert.ok(existsSync(path.join(repo, '.switchboard', 'local.json')), 'nothing was deleted')
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'switchboard/abc12345')
+  })
+
+  test('refuses on a dirty tree before touching anything', () => {
+    writeFileSync(path.join(repo, 'README.md'), 'seed\nuncommitted work\n')
+    const r = runReset('--yes')
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /uncommitted changes/)
+    assert.match(r.stderr, /README\.md/)
+    assert.ok(existsSync(path.join(repo, '.switchboard', 'local.json')))
+    gitOut(repo, 'checkout', '--', 'README.md')
+  })
+
+  test('--yes clears per-clone state, stops the heartbeat, and returns to the base branch', async () => {
+    // A real process standing in for the heartbeat daemon, so the kill is observable.
+    const daemon = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })
+    writeFileSync(path.join(repo, '.switchboard', 'heartbeat.pid'), `${daemon.pid}\n`)
+    const daemonExit = new Promise<void>((resolve) => daemon.on('close', () => resolve()))
+
+    const r = runReset('--yes')
+    assert.equal(r.status, 0, r.stderr)
+    await daemonExit
+
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'local.json')), false)
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'cache.json')), false)
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'heartbeat.pid')), false)
+    // The committed install survives — reset is between-runs, not uninstall.
+    assert.ok(existsSync(path.join(repo, '.switchboard', 'config.json')))
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.equal(gitOut(repo, 'branch', '--list', 'switchboard/*'), '')
+    // The hub's data dir is another machine's business: printed, never deleted.
+    assert.match(r.stdout, /hub's own state — it lives on the hub machine/)
+    assert.match(r.stdout, /rm -rf/)
+  })
+
+  test('reset is safe to repeat on an already-clean clone', () => {
+    const r = runReset('--yes')
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /absent {2}\.switchboard\/local\.json/)
+    assert.match(r.stdout, /no local switchboard\/\* branches/)
+    assert.match(r.stdout, /already on main/)
+  })
+
+  test('an uninitialized repo is reported, not reset', () => {
+    const bare = makeRepo()
+    try {
+      const r = spawnSync(process.execPath, [distCli, 'reset', '--yes'], {
+        cwd: bare,
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: { ...process.env, SWITCHBOARD_SKIP_MCP: '1' },
+      })
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /not initialized/)
+    } finally {
+      rmSync(bare, { recursive: true, force: true })
+    }
   })
 })

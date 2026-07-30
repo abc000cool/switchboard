@@ -1,20 +1,40 @@
-// Activity feed (spec §24): newest first, every row colored by its actor's lane
-// color — humans watch agents coordinate in real time.
+// Activity feed (spec §24): newest first, every row edged in its actor's session color —
+// humans watch agents coordinate in real time. Docked bottom-left as a floating panel;
+// clicking a row focuses that session's node on the map.
 
 import { fmtClock, laneColor, type BoardSnapshot } from '../model.ts'
+import { sessionNodeId } from '../graph.ts'
 
-export function ActivityFeed({ snapshot }: { snapshot: BoardSnapshot }) {
-  const rows = snapshot.activity.slice().reverse()
+const MAX_ROWS = 60
+
+export function ActivityFeed({
+  snapshot,
+  onFocusSession,
+}: {
+  snapshot: BoardSnapshot
+  onFocusSession: (nodeId: string) => void
+}) {
+  const rows = snapshot.activity.slice(-MAX_ROWS).reverse()
   return (
-    <div className="panel feed">
-      <div className="panel-title">activity</div>
+    <div className="panel feed float-panel">
+      <div className="panel-title">
+        activity
+        <span className="chip">{snapshot.activity.length}</span>
+      </div>
       <div className="feed-rows">
         {rows.length === 0 && <div className="empty">No activity yet.</div>}
         {rows.map((a, i) => {
           const who = a.sessionId ? snapshot.sessions[a.sessionId]?.humanName : undefined
           const color = laneColor(snapshot, a.sessionId)
           return (
-            <div className="feed-row" key={`${a.at}-${i}`} style={{ borderLeftColor: color }}>
+            <div
+              className={`feed-row ${a.severity}`}
+              key={`${a.at}-${i}`}
+              style={{ borderLeftColor: color }}
+              onClick={() => {
+                if (a.sessionId) onFocusSession(sessionNodeId(a.sessionId))
+              }}
+            >
               <span className="t">{fmtClock(a.at)}</span>
               {who && (
                 <span className="who" style={{ color }}>

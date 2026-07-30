@@ -1,20 +1,16 @@
-// Board SPA root. One EventSource carries rev-throttled snapshots; everything on
-// screen renders from the latest frame. Client state is exactly: connection
-// bookkeeping, severity filter, lane drill-down, and the flash queue (spec §24).
+// Board SPA root. One EventSource carries rev-throttled snapshots; the graph and every
+// panel render from the latest frame. Client state is exactly: connection bookkeeping,
+// panel toggles, severity filter, the focused node, and the flash queue (spec §24).
+// The camera and node pins live inside the graph surface.
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Notice, NoticeSeverity } from '../../src/types.ts'
-import {
-  boardKey,
-  serverNow,
-  sessionsSorted,
-  fmtClock,
-  useNow,
-  type SnapshotFrame,
-} from './model.ts'
-import { Lanes } from './components/lanes.tsx'
-import { TaskBoard } from './components/taskboard.tsx'
+import { boardKey, serverNow, fmtClock, useNow, type SnapshotFrame } from './model.ts'
+import { buildGraph } from './graph.ts'
+import { GraphSurface } from './components/graph.tsx'
+import { TopBar, type PanelKey } from './components/topbar.tsx'
+import { Legend } from './components/legend.tsx'
 import { ContractPanel } from './components/contracts.tsx'
 import { ActivityFeed } from './components/feed.tsx'
 import { NotificationsPanel } from './components/notifications.tsx'
@@ -22,6 +18,7 @@ import { FlashZone } from './components/flash.tsx'
 
 const FLASH_KINDS = new Set<Notice['kind']>(['overlap_denied', 'semantic_conflict', 'contract_proposed'])
 const FLASH_MS = 3000
+const DEFAULT_PANELS: PanelKey[] = ['feed', 'notices', 'contracts']
 
 function App() {
   const [frame, setFrame] = useState<SnapshotFrame | null>(null)
@@ -30,9 +27,12 @@ function App() {
   const [flashes, setFlashes] = useState<Notice[]>([])
   const seenFlashIds = useRef<Set<string> | null>(null)
   const [sevFilter, setSevFilter] = useState<ReadonlySet<NoticeSeverity>>(new Set(['block', 'warn', 'info']))
-  const [drillId, setDrillId] = useState<string | null>(null)
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null)
+  const [panels, setPanels] = useState<ReadonlySet<PanelKey>>(new Set(DEFAULT_PANELS))
 
   useEffect(() => {
+    // EventSource reconnects on its own after a drop; the banner stays up until the
+    // next frame lands, so an unreachable hub is never mistaken for a quiet one.
     const es = new EventSource(`/v1/board/stream?k=${encodeURIComponent(boardKey())}`)
     es.addEventListener('snapshot', (ev) => {
       const next = JSON.parse((ev as MessageEvent<string>).data) as SnapshotFrame
@@ -65,8 +65,11 @@ function App() {
   }, [currentFlashId])
 
   const now = useNow()
+  const nowSrv = frame ? serverNow(frame, receivedAt, now) : now
+  const snapshot = frame?.snapshot ?? null
+  const graph = useMemo(() => (snapshot ? buildGraph(snapshot, nowSrv) : { nodes: [], edges: [] }), [snapshot, nowSrv])
 
-  if (!frame) {
+  if (!frame || !snapshot) {
     return (
       <div className="boot">
         {unreachableSince === null
@@ -76,41 +79,58 @@ function App() {
     )
   }
 
-  const snapshot = frame.snapshot
-  const nowSrv = serverNow(frame, receivedAt, now)
-  const sessions = sessionsSorted(snapshot)
+  const togglePanel = (key: PanelKey): void =>
+    setPanels((cur) => {
+      const next = new Set(cur)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+
+  const drillId = focusNodeId !== null && focusNodeId.startsWith('s:') ? focusNodeId.slice(2) : null
 
   return (
     <div className="board">
+      <GraphSurface
+        graph={graph}
+        snapshot={snapshot}
+        nowSrv={nowSrv}
+        focusId={focusNodeId}
+        onFocus={setFocusNodeId}
+      />
+
+      <TopBar
+        snapshot={snapshot}
+        graph={graph}
+        open={panels}
+        onToggle={togglePanel}
+        onAllOff={() => setPanels(new Set())}
+      />
+
       {unreachableSince !== null && (
         <div className="banner-down">hub unreachable since {fmtClock(unreachableSince)}</div>
       )}
-      <Lanes
-        snapshot={snapshot}
-        sessions={sessions}
-        nowSrv={nowSrv}
-        drillId={drillId}
-        onDrill={(id) => setDrillId((cur) => (cur === id ? null : id))}
-      />
-      <main className="center">
-        <TaskBoard snapshot={snapshot} />
-        <ContractPanel snapshot={snapshot} />
-      </main>
-      <ActivityFeed snapshot={snapshot} />
-      <NotificationsPanel
-        snapshot={snapshot}
-        sevFilter={sevFilter}
-        onToggleSev={(sev) =>
-          setSevFilter((cur) => {
-            const next = new Set(cur)
-            if (next.has(sev)) next.delete(sev)
-            else next.add(sev)
-            return next
-          })
-        }
-        drillId={drillId}
-        onClearDrill={() => setDrillId(null)}
-      />
+
+      {panels.has('contracts') && <ContractPanel snapshot={snapshot} onFocusContract={setFocusNodeId} />}
+      {panels.has('feed') && <ActivityFeed snapshot={snapshot} onFocusSession={setFocusNodeId} />}
+      {panels.has('notices') && (
+        <NotificationsPanel
+          snapshot={snapshot}
+          sevFilter={sevFilter}
+          onToggleSev={(sev) =>
+            setSevFilter((cur) => {
+              const next = new Set(cur)
+              if (next.has(sev)) next.delete(sev)
+              else next.add(sev)
+              return next
+            })
+          }
+          drillId={drillId}
+          onClearDrill={() => setFocusNodeId(null)}
+        />
+      )}
+      {panels.has('legend') && <Legend />}
+
       <FlashZone notice={flashes[0] ?? null} />
     </div>
   )

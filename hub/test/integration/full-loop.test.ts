@@ -4,9 +4,10 @@
 //
 //   cd hub && node_modules/.bin/tsx --test test/integration/full-loop.test.ts
 //
-// The eight scenarios run in order and share one hub: the state each scenario leaves
+// The nine scenarios run in order and share one hub: the state each scenario leaves
 // behind is the state the next one needs (session → lease → defer → sync → red gate →
-// revert → drift → WAL replay). Scenario 8 tears the hub down and replays its WAL.
+// revert → drift → board control → WAL replay). Scenario 9 tears the hub down and
+// replays its WAL.
 
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -118,9 +119,17 @@ test('1. session-start registers A and B; the seed context carries board state; 
   assert.equal(sessions[SESSION_B]?.status, 'active')
   assert.equal(sessions[SESSION_A]?.sync.workBranch, agentA.branch)
 
+  // /healthz reports real readiness, not a constant: clone + live branch established,
+  // and the two live counters.
   const health = await fetch(`${hub.baseUrl}/healthz`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true })
+  assert.deepEqual(await health.json(), {
+    ok: true,
+    clone: true,
+    liveBranch: H.LIVE_BRANCH,
+    sessions: 2,
+    rev: hub.store.state.rev,
+  })
 })
 
 // ---- 2. Lease + denial ----
@@ -379,6 +388,12 @@ test('6. revert of a green-synced task: live gains a revert commit, task reopens
   }
 
   await hub.slowpath.idle()
+
+  // §13: B builds on the reverted contract, so the stale check flags it — and a flag
+  // is only real once the one-shot pull advisory is set for B's next hook.
+  const flaggedB = hub.store.state.sessions[SESSION_B]
+  assert.equal(flaggedB?.health.state, 'waiting_sync')
+  assert.equal(flaggedB?.sync.pullRequested, true, 'the auto-resync path advises the clone to pull')
 })
 
 // ---- 7. Contract drift ----
@@ -422,9 +437,37 @@ test('7. definer lease under a consuming task: drift notice for B and an implici
   await hub.slowpath.idle()
 })
 
-// ---- 8. WAL survival ----
+// ---- 8. Board resync control ----
 
-test('8. teardown + WAL replay rebuilds rev, tasks, leases, contracts, notices, and sessions (minus volatile noise)', async () => {
+test('8. the board resync control sets the one-shot pull advisory; the next hook response carries it', async () => {
+  const before = hub.store.state.sessions[SESSION_A]
+  assert.equal(before?.sync.pullRequested, undefined, 'A starts without a pending advisory')
+
+  const res = await fetch(`${hub.baseUrl}/v1/board/actions?k=${hub.boardKey}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'resync', sessionId: SESSION_A }),
+  })
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), { ok: true })
+
+  const flagged = hub.store.state.sessions[SESSION_A]
+  assert.equal(flagged?.health.state, 'waiting_sync')
+  assert.equal(flagged?.sync.pullRequested, true, 'the board control does something real, not just a notice')
+
+  // The very next hook response advises the pull and consumes the one-shot flag.
+  const stopA = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentA) })
+  assert.equal(stopA.json.pullAdvised, true)
+  assert.equal(stopA.json.liveTip, hub.liveTip())
+  assert.match(String(stopA.json.context), /A pause-and-resync was requested for this session from the board/)
+  assert.equal(hub.store.state.sessions[SESSION_A]?.sync.pullRequested, undefined, 'one-shot: consumed')
+
+  await hub.slowpath.idle()
+})
+
+// ---- 9. WAL survival ----
+
+test('9. teardown + WAL replay rebuilds rev, tasks, leases, contracts, notices, and sessions (minus volatile noise)', async () => {
   await hub.slowpath.idle()
   const live = hub.store.state
   const snapshot = structuredClone({

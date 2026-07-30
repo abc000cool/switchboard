@@ -179,6 +179,12 @@ function commitBlockedByLeases(violations) {
   lines.push("The commit was not created; the leased paths remain staged.");
   return lines.join("\n");
 }
+function mcpToolsFromNextSession() {
+  return 'The switchboard MCP server was registered in this clone during this session start, so the hub_* tools load from the next Claude Code session in this clone and are absent from this one. The switchboard CLI reaches the same hub from the shell in the meantime: `switchboard status --sessions` reports board state, `switchboard task "<title>"` puts a task on the board.';
+}
+function mcpRegistrationIncomplete() {
+  return "The switchboard MCP registration command did not complete successfully during this session start; the hub_* tools are present only if this clone registered them at an earlier session start. `claude mcp list` reports the current registration, and the switchboard CLI reaches the same hub from the shell either way.";
+}
 
 // src/l1.ts
 var CACHE_MAX_AGE_MS = 9e4;
@@ -380,8 +386,8 @@ function startHeartbeat(root, sessionId) {
   if (pid !== null) writeFileSync2(pidFile, String(pid) + "\n");
 }
 function registerMcpOnce(root, config, local) {
-  if (local.mcpRegistered) return;
-  if (process.env.SWITCHBOARD_SKIP_MCP === "1") return;
+  if (local.mcpRegistered) return "already";
+  if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
   const url = `${config.hubUrl}/v1/mcp?t=${local.machineToken}`;
   const r = spawnSync2(
     "claude",
@@ -391,7 +397,9 @@ function registerMcpOnce(root, config, local) {
   if (!r.error && r.status === 0) {
     local.mcpRegistered = true;
     writeLocal(root, local);
+    return "registered";
   }
+  return "failed";
 }
 async function modeSessionStart(input) {
   const root = resolveRoot(input);
@@ -405,7 +413,7 @@ async function modeSessionStart(input) {
   writeLocal(root, local);
   installPreCommitGuard(root);
   startHeartbeat(root, sessionId);
-  registerMcpOnce(root, config, local);
+  const mcp = registerMcpOnce(root, config, local);
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
@@ -418,8 +426,10 @@ async function modeSessionStart(input) {
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body, 4500);
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
-  if (res?.context) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: res.context } });
+  const mcpNote = mcp === "registered" ? mcpToolsFromNextSession() : mcp === "failed" ? mcpRegistrationIncomplete() : null;
+  const context = [res?.context, mcpNote].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
+  if (context.length > 0) {
+    emitAndExit({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } });
     return;
   }
   process.exit(0);

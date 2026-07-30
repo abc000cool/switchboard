@@ -5,6 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { claudeMdPath, removeClaudeMd, writeClaudeMd } from './claudemd.ts'
 import { configPath, heartbeatPidPath, PRE_COMMIT_MARKER, readJsonFile, switchboardDir, writeJsonFile } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
@@ -93,14 +94,20 @@ export function runInit(args: {
 
   appendGitignore(root)
 
+  // Nothing else tells the agent WHEN to call the tools, and the sync engine has
+  // no timer: without hub_release_scope{taskDone} or hub_claim_task, finished
+  // work never merges. The section is committed, so every clone inherits it.
+  const claudeMd = writeClaudeMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch })
+
   console.log(`switchboard installed in ${root}`)
   console.log(`  hub:        ${config.hubUrl}`)
   console.log(`  repoKey:    ${config.repoKey}`)
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`)
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
+  console.log(`  CLAUDE.md:  ${claudeMd} (${path.relative(root, claudeMdPath(root))})`)
   console.log('')
   console.log('Next steps:')
-  console.log('  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, .gitignore.')
+  console.log('  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')
   console.log('  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.')
   console.log('     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.')
   return 0
@@ -140,8 +147,11 @@ export function runUninstall(root: string): number {
     }
   }
 
+  const sectionRemoved = removeClaudeMd(root)
+
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`)
   if (guardRemoved) console.log('The switchboard pre-commit guard was removed from .git/hooks/.')
+  if (sectionRemoved) console.log('The switchboard section was removed from CLAUDE.md.')
   console.log('The .gitignore entries and any switchboard/* git branches were left in place.')
   return 0
 }

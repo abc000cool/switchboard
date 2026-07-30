@@ -21,3 +21,32 @@ export function commitBlockedByLeases(
   lines.push('The commit was not created; the leased paths remain staged.')
   return lines.join('\n')
 }
+
+/**
+ * SessionStart addendum for the session whose own start performed the one-time
+ * MCP registration. The hub's seed text names the hub_* tools as present; in
+ * this particular session they are not, because Claude Code reads its MCP
+ * server list before any hook runs. Appended to the hub's context, never
+ * replacing it — a few hundred characters against the §17 4000-char budget.
+ */
+export function mcpToolsFromNextSession(): string {
+  return (
+    'The switchboard MCP server was registered in this clone during this session start, ' +
+    'so the hub_* tools load from the next Claude Code session in this clone and are absent from this one. ' +
+    'The switchboard CLI reaches the same hub from the shell in the meantime: ' +
+    '`switchboard status --sessions` reports board state, `switchboard task "<title>"` puts a task on the board.'
+  )
+}
+
+/**
+ * The registration command itself failed (no `claude` on PATH for the hook, a
+ * name already registered, a timeout). Whether the tools exist in this session
+ * is genuinely unknown here, and the string says exactly that.
+ */
+export function mcpRegistrationIncomplete(): string {
+  return (
+    'The switchboard MCP registration command did not complete successfully during this session start; ' +
+    'the hub_* tools are present only if this clone registered them at an earlier session start. ' +
+    '`claude mcp list` reports the current registration, and the switchboard CLI reaches the same hub from the shell either way.'
+  )
+}

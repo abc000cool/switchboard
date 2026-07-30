@@ -444,6 +444,71 @@ test('divergence: behindLive counts against live tip; degraded lists stale sessi
   assert.deepEqual(store.state.hubHealth.degradedSessions, [])
 })
 
+test('git that blocks is stopped by the timeout and reported as a plain failure, never a throw', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-githang-'))
+  // A transport that never answers, without needing a network: git runs this as its
+  // ssh program and it just sleeps. Without a timeout the single git lock would be
+  // held for the whole sleep — a dead remote or a credential prompt looks the same.
+  const blocker = path.join(root, 'block-ssh.sh')
+  fs.writeFileSync(blocker, '#!/bin/sh\nsleep 10\n', { mode: 0o755 })
+
+  const repo = new HubRepo({
+    remote: 'ssh://git@switchboard.invalid/repo.git',
+    dataDir: path.join(root, 'hub'),
+    baseBranch: 'main',
+    liveBranch: 'switchboard/live',
+    gitTimeoutMs: 1_200,
+  })
+
+  const previous = process.env.GIT_SSH_COMMAND
+  process.env.GIT_SSH_COMMAND = blocker
+  const started = Date.now()
+  let cloned: Awaited<ReturnType<HubRepo['ensureClone']>>
+  try {
+    cloned = await repo.ensureClone()
+  } finally {
+    if (previous === undefined) delete process.env.GIT_SSH_COMMAND
+    else process.env.GIT_SSH_COMMAND = previous
+  }
+  const elapsed = Date.now() - started
+
+  assert.equal(cloned.ok, false)
+  assert.ok(elapsed < 8_000, `the blocked clone must be stopped by the timeout (took ${elapsed}ms)`)
+  assert.match(cloned.ok === false ? cloned.reason : '', /exceeded its 1s hub timeout/)
+})
+
+test('every git call carries the non-interactive guards, so a credential prompt cannot happen', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-gitenv-'))
+  const captured = path.join(root, 'captured-env.txt')
+  // The probe stands in for git's transport program: it records the environment git
+  // handed it, then fails. What reaches this child is exactly what a credential
+  // helper or an ssh password prompt would run in.
+  const probe = path.join(root, 'probe-ssh.sh')
+  fs.writeFileSync(probe, `#!/bin/sh\nenv > "${captured}"\nexit 1\n`, { mode: 0o755 })
+
+  const repo = new HubRepo({
+    remote: 'ssh://git@switchboard.invalid/repo.git',
+    dataDir: path.join(root, 'hub'),
+    baseBranch: 'main',
+    liveBranch: 'switchboard/live',
+  })
+
+  const previous = process.env.GIT_SSH_COMMAND
+  process.env.GIT_SSH_COMMAND = probe
+  try {
+    const cloned = await repo.ensureClone()
+    assert.equal(cloned.ok, false)
+  } finally {
+    if (previous === undefined) delete process.env.GIT_SSH_COMMAND
+    else process.env.GIT_SSH_COMMAND = previous
+  }
+
+  const env = fs.readFileSync(captured, 'utf8').split('\n')
+  assert.ok(env.includes('GIT_TERMINAL_PROMPT=0'), 'terminal prompts are not disabled')
+  assert.ok(env.includes('GIT_ASKPASS='), 'the askpass program is not neutralized')
+  assert.ok(env.includes('GCM_INTERACTIVE=never'), 'the credential manager can still go interactive')
+})
+
 test('build gate: skipped commands count green', async () => {
   const r = await runGate({ cwd: os.tmpdir(), timeoutMs: 5000 })
   assert.equal(r.result, 'green')
