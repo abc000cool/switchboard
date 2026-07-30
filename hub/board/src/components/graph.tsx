@@ -1,39 +1,54 @@
 // The graph surface: an Obsidian-style force-directed map of the hub's live state.
 //
-// The frame loop is the CPU contract. requestAnimationFrame only runs while the layout
-// still has kinetic energy or a pointer is dragging; below SLEEP_ENERGY it stops
-// scheduling frames entirely and a settled board costs nothing. New snapshot data,
-// a drag, or a pin release wakes it again. Pulses and edge flow are CSS animations, so
-// they keep moving while the simulation sleeps.
+// The frame loop is the CPU contract. requestAnimationFrame only runs while the layout is
+// still moving or a pointer is dragging; once mean kinetic energy drops under the config's
+// sleepEnergy — or the annealing alpha reaches ALPHA_MIN, whichever comes first — it stops
+// scheduling frames entirely and a settled board costs nothing. New snapshot data, a drag,
+// or a pin release wakes it again. Pulses and edge flow are CSS animations, so they keep
+// moving while the simulation sleeps.
 //
 // Two coordinate spaces: node glyphs and edges live inside the camera transform (they
-// zoom like a map); labels are drawn in screen space at a fixed pixel size so they stay
-// legible on a projector at any zoom.
+// zoom like a map); labels are placed in screen space at a fixed pixel size so they stay
+// legible on a projector at any zoom. Labels are laid out, not just positioned — see
+// `placeLabels`, which refuses to draw a label on top of a node.
+//
+// The panels float over this surface rather than beside it, so the graph's usable area is
+// the viewport minus the `insets` the caller measured from the open panels; both the
+// force field and the camera fit are sized to that rectangle.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { neighborhood, type EdgeKind, type Graph, type GraphNode, type NodeKind } from '../graph.ts'
 import {
-  DEFAULT_PHYSICS,
+  ALPHA_MIN,
   MAX_STEP_S,
-  SLEEP_ENERGY,
   boundsOf,
+  coolAlpha,
+  layoutFor,
   makeBody,
   stepLayout,
   type Body,
+  type Layout,
   type Spring,
 } from '../physics.ts'
 import type { BoardSnapshot } from '../model.ts'
 import { FloatingCard } from './card.tsx'
 
-const SPREAD = 260
 const MIN_ZOOM = 0.25
 const MAX_ZOOM = 3.2
 const LABEL_ZOOM = 0.45
+/** Below this zoom a path node is a glyph only; its label would cost more than it says. */
+const PATH_LABEL_ZOOM = 0.82
+/** Below this zoom the state word under a label is dropped and the glyph carries state. */
+const BADGE_ZOOM = 0.7
 const CLICK_SLOP_PX = 4
-const FIT_PAD = 90
+const FIT_PAD = 30
+/** Resizing re-seeds the force field, so the target area is quantised to avoid churn. */
+const AREA_QUANTUM = 48
 
 const MASS: Record<NodeKind, number> = { session: 2.6, task: 1.5, contract: 1.3, path: 0.7 }
+/** Collision radius = glyph radius + room for the label that hangs off it. */
+const COLLIDE_PAD: Record<NodeKind, number> = { session: 22, task: 20, contract: 20, path: 16 }
 const STIFFNESS: Record<EdgeKind, number> = {
   claims: 1,
   depends: 0.8,
@@ -43,7 +58,13 @@ const STIFFNESS: Record<EdgeKind, number> = {
   conflict: 0.25,
 }
 
+/** Placement order: whoever goes first gets the clear ground. */
+const KIND_RANK: Record<NodeKind, number> = { session: 0, task: 1, contract: 2, path: 3 }
+
+export type Insets = { left: number; right: number; top: number; bottom: number }
+
 type Camera = { cx: number; cy: number; k: number }
+type Rect = { x: number; y: number; w: number; h: number }
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v
@@ -51,6 +72,151 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function graphSignature(graph: Graph): string {
   return `${graph.nodes.map((n) => n.id).join(',')}|${graph.edges.map((e) => e.id).join(',')}`
+}
+
+// ---- label typography and measurement ----
+
+const LABEL_FONT = '600 17px system-ui, -apple-system, "Segoe UI", sans-serif'
+const LABEL_MONO_FONT = '500 16px ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+const BADGE_FONT = '16px system-ui, -apple-system, "Segoe UI", sans-serif'
+const LABEL_PAD_X = 9
+const LABEL_PAD_Y = 5
+const LABEL_ASCENT = 16
+const LABEL_LINE = 20
+
+let measureCtx: CanvasRenderingContext2D | null = null
+const textWidths = new Map<string, number>()
+
+/** Real text widths — a label box guessed from character counts would still collide. */
+function textWidth(text: string, font: string): number {
+  const key = `${font}|${text}`
+  const cached = textWidths.get(key)
+  if (cached !== undefined) return cached
+  if (measureCtx === null) measureCtx = document.createElement('canvas').getContext('2d')
+  let w = text.length * 8.6
+  if (measureCtx) {
+    measureCtx.font = font
+    w = measureCtx.measureText(text).width
+  }
+  textWidths.set(key, w)
+  return w
+}
+
+function ellipsize(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/** The basename alone once a two-segment path would be more pixels than information. */
+function shorten(node: GraphNode, k: number): string {
+  if (node.kind !== 'path') return ellipsize(node.label, 26)
+  if (k >= 1.05) return ellipsize(node.label, 24)
+  const slash = node.label.lastIndexOf('/')
+  return ellipsize(slash === -1 ? node.label : node.label.slice(slash + 1), 20)
+}
+
+type Disc = { id: string; x: number; y: number; r: number }
+
+export type PlacedLabel = {
+  node: GraphNode
+  text: string
+  badge: string
+  box: Rect
+  /** Where the text itself anchors inside the box. */
+  tx: number
+  anchor: 'start' | 'middle' | 'end'
+}
+
+/** Eight directions, nearest ring first: below reads best, so it is tried first. */
+const DIRS: { dx: number; dy: number }[] = [
+  { dx: 0, dy: 1 },
+  { dx: 0, dy: -1 },
+  { dx: 1, dy: 0 },
+  { dx: -1, dy: 0 },
+  { dx: 0.72, dy: 0.72 },
+  { dx: -0.72, dy: 0.72 },
+  { dx: 0.72, dy: -0.72 },
+  { dx: -0.72, dy: -0.72 },
+]
+const GAPS = [11, 38]
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w + 3 && b.x < a.x + a.w + 3 && a.y < b.y + b.h + 3 && b.y < a.y + a.h + 3
+}
+
+function rectHitsDisc(r: Rect, d: Disc): boolean {
+  const cx = clamp(d.x, r.x, r.x + r.w)
+  const cy = clamp(d.y, r.y, r.y + r.h)
+  return Math.hypot(d.x - cx, d.y - cy) < d.r
+}
+
+function rectInside(r: Rect, area: Rect): boolean {
+  return r.x >= area.x && r.y >= area.y && r.x + r.w <= area.x + area.w && r.y + r.h <= area.y + area.h
+}
+
+/**
+ * Screen-space label layout. Sessions and tasks are placed first and keep their slot;
+ * everything after them takes the best remaining position out of eight directions at two
+ * distances. A candidate that would sit on a node glyph is scored out of reach, so the
+ * loser of a crowded neighbourhood is a *missing* label rather than an illegible one —
+ * and the losers are the small nodes, never a session or a task.
+ */
+export function placeLabels(
+  nodes: GraphNode[],
+  pos: Map<string, { x: number; y: number }>,
+  discs: Disc[],
+  k: number,
+  area: Rect,
+  keepIds: ReadonlySet<string>,
+): PlacedLabel[] {
+  const ordered = nodes
+    .slice()
+    .sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const placed: PlacedLabel[] = []
+  const boxes: Rect[] = []
+
+  for (const node of ordered) {
+    const p = pos.get(node.id)
+    if (!p) continue
+    const kept = keepIds.has(node.id)
+    if (node.kind === 'path' && !kept && k < PATH_LABEL_ZOOM && node.state !== 'held') continue
+
+    const text = shorten(node, k)
+    const badge = k < BADGE_ZOOM || (node.kind === 'path' && k < 1.05 && !kept) ? '' : node.badge
+    const font = node.kind === 'path' ? LABEL_MONO_FONT : LABEL_FONT
+    const w = Math.max(textWidth(text, font), badge === '' ? 0 : textWidth(badge, BADGE_FONT)) + LABEL_PAD_X * 2
+    const h = LABEL_PAD_Y * 2 + (badge === '' ? LABEL_ASCENT + 4 : LABEL_ASCENT + 4 + LABEL_LINE)
+    const rs = node.radius * k
+
+    let best: { box: Rect; anchor: PlacedLabel['anchor']; tx: number; score: number } | null = null
+    for (const gap of GAPS) {
+      for (let i = 0; i < DIRS.length; i += 1) {
+        const dir = DIRS[i] as { dx: number; dy: number }
+        const ax = p.x + dir.dx * (rs + gap)
+        const ay = p.y + dir.dy * (rs + gap)
+        const box: Rect = {
+          x: dir.dx > 0.3 ? ax : dir.dx < -0.3 ? ax - w : ax - w / 2,
+          y: dir.dy > 0.3 ? ay : dir.dy < -0.3 ? ay - h : ay - h / 2,
+          w,
+          h,
+        }
+        const anchor: PlacedLabel['anchor'] = dir.dx > 0.3 ? 'start' : dir.dx < -0.3 ? 'end' : 'middle'
+        let score = i * 2 + (gap === GAPS[0] ? 0 : 26)
+        if (!rectInside(box, area)) score += 400
+        for (const other of boxes) if (rectsOverlap(box, other)) score += 900
+        for (const d of discs) if (d.id !== node.id && rectHitsDisc(box, d)) score += 4000
+        if (best === null || score < best.score) {
+          best = { box, anchor, tx: anchor === 'start' ? box.x + LABEL_PAD_X : anchor === 'end' ? box.x + w - LABEL_PAD_X : box.x + w / 2, score }
+        }
+        if (score === 0) break
+      }
+      if (best !== null && best.score < 400) break
+    }
+    // Every direction sat on a glyph: drawing it anyway is the defect, so it is dropped.
+    if (best === null || best.score >= 4000) continue
+    placed.push({ node, text, badge, box: best.box, tx: best.tx, anchor: best.anchor })
+    boxes.push(best.box)
+  }
+  return placed
 }
 
 /**
@@ -165,12 +331,14 @@ export function GraphSurface({
   snapshot,
   nowSrv,
   focusId,
+  insets,
   onFocus,
 }: {
   graph: Graph
   snapshot: BoardSnapshot
   nowSrv: number
   focusId: string | null
+  insets: Insets
   onFocus: (nodeId: string | null) => void
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
@@ -190,13 +358,44 @@ export function GraphSurface({
   const runningRef = useRef(false)
   const rafRef = useRef(0)
   const lastTRef = useRef(0)
+  const alphaRef = useRef(1)
   const dragRef = useRef<{ pointerId: number; nodeId: string; ox: number; oy: number; moved: number } | null>(null)
   const panRef = useRef<{ pointerId: number; x: number; y: number; moved: number } | null>(null)
+  const sigRef = useRef('')
+  const layoutSigRef = useRef('')
+  const needsWakeRef = useRef(false)
   const [, bump] = useReducer((n: number) => n + 1, 0)
+
+  // The rectangle the graph may actually use: viewport minus the floating panels.
+  const free = useMemo(
+    () => ({
+      x: insets.left,
+      y: insets.top,
+      w: Math.max(240, viewport.w - insets.left - insets.right),
+      h: Math.max(200, viewport.h - insets.top - insets.bottom),
+    }),
+    [insets, viewport.w, viewport.h],
+  )
+  const freeRef = useRef(free)
+  freeRef.current = free
 
   // The layout only needs rebuilding when the node/edge set changes; a status flip on an
   // existing node re-renders without disturbing a settled map.
   const signature = useMemo(() => graphSignature(graph), [graph])
+
+  // The force field is sized to the free area and the population, quantised so that a
+  // one-pixel resize does not restart the simulation.
+  const layout: Layout = useMemo(
+    () =>
+      layoutFor({
+        count: graph.nodes.length,
+        width: Math.round(free.w / AREA_QUANTUM) * AREA_QUANTUM,
+        height: Math.round(free.h / AREA_QUANTUM) * AREA_QUANTUM,
+      }),
+    [graph.nodes.length, free.w, free.h],
+  )
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
 
   const toWorld = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const rect = svgRef.current?.getBoundingClientRect()
@@ -207,16 +406,23 @@ export function GraphSurface({
     return { x: (px - vp.w / 2) / c.k + c.cx, y: (py - vp.h / 2) / c.k + c.cy }
   }, [])
 
+  // Fit centres the content on the *free* rectangle, not the viewport, so opening a panel
+  // slides the graph out from under it instead of hiding half the map.
   const fit = useCallback(() => {
     const bounds = boundsOf([...bodiesRef.current.values()], FIT_PAD)
-    const vp = viewportRef.current
-    if (!bounds || vp.w === 0 || vp.h === 0) return
+    const area = freeRef.current
+    if (!bounds || area.w <= 0 || area.h <= 0) return
     const bw = Math.max(1, bounds.maxX - bounds.minX)
     const bh = Math.max(1, bounds.maxY - bounds.minY)
-    const k = clamp(Math.min(vp.w / bw, vp.h / bh), MIN_ZOOM, 1.5)
+    const k = clamp(Math.min(area.w / bw, area.h / bh), MIN_ZOOM, 1.35)
+    const vp = viewportRef.current
     setCam((cur) => {
-      const next = { cx: (bounds.minX + bounds.maxX) / 2, cy: (bounds.minY + bounds.maxY) / 2, k }
-      const same = Math.abs(cur.cx - next.cx) < 1 && Math.abs(cur.cy - next.cy) < 1 && Math.abs(cur.k - next.k) < 0.01
+      const next = {
+        cx: (bounds.minX + bounds.maxX) / 2 - (area.x + area.w / 2 - vp.w / 2) / k,
+        cy: (bounds.minY + bounds.maxY) / 2 - (area.y + area.h / 2 - vp.h / 2) / k,
+        k,
+      }
+      const same = Math.abs(cur.cx - next.cx) < 1 && Math.abs(cur.cy - next.cy) < 1 && Math.abs(cur.k - next.k) < 0.005
       return same ? cur : next
     })
   }, [])
@@ -226,12 +432,19 @@ export function GraphSurface({
       const prev = lastTRef.current
       lastTRef.current = t
       const dt = prev === 0 ? MAX_STEP_S : (t - prev) / 1000
+      const cfg = layoutRef.current.physics
+      const dragging = dragRef.current !== null
+      // A drag holds the layout hot so the neighbours keep getting out of the way.
+      if (dragging) alphaRef.current = 1
+      const alpha = alphaRef.current
       const bodies = [...bodiesRef.current.values()]
-      const energy = stepLayout(bodies, springsRef.current, DEFAULT_PHYSICS, dt)
+      const energy = stepLayout(bodies, springsRef.current, cfg, dt, alpha)
+      alphaRef.current = coolAlpha(alpha, dt)
       bump()
-      if (energy < SLEEP_ENERGY && dragRef.current === null) {
+      // The camera tracks the spread while it settles; setCam no-ops once it stops moving.
+      if (!userMovedRef.current) fit()
+      if ((energy < cfg.sleepEnergy || alpha < ALPHA_MIN) && !dragging) {
         runningRef.current = false
-        if (!userMovedRef.current) fit()
         return
       }
       rafRef.current = requestAnimationFrame(tick)
@@ -240,6 +453,7 @@ export function GraphSurface({
   )
 
   const wake = useCallback(() => {
+    alphaRef.current = 1
     if (runningRef.current) return
     runningRef.current = true
     lastTRef.current = 0
@@ -248,23 +462,44 @@ export function GraphSurface({
 
   useEffect(() => () => cancelAnimationFrame(rafRef.current), [])
 
-  // Reconcile bodies and springs with the derived graph; new nodes enter at their
-  // hash-seeded position, departed nodes leave, pins on surviving nodes are preserved.
-  useEffect(() => {
+  // Bodies and springs are derived from the graph during render, not in an effect: a node
+  // must have a position the first time it is painted, otherwise the first frame of a
+  // fresh board is blank. The reconcile is idempotent for a given signature — departed
+  // nodes leave, new ones enter at their hash-seeded position, pins survive.
+  const layoutSig = `${signature}|${layout.spreadX.toFixed(1)}|${layout.spreadY.toFixed(1)}|${layout.springScale.toFixed(3)}`
+  if (sigRef.current !== signature || layoutSigRef.current !== layoutSig) {
+    sigRef.current = signature
+    layoutSigRef.current = layoutSig
     const bodies = bodiesRef.current
     const wanted = new Set(graph.nodes.map((n) => n.id))
     for (const id of [...bodies.keys()]) if (!wanted.has(id)) bodies.delete(id)
     for (const n of graph.nodes) {
-      if (!bodies.has(n.id)) bodies.set(n.id, makeBody(n.id, SPREAD, MASS[n.kind]))
+      const existing = bodies.get(n.id)
+      const radius = n.radius + COLLIDE_PAD[n.kind]
+      if (existing) existing.radius = radius
+      else bodies.set(n.id, makeBody(n.id, layout.spreadX, MASS[n.kind], radius, layout.spreadY))
     }
     springsRef.current = graph.edges.map((e) => ({
       a: e.source,
       b: e.target,
-      length: e.length,
+      length: e.length * layout.springScale,
       stiffness: STIFFNESS[e.kind],
     }))
+    needsWakeRef.current = true
+  }
+
+  // Scheduling a frame is a side effect, so it waits for commit.
+  useEffect(() => {
+    if (!needsWakeRef.current) return
+    needsWakeRef.current = false
     wake()
-  }, [signature, wake])
+  })
+
+  // A panel opening or closing changes the usable rectangle: re-fit unless the human has
+  // taken the camera themselves.
+  useEffect(() => {
+    if (!userMovedRef.current) fit()
+  }, [free.x, free.y, free.w, free.h, fit])
 
   useEffect(() => {
     const el = wrapRef.current
@@ -318,6 +553,7 @@ export function GraphSurface({
           body.vx = 0
           body.vy = 0
           body.pinned = true
+          userMovedRef.current = true
           wake()
         }
       }
@@ -354,12 +590,22 @@ export function GraphSurface({
 
   const focusSet = focusId !== null && graph.nodes.some((n) => n.id === focusId) ? neighborhood(graph, focusId) : null
   const screenPos = new Map<string, { x: number; y: number }>()
+  const discs: Disc[] = []
   for (const n of graph.nodes) {
     const b = bodiesRef.current.get(n.id)
     if (!b) continue
-    screenPos.set(n.id, { x: (b.x - cam.cx) * cam.k + viewport.w / 2, y: (b.y - cam.cy) * cam.k + viewport.h / 2 })
+    const x = (b.x - cam.cx) * cam.k + viewport.w / 2
+    const y = (b.y - cam.cy) * cam.k + viewport.h / 2
+    screenPos.set(n.id, { x, y })
+    discs.push({ id: n.id, x, y, r: n.radius * cam.k + 5 })
   }
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
+
+  const keepIds = new Set<string>()
+  if (hoverId !== null) keepIds.add(hoverId)
+  if (focusSet !== null) for (const id of focusSet) keepIds.add(id)
+  const labels =
+    cam.k > LABEL_ZOOM ? placeLabels(graph.nodes, screenPos, discs, cam.k, free, keepIds) : []
 
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
@@ -483,6 +729,8 @@ export function GraphSurface({
                 <g
                   key={n.id}
                   className={cls}
+                  data-node-id={n.id}
+                  data-node-kind={n.kind}
                   transform={`translate(${b.x} ${b.y})`}
                   onPointerEnter={() => setHoverId(n.id)}
                   onPointerLeave={() => setHoverId((cur) => (cur === n.id ? null : cur))}
@@ -510,33 +758,31 @@ export function GraphSurface({
           </g>
         </g>
 
-        {cam.k > LABEL_ZOOM && (
-          <g className="layer-labels">
-            {graph.nodes.map((n) => {
-              const p = screenPos.get(n.id)
-              const b = bodiesRef.current.get(n.id)
-              if (!p || !b) return null
-              const faded = focusSet !== null && !focusSet.has(n.id)
-              const dy = n.radius * cam.k + 22
-              return (
-                <g key={n.id} className={`label${faded ? ' faded' : ''}${n.ghost ? ' ghost' : ''}`}>
-                  <text
-                    x={p.x}
-                    y={p.y + dy}
-                    textAnchor="middle"
-                    className={n.kind === 'path' ? 'node-label mono' : 'node-label'}
-                    style={{ fill: n.kind === 'session' ? n.color : undefined }}
-                  >
-                    {n.label}
+        <g className="layer-labels">
+          {labels.map((l) => {
+            const faded = focusSet !== null && !focusSet.has(l.node.id)
+            const y1 = l.box.y + LABEL_PAD_Y + LABEL_ASCENT
+            return (
+              <g key={l.node.id} className={`label${faded ? ' faded' : ''}${l.node.ghost ? ' ghost' : ''}`}>
+                <rect className="label-bg" x={l.box.x} y={l.box.y} width={l.box.w} height={l.box.h} rx={7} />
+                <text
+                  x={l.tx}
+                  y={y1}
+                  textAnchor={l.anchor}
+                  className={l.node.kind === 'path' ? 'node-label mono' : 'node-label'}
+                  style={{ fill: l.node.kind === 'session' ? l.node.color : undefined }}
+                >
+                  {l.text}
+                </text>
+                {l.badge !== '' && (
+                  <text x={l.tx} y={y1 + LABEL_LINE} textAnchor={l.anchor} className="node-badge">
+                    {l.badge}
                   </text>
-                  <text x={p.x} y={p.y + dy + 19} textAnchor="middle" className="node-badge">
-                    {n.badge}
-                  </text>
-                </g>
-              )
-            })}
-          </g>
-        )}
+                )}
+              </g>
+            )
+          })}
+        </g>
       </svg>
 
       {graph.nodes.length === 0 && (
@@ -549,7 +795,7 @@ export function GraphSurface({
       )}
 
       <div className="graph-hint">
-        drag a node to pin it · double-click a node to release · drag the background to pan · wheel to zoom
+        <span className="hint-text">drag a node to pin it · double-click to release · drag the background to pan · wheel to zoom</span>
         <button
           className="btn ghost"
           onClick={() => {

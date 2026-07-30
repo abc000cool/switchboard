@@ -1,0 +1,374 @@
+// Operator escape hatches (src/ops.ts) and their HTTP surface (POST /v1/ops): the two
+// actions a human needs when the automation wedges — force-releasing a session's lease
+// and cancelling a task — plus the capability-key gate they share with the board.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { emptyState, Store } from '../src/state.ts'
+import { Wal, replayWal } from '../src/wal.ts'
+import { cancelTask, forceReleaseSession } from '../src/ops.ts'
+import { capabilityKeyMatches } from '../src/http/capability.ts'
+import { createHookHandlers } from '../src/http/hooks.ts'
+import { createServer, handleOps, type OpsDeps } from '../src/http/server.ts'
+import { registerSession } from '../src/sessions.ts'
+import { claimTask, createTask } from '../src/tasks.ts'
+import { ensureLease, ownLease } from '../src/leases.ts'
+import { pendingFor } from '../src/notices.ts'
+import type { Notice, Session } from '../src/types.ts'
+
+const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
+const T0 = 2_000_000_000_000
+const BOARD_KEY = 'ops-test-board-key-9z8y7x'
+
+let idCounter = 0
+const newId = () => `oid-${++idCounter}`
+
+function freshStore(wal: Wal | null = null): Store {
+  return new Store(emptyState({ ...REPO }), wal)
+}
+
+function addSession(store: Store, id: string, humanName: string, at = T0): Session {
+  return registerSession(
+    store,
+    {
+      sessionId: id,
+      cloneId: `clone-${id}`,
+      machine: `${humanName}-mbp`,
+      humanName,
+      cwd: '/repo',
+      workBranch: `switchboard/${id.slice(0, 8)}`,
+      baseSha: 'base0',
+      agentKind: 'claude-code',
+      at,
+    },
+    at,
+  )
+}
+
+function noticesFor(store: Store, sessionId: string): Notice[] {
+  return store.state.notices.filter((n) => n.toSessionId === sessionId)
+}
+
+/** A holder mid-task with one waiter's edit deferred behind its lease. */
+function wedged(store: Store): { holder: Session; waiter: Session } {
+  const holder = addSession(store, 'sess-a', 'Maya')
+  const waiter = addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
+  claimTask(store, holder.id, 'T-01', T0, newId)
+  const lease = ownLease(store.state, holder.id, T0)!
+  store.mutate(
+    'lease.defer',
+    { leaseId: lease.id, edit: { sessionId: waiter.id, path: 'src/cart.ts', toolName: 'Edit', at: T0 + 1 } },
+    T0 + 1,
+  )
+  return { holder, waiter }
+}
+
+// ---- force release ----
+
+test('force release frees the paths, drains deferred edits, and returns the task to the pool', () => {
+  const store = freshStore()
+  const { holder, waiter } = wedged(store)
+  const leaseId = ownLease(store.state, holder.id, T0)!.id
+
+  const result = forceReleaseSession(store, {
+    sessionId: holder.id,
+    reason: 'the clone was powered off mid-task',
+    at: T0 + 10,
+    newId,
+  })
+
+  assert.equal(result.ok, true)
+  assert.match((result as { detail: string }).detail, /T-01 returned to the open pool/)
+  assert.equal(store.state.leases[leaseId]?.status, 'released')
+  assert.equal(ownLease(store.state, holder.id, T0 + 10), null, 'the paths are unleased')
+  assert.equal(store.state.tasks['T-01']?.status, 'open')
+  assert.equal(store.state.tasks['T-01']?.claimedBy, null)
+  assert.equal(store.state.sessions[holder.id]?.currentTaskId, null)
+
+  // Exactly like a voluntary release: the waiter's promised sequencing notice fires.
+  const sequencing = pendingFor(store.state, waiter.id).filter((n) => n.kind === 'sequencing')
+  assert.equal(sequencing.length, 1)
+  assert.match(sequencing[0]?.message ?? '', /lease on src\/cart\.ts held by Maya's session has been released/)
+
+  // The affected session hears it as state, with the operator's reason quoted.
+  const toHolder = noticesFor(store, holder.id).filter((n) => n.message.includes('released from the board'))
+  assert.equal(toHolder.length, 1)
+  assert.match(toHolder[0]?.message ?? '', /Reason given: the clone was powered off mid-task\./)
+  assert.match(toHolder[0]?.message ?? '', /T-01 \(Cart API\) returned to the open pool\./)
+  assert.match(toHolder[0]?.message ?? '', /1 session with edits queued behind the lease received a sequencing notice\./)
+
+  // …and so does the room.
+  const toRoomCopy = noticesFor(store, waiter.id).filter((n) => n.message.includes('released from the board'))
+  assert.equal(toRoomCopy.length, 1)
+  assert.match(toRoomCopy[0]?.message ?? '', /held by Maya's session was released from the board/)
+
+  // The board owns the action in the activity feed.
+  const activity = store.state.activity.filter((e) => e.text.includes('force-released'))
+  assert.equal(activity.length, 1)
+  assert.match(activity[0]?.text ?? '', /^The board force-released Maya's lease on src\/cart\.ts\./)
+  assert.equal(activity[0]?.severity, 'warn')
+})
+
+test('force release refuses an unknown session and a session holding nothing', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  const unknown = forceReleaseSession(store, { sessionId: 'nobody', reason: 'wedged', at: T0, newId })
+  assert.equal(unknown.ok, false)
+  assert.match((unknown as { error: string }).error, /No session nobody is registered/)
+
+  const idle = forceReleaseSession(store, { sessionId: session.id, reason: 'wedged', at: T0, newId })
+  assert.equal(idle.ok, false)
+  assert.match((idle as { error: string }).error, /holds no lease to release/)
+  assert.equal(store.state.activity.filter((e) => e.text.includes('force-released')).length, 0)
+})
+
+test('a force release survives a restart: the WAL replays it to the same state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-ops-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = freshStore(wal)
+  const { holder } = wedged(store)
+  forceReleaseSession(store, { sessionId: holder.id, reason: 'operator cleanup', at: T0 + 10, newId })
+  wal.close()
+
+  const replayed = freshStore(null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  assert.equal(replayed.state.tasks['T-01']?.status, 'open')
+  assert.equal(Object.values(replayed.state.leases).every((l) => l.status !== 'held'), true)
+  assert.equal(replayed.state.rev, store.state.rev)
+})
+
+// ---- cancel task ----
+
+test('cancel returns a claimed task to the open pool, frees its lease, and touches no git', () => {
+  const store = freshStore()
+  const { holder, waiter } = wedged(store)
+
+  const result = cancelTask(store, { taskId: 'T-01', reason: 'the requirement was dropped', at: T0 + 20, newId })
+  assert.equal(result.ok, true)
+  assert.match((result as { detail: string }).detail, /T-01 returned to the open pool; 1 path\(s\) freed/)
+
+  assert.equal(store.state.tasks['T-01']?.status, 'open')
+  assert.equal(store.state.tasks['T-01']?.claimedBy, null)
+  assert.equal(store.state.tasks['T-01']?.commitRange, undefined, 'cancelling records no commit range')
+  assert.equal(store.state.tasks['T-01']?.liveSha, undefined, 'cancelling claims no merge')
+  assert.equal(store.state.syncLog.length, 0, 'cancelling is not a sync event')
+  assert.equal(ownLease(store.state, holder.id, T0 + 20), null)
+
+  const sequencing = pendingFor(store.state, waiter.id).filter((n) => n.kind === 'sequencing')
+  assert.equal(sequencing.length, 1, 'edits deferred behind the cancelled task still hear the paths free')
+
+  const toClaimant = noticesFor(store, holder.id).filter((n) => n.message.includes('was cancelled from the board'))
+  assert.equal(toClaimant.length, 1)
+  const message = toClaimant[0]?.message ?? ''
+  assert.match(message, /T-01 \(Cart API\) was cancelled from the board\. Reason given: the requirement was dropped\./)
+  assert.match(message, /The task returned to the open pool from Maya's session\./)
+  assert.match(message, /Its lease on src\/cart\.ts was released\./)
+  assert.match(message, /No branch, commit or merge was changed by the cancellation/)
+
+  assert.equal(noticesFor(store, waiter.id).filter((n) => n.message.includes('cancelled from the board')).length, 1)
+  assert.equal(store.state.activity.filter((e) => e.text.startsWith('The board cancelled T-01')).length, 1)
+})
+
+test('cancel refuses an unknown task and a done one, naming the revert control instead', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: [] }, T0)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done', liveSha: 'abc123' } }, T0)
+
+  const missing = cancelTask(store, { taskId: 'T-99', reason: 'x', at: T0, newId })
+  assert.equal(missing.ok, false)
+  assert.match((missing as { error: string }).error, /No task T-99 is on this board/)
+
+  const done = cancelTask(store, { taskId: 'T-01', reason: 'x', at: T0, newId })
+  assert.equal(done.ok, false)
+  assert.match((done as { error: string }).error, /is done: its work is on switchboard\/live/)
+  assert.match((done as { error: string }).error, /revert control/)
+  assert.equal(store.state.tasks['T-01']?.status, 'done', 'a done task is untouched by a refused cancel')
+})
+
+test('cancelling an unclaimed task states the facts without inventing a claimant', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  createTask(store, { id: 'T-07', title: 'Fixtures', area: 'tests', suggestedPaths: [] }, T0)
+  const result = cancelTask(store, { taskId: 'T-07', reason: 'superseded by T-08', at: T0 + 5, newId })
+  assert.equal(result.ok, true)
+  const room = noticesFor(store, 'sess-a').filter((n) => n.message.includes('cancelled from the board'))
+  assert.equal(room.length, 1)
+  assert.match(room[0]?.message ?? '', /The task is in the open pool\./)
+  assert.doesNotMatch(room[0]?.message ?? '', /Its lease on/)
+})
+
+// ---- validation + the HTTP surface ----
+
+test('handleOps requires a reason and a known kind before any state changes', () => {
+  const calls: string[] = []
+  const ops: OpsDeps = {
+    key: BOARD_KEY,
+    forceRelease: () => {
+      calls.push('force')
+      return { ok: true, detail: 'freed' }
+    },
+    cancelTask: () => {
+      calls.push('cancel')
+      return { ok: true, detail: 'cancelled' }
+    },
+  }
+  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's' }).status, 400)
+  assert.equal(handleOps(ops, { kind: 'force_release', reason: '   ' }).status, 400)
+  assert.equal(handleOps(ops, { kind: 'force_release', reason: 'r' }).status, 400)
+  assert.equal(handleOps(ops, { kind: 'cancel_task', reason: 'r' }).status, 400)
+  assert.equal(handleOps(ops, { kind: 'revert', reason: 'r', taskId: 'T-01' }).status, 400)
+  assert.deepEqual(calls, [], 'no action ran for a malformed request')
+
+  assert.equal(handleOps(ops, { kind: 'force_release', reason: 'r', sessionId: 's' }).status, 200)
+  assert.equal(handleOps(ops, { kind: 'cancel_task', reason: 'r', taskId: 'T-01' }).status, 200)
+  assert.deepEqual(calls, ['force', 'cancel'])
+
+  const refusing: OpsDeps = { ...ops, cancelTask: () => ({ ok: false, error: 'T-01 is done.' }) }
+  const refused = handleOps(refusing, { kind: 'cancel_task', reason: 'r', taskId: 'T-01' })
+  assert.equal(refused.status, 409, 'a refused action is not a 200')
+})
+
+test('capabilityKeyMatches gates on the exact key and never on an empty one', () => {
+  const url = (k?: string) => new URL(`http://internal/v1/ops${k === undefined ? '' : `?k=${encodeURIComponent(k)}`}`)
+  assert.equal(capabilityKeyMatches(url(BOARD_KEY), BOARD_KEY), true)
+  assert.equal(capabilityKeyMatches(url('wrong'), BOARD_KEY), false)
+  assert.equal(capabilityKeyMatches(url(`${BOARD_KEY}x`), BOARD_KEY), false)
+  assert.equal(capabilityKeyMatches(url(), BOARD_KEY), false)
+  assert.equal(capabilityKeyMatches(url(''), ''), false, 'a hub with no key matches nothing')
+})
+
+test('POST /v1/ops runs both actions behind the capability key', async () => {
+  const store = freshStore()
+  const { holder } = wedged(store)
+  createTask(store, { id: 'T-02', title: 'Checkout', area: 'backend', suggestedPaths: [] }, T0)
+
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now: () => T0 + 30,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+  })
+  const server = createServer({
+    hooks,
+    health: () => ({
+      ok: true,
+      clone: true,
+      liveBranch: REPO.liveBranch,
+      sessions: 2,
+      rev: store.state.rev,
+      fastPath: hooks.latency(),
+    }),
+    ops: {
+      key: BOARD_KEY,
+      forceRelease: ({ sessionId, reason }) => forceReleaseSession(store, { sessionId, reason, at: T0 + 30, newId }),
+      cancelTask: ({ taskId, reason }) => cancelTask(store, { taskId, reason, at: T0 + 40, newId }),
+    },
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const base = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+  const post = (query: string, body: unknown) =>
+    fetch(`${base}/v1/ops${query}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+
+  try {
+    const noKey = await post('', { kind: 'force_release', sessionId: holder.id, reason: 'x' })
+    assert.equal(noKey.status, 401)
+    assert.equal(store.state.leases[ownLease(store.state, holder.id, T0 + 30)?.id ?? '']?.status, 'held')
+
+    const badKey = await post('?k=nope', { kind: 'force_release', sessionId: holder.id, reason: 'x' })
+    assert.equal(badKey.status, 401)
+
+    const forced = await post(`?k=${BOARD_KEY}`, {
+      kind: 'force_release',
+      sessionId: holder.id,
+      reason: 'the laptop closed mid-task',
+    })
+    assert.equal(forced.status, 200)
+    assert.deepEqual(await forced.json(), {
+      ok: true,
+      detail: "Released 1 path(s) from Maya's session; 1 sequencing notice(s) queued; T-01 returned to the open pool.",
+    })
+    assert.equal(store.state.tasks['T-01']?.status, 'open')
+
+    const cancelled = await post(`?k=${BOARD_KEY}`, { kind: 'cancel_task', taskId: 'T-02', reason: 'descoped' })
+    assert.equal(cancelled.status, 200)
+    assert.equal(((await cancelled.json()) as { ok: boolean }).ok, true)
+
+    const missing = await post(`?k=${BOARD_KEY}`, { kind: 'cancel_task', taskId: 'T-99', reason: 'descoped' })
+    assert.equal(missing.status, 409)
+    assert.match(((await missing.json()) as { error: string }).error, /No task T-99/)
+
+    const noReason = await post(`?k=${BOARD_KEY}`, { kind: 'force_release', sessionId: holder.id })
+    assert.equal(noReason.status, 400)
+
+    // The endpoint keeps the non-hook CSRF guard: a browser 'simple request' cannot reach it.
+    const formPost = await fetch(`${base}/v1/ops?k=${BOARD_KEY}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ kind: 'cancel_task', taskId: 'T-01', reason: 'x' }),
+    })
+    assert.equal(formPost.status, 415)
+
+    const wrongMethod = await fetch(`${base}/v1/ops?k=${BOARD_KEY}`)
+    assert.equal(wrongMethod.status, 404, 'the operator surface is POST-only')
+
+    const health = (await (await fetch(`${base}/healthz`)).json()) as { fastPath?: { total: number } }
+    assert.ok(health.fastPath, '/healthz carries the fast-path latency window')
+    assert.equal(typeof health.fastPath.total, 'number')
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('an agent surface cannot reach the escape hatches: no MCP tool exposes them', () => {
+  const mcpSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'mcp.ts'), 'utf8')
+  assert.doesNotMatch(mcpSource, /force_release|forceRelease|cancelTask|cancel_task/)
+  assert.doesNotMatch(mcpSource, /from '\.\/ops\.ts'/)
+})
+
+// ---- lease bookkeeping the escape hatches rely on ----
+
+test('force release covers every lease a session holds, not just its newest', () => {
+  const store = freshStore()
+  const session = addSession(store, 'sess-a', 'Maya')
+  ensureLease(store, session, ['src/a.ts'], 'first', T0, newId())
+  // A second lease can exist after a reassignment or a claim while one is already held;
+  // an escape hatch that frees one of two leaves the session half-wedged.
+  store.mutate(
+    'lease.create',
+    {
+      lease: {
+        id: 'lease-2',
+        sessionId: session.id,
+        humanId: session.humanId,
+        taskId: null,
+        paths: ['src/b.ts'],
+        status: 'held',
+        grantedAt: T0,
+        expiresAt: T0 + 600_000,
+        intent: 'second',
+        editCount: 1,
+        deferredEdits: [],
+      },
+    },
+    T0,
+  )
+  const result = forceReleaseSession(store, { sessionId: session.id, reason: 'cleanup', at: T0 + 1, newId })
+  assert.equal(result.ok, true)
+  assert.match((result as { detail: string }).detail, /Released 2 path\(s\)/)
+  assert.equal(Object.values(store.state.leases).filter((l) => l.status === 'held').length, 0)
+})

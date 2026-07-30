@@ -4,6 +4,7 @@
 import type { HubState, Task } from './types.ts'
 import type { Store } from './state.ts'
 import { ensureLease, findBlockingLease, freeSiblings } from './leases.ts'
+import { recordDenial } from './denials.ts'
 import { denialReason, deferReason } from './messages.ts'
 import { toDashboard } from './routing.ts'
 
@@ -143,6 +144,17 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
     }
 
     const deniedLine = `Denied: ${session.humanName}'s edit to ${path} — leased by ${holder.humanName}'s session.`
+    // Part VIII open problem 3: every Tier-1 denial is logged with both intents so the
+    // false-denial rate is measurable afterwards. The adjudication job this hook
+    // enqueues attaches its verdict to this record (denials.ts attachVerdict).
+    recordDenial(store, {
+      id: input.newId(),
+      at: now,
+      denied: session,
+      holder,
+      holderLease: blocker,
+      path,
+    })
     store.mutate('session.health', { sessionId, state: 'replanning' }, now)
     store.mutate(
       'activity.add',

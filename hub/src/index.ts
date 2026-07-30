@@ -11,6 +11,7 @@ import { expireLeases, pruneLeases } from './leases.ts'
 import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync } from './sessions.ts'
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
+import { cancelTask, forceReleaseSession } from './ops.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
 import { runGate } from './sync/buildgate.ts'
@@ -210,6 +211,8 @@ async function start(): Promise<void> {
         lifecycle: c.lifecycle,
         version: c.version,
       })),
+      // The spec's sub-50ms fast-path claim, measured: hub-side decision milliseconds.
+      fastPath: hooks.latency(),
     }),
   })
 
@@ -251,14 +254,35 @@ async function start(): Promise<void> {
       liveBranch: readiness.liveBranch,
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
       rev: store.state.rev,
+      fastPath: hooks.latency(),
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    // Operator escape hatches share the board's capability key (ARCHITECTURE §9) and
+    // exist on no agent surface: force-release and cancel move scope between sessions.
+    ops: {
+      key: config.boardKey,
+      forceRelease: ({ sessionId, reason }) =>
+        forceReleaseSession(store, { sessionId, reason, at: now(), newId }),
+      cancelTask: ({ taskId, reason }) => cancelTask(store, { taskId, reason, at: now(), newId }),
+    },
   })
+
+  // The latency window is read on the hot path and published on a timer: measuring costs
+  // one clock read and one ring slot, and the board learns the numbers at sweep cadence
+  // instead of on every decision. Publishing only on change keeps an idle hub's rev still.
+  let publishedDecisions = -1
+  const publishFastPathStats = (at: number): void => {
+    const stats = hooks.latency()
+    if (stats.total === publishedDecisions) return
+    publishedDecisions = stats.total
+    store.mutate('hubHealth.fastPath', { stats }, at)
+  }
 
   const timers = [
     setInterval(() => {
       const at = now()
+      publishFastPathStats(at)
       // expireLeases drains each expired lease's deferredEdits into sequencing
       // notices itself (the defer promise survives a TTL lapse); this loop adds
       // the dashboard bookkeeping line.

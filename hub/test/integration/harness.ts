@@ -34,6 +34,7 @@ import { runStaleCheck } from '../../src/slowpath/stale.ts'
 import { ask, askJson, setProvider } from '../../src/model/ask.ts'
 import { resolveProvider } from '../../src/model/provider.ts'
 import { toRoom, toSession } from '../../src/routing.ts'
+import { cancelTask, forceReleaseSession } from '../../src/ops.ts'
 import { requestResync } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 
@@ -448,9 +449,15 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       liveBranch: LIVE_BRANCH,
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
       rev: store.state.rev,
+      fastPath: hooks.latency(),
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    ops: {
+      key: BOARD_KEY,
+      forceRelease: ({ sessionId, reason }) => forceReleaseSession(store, { sessionId, reason, at: now(), newId }),
+      cancelTask: ({ taskId, reason }) => cancelTask(store, { taskId, reason, at: now(), newId }),
+    },
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port

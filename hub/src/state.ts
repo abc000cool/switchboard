@@ -5,8 +5,11 @@
 
 import type {
   ActivityEntry,
+  AdjudicationVerdict,
   Contract,
   DeferredEdit,
+  DenialRecord,
+  FastPathLatency,
   HubState,
   MachineToken,
   Notice,
@@ -22,6 +25,10 @@ import type { Wal } from './wal.ts'
 const ACTIVITY_CAP = 500
 const NOTICE_CAP = 800
 const SYNC_LOG_CAP = 500
+/** Denial-log cap: the report script reads the WAL, so trimming state loses no measurement. */
+export const DENIAL_CAP = 500
+
+export const EMPTY_FAST_PATH_LATENCY: FastPathLatency = { count: 0, total: 0, p50: 0, p95: 0, max: 0 }
 
 export function emptyState(repo: HubState['repo']): HubState {
   return {
@@ -37,7 +44,8 @@ export function emptyState(repo: HubState['repo']): HubState {
     repoContext: '',
     activity: [],
     buildStatus: 'unknown',
-    hubHealth: { lastAdjudicationMs: 0, degradedSessions: [] },
+    hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
+    denials: [],
     machineTokens: {},
     caches: { adjudication: {}, semantic: {}, integration: {} },
   }
@@ -46,8 +54,9 @@ export function emptyState(repo: HubState['repo']): HubState {
 type Mutator = (s: HubState, p: never) => void
 
 // Volatile kinds mutate state but skip the WAL: they are high-frequency liveness noise
-// (heartbeats, divergence counters) that is rebuilt from reality after a restart anyway.
-const VOLATILE_KINDS = new Set(['session.touch', 'session.divergence'])
+// (heartbeats, divergence counters, the rolling latency window) that is rebuilt from
+// reality after a restart anyway.
+const VOLATILE_KINDS = new Set(['session.touch', 'session.divergence', 'hubHealth.fastPath'])
 
 const mutators = {
   'session.register': (s: HubState, p: { session: Session }) => {
@@ -215,6 +224,23 @@ const mutators = {
   },
   'hubHealth.degraded': (s: HubState, p: { sessionIds: string[] }) => {
     s.hubHealth.degradedSessions = p.sessionIds
+  },
+  'hubHealth.fastPath': (s: HubState, p: { stats: FastPathLatency }) => {
+    s.hubHealth.fastPath = p.stats
+  },
+
+  // Tier-1 denial log (spec Part VIII open problem 3). Recorded on the fast path,
+  // amended once the slow-path adjudicator answers for the same pair — a
+  // 'co_located' verdict is the evidence that the denial refused safe work.
+  'denial.record': (s: HubState, p: { record: DenialRecord }) => {
+    s.denials.push(p.record)
+    if (s.denials.length > DENIAL_CAP) s.denials = s.denials.slice(-DENIAL_CAP)
+  },
+  'denial.verdict': (s: HubState, p: { id: string; verdict: AdjudicationVerdict; at: number }) => {
+    const record = s.denials.find((d) => d.id === p.id)
+    if (!record) return
+    record.adjudicationVerdict = p.verdict
+    record.adjudicatedAt = p.at
   },
 } satisfies Record<string, (s: HubState, p: any) => void>
 

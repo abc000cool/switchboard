@@ -29,12 +29,19 @@ const SNAPSHOT_THROTTLE_MS = 250
 const HEARTBEAT_MS = 15_000
 const MAX_ACTION_BODY = 64 * 1024
 
-/** What the board is allowed to see: HubState minus credentials and model caches. */
+/**
+ * What the board is allowed to see: HubState minus credentials and model caches. This is
+ * also the board's entire data supply — the node graph, every panel and every hover card
+ * derive from these fields alone, so a field the graph needs is added to HubState rather
+ * than computed here.
+ */
 export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches'>
 
-/** One SSE `snapshot` frame: `at` lets the client animate TTL bars against hub time. */
+/** One SSE `snapshot` frame: `at` is the hub clock the client animates TTLs against. */
 export type SnapshotFrame = { at: number; snapshot: BoardSnapshot }
 
+// Omission is by rest-destructure, not an allow-list, so a new HubState field reaches the
+// board automatically; board.test.ts asserts the resulting key set both ways.
 export function sanitizeForBoard(state: HubState): BoardSnapshot {
   const { machineTokens: _machineTokens, caches: _caches, ...visible } = state
   return visible

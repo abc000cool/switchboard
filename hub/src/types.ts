@@ -174,6 +174,39 @@ export type MachineToken = {
   createdAt: number
 }
 
+export type AdjudicationVerdict = 'incompatible' | 'co_located'
+
+/**
+ * One Tier-1 denial, kept with enough context to judge afterwards whether it was
+ * necessary (spec Part VIII open problem 3 — the false-denial rate is the first
+ * post-v2 measurement). The slow-path adjudicator's verdict for the same pair is
+ * attached when it lands: 'co_located' marks a denial that refused work which
+ * would have been safe.
+ */
+export type DenialRecord = {
+  id: string
+  at: number
+  deniedSessionId: string
+  holderSessionId: string
+  path: string
+  deniedIntent: string
+  holderIntent: string
+  taskIds: { denied: string | null; holder: string | null }
+  adjudicationVerdict?: AdjudicationVerdict
+  adjudicatedAt?: number
+}
+
+/** Rolling fast-path decision latency in hub-side milliseconds (ARCHITECTURE §2). */
+export type FastPathLatency = {
+  /** Samples in the rolling window. */
+  count: number
+  /** Decisions measured since hub start; the window holds only the newest `count`. */
+  total: number
+  p50: number
+  p95: number
+  max: number
+}
+
 export type HubState = {
   rev: number
   repo: { name: string; remote: string; baseBranch: string; liveBranch: string }
@@ -187,7 +220,9 @@ export type HubState = {
   repoContext: string
   activity: ActivityEntry[]
   buildStatus: 'unknown' | 'passing' | 'failing'
-  hubHealth: { lastAdjudicationMs: number; degradedSessions: string[] }
+  hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
+  /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */
+  denials: DenialRecord[]
   machineTokens: Record<string, MachineToken>
   /** Slow-path result caches (spec §2/§15): key → stringified result. WAL-logged like all state. */
   caches: {
