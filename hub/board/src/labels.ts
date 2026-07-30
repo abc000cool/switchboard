@@ -73,6 +73,19 @@ const DIRS: { dx: number; dy: number }[] = DIR_DEGREES.map((deg) => {
   return { dx: Math.sin(r), dy: Math.cos(r) }
 })
 const GAPS = [11, 30, 56]
+/**
+ * One further ring, offered only to the kinds whose label the board promises never to
+ * drop. Twelve sessions on a 1280 projector can box each other in so completely that
+ * every one of the 36 near candidates lands on a glyph, and a human whose name is missing
+ * from the map is a worse outcome than a name sitting further out — the graph surface
+ * draws a leader line to anything placed past its nearest ring, so the ownership is still
+ * unambiguous. Path tags take the drop instead; that is what a crowd is supposed to cost.
+ */
+const FAR_GAP = 96
+/** Kinds that get the far ring: sessions and tasks (KIND_RANK 0 and 1). */
+function gapsFor(kind: NodeKind): number[] {
+  return KIND_RANK[kind] <= 1 ? [...GAPS, FAR_GAP] : GAPS
+}
 
 /** Any one of these three is fatal, so a candidate carrying one is never drawn: a label on
  *  a glyph, a label on another label, and a label under a panel are all illegible. */
@@ -159,7 +172,9 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
     const rs = node.radius * k
 
     let best: { box: Rect; anchor: PlacedLabel['anchor']; tx: number; score: number } | null = null
-    for (const gap of GAPS) {
+    const gaps = gapsFor(node.kind)
+    for (let gi = 0; gi < gaps.length; gi += 1) {
+      const gap = gaps[gi] as number
       for (let i = 0; i < DIRS.length; i += 1) {
         const dir = DIRS[i] as { dx: number; dy: number }
         const ax = p.x + dir.dx * (rs + gap)
@@ -171,7 +186,7 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
           h,
         }
         const anchor: PlacedLabel['anchor'] = dir.dx > 0.3 ? 'start' : dir.dx < -0.3 ? 'end' : 'middle'
-        let score = i + GAPS.indexOf(gap) * 20
+        let score = i + gi * 20
         if (!rectInside(box, area)) score += OUTSIDE_PENALTY
         for (const other of boxes) if (rectsOverlap(box, other)) score += LABEL_PENALTY
         for (const d of discs) if (d.id !== node.id && rectHitsDisc(box, d)) score += DISC_PENALTY

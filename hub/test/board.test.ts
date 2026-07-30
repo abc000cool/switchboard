@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { Store, emptyState } from '../src/state.ts'
 import { createBoardRoutes, sanitizeForBoard } from '../src/http/board.ts'
 import type { BoardDeps, BoardSnapshot } from '../src/http/board.ts'
-import type { Contract, HubState, Notice, ScopeLease, Session, Task } from '../src/types.ts'
+import type { Contract, DenialRecord, HubState, Notice, ScopeLease, Session, Task } from '../src/types.ts'
 import {
   CONFLICT_WINDOW_MS,
   buildGraph,
@@ -40,6 +40,19 @@ import {
   type Spring,
 } from '../board/src/physics.ts'
 import { PATH_LABEL_ZOOM, placeLabels, rectHitsDisc, rectsOverlap, type Disc } from '../board/src/labels.ts'
+import {
+  PROGRESS_MARK,
+  SEVERITY_MARK,
+  ambientCount,
+  denialTally,
+  denialsForSession,
+  denialsOnPath,
+  fastPathReadout,
+  fmtMs,
+  isAmbient,
+  noticeMark,
+  noticeRowClass,
+} from '../board/src/readouts.ts'
 import type { Graph, GraphNode } from '../board/src/graph.ts'
 
 const HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -690,7 +703,7 @@ test('coincident bodies separate deterministically, and a pinned body never move
 test('no layout, label or graph source reaches for Math.random or an ambient clock', () => {
   // Comments are stripped first: the prose in these modules names the very APIs it forbids.
   const stripComments = (src: string): string => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-  for (const file of ['graph.ts', 'physics.ts', 'labels.ts']) {
+  for (const file of ['graph.ts', 'physics.ts', 'labels.ts', 'readouts.ts']) {
     const code = stripComments(fs.readFileSync(path.join(HUB_ROOT, 'board', 'src', file), 'utf8'))
     assert.doesNotMatch(code, /Math\.random/, `${file} would make the board non-reproducible`)
     assert.doesNotMatch(code, /Date\.now|performance\.now/, `${file} must take time as a parameter`)
@@ -990,4 +1003,262 @@ test('a graph squeezed into a panel-narrowed column spends its pixels on names, 
     tight.filter((l) => l.node.kind === 'path' && l.node.state === 'free').length === 0,
     'free path tags should be the first thing a narrow column drops',
   )
+})
+
+// ---- the wave-2 read-models the rail and the cards state (board/src/readouts.ts) ----
+
+test('the fast-path readout states the measured p95, and says so plainly when nothing is measured', () => {
+  const empty = fastPathReadout({ count: 0, total: 0, p50: 0, p95: 0, max: 0 })
+  assert.equal(empty.measured, false)
+  assert.equal(empty.value, 'no decisions yet')
+  assert.match(empty.detail, /no PreToolUse calls/)
+  // An empty window never invents a number, however the hub counted its lifetime total.
+  assert.equal(fastPathReadout({ count: 0, total: 900, p50: 0, p95: 0, max: 0 }).value, 'no decisions yet')
+
+  const live = fastPathReadout({ count: 512, total: 8123, p50: 0.214, p95: 1.37, max: 42.6 })
+  assert.equal(live.measured, true)
+  assert.equal(live.value, 'p95 1.4ms')
+  assert.match(live.detail, /p50 0.21ms/)
+  assert.match(live.detail, /max 43ms/)
+  assert.match(live.detail, /newest 512 of 8123 decisions/)
+})
+
+test('fmtMs spends digits where they carry information and never prints a fake measurement', () => {
+  assert.equal(fmtMs(0.2137), '0.21ms')
+  assert.equal(fmtMs(1.37), '1.4ms')
+  assert.equal(fmtMs(9.94), '9.9ms')
+  assert.equal(fmtMs(12.4), '12ms')
+  assert.equal(fmtMs(1200), '1200ms')
+  assert.equal(fmtMs(Number.NaN), 'unmeasured')
+  assert.equal(fmtMs(-1), 'unmeasured')
+})
+
+function gDenial(id: string, extra: Partial<DenialRecord> = {}): DenialRecord {
+  return {
+    id,
+    at: GNOW,
+    deniedSessionId: 's-2',
+    holderSessionId: 's-1',
+    path: 'src/api/cart.ts',
+    deniedIntent: 'add the variant id',
+    holderIntent: 'rename the cart payload',
+    taskIds: { denied: null, holder: null },
+    ...extra,
+  }
+}
+
+test('the denial log reads from both ends of the refusal, and names the ones that were unnecessary', () => {
+  const snapshot = snap({
+    denials: [
+      gDenial('d-1'),
+      gDenial('d-2', { at: GNOW + 5000, adjudicationVerdict: 'co_located', adjudicatedAt: GNOW + 9000 }),
+      gDenial('d-3', { deniedSessionId: 's-3', holderSessionId: 's-2', path: 'src/ui/CartWidget.tsx' }),
+      gDenial('d-4', { deniedSessionId: 's-9', holderSessionId: 's-8', path: 'src/lib/other.ts' }),
+    ],
+  })
+
+  const holder = denialsForSession(snapshot, 's-1')
+  assert.deepEqual({ denied: holder.denied, blocked: holder.blocked, coLocated: holder.coLocated }, {
+    denied: 0,
+    blocked: 2,
+    coLocated: 1,
+  })
+  assert.equal(holder.lastAt, GNOW + 5000, 'the newest denial either way is the one reported')
+
+  // s-2 was refused twice and caused one refusal itself: both directions are stated.
+  const middle = denialsForSession(snapshot, 's-2')
+  assert.equal(middle.denied, 2)
+  assert.equal(middle.blocked, 1)
+
+  assert.deepEqual(denialsForSession(snapshot, 's-unknown'), { denied: 0, blocked: 0, coLocated: 0, lastAt: null })
+
+  assert.deepEqual(
+    denialsOnPath(snapshot, 'src/api/cart.ts').map((d) => d.id),
+    ['d-2', 'd-1'],
+    'newest first',
+  )
+  assert.deepEqual(denialsOnPath(snapshot, 'src/api/nothing.ts'), [])
+  assert.deepEqual(denialTally(snapshot), { total: 4, coLocated: 1 })
+  assert.deepEqual(denialTally(snap()), { total: 0, coLocated: 0 })
+})
+
+test('a progress notice is the ambient lane, and every other kind stays news', () => {
+  const progress = gNotice({ id: 'n-1', kind: 'progress', toSessionId: 'dashboard', severity: 'info' })
+  const denial = gNotice({ id: 'n-2', kind: 'overlap_denied', toSessionId: 'dashboard', severity: 'block' })
+  const plain = gNotice({ id: 'n-3', kind: 'info', toSessionId: 'dashboard', severity: 'info' })
+
+  assert.equal(isAmbient(progress), true)
+  assert.equal(isAmbient(plain), false, 'progress is not just another info notice')
+  assert.equal(isAmbient(denial), false)
+
+  assert.equal(noticeRowClass(progress), 'notice-row info ambient')
+  assert.equal(noticeRowClass(plain), 'notice-row info')
+  assert.equal(noticeRowClass(denial), 'notice-row block')
+
+  // Shape, not color: the mark is what survives a projector with a dead channel.
+  assert.equal(noticeMark(denial), SEVERITY_MARK.block)
+  assert.equal(noticeMark(plain), SEVERITY_MARK.info)
+  assert.equal(noticeMark(progress), PROGRESS_MARK)
+  assert.notEqual(PROGRESS_MARK, SEVERITY_MARK.info)
+  assert.equal(new Set(Object.values(SEVERITY_MARK)).size, 3, 'each severity needs its own glyph')
+
+  assert.equal(ambientCount([progress, denial, plain, { ...progress, id: 'n-4' }]), 2)
+  assert.equal(ambientCount([]), 0)
+})
+
+// ---- story fixtures: the empty, the solo and the crowded board ----
+
+/** 12 sessions, 15 tasks, 8 contracts and exactly 20 paths — the stress case. */
+function stressSnapshot(): BoardSnapshot {
+  const sessions: Record<string, Session> = {}
+  const names = ['Maya', 'Dev', 'Ansh', 'Ravi', 'Nina', 'Omar', 'Priya', 'Lena', 'Kai', 'Tomas', 'Ada', 'Iris']
+  const statuses: Session['status'][] = ['active', 'active', 'active', 'active', 'active', 'active', 'active', 'idle', 'idle', 'stale', 'active', 'gone']
+  names.forEach((name, i) => {
+    const id = `s-${String(i).padStart(2, '0')}`
+    sessions[id] = gSession(id, name, {
+      status: statuses[i] as Session['status'],
+      color: `#${(0x7d3d52 + i * 0x0f1a23).toString(16).slice(0, 6)}`,
+      currentTaskId: i < 9 ? `T-${String(i + 1).padStart(2, '0')}` : null,
+    })
+  })
+
+  const tasks: Record<string, Task> = {}
+  for (let i = 1; i <= 15; i += 1) {
+    const id = `T-${String(i).padStart(2, '0')}`
+    const claimed = i <= 9 ? `s-${String(i - 1).padStart(2, '0')}` : null
+    tasks[id] = gTask(id, {
+      status: claimed ? (i % 4 === 0 ? 'blocked' : 'in_progress') : i === 12 ? 'done' : 'open',
+      claimedBy: claimed,
+      ...(i % 5 === 0 ? { dependsOn: [`T-${String(i - 1).padStart(2, '0')}`] } : {}),
+    })
+  }
+
+  // 8 definers + 8 consumers = 16 path nodes, plus 4 leases on paths nothing else names.
+  const contracts: Record<string, Contract> = {}
+  const lifecycles: Contract['lifecycle'][] = ['proposed', 'agreed', 'implemented', 'changed', 'agreed', 'proposed', 'implemented', 'agreed']
+  for (let i = 1; i <= 8; i += 1) {
+    contracts[`c-${i}`] = gContract(`c-${i}`, {
+      name: `Contract${i}`,
+      definedIn: `src/api/a${i}.ts`,
+      consumedBy: [`src/ui/u${i}.tsx`],
+      lifecycle: lifecycles[i - 1] as Contract['lifecycle'],
+    })
+  }
+
+  const leases: Record<string, ScopeLease> = {}
+  for (let i = 0; i < 12; i += 1) {
+    const id = `s-${String(i).padStart(2, '0')}`
+    const held = i < 8 ? `src/api/a${i + 1}.ts` : `src/lib/x${i - 7}.ts`
+    leases[`l-${i}`] = gLease(`l-${i}`, id, [held], { taskId: i < 9 ? `T-${String(i + 1).padStart(2, '0')}` : null })
+  }
+
+  return snap({ sessions, tasks, contracts, leases })
+}
+
+test('the empty board is a state, not a void: no nodes, and the snapshot still carries the repo', () => {
+  const snapshot = snap()
+  const graph = buildGraph(snapshot, GNOW)
+  assert.deepEqual(graph.nodes, [])
+  assert.deepEqual(graph.edges, [])
+  // What the placeholder states comes from the snapshot, so it is never a guess.
+  assert.equal(snapshot.repo.liveBranch, 'switchboard/live')
+  assert.equal(snapshot.repo.name, 'demo')
+  assert.equal(snapshot.buildStatus, 'unknown')
+  assert.equal(Object.keys(snapshot.sessions).length, 0)
+  // A hub with contracts parsed but nobody registered is populated and session-less: the
+  // board says so in a line instead of covering a drawn graph with a placeholder.
+  const parsed = buildGraph(snap({ contracts: { 'c-1': gContract('c-1') } }), GNOW)
+  assert.ok(parsed.nodes.length > 0)
+  assert.equal(parsed.nodes.filter((n) => n.kind === 'session').length, 0)
+})
+
+test('one session, one task, one lease: the smallest populated board still lays out and labels', () => {
+  const graph = buildGraph(
+    snap({
+      sessions: { 's-1': gSession('s-1', 'Maya', { currentTaskId: 'T-01' }) },
+      tasks: { 'T-01': gTask('T-01', { status: 'in_progress', claimedBy: 's-1' }) },
+      leases: { 'l-1': gLease('l-1', 's-1', ['src/api/cart.ts'], { taskId: 'T-01' }) },
+    }),
+    GNOW,
+  )
+  assert.deepEqual(
+    graph.nodes.map((n) => n.kind).sort(),
+    ['path', 'session', 'task'],
+  )
+  const { slept, bodies } = settle(graph, 1280, 600)
+  assert.equal(slept, true, 'a three-node board must reach the frame loop’s sleep')
+  for (const b of bodies) assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y))
+
+  const { pos, discs, area } = labelScene(graph, 1280, 600)
+  const placed = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  assert.equal(placed.length, 3, 'nothing is crowded out on a board this small')
+  // Session and task carry their state word; a path tag stays quiet until the camera is
+  // close enough to be reading files, and its glyph carries held/free until then.
+  for (const l of placed) {
+    if (l.node.kind === 'path') continue
+    assert.notEqual(l.badge, '', `${l.text} lost its state word on an empty board`)
+  }
+})
+
+test('the crowded board: 55 nodes still resolve to the right graph, settle, and keep every name', () => {
+  const graph = buildGraph(stressSnapshot(), GNOW)
+  const counts = { session: 0, task: 0, contract: 0, path: 0 }
+  for (const n of graph.nodes) counts[n.kind] += 1
+  assert.deepEqual(counts, { session: 12, task: 15, contract: 8, path: 20 })
+
+  const ids = new Set(graph.nodes.map((n) => n.id))
+  for (const e of graph.edges) {
+    assert.ok(ids.has(e.source) && ids.has(e.target), `edge ${e.id} dangles`)
+  }
+  // One holds edge per live lease, the gone session's included: when a lease frees is the
+  // hub's sweep to decide, and the board states the snapshot it was given.
+  assert.equal(graph.edges.filter((e) => e.kind === 'holds').length, 12)
+  assert.equal(graph.edges.filter((e) => e.kind === 'defines').length, 8)
+  assert.equal(graph.edges.filter((e) => e.kind === 'consumes').length, 8)
+
+  const { slept, steps } = settle(graph, 1280, 600)
+  assert.equal(slept, true, `a 55-node layout must still settle (stopped after ${steps} steps)`)
+
+  const { pos, discs, area } = labelScene(graph, 1280, 600)
+  const placed = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  // What a crowd costs is path tags, never a human's name: the room has to be able to
+  // read who is on the board even when the map is full.
+  const labelled = new Set(placed.map((l) => l.node.id))
+  for (const n of graph.nodes) {
+    if (n.kind !== 'session') continue
+    assert.ok(labelled.has(n.id), `session ${n.label} lost its label on a crowded board`)
+  }
+  for (const label of placed) {
+    for (const d of discs) {
+      if (d.id === label.node.id) continue
+      assert.ok(!rectHitsDisc(label.box, d), `"${label.text}" landed on a glyph`)
+    }
+    for (const other of placed) {
+      if (other === label) continue
+      assert.ok(!rectsOverlap(label.box, other.box), `"${label.text}" landed on "${other.text}"`)
+    }
+  }
+})
+
+test('the crowded board is deterministic: the same snapshot always draws the same map', () => {
+  const first = buildGraph(stressSnapshot(), GNOW)
+  const second = buildGraph(stressSnapshot(), GNOW)
+  assert.deepEqual(
+    first.nodes.map((n) => [n.id, n.state, n.badge, n.color]),
+    second.nodes.map((n) => [n.id, n.state, n.badge, n.color]),
+  )
+  const a = settle(first, 1280, 600)
+  const b = settle(second, 1280, 600)
+  assert.deepEqual(a.bodies.map((x) => [x.id, x.x, x.y]), b.bodies.map((x) => [x.id, x.x, x.y]))
+})
+
+test('the built bundle carries the operator hatches, so the controls on the cards are real', () => {
+  // build-board.mjs already ran in the bundle test above; this asserts what it produced.
+  const bundle = fs.readFileSync(path.join(HUB_ROOT, 'board', 'dist', 'app.js'), 'utf8')
+  assert.ok(bundle.includes('/v1/ops'), 'the board cannot reach the operator endpoint')
+  assert.ok(bundle.includes('force_release'), 'the force-release control never made it into the bundle')
+  assert.ok(bundle.includes('cancel_task'), 'the cancel control never made it into the bundle')
+  // The three §24 human controls stay where they were.
+  assert.ok(bundle.includes('/v1/board/actions'))
+  for (const kind of ['resync', 'revert', 'note']) assert.ok(bundle.includes(kind), `${kind} control missing`)
 })
