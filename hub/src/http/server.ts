@@ -54,6 +54,18 @@ export function createServer(deps: ServerDeps): http.Server {
       if (deps.boardHandle?.(req, res, url)) return
 
       if (req.method !== 'POST') return json(res, 404, { error: 'not_found' })
+      // Cheap cross-origin guard for the unauthenticated non-hook endpoints: a browser
+      // fetch can only send application/json after a CORS preflight (which nothing
+      // here answers), so requiring it shuts the 'simple request' CSRF door.
+      // /v1/hooks/* is EXEMPT: Claude Code's native `http` hooks post with an
+      // undocumented content-type (the live e2e proved rejecting them breaks the
+      // fast path), and the hook surface is fail-open LAN-trust by design (§21).
+      if (!url.pathname.startsWith('/v1/hooks/')) {
+        const contentType = String(req.headers['content-type'] ?? '')
+        if (!contentType.toLowerCase().includes('application/json')) {
+          return json(res, 415, { error: 'unsupported_media_type', detail: 'This endpoint accepts application/json bodies.' })
+        }
+      }
       const body = (await readBody(req)) as never
 
       switch (url.pathname) {

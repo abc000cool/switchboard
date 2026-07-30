@@ -65,6 +65,43 @@ export function sequencingFreed(args: {
   return parts.join(' ')
 }
 
+/**
+ * Sequencing notice for a deferred edit whose blocking lease EXPIRED (TTL lapse or
+ * holder gone) rather than being released — "has been released" would be false here.
+ * `paths` is the recipient's own deferred subset; `expiredAt` is the TTL expiry or
+ * the sweep time that expired the lease.
+ */
+export function sequencingLeaseExpired(args: {
+  paths: string[]
+  holder: Session | null
+  lease: ScopeLease
+  task: Task | null
+  expiredAt: number
+}): string {
+  const { paths, holder, lease, task, expiredAt } = args
+  const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
+  const parts = [
+    `The lease on ${list(paths)} held by ${who} expired at ${clock(expiredAt)} without a release; the deferred edit paths are unleased now.`,
+  ]
+  if (task) parts.push(`${task.id} (${task.title}) is ${task.status}.`)
+  return parts.join(' ')
+}
+
+/**
+ * A Bash micro-commit sweep changed files another session holds (§3: Bash is not
+ * path-gated up front; the sweep attributes after the fact). The lease is not
+ * stolen — the overlap is stated to both sides and the dashboard.
+ */
+export function bashOverlapFinding(args: {
+  editor: Session
+  holder: Session
+  lease: ScopeLease
+  paths: string[]
+}): string {
+  const { editor, holder, lease, paths } = args
+  return `A Bash command in ${editor.humanName}'s session changed ${list(paths)}, leased by ${holder.humanName}'s session until ${clock(lease.expiresAt)}. The lease is unchanged; the changes are micro-committed on ${editor.humanName}'s session branch.`
+}
+
 export function leaseExpired(args: { lease: ScopeLease; holder: Session | null; task: Task | null }): string {
   const { lease, holder, task } = args
   const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
@@ -89,7 +126,7 @@ export function buildGateRed(args: { taskId: string; output: string }): string {
 }
 
 export function buildGateTimeout(args: { taskId: string }): string {
-  return `The build at sync point for ${args.taskId} timed out once and again on retry. The merge is held; the task remains in progress and its lease is retained.`
+  return `The build at sync point for ${args.taskId} timed out, with one automatic retry included. The merge is held; the task remains in progress and its lease is retained.`
 }
 
 export function contractProposed(args: { contract: Contract; proposer: Session; settleSeconds: number }): string {

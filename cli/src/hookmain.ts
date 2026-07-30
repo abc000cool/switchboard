@@ -25,8 +25,10 @@ import type { LocalState, SwitchboardConfig } from './files.ts'
 import {
   currentBranch,
   git,
+  gitTimed,
   gitUserName,
   hasStagedChanges,
+  headContainedIn,
   headSha,
   mergeBaseWithLive,
   repoRelative,
@@ -39,6 +41,20 @@ import { commitBlockedByLeases } from './strings.ts'
 import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody } from './wire.ts'
 
 const PRE_COMMIT_MARKER = '# installed by switchboard (L2 lease guard)'
+
+/**
+ * The Stop hook runs inside an 8s platform window (settings.ts); the fetch is
+ * its one network git op, so it gets a budget that leaves room for the two hub
+ * POSTs and the local rebase/reset. An overrun skips this pull — the hub's
+ * advisory fires again at the next safe point.
+ */
+const STOP_FETCH_TIMEOUT_MS = 3_000
+
+/** Heartbeat cadence; SWITCHBOARD_HEARTBEAT_MS overrides it for tests. */
+const HEARTBEAT_INTERVAL_MS = (() => {
+  const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? '')
+  return Number.isFinite(n) && n > 0 ? n : 20_000
+})()
 
 type HookStdin = {
   session_id?: string
@@ -223,7 +239,16 @@ function startHeartbeat(root: string, sessionId: string): void {
     }
   }
   rmSync(pidFile, { force: true })
-  const pid = spawnDetachedHook(root, ['heartbeat', '--session', sessionId])
+  // process.ppid here is the Claude process that spawned this hook. The daemon
+  // tethers to it so a crash/kill -9/closed terminal — the ends SessionEnd never
+  // sees — still stops the heartbeats and lets the hub's liveness ladder run.
+  const pid = spawnDetachedHook(root, [
+    'heartbeat',
+    '--session',
+    sessionId,
+    '--claude-pid',
+    String(process.ppid),
+  ])
   if (pid !== null) writeFileSync(pidFile, String(pid) + '\n')
 }
 
@@ -279,6 +304,28 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   process.exit(0)
 }
 
+/**
+ * The hub reported it does not know this session (the SessionStart POST was
+ * lost — hub down at start, hook timeout, wiped WAL). Rebuild the registration
+ * from local.json + git state and re-POST it, so the session regains gating
+ * within one hook/heartbeat of the hub returning (§21).
+ */
+async function reRegisterSession(root: string, config: SwitchboardConfig, sessionId: string): Promise<void> {
+  const local = readLocal(root)
+  const now = Date.now()
+  const body: SessionStartBody = {
+    ...hookCommon(sessionId, local, now),
+    humanName: gitUserName(root) ?? os.userInfo().username,
+    cwd: root,
+    workBranch: currentBranch(root) ?? 'unknown',
+    baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? 'unknown',
+    agentKind: 'claude-code',
+    ...(local?.machineToken ? { machineToken: local.machineToken } : {}),
+  }
+  const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-start', body)
+  if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
+}
+
 /* ----------------------------- post-tool-use ------------------------------ */
 
 function bashExitCode(toolResponse: unknown): number | undefined {
@@ -314,6 +361,41 @@ function microCommit(
   }
 }
 
+/** All paths a sweep commit touched: staged names plus the from-side of renames. */
+function sweptPaths(files: string[], renames: { from: string; to: string }[]): string[] {
+  const paths = [...files]
+  for (const r of renames) {
+    if (!paths.includes(r.from)) paths.push(r.from)
+  }
+  return paths
+}
+
+/**
+ * Bash edits are invisible to the path-gated fast path (§3): whatever the
+ * command actually changed — modified, deleted, untracked, renamed files — is
+ * micro-committed here and attributed to the session after the fact, so the
+ * work reaches the session branch, the reported paths become leases hub-side,
+ * and the working tree is clean again for safe-point pulls. A clean status is
+ * the fast exit: no further git work.
+ */
+function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
+  const status = git(root, 'status', '--porcelain', '-z')
+  if (!status.ok || status.out === '') return {}
+  if (!git(root, 'add', '-A').ok) return {}
+  if (!hasStagedChanges(root)) return {}
+  const renames = stagedRenames(root)
+  const files = stagedFiles(root)
+  const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`
+  if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
+  const sha = headSha(root)
+  const branch = currentBranch(root)
+  if (sha === null || branch === null) return {}
+  return {
+    commit: { sha, files, branch },
+    ...(renames.length > 0 ? { renames } : {}),
+  }
+}
+
 async function modePostToolUse(input: HookStdin): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
@@ -326,7 +408,13 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   const relPath = filePath === null ? null : repoRelative(root, filePath)
 
   let commitInfo: ReturnType<typeof microCommit> = {}
-  if (relPath !== null && toolName !== 'Bash') {
+  let paths: string[] = relPath !== null ? [relPath] : []
+  if (toolName === 'Bash') {
+    commitInfo = microCommitSweep(root, sessionId)
+    if (commitInfo.commit) {
+      paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? [])
+    }
+  } else if (relPath !== null) {
     commitInfo = microCommit(root, sessionId, toolName, relPath)
   }
 
@@ -338,7 +426,7 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   const body: PostToolUseBody = {
     ...hookCommon(sessionId, local, now),
     toolName,
-    paths: relPath !== null ? [relPath] : [],
+    paths,
     ...commitInfo,
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(command !== undefined ? { command: command.slice(0, 500) } : {}),
@@ -346,6 +434,7 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   }
   const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/post-tool-use', body)
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
+  if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
 
   // Network git work (push session branch, fetch live) always happens detached —
   // the blocking hook's only network touch is the single hub POST above.
@@ -397,15 +486,36 @@ async function modeStop(input: HookStdin): Promise<void> {
   const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', body)
 
   if (res?.pullAdvised) {
-    // Stop is a safe point (§5): the pull runs inline here, never mid-edit.
-    const fetched = git(root, 'fetch', 'origin', config.liveBranch).ok
-    const rebased = fetched && git(root, 'rebase', `origin/${config.liveBranch}`).ok
-    if (fetched && !rebased) {
-      git(root, 'rebase', '--abort')
-      await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', { ...body, pullFailed: true })
-    } else if (rebased && local !== null) {
-      local.baseSha = mergeBaseWithLive(root, config.liveBranch) ?? local.baseSha
-      writeLocal(root, local)
+    // Stop is a safe point (§5): the pull runs inline here, never mid-edit. The
+    // fetch is bounded so a slow network degrades to a skipped pull, not a hook
+    // killed mid-rebase; a skipped pull is re-advised at the next safe point.
+    const fetched = gitTimed(root, STOP_FETCH_TIMEOUT_MS, 'fetch', 'origin', config.liveBranch).ok
+    if (fetched) {
+      // After this session's own squash merge, live already contains the branch
+      // tip's net work (hub reports it as syncedTip). Rebasing would replay the
+      // individual micro-commits onto their squashed result and self-conflict;
+      // the correct pull is a hard reset onto live. Local commits made after the
+      // synced tip keep the rebase path — a reset would discard them.
+      const resetSafe = res.syncedTip !== undefined && headContainedIn(root, res.syncedTip)
+      const pulled = resetSafe
+        ? git(root, 'reset', '--hard', `origin/${config.liveBranch}`).ok
+        : git(root, 'rebase', `origin/${config.liveBranch}`).ok
+      if (!pulled) {
+        if (!resetSafe) git(root, 'rebase', '--abort')
+        await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', { ...body, pullFailed: true })
+      } else {
+        const baseSha = mergeBaseWithLive(root, config.liveBranch)
+        if (local !== null && baseSha !== null) {
+          local.baseSha = baseSha
+          writeLocal(root, local)
+        }
+        // Success signal: the hub clears the degraded badge and stamps lastPullAt.
+        await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', {
+          ...body,
+          ...(baseSha !== null ? { baseSha } : {}),
+          pullOk: true,
+        })
+      }
     }
   }
 
@@ -446,6 +556,7 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   const config = readConfig(root)
   const sessionId = flag(argv, 'session')
   if (config === null || !sessionId) process.exit(0)
+  const claudePid = Number(flag(argv, 'claude-pid') ?? '')
   const pidFile = heartbeatPidPath(root)
   // Self-register: identical value to what session-start writes, so the write
   // order between parent and child never matters.
@@ -454,15 +565,23 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   let consecutiveFailures = 0
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
   for (;;) {
-    await sleep(20_000)
+    await sleep(HEARTBEAT_INTERVAL_MS)
     if (readPid(pidFile) !== process.pid) process.exit(0) // pidfile deleted or superseded
+    // Tether: the Claude process this daemon serves is gone (crash, kill -9,
+    // closed terminal — none of which fire SessionEnd). Stopping the heartbeats
+    // lets the hub's idle→stale→gone ladder run for the dead session.
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
+      rmSync(pidFile, { force: true })
+      process.exit(0)
+    }
     const local = readLocal(root)
-    const ok = await hubPost<HookResponse>(
+    const res = await hubPost<HookResponse>(
       config.hubUrl,
       '/v1/hooks/heartbeat',
       hookCommon(sessionId, local, Date.now()),
     )
-    consecutiveFailures = ok === null ? consecutiveFailures + 1 : 0
+    consecutiveFailures = res === null ? consecutiveFailures + 1 : 0
+    if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
     if (consecutiveFailures >= 20) {
       rmSync(pidFile, { force: true })
       process.exit(0)

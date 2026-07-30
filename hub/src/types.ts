@@ -50,6 +50,11 @@ export type Session = {
     behindLive: number
     lastPullAt: number
     lastPullOk: boolean
+    /** Session-branch tip whose content already landed on live via this session's own
+     *  squash merge; rides hook responses so the clone's pull skips already-merged commits. */
+    syncedTip?: string
+    /** One-shot pull advisory set by hub_resync; consumed by the next hook response. */
+    pullRequested?: boolean
   }
   health: {
     state: HealthState
@@ -270,6 +275,8 @@ export type StopBody = HookCommon & {
   baseSha?: string
   /** Set on the follow-up POST after a safe-point pull failed (rebase aborted). */
   pullFailed?: boolean
+  /** Set after a safe-point pull succeeded: clears the degraded badge, updates lastPullAt. */
+  pullOk?: boolean
 }
 
 /** What the hub returns to every hook call; cli/hook.ts translates this to Claude Code stdout JSON. */
@@ -283,6 +290,11 @@ export type HookResponse = {
   /** Set when the clone should fetch+rebase switchboard/live at its next safe point. */
   pullAdvised?: boolean
   liveTip?: string
+  /** Session-branch tip that already landed on live via this session's own squash merge —
+   *  the safe-point pull resets onto live instead of rebasing already-merged commits. */
+  syncedTip?: string
+  /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
+  unknownSession?: boolean
 }
 
 export const PROTOCOL_VERSION = 2

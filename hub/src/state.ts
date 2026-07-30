@@ -75,7 +75,17 @@ const mutators = {
   },
   'session.divergence': (
     s: HubState,
-    p: { sessionId: string; baseSha?: string; behindLive?: number; lastPullAt?: number; lastPullOk?: boolean },
+    p: {
+      sessionId: string
+      baseSha?: string
+      behindLive?: number
+      lastPullAt?: number
+      lastPullOk?: boolean
+      /** Merged session-branch tip on a green sync; null clears it once the clone catches up. */
+      syncedTip?: string | null
+      /** hub_resync's one-shot pull advisory; false clears it when a hook response consumes it. */
+      pullRequested?: boolean
+    },
   ) => {
     const sess = s.sessions[p.sessionId]
     if (!sess) return
@@ -83,6 +93,8 @@ const mutators = {
     if (p.behindLive !== undefined) sess.sync.behindLive = p.behindLive
     if (p.lastPullAt !== undefined) sess.sync.lastPullAt = p.lastPullAt
     if (p.lastPullOk !== undefined) sess.sync.lastPullOk = p.lastPullOk
+    if (p.syncedTip !== undefined) sess.sync.syncedTip = p.syncedTip === null ? undefined : p.syncedTip
+    if (p.pullRequested !== undefined) sess.sync.pullRequested = p.pullRequested || undefined
   },
 
   'lease.create': (s: HubState, p: { lease: ScopeLease }) => {
@@ -110,6 +122,14 @@ const mutators = {
   'lease.commitRange': (s: HubState, p: { leaseId: string; commitRange: { from: string; to: string } }) => {
     const l = s.leases[p.leaseId]
     if (l) l.commitRange = p.commitRange
+  },
+  // Same clone = same working tree: a successor session inherits its predecessor's
+  // held leases at SessionStart (one-shot `claude -p` sessions end between prompts).
+  'lease.reassign': (s: HubState, p: { leaseId: string; sessionId: string; humanId: string }) => {
+    const l = s.leases[p.leaseId]
+    if (!l) return
+    l.sessionId = p.sessionId
+    l.humanId = p.humanId
   },
 
   'task.create': (s: HubState, p: { task: Task }) => {

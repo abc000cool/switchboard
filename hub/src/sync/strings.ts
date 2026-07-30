@@ -7,9 +7,14 @@ export function revertHeldRed(args: { taskId: string; liveBranch: string; output
 }
 
 export function revertHeldTimeout(args: { taskId: string; liveBranch: string }): string {
-  return `The revert build for ${args.taskId} timed out once and again on retry. The revert is held; ${args.liveBranch} is unchanged.`
+  return `The revert build for ${args.taskId} timed out, with one automatic retry included. The revert is held; ${args.liveBranch} is unchanged.`
 }
 
 export function mergedSummary(args: { fileCount: number; liveBranch: string; sha: string }): string {
   return `${args.fileCount} file${args.fileCount === 1 ? '' : 's'} merged to ${args.liveBranch} at ${args.sha.slice(0, 8)}.`
+}
+
+/** The fetched session-branch tip is missing the last hook-reported micro-commit (§5). */
+export function behindOrigin(args: { branch: string; reportedSha: string }): string {
+  return `origin/${args.branch} does not contain the last reported micro-commit ${args.reportedSha.slice(0, 8)}; the session-branch push has not reached origin. The lease and the task are unchanged; a later release retries the sync`
 }

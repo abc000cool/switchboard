@@ -1,7 +1,8 @@
 // Sync-point build gate (spec §6). Runs the repo's build and test commands via a
-// shell in the hub clone; a timeout gets ONE automatic retry (the flaky rule),
-// then reports as timeout. Output keeps only the tail — the part with the error.
-// Empty/undefined commands are skipped and count green (a repo with no build).
+// shell in the hub clone; a red exit OR a timeout gets ONE automatic retry (the
+// §6 flaky rule), then the second result is the verdict. Output keeps only the
+// tail — the part with the error. Empty/undefined commands are skipped and count
+// green (a repo with no build).
 
 import { spawn } from 'node:child_process'
 
@@ -63,10 +64,17 @@ export async function runGate(args: GateArgs): Promise<GateResult> {
   const segments: string[] = []
   for (const cmd of commands) {
     let run = await runOne(cmd, args.cwd, args.timeoutMs)
-    if (run.status === 'timeout') run = await runOne(cmd, args.cwd, args.timeoutMs) // §6: one retry, on timeout only
+    if (run.status !== 'ok') {
+      // §6: "flaky/timeout → one automatic retry, then treat as red" — a flaky test
+      // failure is an intermittent red exit, not only a timeout, so red retries too.
+      // Tradeoff: a genuinely red gate now costs two runs (up to 2× timeoutMs)
+      // before the verdict. Accepted — a false red strands a finished task with its
+      // author, while a doubled verdict time only delays the boundary.
+      run = await runOne(cmd, args.cwd, args.timeoutMs)
+    }
     segments.push(`$ ${cmd}\n${run.output}`.trim())
     if (run.status === 'timeout') {
-      segments.push(`${cmd} exceeded ${args.timeoutMs}ms twice (initial run and one retry).`)
+      segments.push(`${cmd} exceeded ${args.timeoutMs}ms on the final attempt (one automatic retry included).`)
       return { result: 'timeout', output: tail(segments.join('\n')) }
     }
     if (run.status === 'fail') return { result: 'red', output: tail(segments.join('\n')) }

@@ -33,10 +33,13 @@ function readConfig(root) {
 
 // src/git.ts
 import { spawnSync } from "node:child_process";
-function git(root, ...args) {
-  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: 15e3 });
+function gitTimed(root, timeoutMs, ...args) {
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: timeoutMs });
   if (r.error || r.status !== 0) return { ok: false, out: ((r.stderr ?? "") + (r.stdout ?? "")).trim() };
   return { ok: true, out: (r.stdout ?? "").trim() };
+}
+function git(root, ...args) {
+  return gitTimed(root, 15e3, ...args);
 }
 function gitUserName(root) {
   const r = git(root, "config", "user.name");

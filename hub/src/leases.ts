@@ -3,8 +3,10 @@
 // expired by the sweep, released via hub_release_scope. The lease registry is the
 // source of truth the fast path, sync engine, and board all read from.
 
-import type { HubState, ScopeLease, Session } from './types.ts'
+import type { HubState, ScopeLease, Session, Task } from './types.ts'
 import type { Store } from './state.ts'
+import { toSession } from './routing.ts'
+import { sequencingLeaseExpired } from './messages.ts'
 
 export const LEASE_TTL_MS = 10 * 60_000
 
@@ -94,19 +96,63 @@ export function releaseLease(store: Store, leaseId: string, now: number) {
 }
 
 /**
- * TTL sweep: expire lapsed leases. Frees paths, returns claimed tasks to the open
- * pool (spec §1 lifecycle). Returns what expired so callers can emit notices.
+ * Involuntary lease end (TTL lapse, holder gone): the defer denial promised a
+ * sequencing notice when the paths free, so the queued deferredEdits are drained
+ * here too — one notice per waiting session, grouped like the release path in
+ * sync/engine.ts emitSequencingNotices, with expiry-accurate wording.
  */
-export function expireLeases(store: Store, now: number): ScopeLease[] {
+export function emitExpiredDeferredNotices(
+  store: Store,
+  newId: () => string,
+  lease: ScopeLease,
+  holder: Session | null,
+  task: Task | null,
+  expiredAt: number,
+  now: number,
+): void {
+  const bySession = new Map<string, string[]>()
+  for (const edit of lease.deferredEdits) {
+    if (edit.sessionId === lease.sessionId) continue
+    const paths = bySession.get(edit.sessionId) ?? []
+    if (!paths.includes(edit.path)) paths.push(edit.path)
+    bySession.set(edit.sessionId, paths)
+  }
+  for (const [sessionId, paths] of bySession) {
+    toSession(
+      store,
+      sessionId,
+      {
+        id: newId(),
+        kind: 'sequencing',
+        severity: 'info',
+        message: sequencingLeaseExpired({ paths, holder, lease, task, expiredAt }),
+        relatedSessionId: lease.sessionId,
+        relatedPaths: paths,
+        at: now,
+      },
+      now,
+    )
+  }
+}
+
+/**
+ * TTL sweep: expire lapsed leases. Frees paths, returns claimed tasks to the open
+ * pool (spec §1 lifecycle), and drains deferred edits into sequencing notices
+ * (the defer promise survives an expiry, not just a release). Returns what
+ * expired so callers can emit their own notices.
+ */
+export function expireLeases(store: Store, now: number, newId: () => string): ScopeLease[] {
   const expired: ScopeLease[] = []
   for (const lease of Object.values(store.state.leases)) {
     if (lease.status !== 'held' || lease.expiresAt > now) continue
     store.mutate('lease.status', { leaseId: lease.id, status: 'expired' }, now)
-    if (lease.taskId) {
-      const task = store.state.tasks[lease.taskId]
-      if (task && task.status === 'in_progress') {
-        store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
-      }
+    const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+    if (task && task.status === 'in_progress') {
+      store.mutate('task.update', { taskId: task.id, patch: { status: 'open', claimedBy: null } }, now)
+    }
+    if (lease.deferredEdits.length > 0) {
+      const holder = store.state.sessions[lease.sessionId] ?? null
+      emitExpiredDeferredNotices(store, newId, lease, holder, task, lease.expiresAt, now)
     }
     expired.push(lease)
   }

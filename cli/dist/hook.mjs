@@ -59,10 +59,13 @@ function writeCache(root, cache) {
 // src/git.ts
 import { spawnSync } from "node:child_process";
 import path2 from "node:path";
-function git(root, ...args) {
-  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: 15e3 });
+function gitTimed(root, timeoutMs, ...args) {
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", timeout: timeoutMs });
   if (r.error || r.status !== 0) return { ok: false, out: ((r.stderr ?? "") + (r.stdout ?? "")).trim() };
   return { ok: true, out: (r.stdout ?? "").trim() };
+}
+function git(root, ...args) {
+  return gitTimed(root, 15e3, ...args);
 }
 function currentBranch(root) {
   const r = git(root, "rev-parse", "--abbrev-ref", "HEAD");
@@ -79,6 +82,13 @@ function mergeBaseWithLive(root, liveBranch) {
   if (!remoteLiveExists(root, liveBranch)) return null;
   const r = git(root, "merge-base", "HEAD", `origin/${liveBranch}`);
   return r.ok ? r.out : null;
+}
+function headContainedIn(root, sha) {
+  if (!git(root, "cat-file", "-e", `${sha}^{commit}`).ok) return false;
+  const head = headSha(root);
+  if (head === null) return false;
+  if (head === sha) return true;
+  return git(root, "merge-base", "--is-ancestor", head, sha).ok;
 }
 function gitUserName(root) {
   const r = git(root, "config", "user.name");
@@ -192,6 +202,11 @@ function stagedLeaseViolations(args) {
 
 // src/hookmain.ts
 var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
+var STOP_FETCH_TIMEOUT_MS = 3e3;
+var HEARTBEAT_INTERVAL_MS = (() => {
+  const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
+  return Number.isFinite(n) && n > 0 ? n : 2e4;
+})();
 var STDIN_MODES = /* @__PURE__ */ new Set(["pre-l1", "session-start", "post-tool-use", "stop", "session-end"]);
 function readStdin() {
   return new Promise((resolve) => {
@@ -342,7 +357,13 @@ function startHeartbeat(root, sessionId) {
     }
   }
   rmSync(pidFile, { force: true });
-  const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId]);
+  const pid = spawnDetachedHook(root, [
+    "heartbeat",
+    "--session",
+    sessionId,
+    "--claude-pid",
+    String(process.ppid)
+  ]);
   if (pid !== null) writeFileSync2(pidFile, String(pid) + "\n");
 }
 function registerMcpOnce(root, config, local) {
@@ -390,6 +411,21 @@ async function modeSessionStart(input) {
   }
   process.exit(0);
 }
+async function reRegisterSession(root, config, sessionId) {
+  const local = readLocal(root);
+  const now = Date.now();
+  const body = {
+    ...hookCommon(sessionId, local, now),
+    humanName: gitUserName(root) ?? os.userInfo().username,
+    cwd: root,
+    workBranch: currentBranch(root) ?? "unknown",
+    baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? "unknown",
+    agentKind: "claude-code",
+    ...local?.machineToken ? { machineToken: local.machineToken } : {}
+  };
+  const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body);
+  if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
+}
 function bashExitCode(toolResponse) {
   if (typeof toolResponse !== "object" || toolResponse === null) return void 0;
   const r = toolResponse;
@@ -414,6 +450,30 @@ function microCommit(root, sessionId, toolName, relPath) {
     ...renames.length > 0 ? { renames } : {}
   };
 }
+function sweptPaths(files, renames) {
+  const paths = [...files];
+  for (const r of renames) {
+    if (!paths.includes(r.from)) paths.push(r.from);
+  }
+  return paths;
+}
+function microCommitSweep(root, sessionId) {
+  const status = git(root, "status", "--porcelain", "-z");
+  if (!status.ok || status.out === "") return {};
+  if (!git(root, "add", "-A").ok) return {};
+  if (!hasStagedChanges(root)) return {};
+  const renames = stagedRenames(root);
+  const files = stagedFiles(root);
+  const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`;
+  if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
+  const sha = headSha(root);
+  const branch = currentBranch(root);
+  if (sha === null || branch === null) return {};
+  return {
+    commit: { sha, files, branch },
+    ...renames.length > 0 ? { renames } : {}
+  };
+}
 async function modePostToolUse(input) {
   const root = resolveRoot(input);
   const config = readConfig(root);
@@ -424,7 +484,13 @@ async function modePostToolUse(input) {
   const filePath = toolFilePath(input);
   const relPath = filePath === null ? null : repoRelative(root, filePath);
   let commitInfo = {};
-  if (relPath !== null && toolName !== "Bash") {
+  let paths = relPath !== null ? [relPath] : [];
+  if (toolName === "Bash") {
+    commitInfo = microCommitSweep(root, sessionId);
+    if (commitInfo.commit) {
+      paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? []);
+    }
+  } else if (relPath !== null) {
     commitInfo = microCommit(root, sessionId, toolName, relPath);
   }
   const command = toolName === "Bash" && typeof input.tool_input?.command === "string" ? input.tool_input.command : void 0;
@@ -433,7 +499,7 @@ async function modePostToolUse(input) {
   const body = {
     ...hookCommon(sessionId, local, now),
     toolName,
-    paths: relPath !== null ? [relPath] : [],
+    paths,
     ...commitInfo,
     ...exitCode !== void 0 ? { exitCode } : {},
     ...command !== void 0 ? { command: command.slice(0, 500) } : {},
@@ -441,6 +507,7 @@ async function modePostToolUse(input) {
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/post-tool-use", body);
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
+  if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: res.context } });
@@ -480,14 +547,25 @@ async function modeStop(input) {
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/stop", body);
   if (res?.pullAdvised) {
-    const fetched = git(root, "fetch", "origin", config.liveBranch).ok;
-    const rebased = fetched && git(root, "rebase", `origin/${config.liveBranch}`).ok;
-    if (fetched && !rebased) {
-      git(root, "rebase", "--abort");
-      await hubPost(config.hubUrl, "/v1/hooks/stop", { ...body, pullFailed: true });
-    } else if (rebased && local !== null) {
-      local.baseSha = mergeBaseWithLive(root, config.liveBranch) ?? local.baseSha;
-      writeLocal(root, local);
+    const fetched = gitTimed(root, STOP_FETCH_TIMEOUT_MS, "fetch", "origin", config.liveBranch).ok;
+    if (fetched) {
+      const resetSafe = res.syncedTip !== void 0 && headContainedIn(root, res.syncedTip);
+      const pulled = resetSafe ? git(root, "reset", "--hard", `origin/${config.liveBranch}`).ok : git(root, "rebase", `origin/${config.liveBranch}`).ok;
+      if (!pulled) {
+        if (!resetSafe) git(root, "rebase", "--abort");
+        await hubPost(config.hubUrl, "/v1/hooks/stop", { ...body, pullFailed: true });
+      } else {
+        const baseSha = mergeBaseWithLive(root, config.liveBranch);
+        if (local !== null && baseSha !== null) {
+          local.baseSha = baseSha;
+          writeLocal(root, local);
+        }
+        await hubPost(config.hubUrl, "/v1/hooks/stop", {
+          ...body,
+          ...baseSha !== null ? { baseSha } : {},
+          pullOk: true
+        });
+      }
     }
   }
   if (res?.context) {
@@ -520,20 +598,26 @@ async function modeHeartbeat(argv) {
   const config = readConfig(root);
   const sessionId = flag(argv, "session");
   if (config === null || !sessionId) process.exit(0);
+  const claudePid = Number(flag(argv, "claude-pid") ?? "");
   const pidFile = heartbeatPidPath(root);
   writeFileSync2(pidFile, String(process.pid) + "\n");
   let consecutiveFailures = 0;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
-    await sleep(2e4);
+    await sleep(HEARTBEAT_INTERVAL_MS);
     if (readPid(pidFile) !== process.pid) process.exit(0);
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
+      rmSync(pidFile, { force: true });
+      process.exit(0);
+    }
     const local = readLocal(root);
-    const ok = await hubPost(
+    const res = await hubPost(
       config.hubUrl,
       "/v1/hooks/heartbeat",
       hookCommon(sessionId, local, Date.now())
     );
-    consecutiveFailures = ok === null ? consecutiveFailures + 1 : 0;
+    consecutiveFailures = res === null ? consecutiveFailures + 1 : 0;
+    if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
     if (consecutiveFailures >= 20) {
       rmSync(pidFile, { force: true });
       process.exit(0);

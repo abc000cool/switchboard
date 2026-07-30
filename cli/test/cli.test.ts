@@ -115,6 +115,14 @@ function startMockHub(responses: Map<string, unknown>): Promise<{
   })
 }
 
+async function waitFor(cond: () => boolean, timeoutMs = 8_000): Promise<void> {
+  const start = Date.now()
+  while (!cond()) {
+    assert.ok(Date.now() - start < timeoutMs, 'condition not reached in time')
+    await new Promise((r) => setTimeout(r, 25))
+  }
+}
+
 function killHeartbeat(repo: string): void {
   const pidFile = path.join(repo, '.switchboard', 'heartbeat.pid')
   if (!existsSync(pidFile)) return
@@ -310,6 +318,10 @@ describe('init + hook bundle against a real repo and mock hub', () => {
   })
 
   test('session-start auto-joins: branch, local.json, L2 guard, cache seed, context', async () => {
+    // The operator commits what init wrote (ARCHITECTURE §5); a clean tree is
+    // also the baseline the Bash working-tree sweep assertions below rely on.
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
     responses.set('/v1/hooks/session-start', {
       context: 'Board state: T-01 open.',
       leaseSnapshot: { 'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 } },
@@ -378,7 +390,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     })
   })
 
-  test('post-tool-use on Bash reports command + exit code, makes no commit', async () => {
+  test('post-tool-use on Bash with a clean tree reports command + exit code, makes no commit', async () => {
     const head = gitOut(repo, 'rev-parse', 'HEAD')
     const r = await runHook(repo, 'post-tool-use', {
       session_id: SID,
@@ -388,12 +400,40 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       tool_response: { exit_code: 2, stdout: '', stderr: 'fail' },
     })
     assert.equal(r.status, 0, r.stderr)
-    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), head)
+    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), head) // sweep skipped: nothing changed
     const report = hub.requests.filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
     assert.equal(report.body.toolName, 'Bash')
     assert.equal(report.body.command, 'npm test')
     assert.equal(report.body.exitCode, 2)
     assert.equal(report.body.commit, undefined)
+    assert.deepEqual(report.body.paths, [])
+  })
+
+  test('post-tool-use on Bash sweeps working-tree changes into an attributed micro-commit', async () => {
+    // One command's worth of scattered effects: an edit, a new file, a rename.
+    writeFileSync(path.join(repo, 'README.md'), 'seed\ngenerated\n')
+    writeFileSync(path.join(repo, 'src', 'gen.ts'), 'export const gen = 1\n')
+    gitOut(repo, 'mv', 'src/foo.ts', 'src/foo2.ts')
+
+    const r = await runHook(repo, 'post-tool-use', {
+      session_id: SID,
+      cwd: repo,
+      tool_name: 'Bash',
+      tool_input: { command: 'node scripts/codegen.js' },
+      tool_response: { exit_code: 0 },
+    })
+    assert.equal(r.status, 0, r.stderr)
+
+    assert.equal(gitOut(repo, 'log', '-1', '--pretty=%s'), `[switchboard] session=${SID} Bash: 4 files`)
+    assert.equal(gitOut(repo, 'status', '--porcelain'), '') // the sweep leaves the tree clean
+
+    const report = hub.requests.filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
+    // Both rename sides are reported (§5 edge rules) so the hub can lease them.
+    assert.deepEqual([...report.body.paths].sort(), ['README.md', 'src/foo.ts', 'src/foo2.ts', 'src/gen.ts'])
+    assert.deepEqual([...report.body.commit.files].sort(), ['README.md', 'src/foo2.ts', 'src/gen.ts'])
+    assert.deepEqual(report.body.renames, [{ from: 'src/foo.ts', to: 'src/foo2.ts' }])
+    assert.equal(report.body.commit.sha, gitOut(repo, 'rev-parse', 'HEAD'))
+    assert.equal(report.body.commit.branch, `switchboard/${SID.slice(0, 8)}`)
   })
 
   test('pre-l1 denies from a fresh cache, exact hook JSON shape', async () => {
@@ -479,7 +519,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(good.status, 0, good.stderr)
   })
 
-  test('stop reports, injects context, and pulls inline when advised', async () => {
+  test('stop reports, injects context, pulls inline when advised, confirms with pullOk', async () => {
     responses.set('/v1/hooks/stop', { context: 'T-01 synced to switchboard/live.', pullAdvised: true })
     const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
     assert.equal(r.status, 0, r.stderr)
@@ -487,8 +527,66 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'T-01 synced to switchboard/live.' },
     })
     const stops = hub.requests.filter((q) => q.path === '/v1/hooks/stop')
-    assert.equal(stops.length, 1) // clean rebase → no pullFailed follow-up
+    assert.equal(stops.length, 2) // clean rebase → pullOk follow-up, never pullFailed
     assert.equal(typeof stops[0]!.body.baseSha, 'string')
+    assert.equal(stops[0]!.body.pullOk, undefined)
+    assert.equal(stops[1]!.body.pullOk, true)
+    assert.equal(stops[1]!.body.pullFailed, undefined)
+    assert.equal(typeof stops[1]!.body.baseSha, 'string')
+  })
+
+  test('stop hard-resets onto live when the branch tip already landed via its own squash merge', async () => {
+    // Two micro-commits revising the same line — the shape that self-conflicts
+    // when replayed onto its own squashed result.
+    const file = path.join(repo, 'src', 'conflict.ts')
+    writeFileSync(file, 'export const v = 1\n')
+    gitOut(repo, 'add', 'src/conflict.ts')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'c1')
+    writeFileSync(file, 'export const v = 2\n')
+    gitOut(repo, 'add', 'src/conflict.ts')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'c2')
+
+    // Hub-side green sync: live's new tip is one squashed commit carrying the
+    // branch's net tree, and the hub reports the merged branch tip as syncedTip.
+    const branchTip = gitOut(repo, 'rev-parse', 'HEAD')
+    const liveTip = gitOut(repo, 'rev-parse', 'origin/switchboard/live')
+    const squashed = gitOut(repo, 'commit-tree', `${branchTip}^{tree}`, '-p', liveTip, '-m', 'T-01 squashed')
+    gitOut(repo, 'push', 'origin', `${squashed}:refs/heads/switchboard/live`)
+
+    responses.set('/v1/hooks/stop', { pullAdvised: true, syncedTip: branchTip })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+
+    // Converged onto live instead of replaying micro-commits into a conflict.
+    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), squashed)
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), `switchboard/${SID.slice(0, 8)}`)
+    const stops = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/stop')
+    assert.equal(stops.length, 2)
+    assert.equal(stops[1]!.body.pullOk, true)
+    assert.equal(stops[1]!.body.pullFailed, undefined)
+    assert.equal(stops[1]!.body.baseSha, squashed)
+    assert.equal(readJson(path.join(repo, '.switchboard', 'local.json')).baseSha, squashed)
+  })
+
+  test('stop keeps the rebase path when local commits extend past the synced tip', async () => {
+    const syncedTip = gitOut(repo, 'rev-parse', 'HEAD')
+    writeFileSync(path.join(repo, 'src', 'after.ts'), 'export const after = 1\n')
+    gitOut(repo, 'add', 'src/after.ts')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'after-sync work')
+    const head = gitOut(repo, 'rev-parse', 'HEAD')
+
+    responses.set('/v1/hooks/stop', { pullAdvised: true, syncedTip })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+
+    // No reset: the post-sync commit survives (rebase onto live is a no-op here).
+    assert.equal(gitOut(repo, 'rev-parse', 'HEAD'), head)
+    assert.equal(gitOut(repo, 'log', '-1', '--pretty=%s'), 'after-sync work')
+    const stops = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/stop')
+    assert.equal(stops.length, 2)
+    assert.equal(stops[1]!.body.pullOk, true)
   })
 
   test('session-end notifies the hub and stops the heartbeat', async () => {
@@ -497,6 +595,79 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(r.status, 0, r.stderr)
     assert.ok(hub.requests.some((q) => q.path === '/v1/hooks/session-end' && q.body.sessionId === SID))
     assert.equal(existsSync(path.join(repo, '.switchboard', 'heartbeat.pid')), false)
+  })
+
+  test('post-tool-use re-registers when the hub reports unknownSession', async () => {
+    responses.set('/v1/hooks/post-tool-use', { unknownSession: true })
+    responses.set('/v1/hooks/session-start', {
+      leaseSnapshot: { 'src/reg.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 } },
+    })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'post-tool-use', {
+      session_id: SID,
+      cwd: repo,
+      tool_name: 'Bash',
+      tool_input: { command: 'true' },
+      tool_response: { exit_code: 0 },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    const reg = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')
+    assert.ok(reg, 'expected a session-start re-registration POST')
+    assert.equal(reg.body.sessionId, SID)
+    assert.equal(reg.body.agentKind, 'claude-code')
+    const cache = readJson(path.join(repo, '.switchboard', 'cache.json'))
+    assert.ok(cache.leases['src/reg.ts']) // the re-registration reseeded L1
+    responses.set('/v1/hooks/post-tool-use', {})
+  })
+
+  test('heartbeat daemon exits when the Claude process it tethers to is gone', async () => {
+    const dead = spawnSync(process.execPath, ['-e', ''], { timeout: 20_000 })
+    assert.ok(typeof dead.pid === 'number' && dead.pid > 0)
+    const child = spawn(
+      process.execPath,
+      [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(dead.pid)],
+      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+    )
+    const exit = await new Promise<number | null>((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        resolve(null)
+      }, 8_000)
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        resolve(code)
+      })
+    })
+    assert.equal(exit, 0) // exited on its own within one interval, not killed
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'heartbeat.pid')), false)
+  })
+
+  test('heartbeat re-registers an unknown session with the full session-start body', async () => {
+    responses.set('/v1/hooks/heartbeat', { unknownSession: true })
+    responses.set('/v1/hooks/session-start', {})
+    const mark = hub.requests.length
+    const child = spawn(
+      process.execPath,
+      [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(process.pid)],
+      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+    )
+    try {
+      await waitFor(() => hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/session-start'))
+    } finally {
+      child.kill('SIGKILL')
+      rmSync(path.join(repo, '.switchboard', 'heartbeat.pid'), { force: true })
+    }
+    assert.ok(hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/heartbeat'))
+    const reg = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')!
+    const local = readJson(path.join(repo, '.switchboard', 'local.json'))
+    assert.equal(reg.body.sessionId, SID)
+    assert.equal(reg.body.cloneId, local.cloneId)
+    assert.equal(reg.body.machineToken, local.machineToken)
+    assert.equal(reg.body.humanName, 'Test Human')
+    assert.equal(reg.body.agentKind, 'claude-code')
+    assert.equal(reg.body.workBranch, gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'))
+    assert.equal(typeof reg.body.baseSha, 'string')
+    responses.delete('/v1/hooks/heartbeat')
   })
 
   test('hook modes exit 0 silently when the hub is down', async () => {
