@@ -32,6 +32,8 @@ import {
   coolAlpha,
   layoutFor,
   makeBody,
+  pinnedCount,
+  releaseAllPins,
   resolveOverlaps,
   seedPosition,
   stepLayout,
@@ -39,7 +41,24 @@ import {
   type Layout,
   type Spring,
 } from '../board/src/physics.ts'
-import { PATH_LABEL_ZOOM, placeLabels, rectHitsDisc, rectsOverlap, type Disc } from '../board/src/labels.ts'
+import {
+  HIT_RADIUS_K,
+  NODE_ID_ATTR,
+  NODE_SELECTOR,
+  RELEASE_SLOP_PX,
+  nodeIdFromTarget,
+  releaseTargetId,
+} from '../board/src/pointer.ts'
+import {
+  CARD_MARGIN,
+  CARD_TOP_MARGIN,
+  PATH_LABEL_ZOOM,
+  placeCard,
+  placeLabels,
+  rectHitsDisc,
+  rectsOverlap,
+  type Disc,
+} from '../board/src/labels.ts'
 import {
   PROGRESS_MARK,
   SEVERITY_MARK,
@@ -846,6 +865,154 @@ test('resolveOverlaps separates a stack deterministically and never displaces a 
   pinned[0]!.pinned = true
   resolveOverlaps(pinned, cfg)
   assert.deepEqual({ x: pinned[0]!.x, y: pinned[0]!.y }, { x: 0, y: 0 })
+})
+
+// ---- releasing a pin -------------------------------------------------------------
+//
+// A drag pins a node out of the force layout, and for a while nothing could ever unpin
+// one: the `<g>` carried the double-click handler, but pressing a node captures the
+// pointer on the `<svg>`, and Chrome then retargets that pointer's compatibility mouse
+// events — dblclick included — at the capturing element. The only dblclick the document
+// ever saw was `svg.graph-svg`, so the handler on the node never ran and a dragged node
+// stayed frozen until the page was reloaded. These cover the resolution that replaced it.
+
+/** A stand-in for the SVG element tree, closest() and all, so no DOM is needed here. */
+function fakeElement(nodeId: string | null): unknown {
+  const group = nodeId === null ? null : { getAttribute: (name: string) => (name === NODE_ID_ATTR ? nodeId : null) }
+  return { closest: (selector: string) => (selector === NODE_SELECTOR ? group : null) }
+}
+
+test('a double-click released by an unlabelled target still finds the node that was pressed', () => {
+  const press = { nodeId: 'node-session', x: 640, y: 360 }
+
+  // What Chrome actually delivers after a drag: the dblclick target is the capturing
+  // <svg>, which carries no data-node-id at all.
+  const retargeted = fakeElement(null)
+  assert.equal(nodeIdFromTarget(retargeted), null)
+  assert.equal(
+    releaseTargetId({ targetNodeId: nodeIdFromTarget(retargeted), press, x: 641, y: 359, slop: RELEASE_SLOP_PX }),
+    'node-session',
+    'a retargeted double-click has to fall back to the press, or a pinned node can never be released',
+  )
+
+  // A target that does name a node always wins over the remembered press.
+  assert.equal(nodeIdFromTarget(fakeElement('node-task')), 'node-task')
+  assert.equal(
+    releaseTargetId({ targetNodeId: 'node-task', press, x: 640, y: 360, slop: RELEASE_SLOP_PX }),
+    'node-task',
+  )
+
+  // The fallback is bounded: a double-click on open canvas after a drag releases nothing.
+  assert.equal(
+    releaseTargetId({ targetNodeId: null, press, x: 640 + RELEASE_SLOP_PX + 1, y: 360, slop: RELEASE_SLOP_PX }),
+    null,
+  )
+  assert.equal(
+    releaseTargetId({ targetNodeId: null, press, x: 640, y: 360 + RELEASE_SLOP_PX + 1, slop: RELEASE_SLOP_PX }),
+    null,
+  )
+  // Pressing the background clears the press, so nothing is inherited from an old drag.
+  assert.equal(releaseTargetId({ targetNodeId: null, press: null, x: 640, y: 360, slop: RELEASE_SLOP_PX }), null)
+
+  // Nothing element-shaped, nothing resolved.
+  assert.equal(nodeIdFromTarget(null), null)
+  assert.equal(nodeIdFromTarget({}), null)
+  assert.equal(nodeIdFromTarget('svg'), null)
+})
+
+test('a drag pins a node and the release path hands it back to the layout', () => {
+  // The component's own bodies map: pin one the way a drag does, then release it the way
+  // the double-click handler does, and assert the physics stops holding it still.
+  const bodies = new Map<string, Body>([
+    ['node-session', makeBody('node-session', 260)],
+    ['node-task', makeBody('node-task', 260)],
+  ])
+  const dragged = bodies.get('node-session')!
+  dragged.pinned = true
+  assert.equal(pinnedCount(bodies.values()), 1)
+
+  const released = releaseTargetId({
+    targetNodeId: nodeIdFromTarget(fakeElement(null)),
+    press: { nodeId: 'node-session', x: 100, y: 100 },
+    x: 100,
+    y: 100,
+    slop: RELEASE_SLOP_PX,
+  })
+  const body = released === null ? undefined : bodies.get(released)
+  assert.ok(body, 'the double-click resolved to no body at all')
+  body.pinned = false
+
+  assert.equal(pinnedCount(bodies.values()), 0)
+  const at = { x: body.x, y: body.y }
+  const list = [...bodies.values()]
+  for (let i = 0; i < 120; i += 1) stepLayout(list, [], DEFAULT_PHYSICS, 1 / 60)
+  assert.notDeepEqual({ x: body.x, y: body.y }, at, 'the released node is still frozen out of the force layout')
+})
+
+test('release-all is the way out when every node has been dragged', () => {
+  // The second affordance: a double-click is a gesture with no affordance of its own, so
+  // the hint rail offers a button whenever anything is pinned, and it clears all of them.
+  const bodies = new Map<string, Body>(
+    ['a', 'b', 'c'].map((id) => [id, makeBody(id, 260)] as const),
+  )
+  assert.equal(pinnedCount(bodies.values()), 0)
+  assert.equal(releaseAllPins(bodies.values()), 0, 'a board with no pins offered a release button')
+
+  for (const b of bodies.values()) b.pinned = true
+  assert.equal(pinnedCount(bodies.values()), 3)
+  assert.equal(releaseAllPins(bodies.values()), 3)
+  assert.equal(pinnedCount(bodies.values()), 0)
+  for (const b of bodies.values()) assert.equal(b.pinned, false)
+})
+
+test('the floating card flips clear of the node it describes, never over it', () => {
+  // The card used to flip against the node centre plus its radius, so a left-flipped card
+  // landed on top of its own node — and then ate the clicks meant for it.
+  const viewport = { w: 1280, h: 720 }
+  const card = { w: 340, h: 260 }
+  // What the surface passes: the hit circle's radius, not the glyph's. Anything covering
+  // the hit circle takes the node's clicks, and a card is the only thing big enough to.
+  const sr = 30 * HIT_RADIUS_K
+  for (let sx = 60; sx <= 1240; sx += 20) {
+    const p = placeCard({ sx, sy: 360, sr, w: card.w, h: card.h, viewport })
+    const clear = p.left >= sx + sr || p.left + card.w <= sx - sr
+    assert.ok(clear, `a card at sx=${sx} covered its node: left=${p.left} width=${card.w}`)
+    assert.ok(
+      p.left >= CARD_MARGIN && p.left + card.w <= viewport.w - CARD_MARGIN,
+      `a card at sx=${sx} left the viewport`,
+    )
+  }
+
+  // The specific regression: a node close enough to the right edge to force the flip.
+  const flipped = placeCard({ sx: 1180, sy: 360, sr, w: card.w, h: card.h, viewport })
+  assert.equal(flipped.side, 'left')
+  assert.ok(flipped.left + card.w <= 1180 - sr, 'the flipped card still overlaps the node')
+
+  // Vertical clamping is unchanged: never under the top rail, never off the bottom.
+  assert.equal(placeCard({ sx: 200, sy: 0, sr, w: card.w, h: card.h, viewport }).top, CARD_TOP_MARGIN)
+  assert.equal(
+    placeCard({ sx: 200, sy: 5000, sr, w: card.w, h: card.h, viewport }).top,
+    viewport.h - card.h - CARD_MARGIN,
+  )
+
+  // A card wider than the room beside it stays on screen: half a card off the edge of the
+  // projector is worse than an overlap, so this is the one case where covering is right.
+  const cramped = placeCard({ sx: 200, sy: 360, sr, w: 340, h: 260, viewport: { w: 400, h: 720 } })
+  assert.ok(cramped.left >= CARD_MARGIN && cramped.left + 340 <= 400 - CARD_MARGIN)
+})
+
+test('the node group renders the attribute the release resolver reads', () => {
+  // The resolver and the markup are the two halves of one contract; nothing else would
+  // catch them drifting apart, because a stale attribute fails silently as a dead gesture.
+  const src = fs.readFileSync(path.join(HUB_ROOT, 'board', 'src', 'components', 'graph.tsx'), 'utf8')
+  assert.match(src, /\[NODE_ID_ATTR\]: n\.id/, 'the node group no longer writes its id from NODE_ID_ATTR')
+  assert.equal(NODE_ID_ATTR, 'data-node-id')
+  assert.equal(NODE_SELECTOR, '[data-node-id]')
+  // The handler has to sit on the surface that receives the retargeted dblclick.
+  assert.match(src, /onDoubleClick=\{\(e\) => \{\s*releasePin\(/, 'the release handler left the <svg>')
+  // The hit circle and the card's clearance are one number, read from one place.
+  assert.match(src, /r=\{n\.radius \* HIT_RADIUS_K\}/, 'the hit circle stopped using HIT_RADIUS_K')
+  assert.match(src, /sr=\{node\.radius \* HIT_RADIUS_K \* cam\.k\}/, 'the card stopped clearing the hit circle')
 })
 
 test('annealing stops the frame loop even when the layout cannot relax', () => {

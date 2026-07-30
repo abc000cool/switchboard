@@ -9,9 +9,10 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { Store, emptyState } from '../src/state.ts'
+import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
-import { HubRepo } from '../src/sync/git.ts'
+import { DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
 import { runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
 import { performRevert } from '../src/sync/revert.ts'
@@ -292,6 +293,95 @@ test('revert path: green revert lands, task returns to open, room hears a findin
   assert.equal(again.result, 'error')
 })
 
+// REGRESSION: the green revert path called returnTaskToPool, which patches only
+// {status, claimedBy}. liveSha, commitRange, summary and handoffPacket were left
+// exactly as the sync had written them, so the moment an operator confirmed a revert
+// the pinned card read `status: open` next to `live sha: <sha>` and "1 file merged to
+// switchboard/live at <sha>." — a false statement about the repository, on a board
+// whose whole contract is §16 factual state, and in the handoff packet the NEXT
+// claimant reads. hub_get_board carried the same stale fields to agents.
+test('a reverted task carries no merge bookkeeping: no liveSha, no commitRange, no stale handoff', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const synced = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(synced.result, 'green')
+
+  // What a green sync writes, and what the card renders unconditionally.
+  const afterSync = store.state.tasks['T-01']!
+  const mergedSha = afterSync.liveSha
+  assert.ok(mergedSha, 'the sync recorded a live sha')
+  assert.ok(afterSync.commitRange, 'the sync recorded a commit range')
+  assert.match(String(afterSync.summary), /merged to switchboard\/live/)
+  store.mutate(
+    'task.update',
+    { taskId: 'T-01', patch: { handoffPacket: `T-01 is done: 1 file merged to switchboard/live at ${mergedSha!.slice(0, 8)}.` } },
+    T0,
+  )
+
+  const out = await performRevert(deps, { taskId: 'T-01', invoker: 'the board', reason: 'broke checkout on staging' })
+  assert.equal(out.result, 'green')
+
+  const reverted = store.state.tasks['T-01']!
+  assert.equal(reverted.status, 'open')
+  assert.equal(reverted.claimedBy, null)
+  assert.equal(reverted.liveSha, undefined, 'the card still states a live sha for reverted work')
+  assert.equal(reverted.commitRange, undefined, 'the card still states a commit range for reverted work')
+  assert.equal(reverted.handoffPacket, undefined, 'the next claimant would read a packet about work that is gone')
+
+  // The summary is replaced rather than merely dropped: an open task with no summary
+  // says nothing, and what happened here is a fact worth stating.
+  assert.ok(reverted.summary)
+  assert.doesNotMatch(String(reverted.summary), /merged to/)
+  assert.match(String(reverted.summary), /reverted out of switchboard\/live/)
+  assert.match(String(reverted.summary), new RegExp(mergedSha!.slice(0, 8)))
+  assert.match(String(reverted.summary), /none of this task's work is on the branch/)
+
+  // And the claim is true of the repository, not just of the record: the reverted
+  // files are gone from the live tree.
+  const tree = await fx.repo.listTree()
+  assert.ok(!tree.includes('src/a.ts') && !tree.includes('src/b.ts'))
+
+  // A re-claim of the returned task inherits nothing stale: the packet a dependent
+  // would have been handed came from exactly these fields.
+  createTask(store, { id: 'T-DEP', title: 'Depends on the reverted work', area: 'backend', dependsOn: ['T-01'] }, T0)
+  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done' } }, T0)
+  const claim = claimTask(store, 'sessB', 'T-DEP', T0, () => 'lease-dep')
+  assert.equal(claim.ok, true)
+  assert.equal(claim.ok === true ? claim.handoffPacket : 'unset', undefined, 'a reverted task still handed over a packet')
+})
+
+// The bookkeeping is deleted, not set to undefined: `{liveSha: undefined}` serializes
+// to `{}` in the WAL, so a task.update patch would have let every cleared field
+// reappear on replay while the branch no longer carried the commits.
+test('the cleared merge bookkeeping stays cleared across a WAL replay', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const walPath = path.join(fx.root, 'revert-wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }), wal)
+  seedBoard(store, fx)
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })).result, 'green')
+  assert.ok(store.state.tasks['T-01']!.liveSha)
+  assert.equal((await performRevert(deps, { taskId: 'T-01', invoker: 'the board', reason: 'staging' })).result, 'green')
+  wal.close()
+
+  const replayed = new Store(emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  const task = replayed.state.tasks['T-01']!
+  assert.equal(task.status, 'open')
+  assert.equal(task.liveSha, undefined, 'the live sha came back on replay')
+  assert.equal(task.commitRange, undefined, 'the commit range came back on replay')
+  assert.equal(task.handoffPacket, undefined, 'the handoff packet came back on replay')
+  assert.match(String(task.summary), /reverted out of switchboard\/live/)
+})
+
 test('revert red path: failing gate holds the revert, live and task state unchanged', async () => {
   const fx = makeFixture()
   await readyRepo(fx)
@@ -458,6 +548,9 @@ test('git that blocks is stopped by the timeout and reported as a plain failure,
     baseBranch: 'main',
     liveBranch: 'switchboard/live',
     gitTimeoutMs: 1_200,
+    // A clone is a NETWORK verb, so it runs under the network ceiling — not the
+    // plumbing one. Both are set here because a hang has to be stopped either way.
+    gitNetworkTimeoutMs: 1_200,
   })
 
   const previous = process.env.GIT_SSH_COMMAND
@@ -475,6 +568,65 @@ test('git that blocks is stopped by the timeout and reported as a plain failure,
   assert.equal(cloned.ok, false)
   assert.ok(elapsed < 8_000, `the blocked clone must be stopped by the timeout (took ${elapsed}ms)`)
   assert.match(cloned.ok === false ? cloned.reason : '', /exceeded its 1s hub timeout/)
+})
+
+// REGRESSION: the 20s ceiling used to cover the network verbs too, with no way to
+// raise it — nothing in production ever set gitTimeoutMs. A repo that takes longer
+// than 20s to clone made `[hub] fatal: the clone ... could not be established` and
+// exit(1), so the hub never listened; a live-branch push past 20s turned every
+// task-boundary sync into 'error', which retains the lease and leaves the task in
+// progress on every retry. The ceilings are now three, and all three are config.
+test('a network verb runs under its own ceiling, tunable and separate from local plumbing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-gitnet-'))
+  // Local plumbing is fast and the network verb is slow: exactly the shape a large
+  // monorepo or a cold uplink has, and the one a single ceiling cannot express.
+  const slow = path.join(root, 'slow-ssh.sh')
+  fs.writeFileSync(slow, '#!/bin/sh\nsleep 3\n', { mode: 0o755 })
+
+  // Defaults first: the network ceiling is the higher one, out of the box.
+  assert.ok(
+    DEFAULT_GIT_NETWORK_TIMEOUT_MS > DEFAULT_GIT_TIMEOUT_MS,
+    'a clone/fetch/push ceiling that equals the rev-parse ceiling is the bug',
+  )
+
+  const previous = process.env.GIT_SSH_COMMAND
+  process.env.GIT_SSH_COMMAND = slow
+  try {
+    // A hub configured for a slow remote: plumbing stays tight, the clone gets room.
+    const patient = new HubRepo({
+      remote: 'ssh://git@switchboard.invalid/repo.git',
+      dataDir: path.join(root, 'patient'),
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+      gitTimeoutMs: 500,
+      gitNetworkTimeoutMs: 20_000,
+    })
+    assert.equal(patient.networkTimeout, 20_000)
+    const started = Date.now()
+    const cloned = await patient.ensureClone()
+    const elapsed = Date.now() - started
+    // The 6s transport outlives the 500ms plumbing ceiling: under the old single
+    // ceiling this clone was killed, and the hub exited before it ever listened.
+    assert.ok(elapsed > 1_500, `the clone was cut short at ${elapsed}ms by the plumbing ceiling`)
+    assert.equal(cloned.ok, false, 'the fixture remote does not exist, so the clone still fails')
+    assert.doesNotMatch(cloned.ok === false ? cloned.reason : '', /hub timeout/)
+
+    // And the ceiling is a ceiling: a low one still stops a hanging network verb.
+    const impatient = new HubRepo({
+      remote: 'ssh://git@switchboard.invalid/repo.git',
+      dataDir: path.join(root, 'impatient'),
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+      gitTimeoutMs: 800,
+      gitNetworkTimeoutMs: 800,
+    })
+    const cutOff = await impatient.ensureClone()
+    assert.equal(cutOff.ok, false)
+    assert.match(cutOff.ok === false ? cutOff.reason : '', /exceeded its 1s hub timeout/)
+  } finally {
+    if (previous === undefined) delete process.env.GIT_SSH_COMMAND
+    else process.env.GIT_SSH_COMMAND = previous
+  }
 })
 
 test('every git call carries the non-interactive guards, so a credential prompt cannot happen', async () => {

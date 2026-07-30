@@ -1,15 +1,16 @@
 // Board serving (spec §24, ARCHITECTURE §9): static SPA bundle, the SSE snapshot
 // stream, and the three human actions — all gated by the capability key printed at
-// hub start. Snapshots are sanitized: machine tokens and slow-path caches never
-// leave the process.
+// hub start, through the ONE shared comparison in ./capability.ts. Snapshots are
+// sanitized: machine tokens, slow-path caches and the git remote URL never leave
+// the process.
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { HubState } from '../types.ts'
 import type { Store } from '../state.ts'
+import { capabilityKeyMatches } from './capability.ts'
 
 /** First existing candidate wins; none existing falls back to the first (503s per file). */
 export function firstExistingDir(candidates: string[]): string {
@@ -30,21 +31,42 @@ const HEARTBEAT_MS = 15_000
 const MAX_ACTION_BODY = 64 * 1024
 
 /**
+ * The repo facts the board is allowed to see. `remote` is deliberately absent: the
+ * hub holds push access to the live branch, and ARCHITECTURE §6 names the ordinary
+ * deployment as "a fine-grained deploy token or the operator's own credentials" —
+ * i.e. `--repo https://<token>@github.com/org/repo.git`. That string is a credential,
+ * and every SSE frame goes to whoever holds a paste-able `#k=` link on a projector.
+ * The board renders `name` and `liveBranch` and nothing else, so nothing is lost.
+ */
+export type BoardRepo = Pick<HubState['repo'], 'name' | 'baseBranch' | 'liveBranch'>
+
+/**
  * What the board is allowed to see: HubState minus credentials and model caches. This is
  * also the board's entire data supply — the node graph, every panel and every hover card
  * derive from these fields alone, so a field the graph needs is added to HubState rather
  * than computed here.
  */
-export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches'>
+export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches' | 'repo'> & { repo: BoardRepo }
 
 /** One SSE `snapshot` frame: `at` is the hub clock the client animates TTLs against. */
 export type SnapshotFrame = { at: number; snapshot: BoardSnapshot }
 
+/**
+ * The one redaction of `repo`, exported so every consumer that ships repo facts
+ * outward — the SSE stream here and `hub_get_board` in index.ts — shares it rather
+ * than each remembering to drop the same field.
+ */
+export function sanitizeRepo(repo: HubState['repo']): BoardRepo {
+  return { name: repo.name, baseBranch: repo.baseBranch, liveBranch: repo.liveBranch }
+}
+
 // Omission is by rest-destructure, not an allow-list, so a new HubState field reaches the
-// board automatically; board.test.ts asserts the resulting key set both ways.
+// board automatically; board.test.ts asserts the resulting key set both ways. `repo` is
+// the one field re-narrowed rather than passed through, because one of its members is a
+// credential rather than state (see BoardRepo).
 export function sanitizeForBoard(state: HubState): BoardSnapshot {
-  const { machineTokens: _machineTokens, caches: _caches, ...visible } = state
-  return visible
+  const { machineTokens: _machineTokens, caches: _caches, repo, ...visible } = state
+  return { ...visible, repo: sanitizeRepo(repo) }
 }
 
 export type BoardActionBody = {
@@ -72,12 +94,6 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   '/board/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/board/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/board/board.css': { file: 'board.css', type: 'text/css; charset=utf-8' },
-}
-
-function keyMatches(url: URL, boardKey: string): boolean {
-  const provided = Buffer.from(url.searchParams.get('k') ?? '', 'utf8')
-  const expected = Buffer.from(boardKey, 'utf8')
-  return provided.length === expected.length && timingSafeEqual(provided, expected)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -244,7 +260,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 405, 'The board stream is served over GET.')
           return true
         }
-        if (!keyMatches(url, deps.boardKey)) {
+        if (!capabilityKeyMatches(url, deps.boardKey)) {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
@@ -257,7 +273,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 405, 'Board actions are accepted over POST.')
           return true
         }
-        if (!keyMatches(url, deps.boardKey)) {
+        if (!capabilityKeyMatches(url, deps.boardKey)) {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }

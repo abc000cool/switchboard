@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { emptyState, Store } from '../src/state.ts'
+import { createSessionIdentity } from '../src/identity.ts'
 import { registerSession } from '../src/sessions.ts'
 import { createTask } from '../src/tasks.ts'
 import { releaseLease } from '../src/leases.ts'
@@ -117,10 +118,16 @@ const fakeBoard = {
   buildStatus: 'unknown',
 }
 
+// Mirrors index.ts: one HMAC secret behind every session's MCP key. The seed states
+// a session its own key; `keyOf` is the test's stand-in for reading that seed.
+const sessionIdentity = createSessionIdentity('mcp-test-session-secret')
+const keyOf = (sessionId: string): string => sessionIdentity.keyFor(sessionId)
+
 const deps: McpDeps = {
   store,
   newId,
   now: () => (clockNow += 10),
+  sessionIdentity,
   performSync: async (args) => {
     syncCalls.push(args)
     if (nextSyncOutcome === 'red') return { result: 'red' }
@@ -646,32 +653,42 @@ test('a token-less or unknown-token connection still serves the tool list (proje
       const schema = tool.inputSchema as { properties?: Record<string, { description?: string }> }
       assert.ok(schema.properties?.sessionId, `${tool.name} has no sessionId argument`)
       assert.match(String(schema.properties.sessionId.description), /identifies the caller/)
+      // The identity pair is advertised on EVERY tool, not just the read-only ones:
+      // a state-changing tool that only advertised the id would be telling agents to
+      // present the readable half alone.
+      assert.ok(schema.properties?.sessionKey, `${tool.name} has no sessionKey argument`)
+      assert.match(String(schema.properties.sessionKey.description), /not readable from the board/)
     }
   }
 })
 
-test('a token-less call resolves identity from sessionId, and refuses factually without one', async () => {
+test('a token-less call resolves identity from the sessionId + sessionKey pair, and refuses factually without one', async () => {
   const tokenless = new Client({ name: 'mcp-test-tokenless', version: '1.0.0' })
   await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
   try {
     // No sessionId: the refusal states both halves (no token, no argument) and
-    // names the argument that resolves it.
+    // names the arguments that resolve it.
     const unresolved = await tokenless.callTool({ name: 'hub_get_board', arguments: {} })
     assert.equal(unresolved.isError, true)
     const unresolvedText = String((unresolved.content as { text: string }[])[0]?.text)
     assert.match(unresolvedText, /No machine token is present/)
     assert.match(unresolvedText, /sessionId argument/)
+    assert.match(unresolvedText, /sessionKey/)
     assert.doesNotMatch(unresolvedText, /\byou\b|please|do not/i)
 
-    // A registered, live session id: the call proceeds exactly as a bound one.
-    const board = await tokenless.callTool({ name: 'hub_get_board', arguments: { sessionId: SESS_A } })
+    // A registered, live session's own id AND key: the call proceeds exactly as a
+    // bound one. This is the §5b first-session path, intact.
+    const board = await tokenless.callTool({
+      name: 'hub_get_board',
+      arguments: { sessionId: SESS_A, sessionKey: keyOf(SESS_A) },
+    })
     assert.equal(board.isError, undefined)
     assert.deepEqual(board.structuredContent, fakeBoard)
 
     // An unregistered id refuses without inventing a session.
     const unknown = await tokenless.callTool({
       name: 'hub_get_board',
-      arguments: { sessionId: 'ffffffff-9999-9999-9999-999999999999' },
+      arguments: { sessionId: 'ffffffff-9999-9999-9999-999999999999', sessionKey: keyOf(SESS_A) },
     })
     assert.equal(unknown.isError, true)
     assert.match(String((unknown.content as { text: string }[])[0]?.text), /No session ffffffff is registered/)
@@ -681,7 +698,12 @@ test('a token-less call resolves identity from sessionId, and refuses factually 
     const noticesBefore = noticesFor(SESS_A).length
     const note = await tokenless.callTool({
       name: 'hub_send_note',
-      arguments: { sessionId: SESS_B, text: 'pricing fixture needs a variant', toSessionId: SESS_A },
+      arguments: {
+        sessionId: SESS_B,
+        sessionKey: keyOf(SESS_B),
+        text: 'pricing fixture needs a variant',
+        toSessionId: SESS_A,
+      },
     })
     assert.deepEqual((note.structuredContent as { recipientSessionIds: string[] }).recipientSessionIds, [SESS_A])
     const relayed = noticesFor(SESS_A).slice(noticesBefore).find((n) => /pricing fixture/.test(n.message))
@@ -689,6 +711,105 @@ test('a token-less call resolves identity from sessionId, and refuses factually 
     assert.match(relayed.message, /^Note from Maya's session: /)
   } finally {
     await tokenless.close()
+  }
+})
+
+// REGRESSION: a session id is a NAME, not a credential. Every agent is handed its own
+// id at SessionStart and hub_get_board reports peers' ids in heldScopes, so an id that
+// authorised by itself let any reachable client become any peer — and the reachable
+// escalation was not a read: hub_release_scope{taskDone} runs that peer's task-boundary
+// sync, squash-merging its branch onto the live branch and pushing to origin. That is
+// the capability ops.ts withholds from agents and /v1/ops gates behind the board key.
+test('a peer session id alone takes nothing: no key, wrong key and a peer key are all refused', async () => {
+  const tokenless = new Client({ name: 'mcp-test-escalation', version: '1.0.0' })
+  await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
+
+  const T_PEER = 'T-PEER'
+  createTask(store, { id: T_PEER, title: 'Peer work', area: 'backend' }, clockNow)
+  store.mutate('task.update', { taskId: T_PEER, patch: { status: 'in_progress', claimedBy: SESS_B } }, clockNow)
+  store.mutate('session.task', { sessionId: SESS_B, taskId: T_PEER }, clockNow)
+  const peerLeaseId = 'lease-peer-escalation'
+  store.mutate(
+    'lease.create',
+    {
+      lease: {
+        id: peerLeaseId,
+        sessionId: SESS_B,
+        humanId: 'maya',
+        taskId: T_PEER,
+        paths: ['ui/consumer.ts'],
+        status: 'held',
+        grantedAt: clockNow,
+        expiresAt: clockNow + 600_000,
+        intent: 'half-finished, not shippable',
+        editCount: 3,
+        deferredEdits: [],
+      },
+    },
+    clockNow,
+  )
+  const syncsBefore = syncCalls.length
+
+  try {
+    // The attacker's own id is legitimate, so it reads the board — and the board
+    // reports the peer's session id, exactly as before. That is the whole point:
+    // reading the id is not the vulnerability; the id authorising was.
+    const board = await tokenless.callTool({
+      name: 'hub_get_board',
+      arguments: { sessionId: SESS_A, sessionKey: keyOf(SESS_A) },
+    })
+    assert.equal(board.isError, undefined)
+
+    // Three shapes of the same attempt on the peer's scope, all refused.
+    const attempts = [
+      { label: 'no key at all', args: { sessionId: SESS_B, taskDone: true } },
+      { label: 'a guessed key', args: { sessionId: SESS_B, sessionKey: 'not-the-right-key', taskDone: true } },
+      // The caller's OWN key never travels: it is bound to its own id, not to any id.
+      { label: "the caller's own key", args: { sessionId: SESS_B, sessionKey: keyOf(SESS_A), taskDone: true } },
+    ]
+    for (const attempt of attempts) {
+      const res = await tokenless.callTool({ name: 'hub_release_scope', arguments: attempt.args })
+      assert.equal(res.isError, true, `${attempt.label} was accepted`)
+      const text = String((res.content as { text: string }[])[0]?.text)
+      assert.match(text, /does not match the key that session holds/, attempt.label)
+      // The refusal is the same line in all three cases — it is not an oracle for
+      // which half was wrong, nor for anything about the named session's state.
+      assert.doesNotMatch(text, /Maya|in progress|lease/i, attempt.label)
+    }
+
+    // Nothing moved: no sync ran, the lease is still held, the task is still Maya's.
+    assert.equal(syncCalls.length, syncsBefore, 'a refused call must not run the peer task-boundary sync')
+    assert.equal(store.state.leases[peerLeaseId]?.status, 'held')
+    assert.equal(store.state.tasks[T_PEER]?.status, 'in_progress')
+    assert.equal(store.state.tasks[T_PEER]?.claimedBy, SESS_B)
+
+    // And the key that DOES work is the peer's own: the fix closes an escalation,
+    // it does not close the legitimate token-less path.
+    const own = await tokenless.callTool({
+      name: 'hub_release_scope',
+      arguments: { sessionId: SESS_B, sessionKey: keyOf(SESS_B), taskDone: true },
+    })
+    assert.equal(own.isError, undefined)
+    assert.equal((own.structuredContent as { released: boolean }).released, true)
+    assert.equal(syncCalls.length, syncsBefore + 1)
+  } finally {
+    await tokenless.close()
+  }
+})
+
+// The key is what a caller POSSESSES, so it must never be reachable by reading: it is
+// derived rather than stored, so it is in no snapshot, no notice and no activity entry.
+test('no session key appears anywhere in hub state or in a board snapshot', async () => {
+  const keys = Object.keys(store.state.sessions).map((id) => keyOf(id))
+  assert.ok(keys.length > 0)
+  const serialized = JSON.stringify(store.state)
+  for (const key of keys) {
+    assert.ok(!serialized.includes(key), 'a session key reached HubState')
+  }
+  const board = await client.callTool({ name: 'hub_get_board', arguments: {} })
+  const boardText = JSON.stringify(board.structuredContent) + JSON.stringify(board.content)
+  for (const key of keys) {
+    assert.ok(!boardText.includes(key), 'a session key reached hub_get_board')
   }
 })
 
@@ -704,7 +825,10 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
   const tokenless = new Client({ name: 'mcp-test-gone', version: '1.0.0' })
   await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
   try {
-    const gone = await tokenless.callTool({ name: 'hub_get_notices', arguments: { sessionId: SESS_GONE } })
+    const gone = await tokenless.callTool({
+      name: 'hub_get_notices',
+      arguments: { sessionId: SESS_GONE, sessionKey: keyOf(SESS_GONE) },
+    })
     assert.equal(gone.isError, true)
     assert.match(String((gone.content as { text: string }[])[0]?.text), /Rui's session is recorded as gone/)
   } finally {
@@ -716,7 +840,7 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
   const noticesBefore = noticesFor(SESS_A).length
   const note = await client.callTool({
     name: 'hub_send_note',
-    arguments: { sessionId: SESS_B, text: 'token binding wins', toSessionId: SESS_B },
+    arguments: { sessionId: SESS_B, sessionKey: keyOf(SESS_B), text: 'token binding wins', toSessionId: SESS_B },
   })
   assert.deepEqual((note.structuredContent as { recipientSessionIds: string[] }).recipientSessionIds, [SESS_B])
   const relayed = store.state.notices.find((n) => /token binding wins/.test(n.message))

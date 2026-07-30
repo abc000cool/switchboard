@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DEFAULT_GIT_MERGE_TIMEOUT_MS, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS } from './sync/git.ts'
 
 /**
  * Load KEY=VALUE lines from an env file into process.env, without a dependency and
@@ -47,11 +48,19 @@ export type HubConfig = {
   buildCmd?: string
   testCmd?: string
   gateTimeoutMs: number
+  /** Ceiling for local git plumbing (rev-parse, ls-tree, diff, checkout). */
+  gitTimeoutMs: number
+  /** Ceiling for the network verbs (clone, fetch, push) — a cold monorepo is not a 20s job. */
+  gitNetworkTimeoutMs: number
+  /** Ceiling for merge and revert, which read and rewrite the whole tree. */
+  gitMergeTimeoutMs: number
   repoKey: string
   dataDir: string
   walPath: string
   clonePath: string
   boardKey: string
+  /** HMAC secret behind per-session MCP keys (identity.ts). Never leaves the process. */
+  sessionSecret: string
 }
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -68,14 +77,37 @@ export function repoKeyFrom(remote: string): string {
   return `${name}-${hash}`
 }
 
-/** The board capability key survives restarts so the projector URL stays valid. */
-function loadOrCreateBoardKey(dataDir: string): string {
-  const keyPath = path.join(dataDir, 'board.key')
-  if (fs.existsSync(keyPath)) return fs.readFileSync(keyPath, 'utf8').trim()
+/**
+ * A secret that survives restarts, kept at <data-dir>/<file> with mode 0600.
+ *
+ * A BLANK file counts as absent and is regenerated. An interrupted first write, a
+ * full disk, a restored backup or an operator `: > board.key` all leave a zero-byte
+ * file, and an empty key is not a weak key — it is the absence of a check at every
+ * call site that compares against it. Regenerating costs a stale projector URL;
+ * keeping the blank costs the gate.
+ */
+function loadOrCreateSecret(dataDir: string, file: string): string {
+  const keyPath = path.join(dataDir, file)
+  if (fs.existsSync(keyPath)) {
+    let existing = ''
+    try {
+      existing = fs.readFileSync(keyPath, 'utf8').trim()
+    } catch {
+      existing = ''
+    }
+    if (existing.length > 0) return existing
+  }
   const key = crypto.randomBytes(18).toString('base64url')
   fs.mkdirSync(dataDir, { recursive: true })
   fs.writeFileSync(keyPath, key + '\n', { mode: 0o600 })
   return key
+}
+
+/** Positive integer from a flag, then an env var, else the default. */
+function msValue(argv: string[], flag: string, envName: string, fallback: number): number {
+  const raw = flagValue(argv, flag) ?? process.env[envName]
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
 export function loadConfig(argv: string[]): HubConfig {
@@ -99,10 +131,28 @@ export function loadConfig(argv: string[]): HubConfig {
     buildCmd: flagValue(argv, '--build') ?? process.env.SWITCHBOARD_BUILD_CMD,
     testCmd: flagValue(argv, '--test') ?? process.env.SWITCHBOARD_TEST_CMD,
     gateTimeoutMs: Number(flagValue(argv, '--gate-timeout-ms') ?? 5 * 60_000),
+    // The git ceilings are configuration, not constants: a 20s cap that covers the
+    // clone makes a large monorepo or a cold uplink a fatal startup, and a 20s cap
+    // over the live-branch push turns every task-boundary sync into an error that
+    // retains the lease. Both are tunable, and the network verbs default high.
+    gitTimeoutMs: msValue(argv, '--git-timeout-ms', 'SWITCHBOARD_GIT_TIMEOUT_MS', DEFAULT_GIT_TIMEOUT_MS),
+    gitNetworkTimeoutMs: msValue(
+      argv,
+      '--git-network-timeout-ms',
+      'SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS',
+      DEFAULT_GIT_NETWORK_TIMEOUT_MS,
+    ),
+    gitMergeTimeoutMs: msValue(
+      argv,
+      '--git-merge-timeout-ms',
+      'SWITCHBOARD_GIT_MERGE_TIMEOUT_MS',
+      DEFAULT_GIT_MERGE_TIMEOUT_MS,
+    ),
     repoKey,
     dataDir,
     walPath: path.join(dataDir, 'wal.jsonl'),
     clonePath: path.join(dataDir, 'repo'),
-    boardKey: loadOrCreateBoardKey(dataDir),
+    boardKey: loadOrCreateSecret(dataDir, 'board.key'),
+    sessionSecret: loadOrCreateSecret(dataDir, 'session.key'),
   }
 }

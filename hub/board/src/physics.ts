@@ -196,6 +196,28 @@ export function makeBody(
 }
 
 /**
+ * How many bodies a human has dropped out of the simulation. A pin is invisible from the
+ * physics' side — a pinned body simply stops moving — so the surface has to be able to
+ * count them to say so and to offer a way back.
+ */
+export function pinnedCount(bodies: Iterable<Body>): number {
+  let n = 0
+  for (const b of bodies) if (b.pinned) n += 1
+  return n
+}
+
+/** Hands every pinned body back to the force layout; returns how many were released. */
+export function releaseAllPins(bodies: Iterable<Body>): number {
+  let n = 0
+  for (const b of bodies) {
+    if (!b.pinned) continue
+    b.pinned = false
+    n += 1
+  }
+  return n
+}
+
+/**
  * Push overlapping pairs apart along the line between them, positionally — forces alone
  * only ever make overlap expensive, never impossible, and "unreadable pile of glyphs" is
  * exactly the failure a soft constraint permits. Displacement is shared by inverse mass,

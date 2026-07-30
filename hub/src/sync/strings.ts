@@ -24,6 +24,16 @@ export function reportedShaMissing(args: { branch: string; reportedSha: string; 
   return `origin/${args.branch} does not contain the last reported micro-commit ${args.reportedSha.slice(0, 8)} after repeated fetches: the session-branch push has not reached origin, or the branch history changed. The lease and the task are unchanged; the next release attempt syncs from the fetched tip ${args.tipSha.slice(0, 8)}`
 }
 
+/**
+ * Task summary after a landed revert (§7). The summary a green sync wrote ("1 file
+ * merged to switchboard/live at badffa97.") is a statement about the branch, and the
+ * revert made it false — the card, the seed and every handoff read it, so it is
+ * replaced rather than left standing next to `status: open`.
+ */
+export function revertedSummary(args: { liveBranch: string; revertedSha: string; revertSha: string }): string {
+  return `The squash ${args.revertedSha.slice(0, 8)} was reverted out of ${args.liveBranch} by ${args.revertSha.slice(0, 8)}; none of this task's work is on the branch.`
+}
+
 /** git revert came back empty (§7): the commit's changes are already absent from live. */
 export function revertAlreadyUndone(args: { taskId: string; sha: string; liveBranch: string }): string {
   return `commit ${args.sha.slice(0, 8)} (the ${args.taskId} squash) was already reverted on ${args.liveBranch}, so a new revert produces no changes. ${args.liveBranch} is unchanged, and ${args.taskId} deliberately remains done — its sync landed and stays on the record`

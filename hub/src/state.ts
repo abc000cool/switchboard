@@ -159,6 +159,19 @@ const mutators = {
     const t = s.tasks[p.taskId]
     if (t) Object.assign(t, p.patch)
   },
+  /**
+   * Drop the merge bookkeeping a green sync wrote (revert, §7). A `task.update`
+   * patch cannot do this: `{liveSha: undefined}` serializes to `{}` in the WAL, so
+   * the fields would reappear on replay while the branch no longer carries them.
+   * Deletion is the mutation, so it has to be its own kind.
+   */
+  'task.clearSyncRecord': (s: HubState, p: { taskId: string }) => {
+    const t = s.tasks[p.taskId]
+    if (!t) return
+    delete t.liveSha
+    delete t.commitRange
+    delete t.handoffPacket
+  },
 
   'contract.upsert': (s: HubState, p: { contract: Contract }) => {
     s.contracts[p.contract.id] = p.contract
