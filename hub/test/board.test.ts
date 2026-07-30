@@ -60,9 +60,12 @@ import {
   type Disc,
 } from '../board/src/labels.ts'
 import {
+  MAX_TROUBLES,
   PROGRESS_MARK,
+  RECENT_DENIAL_MS,
   SEVERITY_MARK,
   ambientCount,
+  crewFit,
   denialTally,
   denialsForSession,
   denialsOnPath,
@@ -71,6 +74,7 @@ import {
   isAmbient,
   noticeMark,
   noticeRowClass,
+  roomSummary,
 } from '../board/src/readouts.ts'
 import type { Graph, GraphNode } from '../board/src/graph.ts'
 
@@ -579,7 +583,7 @@ test('a contract yields define and consume edges to path nodes', () => {
   assert.equal(contract.id, contractNodeId('c-1'))
   assert.equal(contract.label, 'GET /v1/orders')
   assert.equal(contract.badge, 'proposed')
-  assert.equal(contract.pulse, true, 'an open proposal pulses on the map')
+  assert.equal(contract.pulse, false, 'a proposal is a state, not an event: contracts never pulse')
 
   const defines = graph.edges.filter((e) => e.kind === 'defines')
   assert.deepEqual(defines.map((e) => [e.source, e.target]), [
@@ -1428,4 +1432,194 @@ test('the built bundle carries the operator hatches, so the controls on the card
   // The three §24 human controls stay where they were.
   assert.ok(bundle.includes('/v1/board/actions'))
   for (const kind of ['resync', 'revert', 'note']) assert.ok(bundle.includes(kind), `${kind} control missing`)
+})
+
+// ---- the room line (board/src/readouts.ts) ----
+
+test('the room line names who holds what, task-holders first, and a session with nothing in its hands', () => {
+  const snapshot = snap({
+    sessions: {
+      's-1': gSession('s-1', 'Maya', { color: '#c4b5fd', currentTaskId: 'T-01' }),
+      's-2': gSession('s-2', 'Dev', { color: '#fda4af', currentTaskId: null }),
+      // A task already finished is not work in hand: the session reads as free.
+      's-3': gSession('s-3', 'Ansh', { color: '#86efac', status: 'idle', currentTaskId: 'T-02' }),
+      's-4': gSession('s-4', 'Nina', { status: 'gone', currentTaskId: null }),
+    },
+    tasks: {
+      'T-01': gTask('T-01', { title: 'Add variantId to the cart API', status: 'in_progress', claimedBy: 's-1' }),
+      'T-02': gTask('T-02', { status: 'done', claimedBy: 's-3' }),
+    },
+  })
+  const room = roomSummary(snapshot, GNOW)
+
+  assert.deepEqual(
+    room.crew.map((c) => [c.human, c.taskId, c.taskTitle]),
+    [
+      ['Maya', 'T-01', 'Add variantId to the cart API'],
+      ['Dev', null, null],
+      ['Ansh', null, null],
+    ],
+    'holders lead, then the free sessions by liveness; a gone session is not crew',
+  )
+  assert.equal(room.working, 1)
+  assert.equal(room.crew[0]!.color, '#c4b5fd', 'each name carries its own session color')
+})
+
+test('the room line states what is wrong right now, most alarming first, and says so when nothing is', () => {
+  const clear = roomSummary(snap({ sessions: { 's-1': gSession('s-1', 'Maya') } }), GNOW)
+  assert.deepEqual(clear.troubles, [])
+  assert.equal(clear.ok, true)
+  assert.equal(clear.state, 'nothing blocked', 'a clear board says so rather than saying nothing')
+
+  const bad = roomSummary(
+    snap({
+      buildStatus: 'failing',
+      sessions: {
+        's-1': gSession('s-1', 'Maya'),
+        's-2': gSession('s-2', 'Dev', { status: 'stale' }),
+      },
+      tasks: { 'T-03': gTask('T-03', { status: 'blocked' }) },
+      denials: [
+        gDenial('d-1', { at: GNOW - 10_000 }),
+        // Older than the window: the rail's running tally owns this one, not the line.
+        gDenial('d-2', { at: GNOW - RECENT_DENIAL_MS - 1 }),
+      ],
+    }),
+    GNOW,
+  )
+  assert.deepEqual(bad.troubles, ['1 denial in the last minute', 'build failing', '1 task blocked'])
+  assert.equal(bad.troubles.length, MAX_TROUBLES, 'the line never grows past its cap')
+  assert.equal(bad.ok, false)
+  assert.equal(bad.state, '1 denial in the last minute · build failing · 1 task blocked')
+
+  const many = roomSummary(
+    snap({ denials: [gDenial('d-1', { at: GNOW }), gDenial('d-2', { at: GNOW - 1 })] }),
+    GNOW,
+  )
+  assert.deepEqual(many.troubles, ['2 denials in the last minute'], 'counts are pluralised')
+})
+
+test('nothing on the map moves except a live session, a running task and a conflict', () => {
+  const snapshot = snap({
+    sessions: {
+      's-1': gSession('s-1', 'Maya'),
+      's-2': gSession('s-2', 'Dev', { status: 'idle' }),
+      's-3': gSession('s-3', 'Ansh', { status: 'stale' }),
+    },
+    tasks: {
+      'T-01': gTask('T-01', { status: 'in_progress', claimedBy: 's-1' }),
+      'T-02': gTask('T-02', { status: 'open' }),
+      'T-03': gTask('T-03', { status: 'blocked', claimedBy: 's-2' }),
+      'T-04': gTask('T-04', { status: 'done', claimedBy: 's-2' }),
+    },
+    contracts: {
+      'c-1': gContract('c-1', { lifecycle: 'proposed' }),
+      'c-2': gContract('c-2', { lifecycle: 'changed' }),
+    },
+    leases: { 'l-1': gLease('l-1', 's-1', ['src/api/cart.ts']) },
+    notices: [
+      gNotice({
+        id: 'n-1',
+        kind: 'semantic_conflict',
+        toSessionId: 's-2',
+        relatedSessionId: 's-1',
+        at: GNOW - 1000,
+      }),
+    ],
+  })
+  const graph = buildGraph(snapshot, GNOW)
+
+  const moving = graph.nodes.filter((n) => n.pulse).map((n) => n.id)
+  assert.deepEqual(moving.sort(), [sessionNodeId('s-1'), taskNodeId('T-01')].sort())
+  assert.ok(
+    graph.nodes.filter((n) => n.kind === 'contract').every((n) => !n.pulse),
+    'a proposal is a state, not an event — decoration that pulses for a settling window is not motion with meaning',
+  )
+  assert.ok(graph.nodes.filter((n) => n.kind === 'path').every((n) => !n.pulse))
+
+  const flowing = graph.edges.filter((e) => e.flow).map((e) => e.kind).sort()
+  assert.deepEqual(flowing, ['claims', 'conflict'], 'only the claim on a running task and a conflict march')
+  assert.ok(
+    graph.edges.filter((e) => e.kind === 'claims' && !e.flow).every((e) => e.target !== taskNodeId('T-01')),
+    'a claim on a task that is not running is a still line',
+  )
+})
+
+test('the room line spends its width on names before titles, and never runs to two lines', () => {
+  // A 1280 projector with the panels closed: three people fit with their titles.
+  assert.deepEqual(crewFit(1256, 3), { shown: 3, withTitles: true })
+  // The same width with twelve: every title truncated to four characters would be pixels
+  // spent on nothing, so the titles come off and the names get the room instead.
+  const crowded = crewFit(1256, 12)
+  assert.equal(crowded.withTitles, false)
+  assert.ok(crowded.shown >= 5 && crowded.shown < 12, 'some names shown, the rest a count')
+  // A narrow strip between two open panels still states at least one person.
+  assert.equal(crewFit(320, 9).shown >= 1, true)
+  // Nobody is dropped when everybody fits.
+  assert.deepEqual(crewFit(2400, 4), { shown: 4, withTitles: true })
+})
+
+test('a claim pulls tighter than a dependency, without closing the gap a label needs', () => {
+  const graph = buildGraph(
+    snap({
+      sessions: { 's-1': gSession('s-1', 'Maya', { currentTaskId: 'T-02' }) },
+      tasks: {
+        'T-01': gTask('T-01'),
+        'T-02': gTask('T-02', { status: 'in_progress', claimedBy: 's-1', dependsOn: ['T-01'] }),
+      },
+      leases: { 'l-1': gLease('l-1', 's-1', ['src/api/cart.ts']) },
+    }),
+    GNOW,
+  )
+  const byKind = (kind: string): number => graph.edges.find((e) => e.kind === kind)!.length
+  assert.ok(
+    byKind('claims') < byKind('depends'),
+    'a claim must pull tighter than a dependency, or the map answers "what depends on what" before "who is on what"',
+  )
+  // And clear of the separation the collision solver enforces for a session and a task
+  // (34 + 22 collide pad, 25 + 20, plus 16 padding = 117). Quoting the claim at that floor
+  // was tried: it settles the pair touching, which reads beautifully at three sessions and
+  // squeezes a name off the map at twelve, because labels are placed in the gaps between
+  // glyphs. The pairing is carried by the edge's weight instead.
+  assert.ok(byKind('claims') > 117 + 10, 'a claimed task must not settle flush against its session')
+})
+
+test('a session boxed in on every side still gets its name, out past the ring the leader line covers', () => {
+  // One session at the centre of a wall of glyphs: every candidate slot inside the near
+  // rings lands on one of them. A path tag may go missing in a crowd like this; a person's
+  // name may not, so sessions carry one ring further out than any other kind.
+  const boxedIn = gSession('s-boxed', 'Maya')
+  const graph = buildGraph(snap({ sessions: { 's-boxed': boxedIn } }), GNOW)
+  const node = graph.nodes[0]!
+  const cx = 640
+  const cy = 400
+  const pos = new Map([[node.id, { x: cx, y: cy }]])
+  const discs: Disc[] = [{ id: node.id, x: cx, y: cy, r: node.radius + 5 }]
+  // Two concentric walls of blockers covering every direction inside the far ring.
+  for (const ring of [78, 122]) {
+    for (let deg = 0; deg < 360; deg += 20) {
+      const r = (deg * Math.PI) / 180
+      discs.push({
+        id: `blocker-${ring}-${deg}`,
+        x: cx + Math.cos(r) * (node.radius + ring),
+        y: cy + Math.sin(r) * (node.radius + ring),
+        r: 30,
+      })
+    }
+  }
+  const placed = placeLabels({
+    nodes: graph.nodes,
+    pos,
+    discs,
+    k: 1,
+    area: { x: 0, y: 0, w: 1280, h: 800 },
+    keepIds: new Set(),
+    measure,
+  })
+  const label = placed.find((l) => l.node.id === node.id)
+  assert.ok(label, 'the session lost its name to the crowd')
+  for (const d of discs) {
+    if (d.id === node.id) continue
+    assert.ok(!rectHitsDisc(label.box, d), 'the name was placed on top of a glyph')
+  }
 })

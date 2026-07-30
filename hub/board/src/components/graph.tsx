@@ -17,7 +17,7 @@
 // force field and the camera fit are sized to that rectangle.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
+import type { PointerEvent as ReactPointerEvent, ReactElement } from 'react'
 import { neighborhood, type EdgeKind, type Graph, type GraphNode, type NodeKind } from '../graph.ts'
 import {
   LABEL_ASCENT,
@@ -219,16 +219,8 @@ function NodeGlyph({ node }: { node: GraphNode }) {
         {node.state === 'changed' && (
           <polygon points={`0,${-d * 0.42} ${d * 0.42},0 0,${d * 0.42} ${-d * 0.42},0`} fill="#0d0d11" />
         )}
-        {node.pulse && (
-          <polygon
-            points={`0,${-(d + 9)} ${d + 9},0 0,${d + 9} ${-(d + 9)},0`}
-            fill="none"
-            stroke={node.color}
-            strokeWidth={2}
-            vectorEffect="non-scaling-stroke"
-            className="ring pulse"
-          />
-        )}
+        {/* A proposal has no ring: contracts never pulse (graph.ts), because a state that
+            can hold for a whole settling window is not an event. */}
       </>
     )
   }
@@ -241,6 +233,14 @@ function NodeGlyph({ node }: { node: GraphNode }) {
     </>
   )
 }
+
+/** The shape vocabulary, drawn once on the empty board so the full one needs no legend. */
+const EMPTY_KEY: { label: string; glyph: ReactElement }[] = [
+  { label: 'session', glyph: <circle r={10} /> },
+  { label: 'task', glyph: <rect x={-9} y={-9} width={18} height={18} rx={4} /> },
+  { label: 'contract', glyph: <polygon points="0,-11 11,0 0,11 -11,0" /> },
+  { label: 'leased path', glyph: <rect x={-13} y={-6} width={26} height={12} rx={4} /> },
+]
 
 export function GraphSurface({
   graph,
@@ -549,6 +549,61 @@ export function GraphSurface({
   const sessionCount = Object.keys(snapshot.sessions).length
   const pinned = pinnedCount(bodiesRef.current.values())
 
+  // Edge geometry, resolved once per frame. Three things read it: the casing layer (a dark
+  // stroke under the edges that carry meaning, so a crossing reads as over-and-under
+  // instead of a junction), the edge layer, and the conflict layer above both — a denial
+  // is the one edge that must never be the thing under something else.
+  type DrawnEdge = {
+    id: string
+    kind: EdgeKind
+    d: string
+    cls: string
+    marker: string | undefined
+    title: string
+    faded: boolean
+  }
+  const drawn: DrawnEdge[] = []
+  for (const e of graph.edges) {
+    const a = bodiesRef.current.get(e.source)
+    const b = bodiesRef.current.get(e.target)
+    const na = nodeById.get(e.source)
+    const nb = nodeById.get(e.target)
+    if (!a || !b || !na || !nb) continue
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist
+    const uy = dy / dist
+    const x1 = a.x + ux * (na.radius + 3)
+    const y1 = a.y + uy * (na.radius + 3)
+    const x2 = b.x - ux * (nb.radius + (e.directed ? 12 : 3))
+    const y2 = b.y - uy * (nb.radius + (e.directed ? 12 : 3))
+    const bow = e.kind === 'conflict' ? 46 : 0
+    const faded = focusSet !== null && !(focusSet.has(e.source) && focusSet.has(e.target))
+    drawn.push({
+      id: e.id,
+      kind: e.kind,
+      d:
+        bow === 0
+          ? `M ${x1} ${y1} L ${x2} ${y2}`
+          : `M ${x1} ${y1} Q ${(x1 + x2) / 2 - uy * bow} ${(y1 + y2) / 2 + ux * bow} ${x2} ${y2}`,
+      cls: ['edge', `edge-${e.kind}`, e.flow ? 'flow' : '', faded ? 'faded' : '', hoverId === e.source || hoverId === e.target ? 'lit' : '']
+        .filter(Boolean)
+        .join(' '),
+      marker:
+        e.kind === 'depends'
+          ? 'url(#arrow-dep)'
+          : e.kind === 'defines' || e.kind === 'consumes'
+            ? 'url(#arrow-contract)'
+            : undefined,
+      title: `${na.label} → ${nb.label} · ${e.label}`,
+      faded,
+    })
+  }
+  /** The two kinds a room traces by eye; the rest are context and stay hairlines. */
+  const CASED: ReadonlySet<EdgeKind> = new Set<EdgeKind>(['claims', 'depends'])
+  const conflicts = drawn.filter((d) => d.kind === 'conflict')
+
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
   if (focusNode) cardNodes.push({ node: focusNode, interactive: true })
@@ -614,55 +669,36 @@ export function GraphSurface({
         />
 
         <g transform={`translate(${viewport.w / 2} ${viewport.h / 2}) scale(${cam.k}) translate(${-cam.cx} ${-cam.cy})`}>
+          <g className="layer-casings">
+            {drawn.map((e) =>
+              CASED.has(e.kind) && !e.faded ? (
+                <path key={`${e.id}~casing`} className="edge-casing" d={e.d} vectorEffect="non-scaling-stroke" />
+              ) : null,
+            )}
+          </g>
+
           <g className="layer-edges">
-            {graph.edges.map((e) => {
-              const a = bodiesRef.current.get(e.source)
-              const b = bodiesRef.current.get(e.target)
-              const na = nodeById.get(e.source)
-              const nb = nodeById.get(e.target)
-              if (!a || !b || !na || !nb) return null
-              const dx = b.x - a.x
-              const dy = b.y - a.y
-              const d = Math.hypot(dx, dy) || 1
-              const ux = dx / d
-              const uy = dy / d
-              const x1 = a.x + ux * (na.radius + 3)
-              const y1 = a.y + uy * (na.radius + 3)
-              const x2 = b.x - ux * (nb.radius + (e.directed ? 12 : 3))
-              const y2 = b.y - uy * (nb.radius + (e.directed ? 12 : 3))
-              const bow = e.kind === 'conflict' ? 46 : 0
-              const path =
-                bow === 0
-                  ? `M ${x1} ${y1} L ${x2} ${y2}`
-                  : `M ${x1} ${y1} Q ${(x1 + x2) / 2 - uy * bow} ${(y1 + y2) / 2 + ux * bow} ${x2} ${y2}`
-              const faded = focusSet !== null && !(focusSet.has(e.source) && focusSet.has(e.target))
-              const cls = [
-                'edge',
-                `edge-${e.kind}`,
-                e.flow ? 'flow' : '',
-                faded ? 'faded' : '',
-                hoverId === e.source || hoverId === e.target ? 'lit' : '',
-              ]
-                .filter(Boolean)
-                .join(' ')
-              return (
-                <path
-                  key={e.id}
-                  className={cls}
-                  d={path}
-                  vectorEffect="non-scaling-stroke"
-                  markerEnd={
-                    e.kind === 'depends'
-                      ? 'url(#arrow-dep)'
-                      : e.kind === 'defines' || e.kind === 'consumes'
-                        ? 'url(#arrow-contract)'
-                        : undefined
-                  }
-                >
-                  <title>{`${na.label} → ${nb.label} · ${e.label}`}</title>
+            {drawn.map((e) =>
+              e.kind === 'conflict' ? null : (
+                <path key={e.id} className={e.cls} d={e.d} vectorEffect="non-scaling-stroke" markerEnd={e.marker}>
+                  <title>{e.title}</title>
                 </path>
-              )
-            })}
+              ),
+            )}
+          </g>
+
+          {/* Above every other edge, and drawn twice: a wide breathing wash that says
+              "here" from the back of the room, and the crisp marching dashes on top of it
+              that say what it is. A refusal is the one thing on this map that has to win. */}
+          <g className="layer-conflicts">
+            {conflicts.map((e) => (
+              <g key={e.id} className={e.faded ? 'conflict faded' : 'conflict'}>
+                <path className="edge-conflict-wash" d={e.d} vectorEffect="non-scaling-stroke" />
+                <path className={e.cls} d={e.d} vectorEffect="non-scaling-stroke">
+                  <title>{e.title}</title>
+                </path>
+              </g>
+            ))}
           </g>
 
           <g className="layer-nodes">
@@ -752,6 +788,18 @@ export function GraphSurface({
           <div className="graph-empty-sub">
             Nodes appear here as sessions register, tasks are claimed, leases are taken, and contracts are parsed from{' '}
             {snapshot.repo.liveBranch}.
+          </div>
+          {/* The wait is the one moment nothing is competing for the screen, so the empty
+              board spends it teaching the four shapes the full one is made of. */}
+          <div className="graph-empty-key">
+            {EMPTY_KEY.map((k) => (
+              <div className="empty-key-item" key={k.label}>
+                <svg className="empty-key-glyph" viewBox="-16 -16 32 32" aria-hidden="true">
+                  {k.glyph}
+                </svg>
+                <span>{k.label}</span>
+              </div>
+            ))}
           </div>
           <div className="graph-empty-meta mono">
             {snapshot.repo.name} · rev {snapshot.rev} · build {snapshot.buildStatus} · the snapshot stream is connected
