@@ -25,7 +25,22 @@ import {
   sessionNodeId,
   taskNodeId,
 } from '../board/src/graph.ts'
-import { DEFAULT_PHYSICS, makeBody, seedPosition, stepLayout } from '../board/src/physics.ts'
+import {
+  ALPHA_MIN,
+  DEFAULT_PHYSICS,
+  boundsOf,
+  coolAlpha,
+  layoutFor,
+  makeBody,
+  resolveOverlaps,
+  seedPosition,
+  stepLayout,
+  type Body,
+  type Layout,
+  type Spring,
+} from '../board/src/physics.ts'
+import { PATH_LABEL_ZOOM, placeLabels, rectHitsDisc, rectsOverlap, type Disc } from '../board/src/labels.ts'
+import type { Graph, GraphNode } from '../board/src/graph.ts'
 
 const HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SECRET_TOKEN = 'SECRET-MACHINE-TOKEN-a1b2c3'
@@ -672,12 +687,307 @@ test('coincident bodies separate deterministically, and a pinned body never move
   assert.equal(pinned.vy, 0)
 })
 
-test('no layout or graph source reaches for Math.random or an ambient clock', () => {
+test('no layout, label or graph source reaches for Math.random or an ambient clock', () => {
   // Comments are stripped first: the prose in these modules names the very APIs it forbids.
   const stripComments = (src: string): string => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-  for (const file of ['graph.ts', 'physics.ts']) {
+  for (const file of ['graph.ts', 'physics.ts', 'labels.ts']) {
     const code = stripComments(fs.readFileSync(path.join(HUB_ROOT, 'board', 'src', file), 'utf8'))
     assert.doesNotMatch(code, /Math\.random/, `${file} would make the board non-reproducible`)
     assert.doesNotMatch(code, /Date\.now|performance\.now/, `${file} must take time as a parameter`)
   }
+})
+
+// ---- layout scale, collision and the frame-loop contract ----
+
+/** A board-shaped graph: three sessions with held paths, four tasks, three contracts. */
+function fixtureGraph(): Graph {
+  return buildGraph(
+    snap({
+      sessions: {
+        's-1': gSession('s-1', 'Maya', { color: '#c4b5fd' }),
+        's-2': gSession('s-2', 'Dev', { color: '#fca5a5' }),
+        's-3': gSession('s-3', 'Ansh', { color: '#6ee7b7' }),
+      },
+      leases: {
+        'l-1': gLease('l-1', 's-1', ['src/api/cart.ts']),
+        'l-2': gLease('l-2', 's-2', ['src/ui/CartWidget.tsx']),
+        'l-3': gLease('l-3', 's-3', ['src/ui/Spinner.tsx']),
+      },
+      tasks: {
+        'T-01': gTask('T-01'),
+        'T-02': gTask('T-02', { dependsOn: ['T-01'] }),
+        'T-03': gTask('T-03'),
+        'T-04': gTask('T-04'),
+      },
+      contracts: {
+        'c-1': gContract('c-1', { name: 'CartItem', definedIn: 'src/api/cart.ts', lifecycle: 'proposed' }),
+        'c-2': gContract('c-2', {
+          name: 'CartWidgetProps',
+          definedIn: 'src/ui/CartWidget.tsx',
+          consumedBy: ['src/api/cart.ts'],
+        }),
+        'c-3': gContract('c-3', { name: 'Order', definedIn: 'src/api/checkout.ts', lifecycle: 'implemented' }),
+      },
+    }),
+    GNOW,
+  )
+}
+
+const COLLIDE_PAD: Record<GraphNode['kind'], number> = { session: 22, task: 20, contract: 20, path: 16 }
+
+/** Mirrors what GraphSurface does per frame, minus React: bodies, springs, anneal, sleep. */
+function settle(
+  graph: Graph,
+  width: number,
+  height: number,
+  maxSteps = 3000,
+): { bodies: Body[]; layout: Layout; steps: number; slept: boolean } {
+  const layout = layoutFor({ count: graph.nodes.length, width, height })
+  const bodies = graph.nodes.map((n) =>
+    makeBody(n.id, layout.spreadX, { session: 2.6, task: 1.5, contract: 1.3, path: 0.7 }[n.kind], n.radius + COLLIDE_PAD[n.kind], layout.spreadY),
+  )
+  const springs: Spring[] = graph.edges.map((e) => ({
+    a: e.source,
+    b: e.target,
+    length: e.length * layout.springScale,
+    stiffness: 1,
+  }))
+  let alpha = 1
+  for (let i = 0; i < maxSteps; i += 1) {
+    const energy = stepLayout(bodies, springs, layout.physics, 1 / 60, alpha)
+    alpha = coolAlpha(alpha, 1 / 60)
+    if ((energy < layout.physics.sleepEnergy && i > 20) || alpha < ALPHA_MIN) {
+      return { bodies, layout, steps: i + 1, slept: true }
+    }
+  }
+  return { bodies, layout, steps: maxSteps, slept: false }
+}
+
+function minGap(bodies: Body[]): number {
+  let worst = Infinity
+  for (let i = 0; i < bodies.length; i += 1) {
+    for (let j = i + 1; j < bodies.length; j += 1) {
+      const a = bodies[i]!
+      const b = bodies[j]!
+      worst = Math.min(worst, Math.hypot(a.x - b.x, a.y - b.y) - a.radius - b.radius)
+    }
+  }
+  return worst
+}
+
+test('layoutFor sizes the force field to the target rectangle and to the population', () => {
+  const small = layoutFor({ count: 14, width: 1280, height: 600 })
+  const wide = layoutFor({ count: 14, width: 1920, height: 960 })
+  assert.ok(wide.physics.boundX > small.physics.boundX, 'a wider viewport must widen the box')
+  assert.ok(wide.physics.boundY > small.physics.boundY, 'a taller viewport must heighten the box')
+  assert.ok(wide.spacing > small.spacing, 'more room per node means more spacing')
+
+  // The whole point of defect 1: the field has to know how many nodes share it.
+  const crowded = layoutFor({ count: 56, width: 1280, height: 600 })
+  assert.ok(crowded.spacing < small.spacing, 'four times the nodes must not keep the same spacing')
+  assert.ok(crowded.physics.repulsion < small.physics.repulsion)
+  assert.equal(crowded.physics.boundX, small.physics.boundX, 'the box is the viewport, not the population')
+})
+
+test('a settled layout spreads across its target rectangle instead of collapsing into a blob', () => {
+  const graph = fixtureGraph()
+  for (const [w, h] of [
+    [1280, 600],
+    [1920, 960],
+  ]) {
+    const { bodies, slept } = settle(graph, w!, h!)
+    assert.ok(slept, `layout at ${w}x${h} never reached sleep`)
+    const b = boundsOf(bodies, 0)!
+    const bw = b.maxX - b.minX
+    const bh = b.maxY - b.minY
+    assert.ok(bw > w! * 0.6, `layout at ${w}x${h} used only ${bw.toFixed(0)}px of ${w}px across`)
+    assert.ok(bh > h! * 0.6, `layout at ${w}x${h} used only ${bh.toFixed(0)}px of ${h}px down`)
+    assert.ok(bw < w! * 1.15 && bh < h! * 1.15, 'the layout escaped its box')
+  }
+})
+
+test('the overlap solver leaves a settled layout with no two node discs touching', () => {
+  const graph = fixtureGraph()
+  const { bodies, layout } = settle(graph, 1280, 600)
+  assert.ok(
+    minGap(bodies) >= layout.physics.collisionPadding - 0.5,
+    `nodes rested ${minGap(bodies).toFixed(1)}px apart, inside the ${layout.physics.collisionPadding}px clearance`,
+  )
+})
+
+test('resolveOverlaps separates a stack deterministically and never displaces a pinned body', () => {
+  const cfg = { ...DEFAULT_PHYSICS, collisionPadding: 20, collisionPasses: 4 }
+  const stack = (): Body[] => [
+    { ...makeBody('a', 0, 1, 30), x: 0, y: 0 },
+    { ...makeBody('b', 0, 1, 30), x: 2, y: 0 },
+    { ...makeBody('c', 0, 1, 30), x: -1, y: 1 },
+  ]
+  const one = stack()
+  const two = stack()
+  resolveOverlaps(one, cfg)
+  resolveOverlaps(two, cfg)
+  assert.deepEqual(one.map((b) => [b.x, b.y]), two.map((b) => [b.x, b.y]))
+  assert.ok(minGap(one) >= -0.5, `a resolved stack still overlaps by ${(-minGap(one)).toFixed(1)}px`)
+
+  const pinned = stack()
+  pinned[0]!.pinned = true
+  resolveOverlaps(pinned, cfg)
+  assert.deepEqual({ x: pinned[0]!.x, y: pinned[0]!.y }, { x: 0, y: 0 })
+})
+
+test('annealing stops the frame loop even when the layout cannot relax', () => {
+  // Forty nodes crammed into a phone-sized box: the overlap solver runs forever, so only
+  // the cooling schedule can end the frame loop. This is the no-pinned-CPU contract.
+  const layout = layoutFor({ count: 40, width: 320, height: 240 })
+  const bodies = Array.from({ length: 40 }, (_, i) => makeBody(`n-${i}`, layout.spreadX, 1, 48, layout.spreadY))
+  let alpha = 1
+  let steps = 0
+  for (let i = 0; i < 3000; i += 1) {
+    const energy = stepLayout(bodies, [], layout.physics, 1 / 60, alpha)
+    alpha = coolAlpha(alpha, 1 / 60)
+    steps = i + 1
+    if ((energy < layout.physics.sleepEnergy && i > 20) || alpha < ALPHA_MIN) break
+  }
+  assert.ok(alpha < ALPHA_MIN || steps < 3000, 'the jammed layout never went to sleep')
+  assert.ok(steps < 600, `sleep took ${steps} frames — the cooling schedule is not bounding it`)
+  for (const b of bodies) assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y))
+})
+
+test('a spring shorter than its two discs cannot pull them into each other', () => {
+  const cfg = { ...DEFAULT_PHYSICS, collisionPadding: 18 }
+  const a = { ...makeBody('a', 0, 1, 40), x: -300, y: 0 }
+  const b = { ...makeBody('b', 0, 1, 40), x: 300, y: 0 }
+  const springs: Spring[] = [{ a: 'a', b: 'b', length: 1, stiffness: 4 }]
+  for (let i = 0; i < 600; i += 1) stepLayout([a, b], springs, cfg, 1 / 60)
+  assert.ok(
+    Math.hypot(a.x - b.x, a.y - b.y) >= 40 + 40 + 18 - 0.5,
+    'a rest length under the disc separation crushed the two nodes together',
+  )
+})
+
+test('boundsOf covers the glyphs, not just the node centres', () => {
+  const body = { ...makeBody('a', 0, 1, 40), x: 100, y: -50 }
+  assert.deepEqual(boundsOf([body], 10), { minX: 50, minY: -100, maxX: 150, maxY: 0 })
+})
+
+// ---- label placement (board/src/labels.ts) ----
+
+/** Deterministic stand-in for canvas text metrics: the browser passes the real thing. */
+const measure = (text: string): number => text.length * 8.6
+
+function labelScene(graph: Graph, w: number, h: number) {
+  const { bodies } = settle(graph, w, h)
+  const pos = new Map<string, { x: number; y: number }>()
+  const discs: Disc[] = []
+  for (const b of bodies) {
+    const node = graph.nodes.find((n) => n.id === b.id)!
+    const p = { x: b.x + w / 2, y: b.y + h / 2 }
+    pos.set(b.id, p)
+    discs.push({ id: b.id, x: p.x, y: p.y, r: node.radius + 5 })
+  }
+  return { pos, discs, area: { x: 0, y: 0, w, h } }
+}
+
+test('a placed label never lands on another node, and never on another label', () => {
+  const graph = fixtureGraph()
+  const { pos, discs, area } = labelScene(graph, 1280, 600)
+  const placed = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  assert.ok(placed.length > 0)
+  for (const label of placed) {
+    for (const d of discs) {
+      if (d.id === label.node.id) continue
+      assert.ok(
+        !rectHitsDisc(label.box, d),
+        `label "${label.text}" was drawn over node ${d.id}`,
+      )
+    }
+  }
+  for (let i = 0; i < placed.length; i += 1) {
+    for (let j = i + 1; j < placed.length; j += 1) {
+      assert.ok(
+        !rectsOverlap(placed[i]!.box, placed[j]!.box),
+        `labels "${placed[i]!.text}" and "${placed[j]!.text}" overlap`,
+      )
+    }
+  }
+})
+
+test('sessions and tasks keep their labels; path tags are what a crowd costs', () => {
+  const graph = fixtureGraph()
+  const { pos, discs, area } = labelScene(graph, 1280, 600)
+  const placed = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  const labelled = new Set(placed.map((l) => l.node.id))
+  for (const n of graph.nodes) {
+    if (n.kind === 'session' || n.kind === 'task') {
+      assert.ok(labelled.has(n.id), `${n.kind} ${n.label} lost its label`)
+    }
+  }
+})
+
+test('zoomed out, a free path node drops its label and a held one keeps it', () => {
+  const graph = fixtureGraph()
+  const { pos, discs, area } = labelScene(graph, 1280, 600)
+  const k = PATH_LABEL_ZOOM - 0.1
+  const placed = placeLabels({ nodes: graph.nodes, pos, discs, k, area, keepIds: new Set(), measure })
+  const shown = new Set(placed.map((l) => l.node.id))
+  const paths = graph.nodes.filter((n) => n.kind === 'path')
+  const free = paths.filter((n) => n.state === 'free')
+  const held = paths.filter((n) => n.state === 'held')
+  assert.ok(free.length > 0 && held.length > 0, 'fixture must have both a free and a held path')
+  for (const n of free) assert.ok(!shown.has(n.id), `free path ${n.label} shouted at low zoom`)
+  for (const n of held) assert.ok(shown.has(n.id), `held path ${n.label} went silent`)
+  // Hovering one brings it back regardless of zoom.
+  const hovered = placeLabels({
+    nodes: graph.nodes,
+    pos,
+    discs,
+    k,
+    area,
+    keepIds: new Set([free[0]!.id]),
+    measure,
+  })
+  assert.ok(hovered.some((l) => l.node.id === free[0]!.id))
+  // Below the badge zoom the state word goes, but the name stays.
+  const tiny = placeLabels({ nodes: graph.nodes, pos, discs, k: 0.5, area, keepIds: new Set(), measure })
+  assert.ok(tiny.length > 0)
+  assert.ok(tiny.every((l) => l.badge === ''))
+})
+
+test('label placement is deterministic and stays inside the area the panels leave', () => {
+  const graph = fixtureGraph()
+  const { pos, discs } = labelScene(graph, 1280, 600)
+  // The panels are open: the graph's usable strip starts 300px in and ends 300px early.
+  const area = { x: 300, y: 40, w: 680, h: 520 }
+  const first = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  const second = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area, keepIds: new Set(), measure })
+  assert.deepEqual(
+    first.map((l) => [l.node.id, l.box.x, l.box.y, l.anchor]),
+    second.map((l) => [l.node.id, l.box.x, l.box.y, l.anchor]),
+  )
+  // A label under a panel is an invisible label: none is placed outside the strip at all.
+  for (const l of first) {
+    assert.ok(
+      l.box.x >= area.x && l.box.x + l.box.w <= area.x + area.w,
+      `label "${l.text}" spilled horizontally out of the strip the panels left`,
+    )
+    assert.ok(
+      l.box.y >= area.y && l.box.y + l.box.h <= area.y + area.h,
+      `label "${l.text}" spilled vertically out of the strip the panels left`,
+    )
+  }
+})
+
+test('a graph squeezed into a panel-narrowed column spends its pixels on names, not state words', () => {
+  const graph = fixtureGraph()
+  const { pos, discs } = labelScene(graph, 1280, 600)
+  const roomy = { x: 0, y: 0, w: 1280, h: 600 }
+  const column = { x: 440, y: 60, w: 430, h: 600 }
+  const wide = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area: roomy, keepIds: new Set(), measure })
+  const tight = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area: column, keepIds: new Set(), measure })
+  assert.ok(wide.some((l) => l.badge !== ''), 'a roomy board should show state words')
+  assert.ok(tight.every((l) => l.badge === ''), 'a narrow column kept the state words and lost the room')
+  assert.ok(
+    tight.filter((l) => l.node.kind === 'path' && l.node.state === 'free').length === 0,
+    'free path tags should be the first thing a narrow column drops',
+  )
 })

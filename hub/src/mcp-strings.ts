@@ -23,6 +23,24 @@ export function sessionNotRegistered(sessionId: string): string {
   return `No session ${sessionId.slice(0, 8)} is registered with this hub.`
 }
 
+/**
+ * The `sessionId` argument every hub_* tool accepts. It is the identity path for a
+ * connection opened from the committed project-scope .mcp.json, which carries no
+ * per-clone machine token (see the header of mcp.ts for the trust posture).
+ */
+export const SESSION_ID_ARGUMENT =
+  "The calling session's id, as stated in the SessionStart context. It identifies the caller on a connection that carries no machine token."
+
+/** Token-less connection with no sessionId argument: state both halves of the fact. */
+export function sessionArgumentMissing(tokenReason: string): string {
+  return `${tokenReason} No sessionId argument was presented either. Every hub_* tool accepts the calling session's id as an optional sessionId argument, and the SessionStart context of each session states that id.`
+}
+
+/** A gone session holds no leases and drains no notices — it identifies nothing (§22). */
+export function sessionIsGone(humanName: string): string {
+  return `${humanName}'s session is recorded as gone. The hub_* tools act for sessions that are still live.`
+}
+
 export function noUndeliveredNotices(): string {
   return 'No undelivered notices exist for this session.'
 }

@@ -230,7 +230,7 @@ async function hubGet(hubUrl, pathName, timeoutMs = HUB_TIMEOUT_MS) {
 
 // src/init.ts
 import { copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync, writeFileSync as writeFileSync3 } from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/claudemd.ts
@@ -267,10 +267,15 @@ function switchboardClaudeMdSection(args) {
     "  again.",
     "- `hub_resync` pulls the latest `switchboard/live` at a safe point.",
     "",
-    "If the `hub_*` tools are missing from this session, registration happened during this",
-    "session's start and they load from the next session in this clone. Meanwhile the CLI",
-    "reaches the same hub: `switchboard status --sessions` reads the board, and",
-    '`switchboard task "<title>"` puts a task on it.',
+    "If a `hub_*` tool answers that it cannot identify the calling session, pass this",
+    "session's id as the `sessionId` argument \u2014 the SessionStart context states it, and",
+    "every `hub_*` tool accepts it.",
+    "",
+    "If the `hub_*` tools are missing from this session entirely, this clone predates the",
+    "committed `.mcp.json`; registration happened during this session's start and they load",
+    "from the next session here. Meanwhile the CLI reaches the same hub:",
+    '`switchboard status --sessions` reads the board, and `switchboard task "<title>"` puts a',
+    "task on it.",
     "",
     `Leave the \`switchboard/*\` branches to the hub \u2014 it merges them, and a human opens the`,
     `PR from \`switchboard/live\` to \`${args.baseBranch}\`.`,
@@ -315,8 +320,47 @@ function writeClaudeMd(root, args) {
   return existed ? "updated" : "created";
 }
 
+// src/mcpjson.ts
+import path4 from "node:path";
+var MCP_SERVER_NAME = "switchboard";
+function mcpJsonPath(root) {
+  return path4.join(root, ".mcp.json");
+}
+function mcpEndpoint(hubUrl) {
+  return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
+}
+function switchboardMcpServer(hubUrl) {
+  return { type: "http", url: mcpEndpoint(hubUrl) };
+}
+function mergeMcpJson(existing, hubUrl) {
+  const out = { ...existing ?? {} };
+  const servers = { ...out.mcpServers ?? {} };
+  servers[MCP_SERVER_NAME] = switchboardMcpServer(hubUrl);
+  out.mcpServers = servers;
+  return out;
+}
+function stripMcpJson(existing) {
+  if (existing === null) return null;
+  const out = { ...existing };
+  const servers = { ...out.mcpServers ?? {} };
+  delete servers[MCP_SERVER_NAME];
+  if (Object.keys(servers).length > 0) out.mcpServers = servers;
+  else delete out.mcpServers;
+  return Object.keys(out).length === 0 ? null : out;
+}
+
 // src/settings.ts
 var HOOK_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+var MCP_PERMISSION_RULE = `mcp__${MCP_SERVER_NAME}`;
+function withEntry(current, value) {
+  const list = Array.isArray(current) ? current.filter((v) => typeof v === "string") : [];
+  return list.includes(value) ? list : [...list, value];
+}
+function withoutEntry(current, value) {
+  const list = Array.isArray(current) ? current.filter((v) => typeof v === "string") : [];
+  const kept = list.filter((v) => v !== value);
+  return kept.length > 0 ? kept : null;
+}
 var HOOK_CMD_PREFIX = 'node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs';
 function command(mode, timeout) {
   return { type: "command", command: `${HOOK_CMD_PREFIX} ${mode}`, timeout };
@@ -373,6 +417,8 @@ function mergeSettings(existing, hubUrl) {
     hooks[event] = [...kept, ...groups];
   }
   out.hooks = hooks;
+  out.enabledMcpjsonServers = withEntry(out.enabledMcpjsonServers, MCP_SERVER_NAME);
+  out.permissions = { ...out.permissions ?? {}, allow: withEntry(out.permissions?.allow, MCP_PERMISSION_RULE) };
   return out;
 }
 function stripSwitchboardHooks(existing) {
@@ -384,13 +430,24 @@ function stripSwitchboardHooks(existing) {
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks;
   else delete out.hooks;
+  const enabled = withoutEntry(out.enabledMcpjsonServers, MCP_SERVER_NAME);
+  if (enabled) out.enabledMcpjsonServers = enabled;
+  else delete out.enabledMcpjsonServers;
+  if (out.permissions) {
+    const permissions = { ...out.permissions };
+    const allow = withoutEntry(out.permissions.allow, MCP_PERMISSION_RULE);
+    if (allow) permissions.allow = allow;
+    else delete permissions.allow;
+    if (Object.keys(permissions).length > 0) out.permissions = permissions;
+    else delete out.permissions;
+  }
   return out;
 }
 
 // src/init.ts
 var GITIGNORE_LINES = [".switchboard/local.json", ".switchboard/*.pid", ".switchboard/cache.json"];
 function settingsPath(root) {
-  return path4.join(root, ".claude", "settings.json");
+  return path5.join(root, ".claude", "settings.json");
 }
 function deriveRepoKey(root) {
   const remote = git(root, "remote", "get-url", "origin");
@@ -407,7 +464,7 @@ function findBundledHook() {
   return null;
 }
 function appendGitignore(root) {
-  const file = path4.join(root, ".gitignore");
+  const file = path5.join(root, ".gitignore");
   const current = existsSync3(file) ? readFileSync4(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
@@ -417,7 +474,7 @@ function appendGitignore(root) {
 }
 function runInit(args) {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args;
-  if (!existsSync3(path4.join(root, ".git"))) {
+  if (!existsSync3(path5.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
@@ -436,7 +493,7 @@ function runInit(args) {
   };
   writeJsonFile(configPath(root), config);
   mkdirSync2(switchboardDir(root), { recursive: true });
-  copyFileSync(hookBundle, path4.join(switchboardDir(root), "hook.mjs"));
+  copyFileSync(hookBundle, path5.join(switchboardDir(root), "hook.mjs"));
   const settingsFile = settingsPath(root);
   const existing = readJsonFile(settingsFile);
   if (existing === null && existsSync3(settingsFile)) {
@@ -445,25 +502,44 @@ function runInit(args) {
     console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
   }
   writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl));
+  const mcpFile = mcpJsonPath(root);
+  writeJsonFile(mcpFile, mergeMcpJson(readJsonFile(mcpFile), config.hubUrl));
   appendGitignore(root);
+  const ignoredMcp = git(root, "check-ignore", "-q", ".mcp.json").ok;
   const claudeMd = writeClaudeMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch });
   console.log(`switchboard installed in ${root}`);
   console.log(`  hub:        ${config.hubUrl}`);
   console.log(`  repoKey:    ${config.repoKey}`);
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`);
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
-  console.log(`  CLAUDE.md:  ${claudeMd} (${path4.relative(root, claudeMdPath(root))})`);
+  console.log(`  CLAUDE.md:  ${claudeMd} (${path5.relative(root, claudeMdPath(root))})`);
+  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`);
   console.log("");
   console.log("Next steps:");
-  console.log("  1. Commit .claude/settings.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.");
+  console.log("  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.");
   console.log("  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.");
   console.log("     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.");
+  if (ignoredMcp) {
+    console.log("");
+    console.log("  .mcp.json matches a .gitignore rule in this repo. It carries no secret and is");
+    console.log("  the only registration the FIRST session in a fresh clone can see, so a clone");
+    console.log("  without it starts with no hub_* tools. `git add -f .mcp.json` commits it anyway.");
+  }
   return 0;
 }
 function runUninstall(root) {
   const file = settingsPath(root);
   const existing = readJsonFile(file);
   if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing));
+  const mcpFile = mcpJsonPath(root);
+  const mcpExisting = readJsonFile(mcpFile);
+  let mcpRemoved = false;
+  if (mcpExisting !== null) {
+    const stripped = stripMcpJson(mcpExisting);
+    if (stripped === null) rmSync(mcpFile, { force: true });
+    else writeJsonFile(mcpFile, stripped);
+    mcpRemoved = true;
+  }
   const pid = Number(readPidRaw(heartbeatPidPath(root)));
   if (Number.isInteger(pid) && pid > 0) {
     try {
@@ -475,7 +551,7 @@ function runUninstall(root) {
   let guardRemoved = false;
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (gitDir.ok) {
-    const hookFile = path4.resolve(root, gitDir.out, "hooks", "pre-commit");
+    const hookFile = path5.resolve(root, gitDir.out, "hooks", "pre-commit");
     try {
       if (readFileSync4(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
         rmSync(hookFile, { force: true });
@@ -486,6 +562,7 @@ function runUninstall(root) {
   }
   const sectionRemoved = removeClaudeMd(root);
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`);
+  if (mcpRemoved) console.log(`The switchboard MCP server was removed from ${mcpFile}.`);
   if (guardRemoved) console.log("The switchboard pre-commit guard was removed from .git/hooks/.");
   if (sectionRemoved) console.log("The switchboard section was removed from CLAUDE.md.");
   console.log("The .gitignore entries and any switchboard/* git branches were left in place.");
@@ -502,7 +579,7 @@ function readPidRaw(file) {
 // src/reset.ts
 import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync2 } from "node:fs";
 import { spawnSync as spawnSync2 } from "node:child_process";
-import path5 from "node:path";
+import path6 from "node:path";
 import readline from "node:readline/promises";
 var CONFIRM_PROMPT = "reset deletes this clone's .switchboard/local.json + cache.json, stops the heartbeat,\nand deletes every local switchboard/* branch. Type y to continue: ";
 async function confirmInteractively() {
@@ -547,7 +624,7 @@ async function runReset(args) {
     console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
     return 1;
   }
-  if (!existsSync4(path5.join(root, ".git"))) {
+  if (!existsSync4(path6.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
@@ -577,7 +654,7 @@ async function runReset(args) {
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync4(file);
     rmSync2(file, { force: true });
-    console.log(`${existed ? "deleted" : "absent"}  ${path5.relative(root, file)}`);
+    console.log(`${existed ? "deleted" : "absent"}  ${path6.relative(root, file)}`);
   }
   if (process.env.SWITCHBOARD_SKIP_MCP !== "1") {
     const r = spawnSync2("claude", ["mcp", "remove", "--scope", "local", "switchboard"], {

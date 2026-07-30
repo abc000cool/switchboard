@@ -13,7 +13,9 @@
   --border-lit: rgba(167, 139, 250, 0.42);
   --ink: #e9e9ef;
   --ink-2: #a3a3b4;
-  --ink-3: #74748a;
+  /* The quiet ink still clears 5.5:1 on --bg. The previous value measured 4.1:1, which
+     reads fine on a laptop panel and disappears on a projector at the back of a room. */
+  --ink-3: #9090a4;
   --accent: #a78bfa; /* primary: violet, the graph's own color */
   --accent-2: #7dd3fc; /* secondary: links and live/sync signals */
   /* Status colors — always paired with a word or a shape, never color alone. */
@@ -43,9 +45,10 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* 16px is the floor, monospace included: a projector renders a 15px path tag as mush. */
 .mono {
   font-family: var(--mono);
-  font-size: 15px;
+  font-size: 16px;
   letter-spacing: -0.01em;
 }
 
@@ -189,6 +192,17 @@ button {
   opacity: 0.11;
 }
 
+/* A halo is a glow around one node. Past ~26 nodes the glows merge into a single cloud
+   and the glyphs stop having edges, so on a crowded board they stand down and the shapes
+   carry the map on their own. Hover and focus still light their own node fully. */
+.graph-svg.dense .node .halo-outer {
+  opacity: 0.025;
+}
+
+.graph-svg.dense .node .halo-inner {
+  opacity: 0.05;
+}
+
 .node .ring {
   opacity: 0.5;
   pointer-events: none;
@@ -280,6 +294,13 @@ button {
   stroke-linejoin: round;
 }
 
+/* A hairline, not a second edge kind: it says "this name is that glyph's" and nothing more. */
+.label-leader {
+  stroke: rgba(233, 233, 239, 0.26);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
 .label.faded {
   opacity: 0.08;
 }
@@ -308,6 +329,31 @@ button {
   font-size: 17px;
   color: var(--ink-3);
   max-width: 620px;
+}
+
+.graph-empty-meta {
+  font-size: 16px;
+  color: var(--ink-3);
+  opacity: 0.75;
+}
+
+/* A one-line statement of a real state, never a placeholder over a populated graph. */
+.graph-note {
+  position: absolute;
+  left: 50%;
+  top: 68px;
+  transform: translateX(-50%);
+  max-width: min(74vw, 760px);
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  backdrop-filter: var(--blur);
+  color: var(--ink-2);
+  font-size: 16px;
+  text-align: center;
+  pointer-events: none;
+  z-index: 4;
 }
 
 .graph-hint {
@@ -399,6 +445,26 @@ button {
 
 .count b {
   color: var(--ink);
+}
+
+/* A readout, not a badge: no border and no color until the number itself is bad. */
+.metric {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+  font-size: 16px;
+  color: var(--ink-3);
+}
+
+.metric-v {
+  color: var(--ink);
+  font-family: var(--mono);
+}
+
+.metric.unmeasured .metric-v {
+  color: var(--ink-3);
+  font-weight: 400;
 }
 
 .toggle {
@@ -523,6 +589,14 @@ button {
   width: 360px;
 }
 
+/* The unreachable banner takes a strip of the rail's own space, so the two panels that
+   dock against the rail stand down by its height rather than losing their titles under
+   it. The graph's top inset moves with them (app.tsx BANNER_INSET). */
+.board.banner-up .contracts,
+.board.banner-up .notices {
+  top: 100px;
+}
+
 /* The legend stands down beside the notifications column when both are open. */
 .notices + .legend {
   right: 404px;
@@ -626,7 +700,7 @@ button {
 .feed-row .t {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 15px;
+  font-size: 16px;
   flex: 0 0 auto;
 }
 
@@ -640,6 +714,28 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Severity as a glyph. The left edge is already spent on the actor's color, so the mark
+   is what carries severity to a room where color cannot be trusted. */
+.feed-mark,
+.notice-mark {
+  flex: 0 0 auto;
+  width: 12px;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.feed-mark.block,
+.notice-mark.block {
+  color: var(--alarm);
+}
+
+.feed-mark.warn,
+.notice-mark.warn {
+  color: var(--warm);
 }
 
 /* notifications */
@@ -682,6 +778,16 @@ button {
   border-color: rgba(125, 211, 252, 0.45);
 }
 
+/* The ambient lane's own switch: dashed, because what it hides is a dashed lane. */
+.sev-btn.progress {
+  border-style: dashed;
+}
+
+.sev-btn.progress.on {
+  color: var(--ink-2);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
 .drill-chip {
   margin-left: auto;
   border-radius: 8px;
@@ -716,12 +822,32 @@ button {
   border-left-color: var(--accent-2);
 }
 
+/* The ambient lane (spec §18 `progress`): inferred status on a throttle, not news. It
+   keeps its place in the chronology and gives up its weight — dashed edge, quieter ink,
+   its own caret — so an hour of edit counts never buries the one denial that mattered. */
+.notice-row.ambient {
+  border-left-style: dashed;
+  border-left-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.014);
+}
+
+.notice-row.ambient .notice-msg {
+  color: var(--ink-2);
+}
+
 .notice-head {
   display: flex;
   gap: 9px;
+  align-items: baseline;
   color: var(--ink-3);
   font-size: 16px;
   font-family: var(--mono);
+}
+
+.notice-kind {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .notice-msg {
@@ -1021,6 +1147,57 @@ input[type='text']:focus {
   padding-top: 9px;
 }
 
+/* The denial log the hub keeps (Part VIII, open problem 3), stated where it is about to
+   matter: on the session that was refused and on the path that refused it. */
+.card-denials {
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 16px;
+  border: 1px dashed rgba(248, 113, 113, 0.34);
+  color: var(--ink-2);
+}
+
+.card-denials b {
+  color: var(--ink);
+}
+
+/* ---- the operator fold ---- */
+
+/* The board is a window, not a control panel: the two escape hatches that move scope
+   between sessions sit behind this one line, closed, until an operator asks for them. */
+.card-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.ops-toggle {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 16px;
+  padding: 0;
+  letter-spacing: 0.02em;
+}
+
+.ops-toggle:hover {
+  color: var(--ink-2);
+}
+
+.ops-caret {
+  display: inline-block;
+  width: 12px;
+}
+
+.card-ops-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 /* ---- flash zone ---- */
 
 .flash {
@@ -1094,8 +1271,11 @@ input[type='text']:focus {
   }
 }
 
-@media (max-width: 1240px) {
-  .topbar .prio-2 {
+/* Readouts yield before controls: the repo name and the lesser counts go at the width a
+   1280 projector actually is, while every panel toggle survives to 1160. */
+@media (max-width: 1380px) {
+  .topbar-left .prio-2,
+  .topbar-mid .prio-2 {
     display: none;
   }
   .notices {
@@ -1106,6 +1286,12 @@ input[type='text']:focus {
   }
   .notices + .legend {
     right: 364px;
+  }
+}
+
+@media (max-width: 1160px) {
+  .topbar-right .prio-2 {
+    display: none;
   }
 }
 

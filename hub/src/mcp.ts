@@ -1,10 +1,32 @@
 // MCP tool surface (spec §23; ARCHITECTURE §§3b, 4): the 12 hub_* tools over
 // Streamable HTTP, mounted by the http server at ALL /v1/mcp. Stateless mode —
 // a fresh McpServer + transport per request, so no session bookkeeping beyond
-// the hub's own. Identity: ?t= machine token → clone → its active session; a
-// request that cannot be bound to a session gets a JSON-RPC error, never a tool.
-// Hooks are the budget-capped push channel; these tools are the unlimited pull
-// channel (§17 rule 4) plus the action surface.
+// the hub's own. Hooks are the budget-capped push channel; these tools are the
+// unlimited pull channel (§17 rule 4) plus the action surface.
+//
+// IDENTITY — two paths, strongest first:
+//
+//  1. `?t=<machine token>` → clone → that clone's active session. Unchanged: when
+//     a valid token is presented it wins outright and any sessionId argument is
+//     ignored. `switchboard init` registered this way at local scope, and every
+//     clone initialised before the project-scope switch still does.
+//  2. No valid token → the `sessionId` argument each tool accepts, which must name
+//     a registered, non-gone session. This exists because the tools have to be
+//     present in the FIRST Claude Code session in a fresh clone: Claude Code reads
+//     its MCP server list before any hook runs, so a `claude mcp add` performed
+//     inside SessionStart cannot reach the session that performed it. The fix is a
+//     committed project-scope `.mcp.json` — and a committed file cannot carry a
+//     per-clone secret, so a token-less connection has to be able to identify
+//     itself some other way. The SessionStart seed states the session's own id.
+//
+// Trust posture, stated plainly: path 2 means anyone who can reach this port and
+// knows (or reads, via hub_get_board) a live session id can act as that session.
+// That is the SAME boundary the hook endpoints already sit behind — they are
+// unauthenticated by design at demo grade (ARCHITECTURE §3b: "Hook endpoints
+// trust the LAN"), and a POST to /v1/hooks/pre-tool-use with a guessed session id
+// is exactly as powerful. It is not a new trust boundary, and it is not
+// SaaS-grade; docs/SAAS_UPGRADE.md owns the path to per-session auth. The board
+// key still gates the board, and the token path above stays the strong binding.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -46,6 +68,9 @@ import {
   revertReasonRequired,
   releasedActivity,
   sequencingQueuedLine,
+  SESSION_ID_ARGUMENT,
+  sessionArgumentMissing,
+  sessionIsGone,
   sessionNotRegistered,
   taskClaimedLine,
   unknownMachineToken,
@@ -116,10 +141,40 @@ function mostRecentLiveSessionOf(state: HubState, humanId: string, excludeSessio
   return best
 }
 
-function buildServer(deps: McpDeps, sessionId: string): McpServer {
+/** How this connection identifies its caller (see the identity note in the header). */
+type Identity = { bound: true; sessionId: string } | { bound: false; tokenReason: string }
+
+function resolveIdentity(state: HubState, token: string | null): Identity {
+  if (!token) return { bound: false, tokenReason: noTokenPresented() }
+  const record = state.machineTokens[token]
+  if (!record) return { bound: false, tokenReason: unknownMachineToken() }
+  const session = sessionForClone(state, record.cloneId)
+  if (!session) return { bound: false, tokenReason: noLiveSessionForToken(record.machine) }
+  return { bound: true, sessionId: session.id }
+}
+
+/** The optional per-tool identity argument; ignored whenever a valid token is bound. */
+const sessionIdArg = z.string().optional().describe(SESSION_ID_ARGUMENT)
+
+function buildServer(deps: McpDeps, identity: Identity): McpServer {
   const server = new McpServer({ name: 'switchboard-hub', version: '2.0.0' })
 
-  const session = (): Session | null => deps.store.state.sessions[sessionId] ?? null
+  /**
+   * Per-call identity. State is re-read on every call (a bound session can go
+   * gone mid-connection), and the token binding always outranks the argument.
+   */
+  const caller = (arg: string | undefined): { ok: true; session: Session } | { ok: false; text: string } => {
+    const state = deps.store.state
+    if (identity.bound) {
+      const bound = state.sessions[identity.sessionId]
+      return bound ? { ok: true, session: bound } : { ok: false, text: sessionNotRegistered(identity.sessionId) }
+    }
+    if (!arg) return { ok: false, text: sessionArgumentMissing(identity.tokenReason) }
+    const named = state.sessions[arg]
+    if (!named) return { ok: false, text: sessionNotRegistered(arg) }
+    if (named.status === 'gone') return { ok: false, text: sessionIsGone(named.humanName) }
+    return { ok: true, session: named }
+  }
 
   server.registerTool(
     'hub_get_notices',
@@ -127,7 +182,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Undelivered notices',
       description:
         'Returns every undelivered notice queued for this session, in full, and marks them delivered. The push channel is budget-capped; this channel is not.',
-      inputSchema: {},
+      inputSchema: { sessionId: sessionIdArg },
       outputSchema: {
         count: z.number(),
         notices: z.array(
@@ -136,9 +191,11 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       },
       annotations: { readOnlyHint: true },
     },
-    async () => {
+    async ({ sessionId: from }) => {
       const now = deps.now()
-      if (!session()) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sessionId = who.session.id
       const pending = pendingFor(deps.store.state, sessionId).sort((a, b) => a.at - b.at)
       if (pending.length === 0) return ok(noUndeliveredNotices(), { count: 0, notices: [] })
       deps.store.mutate('notice.delivered', { ids: pending.map((n) => n.id) }, now)
@@ -158,12 +215,13 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Board snapshot',
       description:
         'Returns the current board: open tasks, active sessions with human, machine, intent and status, held scopes, sync state, and build status.',
-      inputSchema: {},
+      inputSchema: { sessionId: sessionIdArg },
       outputSchema: z.object({}).passthrough(),
       annotations: { readOnlyHint: true },
     },
-    async () => {
-      if (!session()) return fail(sessionNotRegistered(sessionId))
+    async ({ sessionId: from }) => {
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
       const snapshot = deps.boardSnapshot() as Record<string, unknown>
       return ok(JSON.stringify(snapshot, null, 2), snapshot)
     },
@@ -174,7 +232,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
     {
       title: 'Contract detail',
       description: 'Returns a registered contract: shape, lifecycle state, version, definer, and consumers.',
-      inputSchema: { name: z.string() },
+      inputSchema: { name: z.string(), sessionId: sessionIdArg },
       outputSchema: {
         found: z.boolean(),
         name: z.string(),
@@ -201,8 +259,9 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       },
       annotations: { readOnlyHint: true },
     },
-    async ({ name }) => {
-      if (!session()) return fail(sessionNotRegistered(sessionId))
+    async ({ name, sessionId: from }) => {
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
       const state = deps.store.state
       const definerOf = (contract: Contract): string | null => {
         const definerSession = contract.lastChangedBy ? state.sessions[contract.lastChangedBy] : undefined
@@ -253,7 +312,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Claim a task',
       description:
         'Claims an open task for this session. Suggested paths are pre-leased; any stored handoff packet from completed dependencies is included.',
-      inputSchema: { taskId: z.string() },
+      inputSchema: { taskId: z.string(), sessionId: sessionIdArg },
       outputSchema: {
         claimed: z.boolean(),
         detail: z.string().optional(),
@@ -263,10 +322,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         handoffPacket: z.string().optional(),
       },
     },
-    async ({ taskId }) => {
+    async ({ taskId, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const sessionId = sess.id
 
       // Claiming a new task IS a task boundary (spec §5 step 1): a previous task
       // still in progress syncs first, so its micro-commits land under its own id
@@ -354,7 +415,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Release held scope',
       description:
         "Releases this session's lease; edits deferred behind it receive sequencing notices. With taskDone, the task summary is recorded and a task-boundary sync runs; the build-gate outcome is reported.",
-      inputSchema: { taskDone: z.boolean().optional(), summary: z.string().optional() },
+      inputSchema: { taskDone: z.boolean().optional(), summary: z.string().optional(), sessionId: sessionIdArg },
       outputSchema: {
         released: z.boolean(),
         freedPaths: z.array(z.string()),
@@ -362,10 +423,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         syncResult: z.string().optional(),
       },
     },
-    async ({ taskDone, summary }) => {
+    async ({ taskDone, summary, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const sessionId = sess.id
       const state = deps.store.state
       const lease = ownLease(state, sessionId, now)
       const freedPaths = lease ? [...lease.paths] : []
@@ -475,6 +538,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         path: z.string().optional(),
         contractName: z.string().optional(),
         room: z.boolean().optional(),
+        sessionId: sessionIdArg,
       },
       outputSchema: {
         queued: z.boolean(),
@@ -483,10 +547,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         detail: z.string().optional(),
       },
     },
-    async ({ text, toSessionId, path, contractName }) => {
+    async ({ text, toSessionId, path, contractName, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const sessionId = sess.id
       const state = deps.store.state
       const message = noteRelay({ from: sess, text })
       const base = { kind: 'info' as const, severity: 'info' as const, message, relatedSessionId: sessionId, at: now }
@@ -546,6 +612,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         kind: z.enum(['http_route', 'type', 'component_prop', 'env_var']),
         name: z.string(),
         shape: z.string(),
+        sessionId: sessionIdArg,
       },
       outputSchema: {
         ok: z.boolean(),
@@ -556,11 +623,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         settlesAt: z.number().optional(),
       },
     },
-    async ({ kind, name, shape }) => {
+    async ({ kind, name, shape, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
-      const contract = proposeContract(deps.store, { sessionId, kind, name, shape, now, newId: deps.newId })
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const contract = proposeContract(deps.store, { sessionId: sess.id, kind, name, shape, now, newId: deps.newId })
       const detail = contractFacts(contract, `${sess.humanName}'s session`)
       return ok(detail, {
         ok: true,
@@ -583,6 +651,7 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         contractName: z.string(),
         response: z.enum(['accept', 'amend']),
         detail: z.string().optional(),
+        sessionId: sessionIdArg,
       },
       outputSchema: {
         ok: z.boolean(),
@@ -592,10 +661,18 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         lifecycle: z.string().optional(),
       },
     },
-    async ({ contractName, response, detail }) => {
+    async ({ contractName, response, detail, sessionId: from }) => {
       const now = deps.now()
-      if (!session()) return fail(sessionNotRegistered(sessionId))
-      const result = respondContract(deps.store, { sessionId, contractName, response, detail, now, newId: deps.newId })
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const result = respondContract(deps.store, {
+        sessionId: who.session.id,
+        contractName,
+        response,
+        detail,
+        now,
+        newId: deps.newId,
+      })
       if (!result.ok) return ok(result.detail, { ok: false, detail: result.detail })
       const line = contractFacts(result.contract, null)
       return ok(line, {
@@ -614,7 +691,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Report a finding',
       description:
         'Queues a structured finding — a bug in shared code, a build gotcha, a needed env var. Routed to sessions touching the related path or contract, else the room.',
-      inputSchema: { text: z.string(), relatedPath: z.string().optional(), contractName: z.string().optional() },
+      inputSchema: {
+        text: z.string(),
+        relatedPath: z.string().optional(),
+        contractName: z.string().optional(),
+        sessionId: sessionIdArg,
+      },
       outputSchema: {
         queued: z.boolean(),
         recipientSessionIds: z.array(z.string()),
@@ -622,10 +704,12 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
         detail: z.string().optional(),
       },
     },
-    async ({ text, relatedPath, contractName }) => {
+    async ({ text, relatedPath, contractName, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const sessionId = sess.id
       const state = deps.store.state
       const message = findingRelay({ from: sess, text, relatedPath, contractName })
       const base = { kind: 'finding' as const, severity: 'info' as const, message, relatedSessionId: sessionId, at: now }
@@ -662,13 +746,15 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Request help',
       description:
         'Declares this session blocked. Routed to the holder of the lease its recorded edits are deferred behind, else the owning human of the touched area, else the room.',
-      inputSchema: { text: z.string() },
+      inputSchema: { text: z.string(), sessionId: sessionIdArg },
       outputSchema: { queued: z.boolean(), routedTo: z.string(), detail: z.string() },
     },
-    async ({ text }) => {
+    async ({ text, sessionId: from }) => {
       const now = deps.now()
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
+      const sessionId = sess.id
       const state = deps.store.state
       const message = helpWanted({ from: sess, text })
       // (a) The holder of the lease this session's edits are deferred behind (§18 help_wanted).
@@ -723,12 +809,14 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Pause and resync',
       description:
         'Runs pause-and-resync for this session: a pull of the live branch is advised for the clone at its next safe point, and a compacted summary of everything changed since its last sync is returned.',
-      inputSchema: {},
+      inputSchema: { sessionId: sessionIdArg },
       outputSchema: { summary: z.string() },
     },
-    async () => {
+    async ({ sessionId: from }) => {
       const now = deps.now()
-      if (!session()) return fail(sessionNotRegistered(sessionId))
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sessionId = who.session.id
       // One-shot pull advisory: the next hook response carries pullAdvised even if
       // the divergence meter reads zero, so the clone actually pulls (§9 steps 1–2).
       requestResync(deps.store, sessionId, now)
@@ -743,12 +831,13 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
       title: 'Revert a session task',
       description:
         "Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.",
-      inputSchema: { taskId: z.string(), reason: z.string().min(1) },
+      inputSchema: { taskId: z.string(), reason: z.string().min(1), sessionId: sessionIdArg },
       outputSchema: { result: z.string() },
     },
-    async ({ taskId, reason }) => {
-      const sess = session()
-      if (!sess) return fail(sessionNotRegistered(sessionId))
+    async ({ taskId, reason, sessionId: from }) => {
+      const who = caller(from)
+      if (!who.ok) return fail(who.text)
+      const sess = who.session
       // Spec §7: the reason is a mandatory audit field — whitespace would land an
       // empty 'Reason given:' in the room-wide finding. The schema refuses '';
       // this refuses whitespace, factually.
@@ -774,25 +863,21 @@ function buildServer(deps: McpDeps, sessionId: string): McpServer {
   return server
 }
 
-function rpcError(res: ServerResponse, status: number, message: string): void {
-  res.writeHead(status, { 'content-type': 'application/json' })
-  res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }))
-}
-
 export function createMcp(deps: McpDeps): {
   handleRequest(req: IncomingMessage, res: ServerResponse, parsedUrl: URL): Promise<void>
 } {
   return {
     async handleRequest(req, res, parsedUrl) {
-      const token = parsedUrl.searchParams.get('t')
-      if (!token) return rpcError(res, 401, noTokenPresented())
-      const record = deps.store.state.machineTokens[token]
-      if (!record) return rpcError(res, 401, unknownMachineToken())
-      const session = sessionForClone(deps.store.state, record.cloneId)
-      if (!session) return rpcError(res, 401, noLiveSessionForToken(record.machine))
+      // Identity is resolved per request, never rejected here: a token-less
+      // connection (the committed project-scope .mcp.json) still lists and calls
+      // tools, and each call names its session in the sessionId argument. A
+      // connection-level 401 would hide the whole surface from the very sessions
+      // this path exists for, and the refusal text has to reach the agent as a
+      // tool result to be readable at all.
+      const identity = resolveIdentity(deps.store.state, parsedUrl.searchParams.get('t'))
 
       // Stateless per-request server: no MCP session state survives the response.
-      const server = buildServer(deps, session.id)
+      const server = buildServer(deps, identity)
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

@@ -235,23 +235,6 @@ test('tools/list returns exactly the 12 hub_* tools', async () => {
   ].concat(['hub_respond_contract']).sort())
 })
 
-test('a missing or unknown machine token is rejected with a factual JSON-RPC error', async () => {
-  for (const [query, pattern] of [
-    ['', /No machine token is present/],
-    ['?t=bogus', /not registered with this hub/],
-  ] as const) {
-    const res = await fetch(`${baseUrl}/v1/mcp${query}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', params: {}, id: 1 }),
-    })
-    assert.equal(res.status, 401)
-    const body = (await res.json()) as { error: { message: string } }
-    assert.match(body.error.message, pattern)
-    assert.doesNotMatch(body.error.message, /\byou\b|please|do not/i)
-  }
-})
-
 test('hub_get_board returns the board snapshot as structured content', async () => {
   const result = await client.callTool({ name: 'hub_get_board', arguments: {} })
   assert.deepEqual(result.structuredContent, fakeBoard)
@@ -642,4 +625,102 @@ test('hub_send_note to a gone session states it is gone and lands on the dashboa
   assert.ok(dashboard.length > dashBefore)
   assert.ok(dashboard.some((n) => /cart types/.test(n.message)), 'the note itself reached the dashboard')
   assert.ok(store.state.activity.some((e) => /cart types/.test(e.text)), 'the exchange stays visible (§20)')
+})
+
+test('a token-less or unknown-token connection still serves the tool list (project .mcp.json path)', async () => {
+  // The committed project-scope .mcp.json carries no per-clone secret, so the
+  // connection Claude Code opens on the FIRST session in a fresh clone has no
+  // ?t=. A connection-level 401 would hide every tool from exactly the sessions
+  // this path exists for.
+  for (const query of ['', '?t=bogus'] as const) {
+    const res = await fetch(`${baseUrl}/v1/mcp${query}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/list', params: {}, id: 1 }),
+    })
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { result: { tools: { name: string; inputSchema: unknown }[] } }
+    assert.equal(body.result.tools.length, 12)
+    // Every tool advertises the identity argument the token-less path needs.
+    for (const tool of body.result.tools) {
+      const schema = tool.inputSchema as { properties?: Record<string, { description?: string }> }
+      assert.ok(schema.properties?.sessionId, `${tool.name} has no sessionId argument`)
+      assert.match(String(schema.properties.sessionId.description), /identifies the caller/)
+    }
+  }
+})
+
+test('a token-less call resolves identity from sessionId, and refuses factually without one', async () => {
+  const tokenless = new Client({ name: 'mcp-test-tokenless', version: '1.0.0' })
+  await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
+  try {
+    // No sessionId: the refusal states both halves (no token, no argument) and
+    // names the argument that resolves it.
+    const unresolved = await tokenless.callTool({ name: 'hub_get_board', arguments: {} })
+    assert.equal(unresolved.isError, true)
+    const unresolvedText = String((unresolved.content as { text: string }[])[0]?.text)
+    assert.match(unresolvedText, /No machine token is present/)
+    assert.match(unresolvedText, /sessionId argument/)
+    assert.doesNotMatch(unresolvedText, /\byou\b|please|do not/i)
+
+    // A registered, live session id: the call proceeds exactly as a bound one.
+    const board = await tokenless.callTool({ name: 'hub_get_board', arguments: { sessionId: SESS_A } })
+    assert.equal(board.isError, undefined)
+    assert.deepEqual(board.structuredContent, fakeBoard)
+
+    // An unregistered id refuses without inventing a session.
+    const unknown = await tokenless.callTool({
+      name: 'hub_get_board',
+      arguments: { sessionId: 'ffffffff-9999-9999-9999-999999999999' },
+    })
+    assert.equal(unknown.isError, true)
+    assert.match(String((unknown.content as { text: string }[])[0]?.text), /No session ffffffff is registered/)
+
+    // Actions bind to the named session, not to some default: the note is
+    // attributed to Maya's session and reaches Ansh's.
+    const noticesBefore = noticesFor(SESS_A).length
+    const note = await tokenless.callTool({
+      name: 'hub_send_note',
+      arguments: { sessionId: SESS_B, text: 'pricing fixture needs a variant', toSessionId: SESS_A },
+    })
+    assert.deepEqual((note.structuredContent as { recipientSessionIds: string[] }).recipientSessionIds, [SESS_A])
+    const relayed = noticesFor(SESS_A).slice(noticesBefore).find((n) => /pricing fixture/.test(n.message))
+    assert.ok(relayed)
+    assert.match(relayed.message, /^Note from Maya's session: /)
+  } finally {
+    await tokenless.close()
+  }
+})
+
+test('a gone session id is refused, and a valid token outranks any sessionId argument', async () => {
+  const SESS_GONE = 'dddddddd-1111-2222-3333-444444444444'
+  registerSession(
+    store,
+    { sessionId: SESS_GONE, cloneId: 'clone-d', machine: 'd-mbp', at: clockNow, humanName: 'Rui', cwd: '/repo', workBranch: 'switchboard/dddddddd', baseSha: 'abc1234', agentKind: 'claude-code' },
+    clockNow,
+  )
+  store.mutate('session.status', { sessionId: SESS_GONE, status: 'gone' }, clockNow)
+
+  const tokenless = new Client({ name: 'mcp-test-gone', version: '1.0.0' })
+  await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))
+  try {
+    const gone = await tokenless.callTool({ name: 'hub_get_notices', arguments: { sessionId: SESS_GONE } })
+    assert.equal(gone.isError, true)
+    assert.match(String((gone.content as { text: string }[])[0]?.text), /Rui's session is recorded as gone/)
+  } finally {
+    await tokenless.close()
+  }
+
+  // tok-a binds clone-a → SESS_A. A sessionId argument naming another session
+  // never overrides it: the token is the stronger binding (unchanged behavior).
+  const noticesBefore = noticesFor(SESS_A).length
+  const note = await client.callTool({
+    name: 'hub_send_note',
+    arguments: { sessionId: SESS_B, text: 'token binding wins', toSessionId: SESS_B },
+  })
+  assert.deepEqual((note.structuredContent as { recipientSessionIds: string[] }).recipientSessionIds, [SESS_B])
+  const relayed = store.state.notices.find((n) => /token binding wins/.test(n.message))
+  assert.ok(relayed)
+  assert.match(relayed.message, /^Note from Ansh's session: /, 'the token-bound session is the author')
+  assert.equal(noticesFor(SESS_A).length, noticesBefore, 'the argument did not re-target the call')
 })

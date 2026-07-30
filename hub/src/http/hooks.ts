@@ -237,7 +237,7 @@ export function createHookHandlers(deps: HookDeps) {
       // greenfield proposals (their parties are the whole room); its copy of the
       // proposal quotes the remaining window and drains into the context below.
       joinOpenProposals(store, { sessionId: session.id, paths: [], newSession: true, now: at, newId })
-      const context = [buildSessionSeed(deps), drainForSession(store, session.id, at).context]
+      const context = [buildSessionSeed(deps, session.id), drainForSession(store, session.id, at).context]
         .filter(Boolean)
         .join('\n\n')
       return {
@@ -484,8 +484,12 @@ const SEED_MAX_SESSIONS = 10
 const SEED_MAX_SETTLED = 15
 const SEED_MAX_PROPOSALS = 10
 
-/** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text. */
-export function buildSessionSeed(deps: HookDeps): string {
+/** Board-state seed for SessionStart stdout (§11, §22): the late-joiner inheritance text.
+ *  `sessionId` is the joining session's own id: the hub_* tools accept it as their
+ *  sessionId argument, which is the only identity a connection opened from the
+ *  committed project-scope .mcp.json has (mcp.ts identity note). One line, because
+ *  the seed is charged against every session's context budget. */
+export function buildSessionSeed(deps: HookDeps, sessionId?: string): string {
   const state = deps.store.state
   const at = deps.now()
   const lines: string[] = ['Switchboard board state at session start:']
@@ -543,5 +547,10 @@ export function buildSessionSeed(deps: HookDeps): string {
   }
 
   lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')
+  if (sessionId) {
+    lines.push(
+      `This session's id is ${sessionId}. Each hub_* tool takes it as an optional sessionId argument, which identifies the caller when a tool reports no bound session.`,
+    )
+  }
   return lines.join('\n')
 }

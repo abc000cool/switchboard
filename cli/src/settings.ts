@@ -1,12 +1,41 @@
 // Generation and merging of the .claude/settings.json hook configuration.
 // Pure functions — the snapshot test in test/cli.test.ts asserts the exact shapes.
 
+import { MCP_SERVER_NAME } from './mcpjson.ts'
+
 export const HOOK_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash'
+
+/**
+ * Pre-approval for the committed project-scope `.mcp.json` (mcpjson.ts): the
+ * server is enabled without the "new MCP server found" prompt, and its tools are
+ * allowed without a per-tool prompt. Both keys live in the same committed project
+ * settings as the hooks and are gated by the same one-time workspace-trust dialog
+ * (ARCHITECTURE §3b) — an untrusted workspace ignores them, and Claude Code says
+ * so on stderr. The grant covers exactly the team's own hub and nothing else.
+ */
+const MCP_PERMISSION_RULE = `mcp__${MCP_SERVER_NAME}`
 
 type HookEntry = { type: 'http'; url: string; timeout: number } | { type: 'command'; command: string; timeout: number }
 type HookGroup = { matcher?: string; hooks: HookEntry[] }
 export type HooksConfig = Record<string, HookGroup[]>
-export type SettingsJson = Record<string, unknown> & { hooks?: HooksConfig }
+export type SettingsJson = Record<string, unknown> & {
+  hooks?: HooksConfig
+  enabledMcpjsonServers?: string[]
+  permissions?: Record<string, unknown> & { allow?: string[] }
+}
+
+/** Append `value` to a string list without duplicating it or reordering what is there. */
+function withEntry(current: unknown, value: string): string[] {
+  const list = Array.isArray(current) ? current.filter((v): v is string => typeof v === 'string') : []
+  return list.includes(value) ? list : [...list, value]
+}
+
+/** Inverse of withEntry; returns null when nothing of the caller's is left. */
+function withoutEntry(current: unknown, value: string): string[] | null {
+  const list = Array.isArray(current) ? current.filter((v): v is string => typeof v === 'string') : []
+  const kept = list.filter((v) => v !== value)
+  return kept.length > 0 ? kept : null
+}
 
 const HOOK_CMD_PREFIX = 'node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs'
 
@@ -75,10 +104,12 @@ export function mergeSettings(existing: SettingsJson | null, hubUrl: string): Se
     hooks[event] = [...kept, ...groups]
   }
   out.hooks = hooks
+  out.enabledMcpjsonServers = withEntry(out.enabledMcpjsonServers, MCP_SERVER_NAME)
+  out.permissions = { ...(out.permissions ?? {}), allow: withEntry(out.permissions?.allow, MCP_PERMISSION_RULE) }
   return out
 }
 
-/** Remove every Switchboard hook group; empty events and an empty hooks key are dropped. */
+/** Remove every Switchboard hook group and MCP pre-approval; anything emptied is dropped. */
 export function stripSwitchboardHooks(existing: SettingsJson | null): SettingsJson {
   const out: SettingsJson = { ...(existing ?? {}) }
   const hooks: HooksConfig = {}
@@ -88,5 +119,18 @@ export function stripSwitchboardHooks(existing: SettingsJson | null): SettingsJs
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks
   else delete out.hooks
+
+  const enabled = withoutEntry(out.enabledMcpjsonServers, MCP_SERVER_NAME)
+  if (enabled) out.enabledMcpjsonServers = enabled
+  else delete out.enabledMcpjsonServers
+
+  if (out.permissions) {
+    const permissions: Record<string, unknown> = { ...out.permissions }
+    const allow = withoutEntry(out.permissions.allow, MCP_PERMISSION_RULE)
+    if (allow) permissions.allow = allow
+    else delete permissions.allow
+    if (Object.keys(permissions).length > 0) out.permissions = permissions
+    else delete out.permissions
+  }
   return out
 }

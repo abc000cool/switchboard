@@ -6,7 +6,7 @@ import { spawn, spawnSync as spawnSync2 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync as readFileSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import os from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/files.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -220,6 +220,26 @@ function stagedLeaseViolations(args) {
   return violations;
 }
 
+// src/mcpjson.ts
+import path3 from "node:path";
+var MCP_SERVER_NAME = "switchboard";
+function mcpJsonPath(root) {
+  return path3.join(root, ".mcp.json");
+}
+function mcpEndpoint(hubUrl) {
+  return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
+}
+function projectMcpUrl(root) {
+  const parsed = readJsonFile(mcpJsonPath(root));
+  const entry = parsed?.mcpServers?.[MCP_SERVER_NAME];
+  if (typeof entry !== "object" || entry === null) return null;
+  const url = entry.url;
+  return typeof url === "string" && url.length > 0 ? url : null;
+}
+function projectMcpDeclaresHub(root, hubUrl) {
+  return projectMcpUrl(root) === mcpEndpoint(hubUrl);
+}
+
 // src/hookmain.ts
 var STOP_FETCH_TIMEOUT_MS = 3e3;
 var HEARTBEAT_INTERVAL_MS = (() => {
@@ -280,7 +300,7 @@ function hookCommon(sessionId, local, now) {
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path3.join(root, ".switchboard", "hook.mjs");
+  const hookPath = path4.join(root, ".switchboard", "hook.mjs");
   if (!existsSync(hookPath)) return null;
   try {
     const child = spawn(process.execPath, [hookPath, ...args], {
@@ -353,7 +373,7 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path3.resolve(root, gitDir.out, "hooks", "pre-commit");
+  const hookFile = path4.resolve(root, gitDir.out, "hooks", "pre-commit");
   if (existsSync(hookFile)) {
     const current = readFileSync2(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
@@ -385,13 +405,14 @@ function startHeartbeat(root, sessionId) {
   ]);
   if (pid !== null) writeFileSync2(pidFile, String(pid) + "\n");
 }
-function registerMcpOnce(root, config, local) {
+function ensureMcpRegistered(root, config, local) {
+  if (projectMcpDeclaresHub(root, config.hubUrl)) return "project";
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
-  const url = `${config.hubUrl}/v1/mcp?t=${local.machineToken}`;
+  const url = `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`;
   const r = spawnSync2(
     "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", "switchboard", url],
+    ["mcp", "add", "--transport", "http", "--scope", "local", MCP_SERVER_NAME, url],
     { cwd: root, timeout: 8e3, stdio: "ignore" }
   );
   if (!r.error && r.status === 0) {
@@ -413,7 +434,7 @@ async function modeSessionStart(input) {
   writeLocal(root, local);
   installPreCommitGuard(root);
   startHeartbeat(root, sessionId);
-  const mcp = registerMcpOnce(root, config, local);
+  const mcp = ensureMcpRegistered(root, config, local);
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
