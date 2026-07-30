@@ -29,7 +29,16 @@ GitHub-App shape).
 
 ## Model provider (slow path only)
 
-Resolution order, checked at first call:
+Put the key in `hub/.env` (gitignored, never committed) — copy `hub/.env.example`:
+
+```bash
+cd hub && cp .env.example .env && $EDITOR .env      # ANTHROPIC_API_KEY=sk-ant-...
+```
+
+The hub loads that file at startup and prints which provider it resolved. An
+exported shell variable (`export ANTHROPIC_API_KEY=...`) always outranks the file,
+and `SWITCHBOARD_ENV_FILE=/path/to/env` points at a different file. Resolution
+order, checked at first call:
 
 | Env | Provider | Used for |
 | --- | --- | --- |

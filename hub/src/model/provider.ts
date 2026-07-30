@@ -55,3 +55,11 @@ export function resolveProvider(env: Record<string, string | undefined>): Provid
 
   return { kind: 'none' }
 }
+
+/** One-line description of the resolved provider, for the hub's startup banner. */
+export function providerLabel(env: Record<string, string | undefined> = process.env): string {
+  const p = resolveProvider(env)
+  if (p.kind === 'none') return 'none'
+  if (p.kind === 'anthropic') return `Anthropic (${p.model}, small ${p.smallModel})`
+  return `OpenAI-compatible (${p.model})`
+}
