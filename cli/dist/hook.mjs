@@ -9,7 +9,7 @@ import os from "node:os";
 import path5 from "node:path";
 
 // src/files.ts
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 function switchboardDir(root) {
   return path.join(root, ".switchboard");
@@ -51,13 +51,52 @@ function readLocal(root) {
   return readJsonFile(localPath(root));
 }
 function writeLocal(root, state) {
-  writeJsonFile(localPath(root), state);
+  const file = localPath(root);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(state, null, 2) + "\n", { mode: 384 });
+  try {
+    chmodSync(file, 384);
+  } catch {
+  }
 }
 function readCache(root) {
   return readJsonFile(cachePath(root));
 }
 function writeCache(root, cache) {
   writeJsonFile(cachePath(root), cache);
+}
+
+// src/auth.ts
+function bearerToken(local) {
+  for (const candidate of [local?.cloneToken, local?.machineToken]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return void 0;
+}
+function nonEmpty(value) {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+function cloneUpgradeFrom(reply) {
+  if (reply === null) return null;
+  const body = typeof reply.body === "object" && reply.body !== null ? reply.body : {};
+  const nested = typeof body.enrolment === "object" && body.enrolment !== null ? body.enrolment : {};
+  const token = nonEmpty(reply.cloneToken) ?? nonEmpty(nested.cloneToken) ?? nonEmpty(body.cloneToken);
+  if (token === null) return null;
+  const cloneId = nonEmpty(reply.cloneId) ?? nonEmpty(nested.cloneId) ?? nonEmpty(body.cloneId);
+  return { cloneToken: token, ...cloneId !== null ? { cloneId } : {} };
+}
+function applyCloneUpgrade(root, reply) {
+  const upgrade = cloneUpgradeFrom(reply);
+  if (upgrade === null) return false;
+  const local = readLocal(root);
+  if (local === null) return false;
+  if (local.cloneToken === upgrade.cloneToken && (upgrade.cloneId === void 0 || local.cloneId === upgrade.cloneId)) {
+    return false;
+  }
+  local.cloneToken = upgrade.cloneToken;
+  if (upgrade.cloneId !== void 0) local.cloneId = upgrade.cloneId;
+  writeLocal(root, local);
+  return true;
 }
 
 // src/git.ts
@@ -137,14 +176,26 @@ var PROTOCOL_VERSION = 2;
 
 // src/hub.ts
 var HUB_TIMEOUT_MS = 2500;
-async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
+var CLONE_TOKEN_HEADER = "X-Switchboard-Clone-Token";
+var CLONE_ID_HEADER = "X-Switchboard-Clone-Id";
+function headers(token) {
+  return {
+    "Content-Type": "application/json",
+    "X-Switchboard-Version": String(PROTOCOL_VERSION),
+    ...token !== void 0 && token.length > 0 ? { Authorization: `Bearer ${token}` } : {}
+  };
+}
+function upgradeHeaders(res) {
+  const token = res.headers.get(CLONE_TOKEN_HEADER);
+  if (typeof token !== "string" || token.length === 0) return {};
+  const id = res.headers.get(CLONE_ID_HEADER);
+  return { cloneToken: token, ...typeof id === "string" && id.length > 0 ? { cloneId: id } : {} };
+}
+async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS, token) {
   try {
     const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Switchboard-Version": String(PROTOCOL_VERSION)
-      },
+      headers: headers(token),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -154,15 +205,10 @@ async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
     } catch {
       parsed = null;
     }
-    return { status: res.status, body: parsed };
+    return { status: res.status, body: parsed, ...upgradeHeaders(res) };
   } catch {
     return null;
   }
-}
-async function hubPost(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
-  const reply = await hubPostRaw(hubUrl, pathName, body, timeoutMs);
-  if (reply === null || reply.status < 200 || reply.status >= 300) return null;
-  return reply.body;
 }
 
 // src/strings.ts
@@ -184,6 +230,9 @@ function commitBlockedByLeases(violations) {
 }
 function mcpToolsFromNextSession() {
   return 'The switchboard MCP server was registered in this clone during this session start, so the hub_* tools load from the next Claude Code session in this clone and are absent from this one. The switchboard CLI reaches the same hub from the shell in the meantime: `switchboard status --sessions` reports board state, `switchboard task "<title>"` puts a task on the board.';
+}
+function cloneNotEnrolled(hubUrl) {
+  return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected \u2014 every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
 }
 function mcpRegistrationIncomplete() {
   return "The switchboard MCP registration command did not complete successfully during this session start; the hub_* tools are present only if this clone registered them at an earlier session start. `claude mcp list` reports the current registration, and the switchboard CLI reaches the same hub from the shell either way.";
@@ -363,12 +412,21 @@ function tailTranscriptFile(file, state, root, fallbackAt) {
 
 // src/hookmain.ts
 var STOP_FETCH_TIMEOUT_MS = 3e3;
+var PRE_TOOL_HUB_TIMEOUT_MS = 2e3;
 var HEARTBEAT_INTERVAL_MS = (() => {
   const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
   return Number.isFinite(n) && n > 0 ? n : 2e4;
 })();
 var TRANSCRIPT_LOCK_STALE_MS = 3e4;
-var STDIN_MODES = /* @__PURE__ */ new Set(["pre-l1", "session-start", "post-tool-use", "stop", "session-end"]);
+var STDIN_MODES = /* @__PURE__ */ new Set([
+  "pre-tool-use",
+  "pre-l1",
+  "user-prompt-submit",
+  "session-start",
+  "post-tool-use",
+  "stop",
+  "session-end"
+]);
 function readStdin() {
   return new Promise((resolve) => {
     const chunks = [];
@@ -413,6 +471,23 @@ function ownSessionIds(stdinSessionId, local) {
   if (local?.lastSessionId) ids.push(local.lastSessionId);
   return ids;
 }
+async function hubCallRaw(args) {
+  const local = args.local !== void 0 ? args.local : readLocal(args.root);
+  const reply = await hubPostRaw(
+    args.hubUrl,
+    args.endpoint,
+    args.body,
+    args.timeoutMs ?? HUB_TIMEOUT_MS,
+    bearerToken(local)
+  );
+  applyCloneUpgrade(args.root, reply);
+  return reply;
+}
+async function hubCall(args) {
+  const reply = await hubCallRaw(args);
+  if (reply === null || reply.status < 200 || reply.status >= 300) return null;
+  return reply.body;
+}
 function hookCommon(sessionId, local, now) {
   return {
     sessionId,
@@ -453,15 +528,46 @@ function pidAlive(pid) {
     return false;
   }
 }
-async function modePreL1(input) {
+function platformBody(input, event) {
+  return {
+    ...input.session_id !== void 0 ? { session_id: input.session_id } : {},
+    ...input.cwd !== void 0 ? { cwd: input.cwd } : {},
+    hook_event_name: input.hook_event_name ?? event,
+    ...input.tool_name !== void 0 ? { tool_name: input.tool_name } : {},
+    ...input.tool_input !== void 0 ? { tool_input: input.tool_input } : {},
+    ...typeof input.prompt === "string" ? { prompt: input.prompt } : {}
+  };
+}
+function platformAnswer(reply) {
+  if (reply === null || reply.status < 200 || reply.status >= 300) return null;
+  const body = reply.body;
+  return typeof body === "object" && body !== null && !Array.isArray(body) ? body : null;
+}
+async function modePreToolUse(input) {
   const root = resolveRoot(input);
+  const config = readConfig(root);
+  const local = readLocal(root);
+  const hubAnswer = config === null ? null : platformAnswer(
+    await hubCallRaw({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: "/v1/hooks/pre-tool-use",
+      body: platformBody(input, "PreToolUse"),
+      timeoutMs: PRE_TOOL_HUB_TIMEOUT_MS,
+      local
+    })
+  );
+  if (hubAnswer !== null) {
+    if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
+    process.exit(0);
+  }
   const filePath = toolFilePath(input);
   const relPath = filePath === null ? null : repoRelative(root, filePath);
   const reason = decidePreL1({
     relPath,
     cache: readCache(root),
     now: Date.now(),
-    ownSessionIds: ownSessionIds(input.session_id, readLocal(root))
+    ownSessionIds: ownSessionIds(input.session_id, local)
   });
   if (reason === null) process.exit(0);
   emitAndExit({
@@ -472,12 +578,28 @@ async function modePreL1(input) {
     }
   });
 }
+async function modeUserPromptSubmit(input) {
+  const root = resolveRoot(input);
+  const config = readConfig(root);
+  if (config === null) process.exit(0);
+  const answer = platformAnswer(
+    await hubCallRaw({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: "/v1/hooks/user-prompt-submit",
+      body: platformBody(input, "UserPromptSubmit"),
+      timeoutMs: PRE_TOOL_HUB_TIMEOUT_MS
+    })
+  );
+  if (answer !== null && Object.keys(answer).length > 0) emitAndExit(answer);
+  process.exit(0);
+}
 function ensureLocal(root, sessionId) {
-  const existing = readLocal(root);
-  const local = existing ?? {
-    cloneId: randomUUID(),
-    machineToken: randomBytes(16).toString("hex")
-  };
+  const local = { ...readLocal(root) ?? {} };
+  if (typeof local.cloneId !== "string" || local.cloneId.length === 0) local.cloneId = randomUUID();
+  if (typeof local.machineToken !== "string" || local.machineToken.length === 0) {
+    local.machineToken = randomBytes(16).toString("hex");
+  }
   local.lastSessionId = sessionId;
   writeLocal(root, local);
   return local;
@@ -570,11 +692,20 @@ async function modeSessionStart(input) {
     agentKind: "claude-code",
     machineToken: local.machineToken
   };
-  const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body, 4500);
+  const reply = await hubCallRaw({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: "/v1/hooks/session-start",
+    body,
+    timeoutMs: 4500,
+    local
+  });
+  const res = reply !== null && reply.status >= 200 && reply.status < 300 ? reply.body : null;
+  const unenrolled = reply?.status === 401;
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
   const mcpNote = mcp === "registered" ? mcpToolsFromNextSession() : mcp === "failed" ? mcpRegistrationIncomplete() : null;
-  const context = [res?.context, mcpNote].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
+  const context = [res?.context, mcpNote, unenrolled ? cloneNotEnrolled(config.hubUrl) : null].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
   if (context.length > 0) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } });
     return;
@@ -593,7 +724,7 @@ async function reRegisterSession(root, config, sessionId) {
     agentKind: "claude-code",
     ...local?.machineToken ? { machineToken: local.machineToken } : {}
   };
-  const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body);
+  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/session-start", body });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
 }
 function bashExitCode(toolResponse) {
@@ -675,7 +806,7 @@ async function modePostToolUse(input) {
     ...command !== void 0 ? { command: command.slice(0, 500) } : {},
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
   };
-  const res = await hubPost(config.hubUrl, "/v1/hooks/post-tool-use", body);
+  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/post-tool-use", body, local });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
@@ -720,7 +851,7 @@ async function modeStop(input) {
     // block (docs/MULTIPLAYER.md §3).
     ...typeof input.stop_hook_active === "boolean" ? { stopHookActive: input.stop_hook_active } : {}
   };
-  const res = await hubPost(config.hubUrl, "/v1/hooks/stop", body);
+  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/stop", body, local });
   if (res?.pullAdvised) {
     const fetched = gitTimed(root, STOP_FETCH_TIMEOUT_MS, "fetch", "origin", config.liveBranch).ok;
     if (fetched) {
@@ -730,17 +861,23 @@ async function modeStop(input) {
       const pulled = resetSafe ? git(root, "reset", "--hard", `origin/${config.liveBranch}`).ok : git(root, "rebase", `origin/${config.liveBranch}`).ok;
       if (!pulled) {
         if (!resetSafe) git(root, "rebase", "--abort");
-        await hubPost(config.hubUrl, "/v1/hooks/stop", { ...body, pullFailed: true });
+        await hubCall({
+          root,
+          hubUrl: config.hubUrl,
+          endpoint: "/v1/hooks/stop",
+          body: { ...body, pullFailed: true }
+        });
       } else {
         const baseSha = mergeBaseWithLive(root, config.liveBranch);
         if (local !== null && baseSha !== null) {
           local.baseSha = baseSha;
           writeLocal(root, local);
         }
-        await hubPost(config.hubUrl, "/v1/hooks/stop", {
-          ...body,
-          ...baseSha !== null ? { baseSha } : {},
-          pullOk: true
+        await hubCall({
+          root,
+          hubUrl: config.hubUrl,
+          endpoint: "/v1/hooks/stop",
+          body: { ...body, ...baseSha !== null ? { baseSha } : {}, pullOk: true }
         });
       }
     }
@@ -762,7 +899,13 @@ async function modeSessionEnd(input) {
   const local = readLocal(root);
   const sessionId = input.session_id ?? local?.lastSessionId;
   if (config !== null && sessionId) {
-    await hubPost(config.hubUrl, "/v1/hooks/session-end", hookCommon(sessionId, local, Date.now()));
+    await hubCall({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: "/v1/hooks/session-end",
+      body: hookCommon(sessionId, local, Date.now()),
+      local
+    });
   }
   const pidFile = heartbeatPidPath(root);
   const pid = readPid(pidFile);
@@ -831,7 +974,13 @@ async function runTranscriptPump(root, config) {
     while (pending.length > 0) {
       const turns = pending.slice(0, TRANSCRIPT_BATCH_MAX);
       const body = { sessionId, cloneId: local.cloneId, machineToken: token, turns };
-      if (await hubPost(config.hubUrl, "/v1/hooks/transcript", body) === null) return;
+      const sent = await hubCall({
+        root,
+        hubUrl: config.hubUrl,
+        endpoint: "/v1/hooks/transcript",
+        body
+      });
+      if (sent === null) return;
       pending = pending.slice(turns.length);
     }
     if (tailed.state.offset !== tail.offset || tailed.state.seq !== tail.seq) {
@@ -872,11 +1021,13 @@ async function modeHeartbeat(argv) {
       process.exit(0);
     }
     const local = readLocal(root);
-    const res = await hubPost(
-      config.hubUrl,
-      "/v1/hooks/heartbeat",
-      hookCommon(sessionId, local, Date.now())
-    );
+    const res = await hubCall({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: "/v1/hooks/heartbeat",
+      body: hookCommon(sessionId, local, Date.now()),
+      local
+    });
     consecutiveFailures = res === null ? consecutiveFailures + 1 : 0;
     if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
     if (consecutiveFailures >= 20) {
@@ -907,8 +1058,17 @@ async function main() {
   const mode = argv[0] ?? "";
   const input = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
   switch (mode) {
+    case "pre-tool-use":
+    // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
+    // It is kept as an alias of the merged mode, not of the old cache-only tier,
+    // so a clone that pulled this bundle but whose settings.json was never
+    // regenerated still gets hub gating and the authenticated call — the stale
+    // `http` group alongside it simply 401s and contributes nothing. Re-running
+    // `switchboard init` replaces both with the single hook.
     case "pre-l1":
-      return modePreL1(input);
+      return modePreToolUse(input);
+    case "user-prompt-submit":
+      return modeUserPromptSubmit(input);
     case "session-start":
       return modeSessionStart(input);
     case "post-tool-use":

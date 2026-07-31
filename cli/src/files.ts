@@ -1,7 +1,7 @@
 // Reading/writing the .switchboard/* files. Everything here is best-effort:
 // missing or corrupt files return null so the hook tiers fail open.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 import type { LeaseSnapshot } from './wire.ts'
@@ -18,10 +18,21 @@ export type SwitchboardConfig = {
   transcripts?: boolean
 }
 
-/** Gitignored per-clone state. The machine token never leaves this file except toward the hub. */
+/**
+ * Gitignored per-clone state, written 0600 — it is the only file in the repo that
+ * holds a credential. Nothing here leaves the machine except toward the hub.
+ */
 export type LocalState = {
   cloneId: string
   machineToken: string
+  /**
+   * The clone token (docs/AUTH.md): the durable credential every /v1/hooks/*
+   * request presents as `Authorization: Bearer`. Written by `switchboard join`,
+   * or by the hub upgrading a legacy machineToken in place on first contact.
+   * Absent means this clone never enrolled — it is ungated and invisible, which
+   * the SessionStart hook states.
+   */
+  cloneToken?: string
   lastSessionId?: string
   baseSha?: string
   mcpRegistered?: boolean
@@ -99,8 +110,22 @@ export function readLocal(root: string): LocalState | null {
   return readJsonFile<LocalState>(localPath(root))
 }
 
+/**
+ * 0600 on every write, not just creation: `mode` in writeFileSync applies only
+ * when the file is created, so a local.json that predates the clone token (mode
+ * 0644 from writeJsonFile) is tightened the first time anything touches it.
+ * chmod failures are swallowed — a filesystem without POSIX modes must not stop
+ * a hook.
+ */
 export function writeLocal(root: string, state: LocalState): void {
-  writeJsonFile(localPath(root), state)
+  const file = localPath(root)
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+  try {
+    chmodSync(file, 0o600)
+  } catch {
+    // no POSIX modes here (Windows, some network mounts)
+  }
 }
 
 export function readCache(root: string): L1Cache | null {

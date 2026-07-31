@@ -417,7 +417,7 @@ async function main() {
     path.join(seed, 'test', 'util.test.js'),
     "import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport { id } from '../src/util.js'\n\ntest('id round-trips', () => {\n  assert.equal(id(7), 7)\n})\n",
   )
-  sh(seed, 'node', [CLI_BUNDLE, 'init', '--hub', hubUrl, '--build', '', '--test', TEST_CMD])
+  sh(seed, 'node', [CLI_BUNDLE, 'init', '--hub', hubUrl, '--build', '', '--test', TEST_CMD, '--no-join'])
   git(seed, 'add', '-A')
   git(seed, 'commit', '-q', '-m', 'seed: fixture + switchboard init')
   git(seed, 'push', '-q', 'origin', 'main')
@@ -480,6 +480,44 @@ async function main() {
     'hub /healthz',
   )
   const boardKey = /#k=([A-Za-z0-9_-]+)/.exec(hubLog)?.[1]
+  // The join key is deliberately absent from the startup banner (the board key is
+  // meant to be shown on a wall; this one is not), so ask the hub for it.
+  const joinKey = (() => {
+    try {
+      const out = sh(REPO_DIR, path.join(HUB_DIR, 'node_modules', '.bin', 'tsx'), [
+        path.join(HUB_DIR, 'src', 'index.ts'), 'join-key',
+        '--repo', bare, '--data-dir', path.join(workspace, 'hub-data'),
+      ])
+      return /join key:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
+    } catch {
+      return ''
+    }
+  })()
+  ok(
+    'the hub published a join key for new checkouts',
+    !!joinKey,
+    joinKey ? `${joinKey.slice(0, 6)}…` : 'none',
+    'hub/src/clones.ts — enrolment is what lets a checkout speak to the hook surface at all',
+  )
+  for (const dir of clones) {
+    try {
+      sh(dir, 'node', [CLI_BUNDLE, 'join', '--hub', hubUrl, '--key', joinKey])
+    } catch (err) {
+      note(`enrolment failed for ${path.basename(dir)}: ${String(err.stdout || err.message).slice(0, 160)}`)
+    }
+  }
+  ok(
+    'both clones enrolled and hold their own clone token',
+    clones.every((d) => {
+      try {
+        return typeof JSON.parse(fs.readFileSync(path.join(d, '.switchboard', 'local.json'), 'utf8')).cloneToken === 'string'
+      } catch {
+        return false
+      }
+    }),
+    clones.map((d) => path.basename(d)).join(' '),
+    'cli/src/enroll.ts — without a clone token every hook is refused and the hub sees nothing',
+  )
   ok('the hub is up with a board key', !!boardKey, boardKey ? `${boardKey.slice(0, 6)}…` : '', 'hub/src/index.ts startup output')
 
   // No suggestedPaths on the task A works: claiming then pre-leases nothing
@@ -655,22 +693,38 @@ async function main() {
     runHook(cloneB, 'session-start', { session_id: sessionB, cwd: cloneB, hook_event_name: 'SessionStart' })
     note(`B's lease snapshot was ${Math.round(cacheAge / 1000)}s old; refreshed through B's own session-start hook`)
   }
-  const l1 = runHook(cloneB, 'pre-l1', {
-    session_id: sessionB,
-    cwd: cloneB,
-    hook_event_name: 'PreToolUse',
-    tool_name: 'Edit',
-    tool_input: { file_path: path.join(cloneB, 'src', 'util.js') },
-  })
-  let l1Out = null
+  // L0 and L1 now live in ONE hook (docs/AUTH.md): it calls the hub, and falls back to
+  // the local snapshot when the hub cannot answer. Testing the fallback therefore means
+  // actually taking the hub away, not calling a second hook — so point this clone at a
+  // dead port for one invocation and put its config back afterwards.
+  const cfgPath = path.join(cloneB, '.switchboard', 'config.json')
+  const cfgBefore = fs.readFileSync(cfgPath, 'utf8')
+  let l1Reason = ''
+  let l1Decision = ''
   try {
-    l1Out = JSON.parse(l1.stdout)
-  } catch {}
-  const l1Reason = l1Out?.hookSpecificOutput?.permissionDecisionReason ?? ''
+    const dead = JSON.parse(cfgBefore)
+    dead.hubUrl = 'http://127.0.0.1:1'
+    fs.writeFileSync(cfgPath, JSON.stringify(dead, null, 2))
+    const l1 = runHook(cloneB, 'pre-tool-use', {
+      session_id: sessionB,
+      cwd: cloneB,
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(cloneB, 'src', 'util.js') },
+    })
+    let l1Out = null
+    try {
+      l1Out = JSON.parse(l1.stdout)
+    } catch {}
+    l1Decision = l1Out?.hookSpecificOutput?.permissionDecision ?? ''
+    l1Reason = l1Out?.hookSpecificOutput?.permissionDecisionReason ?? ''
+  } finally {
+    fs.writeFileSync(cfgPath, cfgBefore)
+  }
   ok(
-    'the L1 cache tier denies the same path from the local snapshot alone',
-    l1Out?.hookSpecificOutput?.permissionDecision === 'deny' && /leased by Maya's session until .*\(local lease snapshot\)/.test(l1Reason),
-    l1Reason.slice(0, 120) || `exit ${l1.status}, stdout ${JSON.stringify(l1.stdout).slice(0, 80)}`,
+    'with the hub unreachable, the L1 snapshot still denies the leased path',
+    l1Decision === 'deny' && /local lease snapshot/.test(l1Reason),
+    l1Reason.slice(0, 120) || `decision ${JSON.stringify(l1Decision)}`,
     'cli/src/l1.ts decidePreL1 + cli/src/strings.ts l1LeaseDenied, fed by .switchboard/cache.json',
   )
 

@@ -93,6 +93,14 @@ room is in [`docs/DEMO.md`](docs/DEMO.md).
 
 ## Quickstart (your own repo)
 
+> **Not on npm yet.** Clone + build is the install that works today. The two
+> packages are named and shaped for publication — `switchboard-hub` (bin
+> `switchboard-hub`) and `switchboard-agent` (bin `switchboard`) — but neither has
+> been published, so `npx switchboard-hub` does not work yet, and plain
+> `npx switchboard` never will: that npm name has belonged to an unrelated package
+> since 2011. `docs/OPERATIONS.md` → **Publishing** has the exact steps and the two
+> things still missing before a first publish.
+
 **One-time install** — clone this repo and put the `switchboard` CLI on PATH:
 
 ```bash
@@ -136,8 +144,16 @@ sync engine has no timer, so an agent that never releases never merges.)
 
 ```bash
 git clone git@github.com:you/your-repo.git && cd your-repo
+switchboard join --hub http://<hub-lan-ip>:7420 --key <join-key>
 claude   # accept the workspace trust dialog — that's the whole setup
 ```
+
+`switchboard-hub join-key` on the hub machine prints the key. The join exchanges
+it once for this checkout's own clone token, written to gitignored
+`.switchboard/local.json` — the credential every hook call then presents
+(`docs/AUTH.md`). A clone that skips the join is not blocked: its agent works
+normally, takes no leases and appears nowhere on the board, and the CLI says so at
+session start rather than failing quietly.
 
 **Put work on the board:**
 
@@ -165,8 +181,18 @@ cd hub && node scripts/denial-report.mjs # measured false-denial rate from the W
 The board carries the human controls: pause-and-resync a session, revert a landed
 task (confirm + reason, re-gated), a note into the room, and two operator escape
 hatches — force-release a wedged lease and cancel a task — both requiring a reason
-and both board-only, never an agent tool. Full runbook in
-[`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+and both board-only, never an agent tool.
+
+Clicking a session opens its **drawer**: that session's facts, its conversation
+streaming live, and a composer that queues a prompt for its next hook. Reading a
+conversation and driving an agent take a per-human operator token
+(`switchboard-hub operator add <name>`, added to the board URL as `&op=`) — the
+projector link on its own is read-only and shows no transcripts. Turn on
+`"transcriptDetail": "verbose"` in a repo's `.switchboard/config.json` and each
+tool chip in the conversation also carries a capped excerpt of what the command
+printed, collapsed until you click it. Full runbook in
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md); the design is
+[`docs/MULTIPLAYER.md`](docs/MULTIPLAYER.md).
 
 ## Model intelligence (optional, degradable)
 
@@ -180,25 +206,29 @@ notices, and the board never depend on a model.
 ## Verify
 
 ```bash
-cd hub && npm run typecheck        # strict TS, both packages have it
+cd hub && npm run typecheck        # strict TS over the hub sources and the board's .tsx
 npm test                           # offline unit suites: core (+ the §16 tone lint), hooks, sync,
                                    #   contracts, slowpath, mcp, board, ops, instrumentation
 npm run test:integration           # full offline loop: real git origin, simulated agents, deny/defer/sync/revert
+npm run test:drawer                # the session drawer in a real browser (needs playwright; not in CI)
 node scripts/e2e-live.mjs          # two REAL Claude Code sessions colliding via installed hooks (needs `claude`)
 cd ../cli && npm test              # offline CLI suites: settings/.mcp.json/CLAUDE.md generation, L1 cache
                                    #   guard, micro-commits, pre-commit tier, status --sessions, reset
 ```
 
-CI runs everything except the live e2e, and additionally asserts that the
-committed bundles (`hub/board/dist`, `cli/dist`) match their sources — both are
-committed so a fresh clone serves the board and runs the hook with no build step.
+CI runs everything except the live e2e and the browser-driven drawer run, and
+additionally asserts that the committed bundles (`hub/board/dist`, `cli/dist`)
+match their sources — both are committed so a fresh clone serves the board and
+runs the hook with no build step. The drawer is still covered in CI without a
+browser: `hub/test/board.test.ts` renders the real component tree through
+`react-dom/server` and asserts on it (see `docs/OPERATIONS.md` → Testing).
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `hub/` | The coordination hub: fast path, sync engine, contracts, slow-path intelligence, MCP server, the graph board |
-| `cli/` | `switchboard` CLI + the agent-side hook bundle (`init`, `task`, `profile`, `status`, `reset`, L1/L2 fallback tiers) — see `cli/README.md` |
+| `hub/` | The coordination hub: fast path, sync engine, contracts, slow-path intelligence, MCP server, the graph board. Publishes as `switchboard-hub` |
+| `cli/` | `switchboard` CLI + the agent-side hook bundle (`init`, `join`, `task`, `profile`, `status`, `reset`, fallback tiers) — see `cli/README.md`. Publishes as `switchboard-agent` |
 | `scripts/demo.mjs` | Stands up a complete demo: fixture repo, bare origin, hub, N clones, tasks |
 | `SWITCHBOARD_FEATURES.md` | The product spec (Parts I–VII are implemented; Part VIII is the explicit not-yet list) |
 | `ARCHITECTURE.md` | How the spec maps to this codebase, and every platform-reality decision |
@@ -212,10 +242,16 @@ committed so a fresh clone serves the board and runs the hook with no build step
 - The public repo carries **no secrets**: hook config, the MCP registration and
   the hub URL are committed; per-clone identity lives in gitignored
   `.switchboard/local.json`, and model keys live in gitignored `hub/.env`.
-- The board and the operator endpoint require the capability key (constant-time
-  compared, persisted 0600 in the hub's data dir). Hook endpoints trust the
-  network they run on (a LAN or tunnel) — the documented demo-grade tradeoff,
-  with the hardening path in `docs/SAAS_UPGRADE.md`.
+- The board requires the capability key and everything that drives an agent
+  requires a per-human operator token (both constant-time compared, both stored
+  hashed or 0600 in the hub's data dir).
+- **Every `/v1/hooks/*` request presents a clone token** — one checkout on one
+  machine is one clone, and a clone gets its token by exchanging the hub's join
+  key once (`switchboard join`). An unknown token is a `401` that records nothing
+  and creates nothing. A `401` never blocks an edit: the hook fails open exactly
+  as a network error does, so an unenrolled clone is ungated and invisible rather
+  than broken. The full contract, including what this closed and what it does not,
+  is `docs/AUTH.md`.
 - Because `.mcp.json` is committed it cannot carry a per-clone token, so MCP
   callers identify themselves with a `sessionId` **and** a `sessionKey` when no
   token is present. The id is a name (peers can read it); the key is derived from

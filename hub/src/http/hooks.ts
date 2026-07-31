@@ -23,6 +23,7 @@ import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../lease
 import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
 import { deliverPrompts } from '../prompts.ts'
 import type { SessionIdentity } from '../identity.ts'
+import type { CloneAuth } from './clone-gate.ts'
 import { createTask } from '../tasks.ts'
 import { toDashboard, toSession } from '../routing.ts'
 import { agentErrorLine, bashOverlapFinding, moreOnBoard } from '../messages.ts'
@@ -39,9 +40,8 @@ export type HookDeps = {
   /** Contract drift check on lease grant (§12); wired at integration. */
   onLeaseActivity?: (args: { lease: ScopeLease; now: number }) => void
   /**
-   * Session-key identity (identity.ts). Two jobs here: fingerprint the machine token
-   * a SessionStart POST carries, so registration can tell a session's own clone from
-   * anyone else who can name it, and derive the key the seed states back to that
+   * Session-key identity (identity.ts). One job here now that the hook surface
+   * authenticates: derive the key the SessionStart seed states back to the session's own
    * clone. The seed is the ONLY place a key is published — it is in no board snapshot,
    * no notice and no hub_get_board result, which is what makes it a credential rather
    * than a second name. Absent in unit fixtures that exercise no MCP surface; the seed
@@ -75,11 +75,12 @@ function repoRelative(cwd: string | undefined, filePath: string | undefined): st
 /**
  * The L1 cache refresh that rides every hook response (§21). A path held by a PEER is
  * reported by the holder's human name and TTL and by nothing else: a peer's session id
- * is half of the token-less MCP identity, and every /v1/hooks/* endpoint is
- * unauthenticated LAN surface (§3b) — a snapshot that mapped paths → peers' session
- * ids handed the whole roster to anyone who could reach the port, which is how the
- * audited impersonation chain started. The VIEWER's own id stays: the L1 guard needs
- * it to tell its own lease from a peer's (cli/src/l1.ts), and the viewer already has it.
+ * is half of the token-less MCP identity, and this response goes to a DIFFERENT clone —
+ * a snapshot that mapped paths → peers' session ids handed the whole roster to every
+ * enrolled checkout, which is how the audited impersonation chain started. (When it was
+ * written the endpoint was unauthenticated too, so the roster went to anyone who could
+ * reach the port.) The VIEWER's own id stays: the L1 guard needs it to tell its own
+ * lease from a peer's (cli/src/l1.ts), and the viewer already has it.
  */
 function leaseSnapshot(
   store: Store,
@@ -261,26 +262,19 @@ export function createHookHandlers(deps: HookDeps) {
     },
 
     /**
-     * Registration, and the one place a session key is ever published. The endpoint is
-     * unauthenticated by design (§21 fail-open), so what the POST proves is the whole
-     * question: a POST that carries the machine token this session is bound to comes
-     * from that session's clone and gets the key; a POST that merely NAMES the session
-     * gets the same board seed as any other joiner, minus the key, and re-binds nothing.
+     * Registration, and the one place a session key is ever published. The endpoint
+     * requires a clone token (docs/AUTH.md), so `auth` is the enrolment the request
+     * proved and every identity fact about the session comes from it: which clone it
+     * belongs to, and the fingerprint its key derives from. A request that authenticated
+     * as some OTHER clone never reaches here — the gate answers 403 — and if it did, it
+     * would still get the board seed minus the key and re-bind nothing.
+     *
+     * `auth` is null only where no clone identity is wired (unit fixtures with no MCP or
+     * auth surface); the session then has no binding and the seed states no key.
      */
-    sessionStart(body: SessionStartBody): HookResponse {
+    sessionStart(body: SessionStartBody, auth: CloneAuth | null = null): HookResponse {
       const at = now()
-      const tokenFp =
-        body.machineToken && deps.identity ? deps.identity.fingerprint(body.machineToken) : null
-      const { session, authenticated, created } = registerSession(store, body, at, tokenFp)
-      if (body.machineToken && !store.state.machineTokens[body.machineToken]) {
-        store.mutate(
-          'machineToken.add',
-          {
-            token: { token: body.machineToken, cloneId: body.cloneId, machine: body.machine, createdAt: at },
-          },
-          at,
-        )
-      }
+      const { session, authenticated, created } = registerSession(store, body, at, auth)
       // §11 late joiner: a session registering mid-window becomes a party to open
       // greenfield proposals (their parties are the whole room); its copy of the
       // proposal quotes the remaining window and drains into the context below.
@@ -303,6 +297,8 @@ export function createHookHandlers(deps: HookDeps) {
         context: context || undefined,
         leaseSnapshot: leaseSnapshot(store, at, session.id),
         ...(ownCall ? pullAdvice(deps, session.id) : {}),
+        // The §Compatibility exchange states the new clone token exactly once, here.
+        ...(auth?.enrolment ? { enrolment: auth.enrolment } : {}),
       }
     },
 

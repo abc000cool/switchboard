@@ -1,19 +1,42 @@
 {
-  "name": "@switchboard/hub",
+  "name": "switchboard-hub",
   "version": "2.0.0",
-  "private": true,
   "description": "Switchboard coordination hub — leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
+  "keywords": [
+    "switchboard",
+    "coding-agents",
+    "claude-code",
+    "multi-agent",
+    "coordination",
+    "mcp"
+  ],
+  "homepage": "https://github.com/abc000cool/roster#readme",
+  "bugs": {
+    "url": "https://github.com/abc000cool/roster/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abc000cool/roster.git",
+    "directory": "hub"
+  },
   "type": "module",
   "bin": {
     "switchboard-hub": "dist/switchboard-hub.mjs"
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "dev": "tsx src/index.ts start",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p board/tsconfig.json --noEmit",
+    "typecheck:board": "tsc -p board/tsconfig.json --noEmit",
     "test": "tsx --test test/*.test.ts",
     "test:integration": "tsx --test test/integration/*.test.ts",
+    "test:drawer": "node board/test/drawer-live.mjs",
     "build": "node scripts/build.mjs",
-    "build:board": "node scripts/build-board.mjs"
+    "build:board": "node scripts/build-board.mjs",
+    "prepack": "npm run build:board && npm run build",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "engines": {
     "node": ">=20"

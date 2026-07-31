@@ -49,7 +49,9 @@ function findBundledHook(): string | null {
   return null
 }
 
-function appendGitignore(root: string): void {
+/** Exported for `join`: a clone token must never be committable, even in a repo
+ *  whose .gitignore predates the entry (enroll.ts calls this before writing). */
+export function appendGitignore(root: string): void {
   const file = path.join(root, '.gitignore')
   const current = existsSync(file) ? readFileSync(file, 'utf8') : ''
   const have = new Set(current.split('\n').map((l) => l.trim()))
@@ -100,7 +102,10 @@ export function runInit(args: {
     copyFileSync(settingsFile, backupFile)
     console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`)
   }
-  writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl))
+  // Also the migration point for a settings.json written before the L0/L1 merge:
+  // mergeSettings recognises the old `http` + `pre-l1` PreToolUse groups as ours
+  // and replaces them with the single authenticated command hook (settings.ts).
+  writeJsonFile(settingsFile, mergeSettings(existing))
 
   // Project-scope MCP: the only registration that reaches the FIRST session in a
   // fresh clone (mcpjson.ts). Merged, so a repo's own committed MCP servers survive.

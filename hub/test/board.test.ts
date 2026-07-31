@@ -79,8 +79,11 @@ import {
 } from '../board/src/readouts.ts'
 import {
   CONTROL_HINT,
+  TOOL_EXCERPT_CAP,
   TRANSCRIPT_RING,
   controlGate,
+  elideMiddle,
+  excerptText,
   mergeTurns,
   parseHashParams,
   promptStatusText,
@@ -1827,4 +1830,148 @@ test('the built bundle carries the session drawer and never a localStorage write
   assert.ok(bundle.includes('/v1/ops/prompt'), 'the composer cannot reach the prompt endpoint')
   assert.ok(bundle.includes('/v1/ops/whoami'), 'the tier check cannot reach whoami')
   assert.ok(!bundle.includes('localStorage'), 'the op token must live in memory only (MULTIPLAYER §1)')
+  assert.ok(bundle.includes('tool-result'), 'the verbose tool_result disclosure is not in the bundle')
+})
+
+// ---- verbose transcript detail (MULTIPLAYER §2 addendum: "transcriptDetail") ----
+
+test('an excerpt is elided in its MIDDLE, so the head and the exit status both survive', () => {
+  assert.equal(elideMiddle('short', 400), 'short')
+  const long = 'HEAD'.padEnd(500, 'x') + 'TAIL'
+  const cut = elideMiddle(long, 400)
+  assert.equal(cut.length, 400, 'the cap is exact, not approximate')
+  assert.ok(cut.startsWith('HEAD'), 'the head says what ran')
+  assert.ok(cut.endsWith('TAIL'), 'the tail says how it ended — a tail-truncation would lose it')
+  assert.ok(cut.includes(' … '), 'the elision is stated rather than silent')
+})
+
+test('an excerpt is program output, so control characters are stripped before it is shown', () => {
+  // A real `npm test` line: ANSI colour runs, a carriage return from a progress bar, a NUL.
+  const raw = '\u001b[32mPASS\u001b[0m tests\r\nran 3\u0000 files\u0007'
+  assert.equal(excerptText(raw), 'PASS tests\nran 3 files')
+  assert.equal(excerptText('kept\ttabs\nand newlines'), 'kept\ttabs\nand newlines')
+  assert.equal(excerptText('x'.repeat(TOOL_EXCERPT_CAP + 50)).length, TOOL_EXCERPT_CAP)
+})
+
+test('readTurns carries a verbose excerpt, holds the cap itself, and leaves summary turns alone', () => {
+  const verbose = readTurns({
+    seq: 3,
+    at: 30,
+    role: 'assistant',
+    text: 'ran it',
+    tools: [{ name: 'Bash', target: 'npm test', excerpt: 'ok, 3 passed' }],
+  })
+  assert.deepEqual(verbose[0]!.tools, [{ name: 'Bash', target: 'npm test', excerpt: 'ok, 3 passed' }])
+
+  // Default detail: no excerpt on the wire, and none invented here.
+  const summary = readTurns({ seq: 3, at: 30, role: 'assistant', text: 'ran it', tools: [{ name: 'Bash', target: 'npm test' }] })
+  assert.deepEqual(summary[0]!.tools, [{ name: 'Bash', target: 'npm test' }])
+
+  // The panel is the last boundary before a browser: a caller that reached the hub's
+  // transcript endpoint with a megabyte of output still gets capped here.
+  const hostile = readTurns({ seq: 4, at: 40, role: 'assistant', text: '', tools: [{ name: 'Bash', excerpt: 'y'.repeat(50_000) }] })
+  assert.equal(hostile[0]!.tools[0]!.excerpt?.length, TOOL_EXCERPT_CAP)
+
+  // An excerpt that is nothing but control characters is absent, not an empty disclosure.
+  const empty = readTurns({ seq: 5, at: 50, role: 'assistant', text: 'x', tools: [{ name: 'Bash', excerpt: '\u0000\u0007' }] })
+  assert.deepEqual(empty[0]!.tools, [{ name: 'Bash' }])
+})
+
+// ---- the drawer's rendered tree (board/test/drawer-render.mjs) ----
+
+/**
+ * The component tree is rendered by a spawned probe rather than imported here: the hub's
+ * root tsconfig has no DOM lib on purpose (nothing under src/ may touch `window`), so a
+ * board .tsx in this program would be a typecheck failure rather than a test. The probe
+ * runs under tsx, prints the markup, and the assertions stay in this file.
+ */
+function renderedDrawers(): Record<string, string> {
+  const out = execFileSync(
+    path.join(HUB_ROOT, 'node_modules', '.bin', 'tsx'),
+    ['--tsconfig', 'board/tsconfig.json', 'board/test/drawer-render.mjs'],
+    { cwd: HUB_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  return JSON.parse(out) as Record<string, string>
+}
+
+test('opening a session drawer shows THAT session: its human, machine, task, lease and refusals', () => {
+  const r = renderedDrawers()
+  assert.match(r.control!, /drawer-name[^>]*>Maya</)
+  assert.match(r.control!, /active · maya-mbp/)
+  assert.match(r.control!, /T-01 — Add variantId to the cart API/)
+  assert.match(r.control!, /src\/api\/cart\.ts/)
+  assert.match(r.control!, /3<\/b> commits behind live/)
+  assert.match(r.control!, /refused behind this lease/)
+  assert.match(r.control!, /judged co-located/)
+  // A session id the snapshot no longer carries states that, rather than rendering blank.
+  assert.match(r.missing!, /not in the snapshot/)
+  assert.match(r.missing!, /no longer in the hub snapshot/)
+  assert.ok(!r.missing!.includes('<textarea'), 'a session that is gone gets no composer')
+})
+
+test('at the control tier the drawer carries the conversation, the queue and the composer', () => {
+  const r = renderedDrawers()
+  assert.match(r.control!, /drawer-strip">conversation · live</)
+  assert.ok(r.control!.includes('class="convo"'), 'the conversation pane is absent at the control tier')
+  assert.ok(r.control!.includes('<textarea'), 'the composer is absent at the control tier')
+  assert.match(r.control!, /send prompt/)
+  // The pending prompt rides the ordinary snapshot, so it is in the first paint.
+  assert.match(r.control!, /prompt-row pending/)
+  assert.match(r.control!, /pending — delivers at the next hook/)
+  // Controls unlock with the token: resync in the open, the escape hatches folded.
+  assert.match(r.control!, /pause and resync/)
+  assert.match(r.control!, /operator actions/)
+})
+
+test('at the view tier the conversation and composer are absent, and the panel states why', () => {
+  const r = renderedDrawers()
+  for (const [tier, expected] of [
+    ['view', /view-only/],
+    ['invalid', /not one this hub recognises/],
+    ['checking', /being checked with the hub/],
+  ] as const) {
+    const html = r[tier]!
+    assert.ok(!html.includes('class="convo"'), `${tier}: the conversation must not render`)
+    assert.ok(!html.includes('<textarea'), `${tier}: the composer must not render`)
+    assert.ok(!html.includes('pause and resync'), `${tier}: session controls must not render`)
+    assert.ok(!html.includes('drawer-strip'), `${tier}: there is no conversation to name`)
+    assert.match(html, /drawer-gate-title">conversation &amp; controls/)
+    assert.match(html, expected)
+    // The facts are still the point of the panel at view tier.
+    assert.match(html, /commits behind live/)
+  }
+  // The gate is stated once, by the drawer — the facts body stays silent about it.
+  assert.equal(r.view!.match(/view-only/g)?.length, 1)
+})
+
+test('an ended session is stated with its resume command instead of a composer that queues into nothing', () => {
+  const r = renderedDrawers()
+  assert.ok(!r.ended!.includes('<textarea'), 'an ended session must not be offered a composer')
+  assert.match(r.ended!, /claude --resume s-maya/)
+  assert.match(r.ended!, /would have no hook to ride/)
+  // The transcript is still readable after the session ends; only the driving stops.
+  assert.ok(r.ended!.includes('class="convo"'))
+  assert.match(r.ended!, /drawer-strip">conversation</)
+  assert.ok(!r.ended!.includes('conversation · live'), 'a gone session cannot produce more turns')
+})
+
+test('a verbose tool chip opens onto its output; a summary chip has nothing to open', () => {
+  const r = renderedDrawers()
+  assert.match(r.turnVerbose!, /<details class="tool-detail">/)
+  assert.ok(!/<details[^>]*\bopen\b/.test(r.turnVerbose!), 'the excerpt is collapsed until it is asked for')
+  assert.match(r.turnVerbose!, /<summary class="tool-chip open-able" title="Bash · npx tsc --noEmit">/)
+  assert.ok(r.turnVerbose!.includes('<pre class="tool-result">'))
+  assert.ok(r.turnVerbose!.includes('error TS2322'), 'the excerpt itself never reached the panel')
+
+  assert.ok(!r.turnSummary!.includes('<details'), 'a summary-detail chip must not pretend to have output')
+  assert.match(r.turnSummary!, /<span class="tool-chip" title="Bash · npx tsc --noEmit">/)
+})
+
+test('an excerpt is bytes from another machine: it is displayed, never interpreted', () => {
+  const r = renderedDrawers()
+  // The literal markup the command printed is nowhere in the tree; only its escaped form.
+  assert.ok(!r.turnHostile!.includes('<img'), 'an excerpt reached the panel as live markup')
+  assert.ok(!r.turnHostile!.includes('<script'), 'an excerpt reached the panel as a live script')
+  assert.ok(r.turnHostile!.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'))
+  assert.ok(r.turnHostile!.includes('&amp;'), 'the text itself survives, escaped')
 })

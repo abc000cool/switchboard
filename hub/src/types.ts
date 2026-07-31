@@ -37,15 +37,20 @@ export type Session = {
   humanId: string
   humanName: string
   machine: string
-  /** Which repo clone this session runs in; MCP identity binds machine token → clone → active session. */
+  /**
+   * Which repo clone this session runs in. Set from the ENROLMENT the SessionStart
+   * request authenticated with, never from the request body: the body's clone id is a
+   * claim, and the fast path hands a lease straight over between sessions that share a
+   * clone id (§5 same-working-tree), so a claimed one is a lease-theft primitive.
+   */
   cloneId: string
   agentKind: AgentKind
   /**
    * What this session's token-less MCP key is derived from (identity.ts): the
-   * fingerprint of the machine token its clone presented at registration, plus the
-   * registration epoch that revokes the key when the session ends. Absent when the
-   * registration presented no machine token — such a session has no key at all.
-   * The key itself is never stored, here or anywhere else in HubState.
+   * fingerprint of the CLONE TOKEN its clone authenticated with at registration, plus
+   * the registration epoch that revokes the key when the session ends. Absent only for
+   * a session registered with no clone identity at all (unit fixtures); such a session
+   * has no key. The key itself is never stored, here or anywhere else in HubState.
    */
   keyBinding?: SessionKeyBinding
   status: SessionStatus
@@ -196,6 +201,13 @@ export type OperatorPrompt = {
   deliveredVia?: 'stop_block' | 'context'
 }
 
+/**
+ * LEGACY, and the reason docs/AUTH.md §Compatibility exists: before enrolment, a clone
+ * posted a self-generated `machineToken` at SessionStart and the hub kept it VERBATIM —
+ * a raw secret in HubState and therefore in every WAL line. Clone tokens replace it and
+ * live sha256-hashed in the data dir (clones.ts). Nothing writes this record any more;
+ * the legacy exchange retires each surviving one.
+ */
 export type MachineToken = {
   token: string
   cloneId: string
@@ -254,6 +266,7 @@ export type HubState = {
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
   /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */
   denials: DenialRecord[]
+  /** LEGACY, drained by the docs/AUTH.md §Compatibility exchange. See MachineToken. */
   machineTokens: Record<string, MachineToken>
   /** Slow-path result caches (spec §2/§15): key → stringified result. WAL-logged like all state. */
   caches: {
@@ -329,8 +342,6 @@ export type SessionStartBody = HookCommon & {
   workBranch: string
   baseSha: string
   agentKind: AgentKind
-  /** The clone's MCP identity token; registering it here is what makes hub_* tools work. */
-  machineToken?: string
 }
 
 export type UserPromptSubmitBody = HookCommon & {
@@ -361,9 +372,8 @@ export type HookResponse = {
   /**
    * L1 lease-snapshot refresh: repo-relative path → {humanName, expiresAt}, plus
    * `sessionId` only where the holder is the session this response is answering.
-   * A peer's session id is half of the token-less MCP identity and every hook
-   * endpoint is unauthenticated LAN surface (§3b), so peers' held paths are reported
-   * by their HUMAN and never by their session id (http/hooks.ts).
+   * A peer's session id is half of the token-less MCP identity, so peers' held paths
+   * are reported by their HUMAN and never by their session id (http/hooks.ts).
    */
   leaseSnapshot?: Record<string, { sessionId?: string; humanName: string; expiresAt: number }>
   /** Set when the clone should fetch+rebase switchboard/live at its next safe point. */
@@ -374,6 +384,13 @@ export type HookResponse = {
   syncedTip?: string
   /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
   unknownSession?: boolean
+  /**
+   * Only on a SessionStart response that exchanged a legacy machineToken for a clone
+   * token (docs/AUTH.md §Compatibility). Stated exactly once — the old value stops
+   * being a credential the moment this response is written — so a clone that receives
+   * it and fails to store it re-joins with the join key like any other checkout.
+   */
+  enrolment?: { cloneId: string; cloneToken: string }
   /**
    * Only on Stop responses: a queued operator prompt delivered at this turn boundary.
    * The CLI answers the platform with {"decision":"block","reason":<this>} so the

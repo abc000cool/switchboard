@@ -82,6 +82,9 @@
   .quick-bar{display:flex;align-items:center;justify-content:space-between;
     padding:10px 16px;border-bottom:1px solid var(--line)}
   .quick-bar span{font-size:13px;color:var(--faint);font-weight:600;letter-spacing:.06em}
+  .quick-note{padding:14px 22px 16px;border-top:1px solid var(--line);
+    font-size:13.5px;line-height:1.6;color:var(--dim)}
+  .quick-note code{font:12.5px/1 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink)}
   .copy{background:none;border:1px solid var(--line);color:var(--dim);font:12px/1 inherit;
     padding:6px 12px;border-radius:7px;cursor:pointer;transition:color .15s,border-color .15s}
   .copy:hover{color:var(--ink);border-color:var(--faint)}
@@ -209,7 +212,7 @@
     <h2>Quickstart</h2>
     <div class="quick">
       <div class="quick-bar"><span>terminal</span><button class="copy" id="copy">Copy</button></div>
-      <pre id="cmds"><span class="c"># 0 — once: get switchboard, put the CLI on PATH</span>
+      <pre id="cmds"><span class="c"># 0 — once: get switchboard, put the CLI on PATH (not on npm yet)</span>
 <span class="p">$</span> <b>git clone</b> https://github.com/abc000cool/roster
 <span class="p">$</span> cd roster/cli &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; <b>npm link</b>
 
@@ -222,8 +225,13 @@
 <span class="c"># 3 — commit the config</span>
 <span class="p">$</span> <b>git add</b> -A &amp;&amp; git commit -m "add switchboard" &amp;&amp; git push
 
-<span class="c"># 4 — teammates clone and just run claude</span>
+<span class="c"># 4 — each teammate enrols their clone once, then just runs claude</span>
+<span class="p">$</span> <b>switchboard join</b> --hub http://&lt;host&gt;:7420 --key &lt;join-key&gt;
 <span class="p">$</span> <b>claude</b></pre>
+      <p class="quick-note">Nothing is published to npm yet, so clone + <code>npm link</code> is the install
+      that works today. The packages are named <code>switchboard-hub</code> and
+      <code>switchboard-agent</code> for the day they ship; plain <code>npx switchboard</code> will
+      never work — that name has belonged to an unrelated package since 2011.</p>
     </div>
   </section>
 
@@ -776,19 +784,27 @@
       false-denial rate over the log. That number decides whether symbol-level lease
       granularity is the next investment.
     </p>
-    <h4>Security posture: demo-grade, and stated</h4>
+    <h4>Security posture, stated</h4>
     <p>
-      The hook endpoints trust the LAN. MCP identity is a per-session key derived from
-      the clone's machine token, published only into that session's own context, and dead
-      the moment the session ends — so a key that leaks out of a context window cannot be
-      re-armed. The board needs its capability key, the control plane needs a per-human
-      operator token, and secrets are stored hashed or derived, never raw. The honest
-      limit: anyone who can read an agent's context window can act as that session while
-      it lives, and anyone on the LAN can reach the hook surface. That is demo-grade by
-      declared scope, not an oversight — the path to per-session auth is written down in
-      the repo (<code>docs/SAAS_UPGRADE.md</code>) and deliberately not built into this
-      version. Revert, likewise, cannot erase memory: a session that read since-reverted
-      code retains it, and the stale-context flag mitigates but cannot fully cure.
+      Every hook request presents a <b>clone token</b>: one checkout on one machine is one
+      clone, and a clone gets its token by exchanging the hub's join key once. An unknown
+      token is a 401 that records nothing and creates nothing — and never blocks an edit,
+      because a coordination plane in the write path of every edit must not be able to
+      brick a team. An unenrolled clone is ungated and invisible, not broken. MCP identity
+      is a per-session key derived from that clone token, published only into that
+      session's own context, and dead the moment the session ends. The board needs its
+      capability key, driving an agent needs a per-human operator token, and secrets are
+      stored hashed or derived, never raw.
+    </p>
+    <p>
+      The honest limits: enforcement is opt-in per clone, so a clone that never joins is
+      unprotected (it simply cannot attack the hub either); anyone who can read an agent's
+      context window can act as that session while it lives; and the join key is a shared
+      secret, so it is rotated rather than published. Revert, likewise, cannot erase
+      memory: a session that read since-reverted code retains it, and the stale-context
+      flag mitigates but cannot fully cure. The full contract is
+      <code>docs/AUTH.md</code>; the path to hosted, multi-tenant auth is
+      <code>docs/SAAS_UPGRADE.md</code>.
     </p>
   </section>
 

@@ -13,7 +13,7 @@
 // scrollback out from under them (a `jump to newest` chip is the way back).
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { OperatorPrompt } from '../../src/types.ts'
+import type { OperatorPrompt } from '../../../src/types.ts'
 import {
   fetchTranscript,
   fmtClock,
@@ -38,23 +38,46 @@ import { SessionBody } from './card.tsx'
 /** How close to the bottom (px) still counts as "following the conversation". */
 const STICK_SLOP_PX = 40
 
+/**
+ * The tool uses of one turn. A chip with no excerpt is a plain span — the repo is on the
+ * default `summary` detail and there is nothing behind the chip to open. A chip carrying
+ * an excerpt (`"transcriptDetail": "verbose"`) becomes a native `<details>`: collapsed by
+ * default, because output belongs where an operator can reach it without the conversation
+ * turning into a wall of build logs.
+ */
 function ToolChips({ tools }: { tools: TranscriptTurn['tools'] }) {
   if (tools.length === 0) return null
   return (
     <div className="turn-tools">
       {tools.map((t, i) => {
         const chip = toolChip(t)
+        const key = `${i}-${t.name}`
+        if (t.excerpt === undefined) {
+          return (
+            <span className="tool-chip" key={key} title={chip.title}>
+              {chip.label}
+            </span>
+          )
+        }
         return (
-          <span className="tool-chip" key={`${i}-${t.name}`} title={chip.title}>
-            {chip.label}
-          </span>
+          <details className="tool-detail" key={key}>
+            <summary className="tool-chip open-able" title={chip.title}>
+              <span className="tool-caret" aria-hidden="true">
+                ▸
+              </span>
+              {chip.label}
+            </summary>
+            {/* Escaped by React, never dangerouslySetInnerHTML: this is program output
+                from someone else's machine and it is displayed, never interpreted. */}
+            <pre className="tool-result">{t.excerpt}</pre>
+          </details>
         )
       })}
     </div>
   )
 }
 
-function TurnRow({ turn, humanName, color }: { turn: TranscriptTurn; humanName: string; color: string }) {
+export function TurnRow({ turn, humanName, color }: { turn: TranscriptTurn; humanName: string; color: string }) {
   const isUser = turn.role === 'user'
   return (
     <div className={`turn ${turn.role}`}>

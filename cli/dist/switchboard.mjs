@@ -2,17 +2,15 @@
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 // src/index.ts
-import os from "node:os";
+import os2 from "node:os";
 
 // src/board.ts
+import path2 from "node:path";
+
+// src/hubdir.ts
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
-
-// src/wire.ts
-var PROTOCOL_VERSION = 2;
-
-// src/board.ts
-function hubDataDirCandidates(homeDir, repoKey) {
+function hubDataDirCandidates(homeDir, repoKey, marker = "board.key") {
   const base = path.join(homeDir, ".switchboard-hub");
   let names = [];
   try {
@@ -20,7 +18,7 @@ function hubDataDirCandidates(homeDir, repoKey) {
   } catch {
     return [];
   }
-  const withKey = names.filter((n) => existsSync(path.join(base, n, "board.key")));
+  const withKey = names.filter((n) => existsSync(path.join(base, n, marker)));
   const prefixed = withKey.filter((n) => n === repoKey || n.startsWith(`${repoKey}-`));
   const chosen = prefixed.length > 0 ? prefixed : withKey.length === 1 ? withKey : [];
   return chosen.map((n) => path.join(base, n));
@@ -33,19 +31,24 @@ function readKeyFile(file) {
     return null;
   }
 }
+
+// src/wire.ts
+var PROTOCOL_VERSION = 2;
+
+// src/board.ts
 function resolveBoardKey(args) {
   if (args.explicit && args.explicit.trim().length > 0) return { key: args.explicit.trim(), from: "--key" };
   const fromEnv = args.env.SWITCHBOARD_BOARD_KEY?.trim();
   if (fromEnv) return { key: fromEnv, from: "SWITCHBOARD_BOARD_KEY" };
   const dataDir = args.env.SWITCHBOARD_DATA_DIR?.trim();
   if (dataDir) {
-    const file = path.join(dataDir, "board.key");
+    const file = path2.join(dataDir, "board.key");
     const key = readKeyFile(file);
     if (key !== null) return { key, from: file };
     return null;
   }
   for (const dir of hubDataDirCandidates(args.homeDir, args.repoKey)) {
-    const file = path.join(dir, "board.key");
+    const file = path2.join(dir, "board.key");
     const key = readKeyFile(file);
     if (key !== null) return { key, from: file };
   }
@@ -134,11 +137,16 @@ function formatSessionsTable(snapshot, now) {
   ];
 }
 
+// src/enroll.ts
+import { randomBytes, randomUUID } from "node:crypto";
+import os from "node:os";
+import path7 from "node:path";
+
 // src/files.ts
-import { mkdirSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
-import path2 from "node:path";
+import { chmodSync, mkdirSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import path3 from "node:path";
 function switchboardDir(root) {
-  return path2.join(root, ".switchboard");
+  return path3.join(root, ".switchboard");
 }
 var PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
 function readJsonFile(file) {
@@ -149,29 +157,41 @@ function readJsonFile(file) {
   }
 }
 function writeJsonFile(file, value) {
-  mkdirSync(path2.dirname(file), { recursive: true });
+  mkdirSync(path3.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
 }
 function configPath(root) {
-  return path2.join(switchboardDir(root), "config.json");
+  return path3.join(switchboardDir(root), "config.json");
 }
 function localPath(root) {
-  return path2.join(switchboardDir(root), "local.json");
+  return path3.join(switchboardDir(root), "local.json");
 }
 function cachePath(root) {
-  return path2.join(switchboardDir(root), "cache.json");
+  return path3.join(switchboardDir(root), "cache.json");
 }
 function heartbeatPidPath(root) {
-  return path2.join(switchboardDir(root), "heartbeat.pid");
+  return path3.join(switchboardDir(root), "heartbeat.pid");
 }
 function bgSyncPidPath(root) {
-  return path2.join(switchboardDir(root), "bgsync.pid");
+  return path3.join(switchboardDir(root), "bgsync.pid");
 }
 function transcriptLockPath(root) {
-  return path2.join(switchboardDir(root), "transcript.lock");
+  return path3.join(switchboardDir(root), "transcript.lock");
 }
 function readConfig(root) {
   return readJsonFile(configPath(root));
+}
+function readLocal(root) {
+  return readJsonFile(localPath(root));
+}
+function writeLocal(root, state) {
+  const file = localPath(root);
+  mkdirSync(path3.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(state, null, 2) + "\n", { mode: 384 });
+  try {
+    chmodSync(file, 384);
+  } catch {
+  }
 }
 
 // src/git.ts
@@ -195,14 +215,26 @@ function gitUserName(root) {
 
 // src/hub.ts
 var HUB_TIMEOUT_MS = 2500;
-async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
+var CLONE_TOKEN_HEADER = "X-Switchboard-Clone-Token";
+var CLONE_ID_HEADER = "X-Switchboard-Clone-Id";
+function headers(token) {
+  return {
+    "Content-Type": "application/json",
+    "X-Switchboard-Version": String(PROTOCOL_VERSION),
+    ...token !== void 0 && token.length > 0 ? { Authorization: `Bearer ${token}` } : {}
+  };
+}
+function upgradeHeaders(res) {
+  const token = res.headers.get(CLONE_TOKEN_HEADER);
+  if (typeof token !== "string" || token.length === 0) return {};
+  const id = res.headers.get(CLONE_ID_HEADER);
+  return { cloneToken: token, ...typeof id === "string" && id.length > 0 ? { cloneId: id } : {} };
+}
+async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS, token) {
   try {
     const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Switchboard-Version": String(PROTOCOL_VERSION)
-      },
+      headers: headers(token),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -212,7 +244,7 @@ async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS) {
     } catch {
       parsed = null;
     }
-    return { status: res.status, body: parsed };
+    return { status: res.status, body: parsed, ...upgradeHeaders(res) };
   } catch {
     return null;
   }
@@ -233,16 +265,16 @@ async function hubGet(hubUrl, pathName, timeoutMs = HUB_TIMEOUT_MS) {
 
 // src/init.ts
 import { copyFileSync, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync4, rmSync, writeFileSync as writeFileSync3 } from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/claudemd.ts
 import { existsSync as existsSync2, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
-import path3 from "node:path";
+import path4 from "node:path";
 var CLAUDE_MD_START = "<!-- switchboard:start -->";
 var CLAUDE_MD_END = "<!-- switchboard:end -->";
 function claudeMdPath(root) {
-  return path3.join(root, "CLAUDE.md");
+  return path4.join(root, "CLAUDE.md");
 }
 function switchboardClaudeMdSection(args) {
   return [
@@ -324,10 +356,10 @@ function writeClaudeMd(root, args) {
 }
 
 // src/mcpjson.ts
-import path4 from "node:path";
+import path5 from "node:path";
 var MCP_SERVER_NAME = "switchboard";
 function mcpJsonPath(root) {
-  return path4.join(root, ".mcp.json");
+  return path5.join(root, ".mcp.json");
 }
 function mcpEndpoint(hubUrl) {
   return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
@@ -368,15 +400,12 @@ var HOOK_CMD_PREFIX = 'node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs';
 function command(mode, timeout) {
   return { type: "command", command: `${HOOK_CMD_PREFIX} ${mode}`, timeout };
 }
-function http(hubUrl, endpoint, timeout) {
-  return { type: "http", url: `${hubUrl.replace(/\/$/, "")}${endpoint}`, timeout };
-}
-function switchboardHookConfig(hubUrl) {
+function switchboardHookConfig() {
   return {
     PreToolUse: [
       {
         matcher: HOOK_MATCHER,
-        hooks: [http(hubUrl, "/v1/hooks/pre-tool-use", 3), command("pre-l1", 3)]
+        hooks: [command("pre-tool-use", 5)]
       }
     ],
     PostToolUse: [
@@ -387,7 +416,7 @@ function switchboardHookConfig(hubUrl) {
     ],
     UserPromptSubmit: [
       {
-        hooks: [http(hubUrl, "/v1/hooks/user-prompt-submit", 3)]
+        hooks: [command("user-prompt-submit", 5)]
       }
     ],
     SessionStart: [
@@ -411,10 +440,10 @@ function isSwitchboardGroup(group) {
   const text = JSON.stringify(group);
   return text.includes(".switchboard/hook.mjs") || text.includes("/v1/hooks/");
 }
-function mergeSettings(existing, hubUrl) {
+function mergeSettings(existing) {
   const out = { ...existing ?? {} };
   const hooks = { ...out.hooks ?? {} };
-  const ours = switchboardHookConfig(hubUrl);
+  const ours = switchboardHookConfig();
   for (const [event, groups] of Object.entries(ours)) {
     const kept = (hooks[event] ?? []).filter((g) => !isSwitchboardGroup(g));
     hooks[event] = [...kept, ...groups];
@@ -455,7 +484,7 @@ var GITIGNORE_LINES = [
   ".switchboard/transcript.lock"
 ];
 function settingsPath(root) {
-  return path5.join(root, ".claude", "settings.json");
+  return path6.join(root, ".claude", "settings.json");
 }
 function deriveRepoKey(root) {
   const remote = git(root, "remote", "get-url", "origin");
@@ -472,7 +501,7 @@ function findBundledHook() {
   return null;
 }
 function appendGitignore(root) {
-  const file = path5.join(root, ".gitignore");
+  const file = path6.join(root, ".gitignore");
   const current = existsSync3(file) ? readFileSync4(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
@@ -482,7 +511,7 @@ function appendGitignore(root) {
 }
 function runInit(args) {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args;
-  if (!existsSync3(path5.join(root, ".git"))) {
+  if (!existsSync3(path6.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
@@ -501,7 +530,7 @@ function runInit(args) {
   };
   writeJsonFile(configPath(root), config);
   mkdirSync2(switchboardDir(root), { recursive: true });
-  copyFileSync(hookBundle, path5.join(switchboardDir(root), "hook.mjs"));
+  copyFileSync(hookBundle, path6.join(switchboardDir(root), "hook.mjs"));
   const settingsFile = settingsPath(root);
   const existing = readJsonFile(settingsFile);
   if (existing === null && existsSync3(settingsFile)) {
@@ -509,7 +538,7 @@ function runInit(args) {
     copyFileSync(settingsFile, backupFile);
     console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
   }
-  writeJsonFile(settingsFile, mergeSettings(existing, config.hubUrl));
+  writeJsonFile(settingsFile, mergeSettings(existing));
   const mcpFile = mcpJsonPath(root);
   writeJsonFile(mcpFile, mergeMcpJson(readJsonFile(mcpFile), config.hubUrl));
   appendGitignore(root);
@@ -520,7 +549,7 @@ function runInit(args) {
   console.log(`  repoKey:    ${config.repoKey}`);
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`);
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
-  console.log(`  CLAUDE.md:  ${claudeMd} (${path5.relative(root, claudeMdPath(root))})`);
+  console.log(`  CLAUDE.md:  ${claudeMd} (${path6.relative(root, claudeMdPath(root))})`);
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`);
   console.log("  transcripts: while a session runs, projected conversation turns (role, capped text,");
   console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
@@ -563,7 +592,7 @@ function runUninstall(root) {
   let guardRemoved = false;
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (gitDir.ok) {
-    const hookFile = path5.resolve(root, gitDir.out, "hooks", "pre-commit");
+    const hookFile = path6.resolve(root, gitDir.out, "hooks", "pre-commit");
     try {
       if (readFileSync4(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
         rmSync(hookFile, { force: true });
@@ -588,12 +617,125 @@ function readPidRaw(file) {
   }
 }
 
+// src/enroll.ts
+var ENROLL_TIMEOUT_MS = 8e3;
+var JOIN_KEY_FILE = "join.key";
+function discoverJoinKey(args) {
+  if (args.explicit && args.explicit.trim().length > 0) return { key: args.explicit.trim(), from: "--key" };
+  const fromEnv = args.env.SWITCHBOARD_JOIN_KEY?.trim();
+  if (fromEnv) return { key: fromEnv, from: "SWITCHBOARD_JOIN_KEY" };
+  const dataDir = args.env.SWITCHBOARD_DATA_DIR?.trim();
+  if (dataDir) {
+    const file = path7.join(dataDir, JOIN_KEY_FILE);
+    const key = readKeyFile(file);
+    return key === null ? null : { key, from: file };
+  }
+  for (const dir of hubDataDirCandidates(args.homeDir, args.repoKey, JOIN_KEY_FILE)) {
+    const file = path7.join(dir, JOIN_KEY_FILE);
+    const key = readKeyFile(file);
+    if (key !== null) return { key, from: file };
+  }
+  return null;
+}
+async function enrollWithHub(args) {
+  const body = {
+    joinKey: args.joinKey,
+    machine: args.machine,
+    ...args.cloneHint !== void 0 ? { cloneHint: args.cloneHint } : {}
+  };
+  const reply = await hubPostRaw(args.hubUrl, "/v1/enroll", body, ENROLL_TIMEOUT_MS);
+  if (reply === null) return { ok: false, reason: "unreachable" };
+  if (reply.status === 401 || reply.status === 403) {
+    return { ok: false, reason: "rejected", detail: reply.body?.detail ?? reply.body?.error };
+  }
+  if (reply.status < 200 || reply.status >= 300) {
+    return { ok: false, reason: "refused", detail: reply.body?.detail ?? reply.body?.error ?? `HTTP ${reply.status}` };
+  }
+  const cloneToken = reply.body?.cloneToken;
+  const cloneId = reply.body?.cloneId;
+  if (typeof cloneToken !== "string" || cloneToken.length === 0) return { ok: false, reason: "malformed" };
+  return { ok: true, cloneToken, cloneId: typeof cloneId === "string" && cloneId.length > 0 ? cloneId : randomUUID() };
+}
+function storeEnrolment(root, enrolled) {
+  const existing = readLocal(root);
+  const local = {
+    ...existing ?? {},
+    cloneId: enrolled.cloneId,
+    cloneToken: enrolled.cloneToken,
+    machineToken: existing?.machineToken ?? randomBytes(16).toString("hex")
+  };
+  writeLocal(root, local);
+  return local;
+}
+function joinKeyMissingLines(hubUrl) {
+  return [
+    `no join key was given and none was found on this machine, so nothing was sent to ${hubUrl}.`,
+    "The join key is the hub's shared enrolment secret: `switchboard-hub join-key` prints it on the hub machine",
+    `(it is stored there as <data-dir>/${JOIN_KEY_FILE}, default ~/.switchboard-hub/<repoKey>-<hash>/${JOIN_KEY_FILE}).`,
+    "Pass it as --key <join-key>, or set SWITCHBOARD_JOIN_KEY."
+  ];
+}
+async function runJoin(args) {
+  const { root } = args;
+  const config = readConfig(root);
+  const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, "");
+  if (!hubUrl) {
+    console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
+    return { code: 1, enrolled: false };
+  }
+  const local = readLocal(root);
+  if (local?.cloneToken && args.force !== true) {
+    console.log(`this clone is already enrolled with ${hubUrl} as clone ${local.cloneId}; nothing was sent.`);
+    console.log("--force re-enrols it (a revoked clone, a rotated join key), replacing the stored token.");
+    return { code: 0, enrolled: true };
+  }
+  const resolved = discoverJoinKey({
+    explicit: args.joinKey,
+    repoKey: config?.repoKey ?? path7.basename(root),
+    env: args.env ?? process.env,
+    homeDir: args.homeDir ?? os.homedir()
+  });
+  if (resolved === null) {
+    for (const line of joinKeyMissingLines(hubUrl)) console.error(line);
+    return { code: 1, enrolled: false };
+  }
+  const humanName = gitUserName(root) ?? os.userInfo().username;
+  const outcome = await enrollWithHub({
+    hubUrl,
+    joinKey: resolved.key,
+    machine: os.hostname(),
+    cloneHint: `${humanName}/${path7.basename(root)}`
+  });
+  if (!outcome.ok) {
+    if (outcome.reason === "unreachable") {
+      console.error(`the hub at ${hubUrl} is unreachable; this clone was not enrolled and local.json is unchanged.`);
+    } else if (outcome.reason === "rejected") {
+      console.error(
+        `${hubUrl} rejected the join key from ${resolved.from}${outcome.detail ? `: ${outcome.detail}` : ""}. This clone was not enrolled.`
+      );
+    } else if (outcome.reason === "malformed") {
+      console.error(`${hubUrl} accepted the join key but returned no clone token; this clone was not enrolled.`);
+    } else {
+      console.error(`${hubUrl} did not enrol this clone: ${outcome.detail}`);
+    }
+    return { code: 1, enrolled: false };
+  }
+  appendGitignore(root);
+  storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken });
+  console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`);
+  console.log("The clone token is stored in .switchboard/local.json, mode 0600, gitignored.");
+  if (args.quiet !== true) {
+    console.log("Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.");
+  }
+  return { code: 0, enrolled: true };
+}
+
 // src/reset.ts
 import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync2 } from "node:fs";
 import { spawnSync as spawnSync2 } from "node:child_process";
-import path6 from "node:path";
+import path8 from "node:path";
 import readline from "node:readline/promises";
-var CONFIRM_PROMPT = "reset deletes this clone's .switchboard/local.json + cache.json, stops the heartbeat,\nand deletes every local switchboard/* branch. Type y to continue: ";
+var CONFIRM_PROMPT = "reset clears this clone's .switchboard/local.json (keeping its enrolment) and cache.json,\nstops the heartbeat, and deletes every local switchboard/* branch. Type y to continue: ";
 async function confirmInteractively() {
   if (!process.stdin.isTTY) return false;
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -636,7 +778,7 @@ async function runReset(args) {
     console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
     return 1;
   }
-  if (!existsSync4(path6.join(root, ".git"))) {
+  if (!existsSync4(path8.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
@@ -664,10 +806,19 @@ async function runReset(args) {
   const bgSyncPid = killPidFile(bgSyncPidPath(root));
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`);
   rmSync2(transcriptLockPath(root), { force: true });
+  const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync4(file);
     rmSync2(file, { force: true });
-    console.log(`${existed ? "deleted" : "absent"}  ${path6.relative(root, file)}`);
+    console.log(`${existed ? "deleted" : "absent"}  ${path8.relative(root, file)}`);
+  }
+  if (priorLocal?.cloneToken) {
+    writeLocal(root, {
+      cloneId: priorLocal.cloneId,
+      machineToken: priorLocal.machineToken,
+      cloneToken: priorLocal.cloneToken
+    });
+    console.log(`kept     ${path8.relative(root, localPath(root))} enrolment only (clone ${priorLocal.cloneId})`);
   }
   if (process.env.SWITCHBOARD_SKIP_MCP !== "1") {
     const r = spawnSync2("claude", ["mcp", "remove", "--scope", "local", "switchboard"], {
@@ -700,6 +851,7 @@ async function runReset(args) {
   console.log("");
   console.log("Left in place on purpose:");
   console.log("  .switchboard/config.json + hook.mjs + .claude/settings.json \u2014 the committed install");
+  console.log("  this clone's enrolment (clone id + token) \u2014 `switchboard uninstall` removes it with the directory");
   console.log(`  origin's switchboard/* branches \u2014 shared; \`git push origin --delete <branch>\` removes one`);
   console.log("  the hub's own state \u2014 it lives on the hub machine. A full hub reset there:");
   console.log("    1. stop switchboard-hub");
@@ -713,9 +865,19 @@ async function runReset(args) {
 var USAGE = `switchboard \u2014 multi-machine agent coordination for one repo
 
 usage:
-  switchboard init --hub <url> [--base main] [--build "npm run build"] [--test "npm test"]
+  switchboard init --hub <url> [--key <join-key>] [--base main] [--build "npm run build"] [--test "npm test"]
       Run at the target repo root. Installs the Claude Code hook config,
       the .switchboard/ hook bundle + config, and the .gitignore entries.
+      --key also enrols this clone in the same pass; on the hub machine the
+      key is read from the hub's own data dir when --key is absent.
+      --no-join installs without enrolling.
+
+  switchboard join [--hub <url>] [--key <join-key>] [--force]
+      Exchanges the hub's join key for this clone's own token and stores it in
+      .switchboard/local.json (mode 0600, gitignored). Every hook call from this
+      clone presents it. Without it the clone is ungated and invisible: its hooks
+      fail open, it holds no leases, and it appears nowhere on the board.
+      Already-enrolled clones report that and send nothing; --force re-enrols.
 
   switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
       Puts a task on the board; suggested paths are pre-leased at claim time.
@@ -752,13 +914,33 @@ async function cmdInit(argv) {
     console.error("init needs --hub <url> (or SWITCHBOARD_HUB in the environment)");
     return 1;
   }
-  return runInit({
-    root: process.cwd(),
+  const root = process.cwd();
+  const installed = runInit({
+    root,
     hubUrl,
     baseBranch: flagValue(argv, "base") ?? "main",
     buildCmd: flagValue(argv, "build") ?? "npm run build",
     testCmd: flagValue(argv, "test") ?? "npm test"
   });
+  if (installed !== 0) return installed;
+  if (argv.includes("--no-join")) return 0;
+  const explicitKey = flagValue(argv, "key");
+  console.log("");
+  const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true });
+  if (joined.enrolled) {
+    console.log("Teammates on other machines enrol with: switchboard join --hub <url> --key <join-key>");
+    return 0;
+  }
+  return explicitKey !== void 0 ? joined.code : 0;
+}
+async function cmdJoin(argv) {
+  const result = await runJoin({
+    root: process.cwd(),
+    hubUrl: flagValue(argv, "hub") ?? process.env.SWITCHBOARD_HUB,
+    joinKey: flagValue(argv, "key"),
+    force: argv.includes("--force")
+  });
+  return result.code;
 }
 async function cmdProfile(argv) {
   const hubFlagAt = argv.indexOf("--hub");
@@ -774,7 +956,7 @@ async function cmdProfile(argv) {
     console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
     return 1;
   }
-  const humanName = gitUserName(root) ?? os.userInfo().username;
+  const humanName = gitUserName(root) ?? os2.userInfo().username;
   const res = await hubPostRaw(hubUrl, "/v1/profile", { humanName, raw }, 5e3);
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`);
@@ -827,7 +1009,7 @@ async function cmdTask(argv) {
   return 0;
 }
 async function printSessions(hubUrl, repoKey, explicitKey) {
-  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os.homedir() });
+  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os2.homedir() });
   if (resolved === null) {
     console.error("");
     console.error("--sessions reads the hub board stream, which is gated by the hub capability key.");
@@ -866,6 +1048,10 @@ async function cmdStatus(argv) {
   console.log(`repo:   ${config.repoKey} (base ${config.baseBranch}, live ${config.liveBranch})`);
   console.log(`build:  ${config.buildCmd}`);
   console.log(`test:   ${config.testCmd}`);
+  const local = readLocal(root);
+  console.log(
+    local?.cloneToken ? `clone:  enrolled as ${local.cloneId}` : local?.machineToken ? "clone:  not enrolled \u2014 local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)" : "clone:  not enrolled \u2014 hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)"
+  );
   const health = await hubGet(config.hubUrl, "/healthz", 3e3);
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : "health: unreachable");
   if (!argv.includes("--sessions")) return health !== null ? 0 : 1;
@@ -880,6 +1066,9 @@ async function main() {
   switch (cmd) {
     case "init":
       process.exit(await cmdInit(rest));
+      break;
+    case "join":
+      process.exit(await cmdJoin(rest));
       break;
     case "profile":
       process.exit(await cmdProfile(rest));

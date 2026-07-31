@@ -11,6 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 
+import { bearerToken, cloneUpgradeFrom } from '../src/auth.ts'
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey, takeSnapshotFrame } from '../src/board.ts'
 import {
   CLAUDE_MD_END,
@@ -57,21 +58,41 @@ function makeRepo(): string {
   return repo
 }
 
-function runCli(cwd: string, ...args: string[]) {
+/**
+ * Every CLI spawn gets an empty HOME. `init` and `join` look for the hub's own
+ * join.key under ~/.switchboard-hub (the single-machine convenience), and no
+ * test may reach the developer's real hub — a suite that enrols a scratch repo
+ * against a live hub would be both flaky and rude.
+ */
+const emptyHome = mkdtempSync(path.join(os.tmpdir(), 'swb-nohome-'))
+
+function cliEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  return { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, ...(extra ?? {}) }
+}
+
+function runCliWith(cwd: string, env: Record<string, string>, ...args: string[]) {
   return spawnSync(process.execPath, [distCli, ...args], {
     cwd,
     encoding: 'utf8',
     timeout: 20_000,
-    env: { ...process.env },
+    env: cliEnv(env),
   })
+}
+
+function runCli(cwd: string, ...args: string[]) {
+  return runCliWith(cwd, {}, ...args)
 }
 
 type RunResult = { status: number | null; stdout: string; stderr: string }
 
-/** Async CLI spawn for hub-touching commands (profile) — same rationale as runHook. */
+/** Async CLI spawn for hub-touching commands (profile, join) — same rationale as runHook. */
 function runCliAsync(cwd: string, ...args: string[]): Promise<RunResult> {
+  return runCliAsyncWith(cwd, {}, ...args)
+}
+
+function runCliAsyncWith(cwd: string, env: Record<string, string>, ...args: string[]): Promise<RunResult> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [distCli, ...args], { cwd, env: { ...process.env } })
+    const child = spawn(process.execPath, [distCli, ...args], { cwd, env: cliEnv(env) })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (d: Buffer) => (stdout += d.toString()))
@@ -184,25 +205,63 @@ before(() => {
 describe('settings.json generation', () => {
   const hub = 'http://hub.local:7420'
 
-  test('emits exactly the specced hook shapes', () => {
+  test('emits exactly the specced hook shapes — one authenticated command hook per event', () => {
     const matcher = 'Edit|Write|MultiEdit|NotebookEdit|Bash'
     const cmd = (mode: string) => `node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs ${mode}`
-    assert.deepEqual(switchboardHookConfig(hub), {
-      PreToolUse: [
-        {
-          matcher,
-          hooks: [
-            { type: 'http', url: `${hub}/v1/hooks/pre-tool-use`, timeout: 3 },
-            { type: 'command', command: cmd('pre-l1'), timeout: 3 },
-          ],
-        },
-      ],
+    assert.deepEqual(switchboardHookConfig(), {
+      PreToolUse: [{ matcher, hooks: [{ type: 'command', command: cmd('pre-tool-use'), timeout: 5 }] }],
       PostToolUse: [{ matcher, hooks: [{ type: 'command', command: cmd('post-tool-use'), timeout: 8 }] }],
-      UserPromptSubmit: [{ hooks: [{ type: 'http', url: `${hub}/v1/hooks/user-prompt-submit`, timeout: 3 }] }],
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command: cmd('user-prompt-submit'), timeout: 5 }] }],
       SessionStart: [{ hooks: [{ type: 'command', command: cmd('session-start'), timeout: 10 }] }],
       Stop: [{ hooks: [{ type: 'command', command: cmd('stop'), timeout: 8 }] }],
       SessionEnd: [{ hooks: [{ type: 'command', command: cmd('session-end'), timeout: 5 }] }],
     })
+  })
+
+  test('no http hook and no hub URL survive in the committed settings', () => {
+    // docs/AUTH.md: a native http hook cannot carry the clone token, because this
+    // file is committed. If one ever comes back, it is an unauthenticated call to
+    // /v1/hooks/* — the exact hole this design closes.
+    const text = JSON.stringify(mergeSettings(null))
+    assert.doesNotMatch(text, /"type"\s*:\s*"http"/)
+    assert.doesNotMatch(text, /http:\/\//)
+    assert.doesNotMatch(text, /v1\/hooks/)
+    assert.doesNotMatch(text, /pre-l1/)
+  })
+
+  test('a settings.json in the pre-merge two-hook shape is migrated by re-running init', () => {
+    // What an old repo has committed: the native http fast path, the separate
+    // cache-only command hook beside it, and an http UserPromptSubmit.
+    const old = {
+      model: 'opus',
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: 'my-linter', timeout: 5 }] },
+          {
+            matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash',
+            hooks: [
+              { type: 'http', url: `${hub}/v1/hooks/pre-tool-use`, timeout: 3 },
+              { type: 'command', command: `node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs pre-l1`, timeout: 3 },
+            ],
+          },
+        ],
+        UserPromptSubmit: [{ hooks: [{ type: 'http', url: `${hub}/v1/hooks/user-prompt-submit`, timeout: 3 }] }],
+      },
+    }
+    const migrated = mergeSettings(old as any)
+    assert.equal(migrated.model, 'opus')
+    const hooks = migrated.hooks as any
+    // Both old switchboard groups are gone, the foreign linter group is not.
+    assert.equal(hooks.PreToolUse.length, 2)
+    assert.deepEqual(hooks.PreToolUse[0], old.hooks.PreToolUse[0])
+    assert.deepEqual(hooks.PreToolUse[1], switchboardHookConfig().PreToolUse?.[0])
+    assert.deepEqual(hooks.UserPromptSubmit, switchboardHookConfig().UserPromptSubmit)
+    assert.doesNotMatch(JSON.stringify(migrated.hooks), /"type":"http"/)
+
+    // ...and uninstall on the OLD shape is just as symmetric: it must not leave
+    // an orphaned http hook pointed at the hub behind.
+    const stripped = stripSwitchboardHooks(old as any)
+    assert.deepEqual(stripped, { model: 'opus', hooks: { PreToolUse: [old.hooks.PreToolUse[0]] } })
   })
 
   test('merge preserves unrelated keys and foreign hooks, and is idempotent', () => {
@@ -213,7 +272,7 @@ describe('settings.json generation', () => {
         Notification: [{ hooks: [{ type: 'command', command: 'notify-send hi', timeout: 5 }] }],
       },
     }
-    const merged = mergeSettings(existing as any, hub)
+    const merged = mergeSettings(existing as any)
     // The MCP pre-approval is appended to the human's allow list, never replacing it.
     assert.deepEqual(merged.permissions, { allow: ['Bash(ls:*)', 'mcp__switchboard'] })
     assert.deepEqual(merged.enabledMcpjsonServers, ['switchboard'])
@@ -221,10 +280,10 @@ describe('settings.json generation', () => {
     // foreign PreToolUse group survives ahead of ours
     assert.equal(hooks.PreToolUse.length, 2)
     assert.deepEqual(hooks.PreToolUse[0], existing.hooks.PreToolUse[0])
-    assert.equal(hooks.PreToolUse[1].hooks[0].url, `${hub}/v1/hooks/pre-tool-use`)
+    assert.match(hooks.PreToolUse[1].hooks[0].command, /hook\.mjs pre-tool-use$/)
     assert.deepEqual(hooks.Notification, existing.hooks.Notification)
     // idempotent: re-merging replaces, never duplicates
-    const again = mergeSettings(merged, hub)
+    const again = mergeSettings(merged)
     assert.deepEqual(again, merged)
   })
 
@@ -235,7 +294,6 @@ describe('settings.json generation', () => {
           PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'my-linter', timeout: 5 }] }],
         },
       } as any,
-      hub,
     )
     const stripped = stripSwitchboardHooks(merged)
     const hooks = stripped.hooks as any
@@ -243,7 +301,7 @@ describe('settings.json generation', () => {
     assert.equal(hooks.PreToolUse.length, 1)
     assert.equal(hooks.PreToolUse[0].hooks[0].command, 'my-linter')
     // stripping a switchboard-only settings drops the hooks key entirely
-    const bare = stripSwitchboardHooks(mergeSettings(null, hub))
+    const bare = stripSwitchboardHooks(mergeSettings(null))
     assert.equal('hooks' in bare, false)
     assert.deepEqual(bare, {}, 'the MCP pre-approval keys go the same way as the hooks')
   })
@@ -252,20 +310,19 @@ describe('settings.json generation', () => {
     // Without these two keys the committed .mcp.json server would prompt on first
     // connect and every hub_* call would prompt again — the trust dialog is the
     // one gate this design accepts (ARCHITECTURE §3b), not three.
-    const fresh = mergeSettings(null, hub)
+    const fresh = mergeSettings(null)
     assert.deepEqual(fresh.enabledMcpjsonServers, ['switchboard'])
     assert.deepEqual(fresh.permissions, { allow: ['mcp__switchboard'] })
 
     const withOthers = mergeSettings(
       { enabledMcpjsonServers: ['linear'], permissions: { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] } } as any,
-      hub,
     )
     assert.deepEqual(withOthers.enabledMcpjsonServers, ['linear', 'switchboard'])
     assert.deepEqual(withOthers.permissions, {
       allow: ['Bash(ls:*)', 'mcp__switchboard'],
       deny: ['Read(./.env)'],
     })
-    assert.deepEqual(mergeSettings(withOthers, hub), withOthers, 're-running init duplicates nothing')
+    assert.deepEqual(mergeSettings(withOthers), withOthers, 're-running init duplicates nothing')
 
     const stripped = stripSwitchboardHooks(withOthers)
     assert.deepEqual(stripped.enabledMcpjsonServers, ['linear'])
@@ -632,7 +689,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(r.status, 0, r.stderr)
 
     const settings = readJson(path.join(repo, '.claude', 'settings.json'))
-    assert.deepEqual(settings.hooks, switchboardHookConfig(hub.url))
+    assert.deepEqual(settings.hooks, switchboardHookConfig())
 
     const config = readJson(path.join(repo, '.switchboard', 'config.json'))
     assert.deepEqual(config, {
@@ -700,7 +757,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(r.status, 0, r.stderr)
     const settings = readJson(settingsFile)
     assert.equal(settings.model, 'opus')
-    assert.deepEqual(settings.hooks, switchboardHookConfig(hub.url)) // replaced, not duplicated
+    assert.deepEqual(settings.hooks, switchboardHookConfig()) // replaced, not duplicated
   })
 
   test('init preserves an unparseable settings.json as a .switchboard-backup instead of wiping it', () => {
@@ -715,7 +772,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.match(r.stdout, /not parseable JSON/)
     assert.match(r.stdout, /switchboard-backup/)
     const settings = readJson(settingsFile)
-    assert.deepEqual(settings.hooks, switchboardHookConfig(hub.url))
+    assert.deepEqual(settings.hooks, switchboardHookConfig())
     rmSync(backupFile, { force: true })
   })
 
@@ -952,56 +1009,28 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(report.body.commit.branch, `switchboard/${SID.slice(0, 8)}`)
   })
 
-  test('pre-l1 denies from a fresh cache, exact hook JSON shape', async () => {
-    const expiresAt = Date.now() + 600_000
+  // The cache tier's own behaviour — own lease, stale snapshot, exact deny
+  // wording — now belongs to 'the merged authenticated PreToolUse hook' below,
+  // which can make the hub fail. This mock hub answers 200 to everything, so
+  // here the hub tier legitimately wins and the snapshot never gets a vote.
+  test('the cache tier is skipped entirely while the hub answers', async () => {
     writeFileSync(
       path.join(repo, '.switchboard', 'cache.json'),
       JSON.stringify({
         fetchedAt: Date.now(),
-        leases: { 'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt } },
+        leases: {
+          'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 },
+        },
       }),
     )
-    const r = await runHook(repo, 'pre-l1', {
+    const r = await runHook(repo, 'pre-tool-use', {
       session_id: SID,
       cwd: repo,
       tool_name: 'Edit',
       tool_input: { file_path: path.join(repo, 'src', 'app.ts') },
     })
     assert.equal(r.status, 0, r.stderr)
-    assert.deepEqual(JSON.parse(r.stdout), {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: `src/app.ts is leased by Maya's session until ${clock(expiresAt)} (local lease snapshot).`,
-      },
-    })
-  })
-
-  test('pre-l1 stays silent for own session and for a stale cache', async () => {
-    const own = await runHook(repo, 'pre-l1', {
-      session_id: 'sess-other', // the lease holder itself
-      cwd: repo,
-      tool_name: 'Edit',
-      tool_input: { file_path: path.join(repo, 'src', 'app.ts') },
-    })
-    assert.equal(own.status, 0)
-    assert.equal(own.stdout, '')
-
-    writeFileSync(
-      path.join(repo, '.switchboard', 'cache.json'),
-      JSON.stringify({
-        fetchedAt: Date.now() - CACHE_MAX_AGE_MS - 5_000,
-        leases: { 'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 } },
-      }),
-    )
-    const stale = await runHook(repo, 'pre-l1', {
-      session_id: SID,
-      cwd: repo,
-      tool_name: 'Edit',
-      tool_input: { file_path: path.join(repo, 'src', 'app.ts') },
-    })
-    assert.equal(stale.status, 0)
-    assert.equal(stale.stdout, '')
+    assert.equal(r.stdout, '', 'this hub answers {} — an answer, so the local snapshot is not consulted')
   })
 
   test('pre-commit (L2) blocks a staged foreign-leased path via real git commit', () => {
@@ -1552,6 +1581,30 @@ describe('switchboard reset', () => {
     assert.match(r.stdout, /absent {2}\.switchboard\/local\.json/)
     assert.match(r.stdout, /no local switchboard\/\* branches/)
     assert.match(r.stdout, /already on main/)
+  })
+
+  test('the enrolment survives a reset; everything session-shaped does not', () => {
+    // A clone token is clone identity, not session state. Dropping it on a
+    // between-runs reset would leave the next session ungated and invisible with
+    // nothing on screen to say why.
+    writeFileSync(
+      path.join(repo, '.switchboard', 'local.json'),
+      JSON.stringify({
+        cloneId: 'clone-1',
+        machineToken: 'deadbeef',
+        cloneToken: 'tok-keep',
+        mcpRegistered: true,
+        lastSessionId: 'sess-old',
+        baseSha: 'abc123',
+        transcriptTail: { sessionId: 'sess-old', offset: 99, seq: 4 },
+      }),
+    )
+    const r = runReset('--yes')
+    assert.equal(r.status, 0, r.stderr)
+    const kept = readJson(path.join(repo, '.switchboard', 'local.json'))
+    assert.deepEqual(kept, { cloneId: 'clone-1', machineToken: 'deadbeef', cloneToken: 'tok-keep' })
+    assert.equal(statSync(path.join(repo, '.switchboard', 'local.json')).mode & 0o777, 0o600)
+    assert.match(r.stdout, /kept .*local\.json enrolment only \(clone clone-1\)/)
   })
 
   test('an uninitialized repo is reported, not reset', () => {
@@ -2261,5 +2314,581 @@ describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
     } finally {
       writeFileSync(configFile, JSON.stringify(config))
     }
+  })
+})
+
+/* =================== clone enrolment + the merged gate ==================== */
+
+type AuthRequest = { path: string; body: any; auth: string | undefined }
+type AuthReply = { status: number; body: unknown; headers?: Record<string, string> }
+
+/**
+ * A hub that answers per path with a chosen status, records the Authorization
+ * header of every request, and can hang. docs/AUTH.md turns on exactly these
+ * three: what credential was presented, what status came back, and what the
+ * hook does when nothing comes back at all.
+ */
+function startAuthHub(): Promise<{
+  url: string
+  requests: AuthRequest[]
+  routes: Map<string, AuthReply | 'hang' | 'garbage'>
+  close: () => Promise<void>
+}> {
+  const requests: AuthRequest[] = []
+  const routes = new Map<string, AuthReply | 'hang' | 'garbage'>()
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      let body: any = null
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
+        body = null
+      }
+      const urlPath = (req.url ?? '').split('?')[0] ?? ''
+      requests.push({ path: urlPath, body, auth: req.headers.authorization })
+      const route = routes.get(urlPath) ?? { status: 200, body: {} }
+      if (route === 'hang') return // socket held open: the caller's own timeout has to save it
+      if (route === 'garbage') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('<html>not json at all')
+        return
+      }
+      res.writeHead(route.status, { 'content-type': 'application/json', ...(route.headers ?? {}) })
+      res.end(JSON.stringify(route.body))
+    })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number }
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        requests,
+        routes,
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections()
+            server.close(() => r())
+          }),
+      })
+    })
+  })
+}
+
+/** A git repo carrying the committed install (config + hook bundle) and nothing per-clone. */
+function installedRepo(hubUrl: string): string {
+  const repo = makeRepo()
+  mkdirSync(path.join(repo, '.switchboard'), { recursive: true })
+  writeFileSync(
+    path.join(repo, '.switchboard', 'config.json'),
+    JSON.stringify({
+      hubUrl,
+      repoKey: 'demo-repo',
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+      buildCmd: 'true',
+      testCmd: 'true',
+    }),
+  )
+  copyFileSync(path.join(pkgRoot, 'dist', 'hook.mjs'), path.join(repo, '.switchboard', 'hook.mjs'))
+  return repo
+}
+
+function writeLocalJson(repo: string, state: Record<string, unknown>): void {
+  writeFileSync(path.join(repo, '.switchboard', 'local.json'), JSON.stringify(state))
+}
+
+function localJson(repo: string): any {
+  return readJson(path.join(repo, '.switchboard', 'local.json'))
+}
+
+function writeFreshCache(repo: string, expiresAt: number): void {
+  writeFileSync(
+    path.join(repo, '.switchboard', 'cache.json'),
+    JSON.stringify({
+      fetchedAt: Date.now(),
+      leases: { 'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt } },
+    }),
+  )
+}
+
+const EDIT_STDIN = (repo: string, sessionId: string) => ({
+  session_id: sessionId,
+  cwd: repo,
+  hook_event_name: 'PreToolUse',
+  tool_name: 'Edit',
+  tool_input: { file_path: path.join(repo, 'src', 'app.ts') },
+  transcript_path: path.join(repo, 'transcript.jsonl'),
+})
+
+describe('switchboard join (clone enrolment)', () => {
+  let hub: Awaited<ReturnType<typeof startAuthHub>>
+  let repo: string
+
+  before(async () => {
+    hub = await startAuthHub()
+    repo = installedRepo(hub.url)
+  })
+
+  after(async () => {
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('exchanges the join key for a clone token, stores it 0600, and is idempotent', async () => {
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-abc', cloneToken: 'tok-1' } })
+    const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY')
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /enrolled with .* as clone clone-abc/)
+
+    const post = hub.requests.filter((q) => q.path === '/v1/enroll')
+    assert.equal(post.length, 1)
+    assert.equal(post[0]?.body.joinKey, 'JOINKEY')
+    assert.equal(typeof post[0]?.body.machine, 'string')
+    assert.match(post[0]?.body.cloneHint, /Test Human\//)
+
+    const local = localJson(repo)
+    assert.equal(local.cloneId, 'clone-abc')
+    assert.equal(local.cloneToken, 'tok-1')
+    assert.match(local.machineToken, /^[0-9a-f]{32}$/, 'a machine token is minted for the MCP + transcript paths')
+
+    // The clone token is the one secret in the repo: it is not group- or
+    // world-readable, and it is not committable.
+    const mode = statSync(path.join(repo, '.switchboard', 'local.json')).mode & 0o777
+    assert.equal(mode, 0o600, `local.json is mode ${mode.toString(8)}`)
+    assert.match(readFileSync(path.join(repo, '.gitignore'), 'utf8'), /\.switchboard\/local\.json/)
+
+    // Idempotent: re-running states the fact and sends nothing. A second clone
+    // identity for the same checkout would double-count it on the board.
+    const again = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY')
+    assert.equal(again.status, 0, again.stderr)
+    assert.match(again.stdout, /already enrolled .* as clone clone-abc/)
+    assert.equal(hub.requests.filter((q) => q.path === '/v1/enroll').length, 1, 'nothing was sent the second time')
+    assert.equal(localJson(repo).cloneToken, 'tok-1')
+  })
+
+  test('--force re-enrols and replaces the stored token', async () => {
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-abc', cloneToken: 'tok-2' } })
+    const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY', '--force')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(localJson(repo).cloneToken, 'tok-2')
+  })
+
+  test('a rejected join key changes nothing on disk', async () => {
+    hub.routes.set('/v1/enroll', { status: 401, body: { ok: false, error: 'the join key does not match this hub' } })
+    const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'WRONG', '--force')
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /rejected the join key/)
+    assert.match(r.stderr, /the join key does not match this hub/)
+    assert.equal(localJson(repo).cloneToken, 'tok-2', 'the previous enrolment survives a refused one')
+  })
+
+  test('an unreachable hub is reported as such and writes nothing', async () => {
+    const fresh = installedRepo('http://127.0.0.1:9')
+    try {
+      const r = await runCliAsync(fresh, 'join', '--key', 'JOINKEY')
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /unreachable/)
+      assert.equal(existsSync(path.join(fresh, '.switchboard', 'local.json')), false)
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
+  test('with no key anywhere, nothing is sent and the key source is named', async () => {
+    const fresh = installedRepo(hub.url)
+    try {
+      const mark = hub.requests.length
+      const r = await runCliAsync(fresh, 'join')
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /no join key was given and none was found on this machine/)
+      assert.match(r.stderr, /switchboard-hub join-key/)
+      assert.equal(hub.requests.length, mark, 'a guess is never sent to the hub')
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
+  test('SWITCHBOARD_JOIN_KEY and the hub data dir are the other two key sources', async () => {
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-env', cloneToken: 'tok-env' } })
+    const viaEnv = installedRepo(hub.url)
+    // The hub machine: init/join read the key the hub wrote next to its board key.
+    const hubHome = mkdtempSync(path.join(os.tmpdir(), 'swb-hubhome-'))
+    const dataDir = path.join(hubHome, '.switchboard-hub', 'demo-repo-abc12345')
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(path.join(dataDir, 'join.key'), 'KEY-FROM-HUB-DIR\n')
+    const onHubMachine = installedRepo(hub.url)
+    try {
+      const env = await runCliAsyncWith(viaEnv, { SWITCHBOARD_JOIN_KEY: 'KEY-FROM-ENV' }, 'join')
+      assert.equal(env.status, 0, env.stderr)
+      assert.match(env.stdout, /join key from SWITCHBOARD_JOIN_KEY/)
+
+      const local = await runCliAsyncWith(onHubMachine, { HOME: hubHome }, 'join')
+      assert.equal(local.status, 0, local.stderr)
+      assert.match(local.stdout, /join key from .*join\.key/)
+      const keys = hub.requests.filter((q) => q.path === '/v1/enroll').map((q) => q.body.joinKey)
+      assert.ok(keys.includes('KEY-FROM-ENV'))
+      assert.ok(keys.includes('KEY-FROM-HUB-DIR'), 'the trailing newline is trimmed off the key file')
+    } finally {
+      rmSync(viaEnv, { recursive: true, force: true })
+      rmSync(onHubMachine, { recursive: true, force: true })
+      rmSync(hubHome, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('init --key and the single-machine case', () => {
+  let hub: Awaited<ReturnType<typeof startAuthHub>>
+
+  before(async () => {
+    hub = await startAuthHub()
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-init', cloneToken: 'tok-init' } })
+  })
+  after(async () => await hub.close())
+
+  // Async spawns throughout: init now makes a hub call of its own, and spawnSync
+  // would freeze this process's event loop with the in-test hub inside it.
+  test('--key enrols in the same pass as the install', async () => {
+    const repo = makeRepo()
+    try {
+      const r = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--key', 'JOINKEY', '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(localJson(repo).cloneToken, 'tok-init')
+      assert.match(r.stdout, /enrolled with/)
+      assert.match(r.stdout, /Teammates on other machines enrol with: switchboard join/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('on the hub machine the join key is found without --key', async () => {
+    const repo = makeRepo()
+    const hubHome = mkdtempSync(path.join(os.tmpdir(), 'swb-hubhome2-'))
+    const dataDir = path.join(hubHome, '.switchboard-hub', 'demo-repo-abc12345')
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(path.join(dataDir, 'join.key'), 'KEY-FROM-HUB-DIR\n')
+    try {
+      const r = await runCliAsyncWith(repo, { HOME: hubHome }, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(localJson(repo).cloneToken, 'tok-init')
+      assert.match(r.stdout, /join key from .*join\.key/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(hubHome, { recursive: true, force: true })
+    }
+  })
+
+  test('no key: the install still succeeds and the clone is told it is unenrolled', async () => {
+    const repo = makeRepo()
+    try {
+      const r = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(r.status, 0, 'a missing join key is never an install failure')
+      assert.equal(existsSync(path.join(repo, '.switchboard', 'local.json')), false)
+      assert.match(r.stderr, /no join key was given/)
+      // ...but an explicit key the hub refuses IS a failure: the operator stated
+      // an intent that did not happen.
+      hub.routes.set('/v1/enroll', { status: 401, body: { ok: false, error: 'nope' } })
+      const refused = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--key', 'WRONG', '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(refused.status, 1)
+      assert.match(refused.stderr, /rejected the join key/)
+      // The install itself still landed.
+      assert.deepEqual(readJson(path.join(repo, '.claude', 'settings.json')).hooks, switchboardHookConfig())
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('the merged authenticated PreToolUse hook', () => {
+  let hub: Awaited<ReturnType<typeof startAuthHub>>
+  let repo: string
+  let deadRepo: string
+  const SID = 'sess-merged-0001'
+  const HUB_DENY = {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'src/app.ts is held by Maya (hub).',
+    },
+  }
+
+  before(async () => {
+    hub = await startAuthHub()
+    repo = installedRepo(hub.url)
+    writeLocalJson(repo, { cloneId: 'clone-abc', machineToken: 'legacy-mt', cloneToken: 'tok-1' })
+    deadRepo = installedRepo('http://127.0.0.1:9') // nothing listens on port 9
+    writeLocalJson(deadRepo, { cloneId: 'clone-abc', machineToken: 'legacy-mt', cloneToken: 'tok-1' })
+  })
+
+  after(async () => {
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(deadRepo, { recursive: true, force: true })
+  })
+
+  test('the hub denies: its JSON is the answer, and the clone token was presented', async () => {
+    hub.routes.set('/v1/hooks/pre-tool-use', { status: 200, body: HUB_DENY })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), HUB_DENY)
+
+    const call = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/pre-tool-use')
+    assert.ok(call, 'the hub tier ran')
+    assert.equal(call.auth, 'Bearer tok-1', 'every /v1/hooks/* call carries the clone token')
+    assert.equal(call.body.session_id, SID)
+    assert.equal(call.body.tool_name, 'Edit')
+    assert.equal(call.body.tool_input.file_path, path.join(repo, 'src', 'app.ts'))
+    // The projection is narrower than what the native http hook used to POST.
+    assert.equal(call.body.transcript_path, undefined, "the session's transcript path stays on the machine")
+  })
+
+  test('the hub wins over the cache: a hub allow allows even against a fresh foreign lease', async () => {
+    writeFreshCache(repo, Date.now() + 600_000)
+    hub.routes.set('/v1/hooks/pre-tool-use', { status: 200, body: {} })
+    const r = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '', 'the hub answered; the ≤90s snapshot does not get a second vote')
+  })
+
+  test('the hub is unreachable: the local snapshot denies, in the L1 wording', async () => {
+    const expiresAt = Date.now() + 600_000
+    writeFreshCache(deadRepo, expiresAt)
+    const r = await runHook(deadRepo, 'pre-tool-use', EDIT_STDIN(deadRepo, SID))
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `src/app.ts is leased by Maya's session until ${clock(expiresAt)} (local lease snapshot).`,
+      },
+    })
+  })
+
+  test('neither tier denies: silent allow (dead hub + stale cache)', async () => {
+    writeFileSync(
+      path.join(deadRepo, '.switchboard', 'cache.json'),
+      JSON.stringify({
+        fetchedAt: Date.now() - CACHE_MAX_AGE_MS - 5_000,
+        leases: { 'src/app.ts': { sessionId: 'sess-other', humanName: 'Maya', expiresAt: Date.now() + 600_000 } },
+      }),
+    )
+    const r = await runHook(deadRepo, 'pre-tool-use', EDIT_STDIN(deadRepo, SID))
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '')
+  })
+
+  test('401 is exactly a network error: the cache decides, the hook exits 0, nothing is said here', async () => {
+    const expiresAt = Date.now() + 600_000
+    writeFreshCache(repo, expiresAt)
+    hub.routes.set('/v1/hooks/pre-tool-use', { status: 401, body: { ok: false, error: 'unknown clone token' } })
+    const denied = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+    assert.equal(denied.status, 0, 'a 401 never fails the hook')
+    assert.equal(denied.stderr, '')
+    assert.match(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecisionReason, /local lease snapshot/)
+    // ...and with nothing in the cache to deny, an unenrolled clone simply works.
+    const allowed = await runHook(repo, 'pre-tool-use', {
+      ...EDIT_STDIN(repo, SID),
+      tool_input: { file_path: path.join(repo, 'src', 'other.ts') },
+    })
+    assert.equal(allowed.status, 0)
+    assert.equal(allowed.stdout, '')
+  })
+
+  test('no hub failure mode exits non-zero: 500, garbage body, and a hub that never answers', async () => {
+    const expiresAt = Date.now() + 600_000
+    writeFreshCache(repo, expiresAt)
+    for (const route of [{ status: 500, body: { error: 'boom' } }, 'garbage' as const, 'hang' as const]) {
+      hub.routes.set('/v1/hooks/pre-tool-use', route)
+      const r = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+      assert.equal(r.status, 0, `route ${JSON.stringify(route)} exited ${r.status}: ${r.stderr}`)
+      assert.equal(r.stderr, '')
+      // Every one of them is "the hub did not answer", so the snapshot decides.
+      assert.match(
+        JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason,
+        /local lease snapshot/,
+        `route ${JSON.stringify(route)} lost the cache tier`,
+      )
+    }
+  })
+
+  test('`pre-l1` is an alias of the merged mode: an un-migrated settings.json still reaches the hub', async () => {
+    hub.routes.set('/v1/hooks/pre-tool-use', { status: 200, body: HUB_DENY })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'pre-l1', EDIT_STDIN(repo, SID))
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), HUB_DENY)
+    assert.ok(hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/pre-tool-use'))
+  })
+
+  test('user-prompt-submit posts the prompt with the token and relays the hub context', async () => {
+    const context = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'T-01 is open.' } }
+    hub.routes.set('/v1/hooks/user-prompt-submit', { status: 200, body: context })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'user-prompt-submit', {
+      session_id: SID,
+      cwd: repo,
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'add variantId to the cart API',
+      transcript_path: path.join(repo, 'transcript.jsonl'),
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), context)
+    const call = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/user-prompt-submit')
+    assert.ok(call)
+    assert.equal(call.auth, 'Bearer tok-1')
+    assert.equal(call.body.prompt, 'add variantId to the cart API')
+    assert.equal(call.body.transcript_path, undefined)
+  })
+
+  test('user-prompt-submit on 401 or a dead hub leaves the turn untouched', async () => {
+    hub.routes.set('/v1/hooks/user-prompt-submit', { status: 401, body: { ok: false } })
+    const unauthorized = await runHook(repo, 'user-prompt-submit', { session_id: SID, cwd: repo, prompt: 'hello' })
+    assert.equal(unauthorized.status, 0)
+    assert.equal(unauthorized.stdout, '')
+    const down = await runHook(deadRepo, 'user-prompt-submit', { session_id: SID, cwd: deadRepo, prompt: 'hello' })
+    assert.equal(down.status, 0)
+    assert.equal(down.stdout, '')
+  })
+})
+
+describe('unenrolled and legacy clones', () => {
+  let hub: Awaited<ReturnType<typeof startAuthHub>>
+  let repo: string
+  const SID = 'sess-unenrolled-01'
+
+  before(async () => {
+    hub = await startAuthHub()
+    repo = installedRepo(hub.url)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('a 401 at session start is stated once, and the session starts anyway', async () => {
+    hub.routes.set('/v1/hooks/session-start', { status: 401, body: { ok: false, error: 'unknown clone token' } })
+    const r = await runHook(repo, 'session-start', { session_id: SID, cwd: repo, hook_event_name: 'SessionStart' })
+    killHeartbeat(repo)
+    assert.equal(r.status, 0, r.stderr)
+    const out = JSON.parse(r.stdout)
+    assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart')
+    const context: string = out.hookSpecificOutput.additionalContext
+    assert.match(context, /answered 401/)
+    assert.match(context, /switchboard join --hub <url> --key <join-key>/)
+    assert.match(context, /fails open/)
+    assert.equal(context.split('answered 401').length - 1, 1, 'stated once, not per tier')
+    // The session still got its work branch and its local.json: an unenrolled
+    // clone is ungated and invisible, not broken.
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), `switchboard/${SID.slice(0, 8)}`)
+    assert.equal(localJson(repo).lastSessionId, SID)
+  })
+
+  test('an unreachable hub says nothing about enrolment — down is not unenrolled', async () => {
+    const dead = installedRepo('http://127.0.0.1:9')
+    try {
+      gitOut(dead, 'add', '-A')
+      gitOut(dead, 'commit', '-m', 'install')
+      const r = await runHook(dead, 'session-start', { session_id: SID, cwd: dead, hook_event_name: 'SessionStart' })
+      killHeartbeat(dead)
+      assert.equal(r.status, 0, r.stderr)
+      assert.doesNotMatch(r.stdout, /401/)
+    } finally {
+      killHeartbeat(dead)
+      rmSync(dead, { recursive: true, force: true })
+    }
+  })
+
+  test('a legacy local.json presents its machineToken and stores the upgrade the hub returns', async () => {
+    // Exactly what a checkout that predates enrolment holds: no cloneToken.
+    writeLocalJson(repo, { cloneId: 'old-clone', machineToken: 'legacy-mt', lastSessionId: SID })
+    hub.routes.set('/v1/hooks/pre-tool-use', {
+      status: 200,
+      body: {},
+      headers: { 'X-Switchboard-Clone-Token': 'tok-upgraded', 'X-Switchboard-Clone-Id': 'clone-upgraded' },
+    })
+    const mark = hub.requests.length
+    const first = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+    assert.equal(first.status, 0, first.stderr)
+    const presented = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/pre-tool-use')
+    assert.equal(presented?.auth, 'Bearer legacy-mt', 'the legacy token is what a pre-enrolment clone has to present')
+
+    const local = localJson(repo)
+    assert.equal(local.cloneToken, 'tok-upgraded')
+    assert.equal(local.cloneId, 'clone-upgraded')
+    assert.equal(local.machineToken, 'legacy-mt', 'the MCP + transcript identity is untouched')
+    assert.equal(local.lastSessionId, SID, 'nothing else in local.json was rolled back')
+    assert.equal(statSync(path.join(repo, '.switchboard', 'local.json')).mode & 0o777, 0o600)
+
+    // From here on the clone is a first-class enrolled clone.
+    hub.routes.set('/v1/hooks/pre-tool-use', { status: 200, body: {} })
+    const mark2 = hub.requests.length
+    const second = await runHook(repo, 'pre-tool-use', EDIT_STDIN(repo, SID))
+    assert.equal(second.status, 0)
+    assert.equal(
+      hub.requests.slice(mark2).find((q) => q.path === '/v1/hooks/pre-tool-use')?.auth,
+      'Bearer tok-upgraded',
+    )
+  })
+
+  test('the hub states the exchange as `enrolment` in the SessionStart body, and that is stored', async () => {
+    // The shape the hub actually sends (hub/src/http/hooks.ts): the upgrade rides
+    // the one response that also states the session key the new fingerprint derives.
+    writeLocalJson(repo, { cloneId: 'old-clone-2', machineToken: 'legacy-mt-2' })
+    hub.routes.set('/v1/hooks/session-start', {
+      status: 200,
+      body: { context: 'Board state: T-01 open.', enrolment: { cloneId: 'clone-exch', cloneToken: 'tok-exch' } },
+    })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'session-start', { session_id: SID, cwd: repo, hook_event_name: 'SessionStart' })
+    killHeartbeat(repo)
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(
+      hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')?.auth,
+      'Bearer legacy-mt-2',
+    )
+    const local = localJson(repo)
+    assert.equal(local.cloneToken, 'tok-exch')
+    assert.equal(local.cloneId, 'clone-exch')
+    assert.equal(local.machineToken, 'legacy-mt-2')
+    assert.equal(local.baseSha !== undefined, true, 'the session start also wrote its own fields, undisturbed')
+    // No 401, so nothing about enrolment is said to the session.
+    assert.doesNotMatch(r.stdout, /answered 401/)
+  })
+
+  test('uninstall takes the clone token with it', () => {
+    const r = runCli(repo, 'uninstall')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(existsSync(path.join(repo, '.switchboard')), false)
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'local.json')), false)
+  })
+})
+
+describe('bearer token selection and upgrade parsing', () => {
+  test('the clone token wins; the legacy machine token is the fallback; neither is empty', () => {
+    assert.equal(bearerToken({ cloneId: 'c', machineToken: 'mt', cloneToken: 'ct' }), 'ct')
+    assert.equal(bearerToken({ cloneId: 'c', machineToken: 'mt' }), 'mt')
+    assert.equal(bearerToken({ cloneId: 'c', machineToken: '', cloneToken: '' }), undefined)
+    assert.equal(bearerToken(null), undefined)
+  })
+
+  test('an upgrade is recognised from headers or body, and ordinary replies carry none', () => {
+    assert.deepEqual(cloneUpgradeFrom({ status: 200, body: {}, cloneToken: 'h', cloneId: 'hid' }), {
+      cloneToken: 'h',
+      cloneId: 'hid',
+    })
+    assert.deepEqual(cloneUpgradeFrom({ status: 200, body: { enrolment: { cloneToken: 'e', cloneId: 'eid' } } }), {
+      cloneToken: 'e',
+      cloneId: 'eid',
+    })
+    assert.deepEqual(cloneUpgradeFrom({ status: 200, body: { cloneToken: 'b' } }), { cloneToken: 'b' })
+    assert.equal(cloneUpgradeFrom({ status: 200, body: { context: 'hello' } }), null)
+    assert.equal(cloneUpgradeFrom({ status: 401, body: null }), null)
+    assert.equal(cloneUpgradeFrom(null), null)
   })
 })

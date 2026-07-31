@@ -1,11 +1,13 @@
 // switchboard — the per-machine CLI (spec §§21–22, ARCHITECTURE §5).
-// Commands: init | task | profile | status | reset | uninstall. Hook execution
-// lives in the separate hook.mjs bundle that `init` copies into the target repo.
+// Commands: init | join | task | profile | status | reset | uninstall. Hook
+// execution lives in the separate hook.mjs bundle that `init` copies into the
+// target repo.
 
 import os from 'node:os'
 
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
-import { readConfig } from './files.ts'
+import { runJoin } from './enroll.ts'
+import { readConfig, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
@@ -14,9 +16,19 @@ import { runReset } from './reset.ts'
 const USAGE = `switchboard — multi-machine agent coordination for one repo
 
 usage:
-  switchboard init --hub <url> [--base main] [--build "npm run build"] [--test "npm test"]
+  switchboard init --hub <url> [--key <join-key>] [--base main] [--build "npm run build"] [--test "npm test"]
       Run at the target repo root. Installs the Claude Code hook config,
       the .switchboard/ hook bundle + config, and the .gitignore entries.
+      --key also enrols this clone in the same pass; on the hub machine the
+      key is read from the hub's own data dir when --key is absent.
+      --no-join installs without enrolling.
+
+  switchboard join [--hub <url>] [--key <join-key>] [--force]
+      Exchanges the hub's join key for this clone's own token and stores it in
+      .switchboard/local.json (mode 0600, gitignored). Every hook call from this
+      clone presents it. Without it the clone is ungated and invisible: its hooks
+      fail open, it holds no leases, and it appears nowhere on the board.
+      Already-enrolled clones report that and send nothing; --force re-enrols.
 
   switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
       Puts a task on the board; suggested paths are pre-leased at claim time.
@@ -55,13 +67,41 @@ async function cmdInit(argv: string[]): Promise<number> {
     console.error('init needs --hub <url> (or SWITCHBOARD_HUB in the environment)')
     return 1
   }
-  return runInit({
-    root: process.cwd(),
+  const root = process.cwd()
+  const installed = runInit({
+    root,
     hubUrl,
     baseBranch: flagValue(argv, 'base') ?? 'main',
     buildCmd: flagValue(argv, 'build') ?? 'npm run build',
     testCmd: flagValue(argv, 'test') ?? 'npm test',
   })
+  if (installed !== 0) return installed
+  if (argv.includes('--no-join')) return 0
+
+  // Enrolment rides the same pass, because the single-machine case — hub and
+  // first clone on one laptop — can find the join key itself and should not have
+  // to be told it. The install itself already succeeded, so a missing or refused
+  // key is reported and init still exits 0; only an EXPLICIT --key that the hub
+  // refuses is an init failure, since that is the one case where the operator
+  // stated an intent that did not happen.
+  const explicitKey = flagValue(argv, 'key')
+  console.log('')
+  const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true })
+  if (joined.enrolled) {
+    console.log('Teammates on other machines enrol with: switchboard join --hub <url> --key <join-key>')
+    return 0
+  }
+  return explicitKey !== undefined ? joined.code : 0
+}
+
+async function cmdJoin(argv: string[]): Promise<number> {
+  const result = await runJoin({
+    root: process.cwd(),
+    hubUrl: flagValue(argv, 'hub') ?? process.env.SWITCHBOARD_HUB,
+    joinKey: flagValue(argv, 'key'),
+    force: argv.includes('--force'),
+  })
+  return result.code
 }
 
 async function cmdProfile(argv: string[]): Promise<number> {
@@ -190,6 +230,16 @@ async function cmdStatus(argv: string[]): Promise<number> {
   console.log(`repo:   ${config.repoKey} (base ${config.baseBranch}, live ${config.liveBranch})`)
   console.log(`build:  ${config.buildCmd}`)
   console.log(`test:   ${config.testCmd}`)
+  // Enrolment is the difference between a gated clone and an invisible one, and
+  // it is per-clone local state no board can show, so it is stated here.
+  const local = readLocal(root)
+  console.log(
+    local?.cloneToken
+      ? `clone:  enrolled as ${local.cloneId}`
+      : local?.machineToken
+        ? 'clone:  not enrolled — local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)'
+        : 'clone:  not enrolled — hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)',
+  )
   const health = await hubGet<Record<string, unknown>>(config.hubUrl, '/healthz', 3000)
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : 'health: unreachable')
   if (!argv.includes('--sessions')) return health !== null ? 0 : 1
@@ -206,6 +256,9 @@ async function main(): Promise<void> {
   switch (cmd) {
     case 'init':
       process.exit(await cmdInit(rest))
+      break
+    case 'join':
+      process.exit(await cmdJoin(rest))
       break
     case 'profile':
       process.exit(await cmdProfile(rest))

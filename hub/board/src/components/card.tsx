@@ -274,6 +274,15 @@ export function SessionBody({
       {!compact && <Row k="machine" v={`${s.machine} · ${s.agentKind}`} />}
       <Row k="status" v={`${s.status} · ${s.health.state.replace(/_/g, '-')}`} />
       <Row k="task" v={task ? `${task.id} — ${task.title}` : 'none claimed'} />
+      {/* The two alarm rows sit directly under the identity rows, ahead of the file list
+          and the controls. In the drawer this block scrolls at a 720p projector height,
+          and what falls below the fold has to be the inventory, never the warnings —
+          divergence and refusals are the reason an operator opened the panel. */}
+      <div className={`card-diverge ${level}`}>
+        <b>{s.sync.behindLive}</b> commits behind live · {fmtAgo(nowSrv - s.sync.lastPullAt)} since last pull
+        {!s.sync.lastPullOk && <div>the last safe-point pull failed</div>}
+      </div>
+      <DenialBlock snapshot={snapshot} sessionId={sessionId} />
       {!compact && s.lastPrompt !== '' && <div className="card-quote">“{truncate(s.lastPrompt, 180)}”</div>}
       {paths.length > 0 ? (
         <>
@@ -291,11 +300,6 @@ export function SessionBody({
         <Row k="holding" v="no files (no live lease)" />
       )}
       {soonest !== null && <Row k="holds them for" v={`${fmtCountdown(soonest - nowSrv)} (lease TTL)`} />}
-      <div className={`card-diverge ${level}`}>
-        <b>{s.sync.behindLive}</b> commits behind live · {fmtAgo(nowSrv - s.sync.lastPullAt)} since last pull
-        {!s.sync.lastPullOk && <div>the last safe-point pull failed</div>}
-      </div>
-      <DenialBlock snapshot={snapshot} sessionId={sessionId} />
       {degraded && (
         <div className="card-note bad">
           No hook or heartbeat traffic for 90s+: L0 gating and the L1 snapshot are both failing open.

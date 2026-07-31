@@ -6,12 +6,12 @@
 //
 // IDENTITY — two paths, strongest first:
 //
-//  1. `?t=<machine token>` → clone → that clone's active session, and that session
-//     must be BOUND to the same token (identity.ts): clone ids are self-declared on an
-//     unauthenticated endpoint, so the binding decides rather than the declaration.
-//     When a valid token resolves, it wins outright and any sessionId argument is
-//     ignored. `switchboard init` registered this way at local scope, and every
-//     clone initialised before the project-scope switch still does.
+//  1. `?t=<clone token>` → the enrolled checkout (clones.ts) → that clone's active
+//     session, and that session must be BOUND to the same token (identity.ts). When a
+//     valid token resolves, it wins outright and any sessionId argument is ignored.
+//     `switchboard init` registered this way at local scope, and every clone
+//     initialised before the project-scope switch still does. Legacy machineTokens
+//     still resolve here until the docs/AUTH.md §Compatibility exchange retires them.
 //  2. No valid token → the `sessionId` AND `sessionKey` arguments each tool accepts.
 //     `sessionId` must name a registered, non-gone session; `sessionKey` must be
 //     that session's own key (identity.ts: HMAC over id, registration epoch and the
@@ -36,19 +36,20 @@
 // larger authority than the LAN-trust hook surface, not the same one.
 //
 // The key is only as good as where it is published, which is the fix an adversarial
-// audit forced: `/v1/hooks/session-start` is unauthenticated (§21 fail-open) and used
-// to answer a POST naming ANY registered session with that session's own seed, key
-// included, so "possess" meant "ask for it by name". The key now derives from the
-// machine token the real clone holds, and the seed states it only to a POST that
-// presented that token; the registration epoch in the derivation kills it when the
-// session ends (hub/src/identity.ts, sessions.ts).
+// audit forced: `/v1/hooks/session-start` was unauthenticated then, and answered a POST
+// naming ANY registered session with that session's own seed, key included, so
+// "possess" meant "ask for it by name". The key derives from the clone token the real
+// clone holds, and the seed states it only to a request that authenticated with that
+// token; the registration epoch in the derivation kills it when the session ends
+// (hub/src/identity.ts, sessions.ts). Session-start now requires that token outright
+// (docs/AUTH.md), so the seed is stated to an authenticated caller and to nobody else.
 //
 // Trust posture, stated plainly: the key rides in one agent's context window and
 // dies with that session. Anyone who can read a session's context can act as that
-// session while it lives; nobody who can only reach the port can. That is a demo-grade
-// binding on a LAN-trust surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3 owns
-// per-session auth. The board key still gates the board and /v1/ops, and the token
-// path above stays the strong binding.
+// session while it lives; nobody who can only reach the port can. It is one credential
+// per checkout scoped to that checkout's sessions, not per-user auth —
+// docs/SAAS_UPGRADE.md §3 owns that. The board key still gates the board and /v1/ops,
+// and the token path above stays the strong binding.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -110,6 +111,12 @@ export type McpDeps = {
   /** Verifier for the token-less path's sessionKey. Required: an unverified fallback
    *  is an open door, so every construction site has to state how it checks. */
   sessionIdentity: SessionIdentity
+  /**
+   * Enrolment lookup for `?t=` (clones.ts): clone token → the checkout it was minted
+   * for. Absent in fixtures with no enrolment registry; the legacy machineTokens map is
+   * then the only source, which is the pre-enrolment behaviour.
+   */
+  cloneOfToken?: (token: string) => { cloneId: string; machine: string } | null
   performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<{ result: string }>
   performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string; reason?: string }>
   resyncSummary: (sessionId: string) => Promise<string>
@@ -174,19 +181,32 @@ function mostRecentLiveSessionOf(state: HubState, humanId: string, excludeSessio
 /** How this connection identifies its caller (see the identity note in the header). */
 type Identity = { bound: true; sessionId: string } | { bound: false; tokenReason: string }
 
+/**
+ * `?t=` resolution. The enrolment registry (clones.ts) is the authority: a clone token
+ * names an enrolled checkout, hashed at rest, revocable by the operator. HubState's
+ * legacy `machineTokens` is consulted only after that misses, for a checkout that has
+ * not yet been through the docs/AUTH.md §Compatibility exchange.
+ */
+function resolveCloneOf(deps: McpDeps, token: string): { cloneId: string; machine: string } | null {
+  const enrolled = deps.cloneOfToken?.(token) ?? null
+  if (enrolled) return enrolled
+  const legacy = deps.store.state.machineTokens[token]
+  return legacy ? { cloneId: legacy.cloneId, machine: legacy.machine } : null
+}
+
 function resolveIdentity(deps: McpDeps, token: string | null): Identity {
   const state = deps.store.state
   if (!token) return { bound: false, tokenReason: noTokenPresented() }
-  const record = state.machineTokens[token]
+  const record = resolveCloneOf(deps, token)
   if (!record) return { bound: false, tokenReason: unknownMachineToken() }
   const session = sessionForClone(state, record.cloneId)
   if (!session) return { bound: false, tokenReason: noLiveSessionForToken(record.machine) }
-  // The cloneId in a registration is caller-supplied and /v1/hooks/session-start is
-  // unauthenticated (§21), so "registered under the same clone id" is a claim rather
-  // than a proof — without this check, registering a session that names someone else's
-  // clone id would hand this path their session. A session bound to a machine token
-  // (identity.ts) therefore resolves for THAT token only; a session with no binding
-  // still resolves by clone, which is the pre-binding behavior for older clones.
+  // A session's clone id now comes from the credential its SessionStart authenticated
+  // with rather than from the request body, so "registered under the same clone id" is
+  // no longer a bare claim — but the binding check stays: it is what makes the token
+  // path resolve to the session that actually holds THIS token, and it is the check
+  // that survives a legacy record whose clone id was self-declared. A session with no
+  // binding still resolves by clone, which is the pre-binding behaviour for old clones.
   const binding = session.keyBinding
   if (binding && !constantTimeEquals(binding.tokenFp, deps.sessionIdentity.fingerprint(token))) {
     return { bound: false, tokenReason: tokenNotBoundToSession(record.machine) }

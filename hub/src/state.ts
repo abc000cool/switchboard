@@ -21,6 +21,7 @@ import type {
   TeamMemberProfile,
   WalEntry,
 } from './types.ts'
+import type { SessionKeyBinding } from './identity.ts'
 import type { Wal } from './wal.ts'
 
 const ACTIVITY_CAP = 500
@@ -86,6 +87,16 @@ const mutators = {
   'session.keyEpoch': (s: HubState, p: { sessionId: string; epoch: number }) => {
     const binding = s.sessions[p.sessionId]?.keyBinding
     if (binding) binding.epoch = p.epoch
+  },
+  /**
+   * Re-point a session's key binding at a new clone-token fingerprint — the
+   * docs/AUTH.md §Compatibility exchange, which keeps the session and rotates the
+   * credential under it. The whole binding rides the payload (epoch included) so a
+   * replay lands on the same value without re-deriving anything it cannot see.
+   */
+  'session.keyBinding': (s: HubState, p: { sessionId: string; binding: SessionKeyBinding }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.keyBinding = { epoch: p.binding.epoch, tokenFp: p.binding.tokenFp }
   },
   'session.prompt': (s: HubState, p: { sessionId: string; prompt: string }) => {
     const sess = s.sessions[p.sessionId]
@@ -257,8 +268,15 @@ const mutators = {
     }
   },
 
+  // LEGACY (docs/AUTH.md §Compatibility). Nothing in src writes this any more: clone
+  // tokens live hashed in the data dir (clones.ts), never in HubState and so never in a
+  // WAL line. The mutator stays because WAL replay of an older hub's log runs through
+  // it, and `machineToken.remove` is how the legacy exchange retires each raw value.
   'machineToken.add': (s: HubState, p: { token: MachineToken }) => {
     s.machineTokens[p.token.token] = p.token
+  },
+  'machineToken.remove': (s: HubState, p: { token: string }) => {
+    delete s.machineTokens[p.token]
   },
 
   'cache.set': (s: HubState, p: { cache: keyof HubState['caches']; key: string; value: string }) => {

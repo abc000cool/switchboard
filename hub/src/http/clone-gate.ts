@@ -1,0 +1,137 @@
+// The hook-surface credential check (docs/AUTH.md). One resolver, called by
+// http/server.ts before any hook handler runs, so a refusal is side-effect-free by
+// construction: nothing downstream can register a session, take a lease or write an
+// activity line for a request that never reached a handler.
+//
+// What a clone token proves, and what it does not:
+//  - possession of a credential minted by THIS hub through /v1/enroll (or carried over
+//    by the §Compatibility upgrade). Absent, unknown or revoked is 401.
+//  - authority over that clone's OWN sessions, and no others. A valid token naming a
+//    session registered by a different clone is 403: without that check an invited
+//    teammate could take leases in a peer's name, consume a peer's queued operator
+//    prompt, or end a peer's session — the same class of hole two earlier audits closed
+//    for the MCP surface. The ownership comparison is the ONE shared one
+//    (sessions.ts tokenFpMatchesSession); a second copy of it is how those regressions
+//    started.
+//
+// Fail-open is not negotiable (spec §21): a refusal here must never block an edit. It
+// is the CLI's job to treat 401/403 exactly like a network error, so this file's whole
+// contract is that the refusal is cheap, factual, and changes nothing.
+
+import type { IncomingHttpHeaders } from 'node:http'
+import type { CloneRegistry } from '../clones.ts'
+import type { Session } from '../types.ts'
+import { tokenFpMatchesSession, type CloneIdentity } from '../sessions.ts'
+
+/**
+ * What a verified hook request proved about its caller. It IS a CloneIdentity — the
+ * value registerSession binds a session to — plus what the enrolment records about the
+ * checkout, so there is one type flowing from the credential to the session.
+ */
+export type CloneAuth = CloneIdentity & {
+  machine: string
+  /**
+   * Set only when this request upgraded a legacy machineToken in place: the clone token
+   * the caller is to store from here on. Stated exactly once, in this response.
+   */
+  enrolment?: { cloneId: string; cloneToken: string }
+}
+
+export type CloneGateResult =
+  | { ok: true; auth: CloneAuth }
+  | { ok: false; status: number; payload: { ok: false; error: string } }
+
+export type CloneGate = (args: {
+  bearer?: string | undefined
+  /** The session the request names, when it names one. */
+  sessionId?: string | undefined
+  /** Only the SessionStart endpoint offers the §Compatibility upgrade (see below). */
+  allowLegacyUpgrade?: boolean
+}) => CloneGateResult
+
+export type CloneGateDeps = {
+  registry: CloneRegistry
+  fingerprint: (cloneToken: string) => string
+  session: (sessionId: string) => Session | undefined
+  now: () => number
+  /**
+   * docs/AUTH.md §Compatibility: a checkout that predates enrolment presents its old
+   * machineToken and is upgraded in place, exactly once. Absent disables the path.
+   */
+  upgradeLegacy?: (legacyToken: string, at: number) => { cloneId: string; cloneToken: string; machine: string } | null
+}
+
+export const NO_CLONE_TOKEN =
+  'The request carries no clone token. Every /v1/hooks/* endpoint takes one as an Authorization bearer header, minted by `switchboard join --hub <url> --key <join-key>`. Nothing was recorded for this request.'
+export const UNKNOWN_CLONE_TOKEN =
+  'The presented clone token matches no enrolment on this hub. Nothing was recorded for this request.'
+export const REVOKED_CLONE_TOKEN =
+  'The presented clone token belongs to an enrolment this hub has revoked. Nothing was recorded for this request.'
+export const FOREIGN_SESSION =
+  'The named session was registered by a different clone. A clone token acts for its own clone\'s sessions. Nothing was recorded for this request.'
+
+/**
+ * Bearer header only — never a query parameter. `?op=` exists for the board SPA because
+ * EventSource cannot set headers; a hook client is an ordinary HTTP caller, and a query
+ * parameter is a credential in every proxy log and every shell history.
+ */
+export function bearerFrom(headers: IncomingHttpHeaders): string | undefined {
+  const auth = headers.authorization
+  if (typeof auth !== 'string' || !auth.toLowerCase().startsWith('bearer ')) return undefined
+  const token = auth.slice('bearer '.length).trim()
+  return token.length > 0 ? token : undefined
+}
+
+/** The session id a hook body names, in either wire dialect (ours, and the platform's). */
+export function namedSessionId(body: unknown): string | undefined {
+  if (typeof body !== 'object' || body === null) return undefined
+  const b = body as { sessionId?: unknown; session_id?: unknown }
+  if (typeof b.sessionId === 'string' && b.sessionId.length > 0) return b.sessionId
+  if (typeof b.session_id === 'string' && b.session_id.length > 0) return b.session_id
+  return undefined
+}
+
+export function createCloneGate(deps: CloneGateDeps): CloneGate {
+  const refuse = (status: number, error: string): CloneGateResult => ({
+    ok: false,
+    status,
+    payload: { ok: false, error },
+  })
+
+  return ({ bearer, sessionId, allowLegacyUpgrade }) => {
+    if (!bearer) return refuse(401, NO_CLONE_TOKEN)
+
+    const verified = deps.registry.verify(bearer)
+    let auth: CloneAuth
+    if (verified && !verified.revoked) {
+      auth = {
+        cloneId: verified.record.cloneId,
+        machine: verified.record.machine,
+        tokenFp: deps.fingerprint(bearer),
+      }
+    } else if (verified) {
+      return refuse(401, REVOKED_CLONE_TOKEN)
+    } else {
+      // Not an enrolment. It may still be a legacy machineToken from a checkout that
+      // predates this — that is the one path that mints a credential without the join
+      // key, so it is offered at SessionStart alone (see http/server.ts).
+      const upgraded = allowLegacyUpgrade ? deps.upgradeLegacy?.(bearer, deps.now()) : null
+      if (!upgraded) return refuse(401, UNKNOWN_CLONE_TOKEN)
+      auth = {
+        cloneId: upgraded.cloneId,
+        machine: upgraded.machine,
+        tokenFp: deps.fingerprint(upgraded.cloneToken),
+        enrolment: { cloneId: upgraded.cloneId, cloneToken: upgraded.cloneToken },
+      }
+    }
+
+    // Naming a session is not being it. An id this hub has never seen is not a
+    // refusal — SessionStart registers one, and the other endpoints answer
+    // `unknownSession` so the CLI re-registers (§21 degradation resumes).
+    const named = sessionId ? deps.session(sessionId) : undefined
+    if (named && !tokenFpMatchesSession(named, auth.tokenFp)) return refuse(403, FOREIGN_SESSION)
+
+    deps.registry.touch(auth.cloneId, deps.now())
+    return { ok: true, auth }
+  }
+}

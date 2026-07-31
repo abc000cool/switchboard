@@ -52,20 +52,21 @@ export function sessionForClone(state: HubState, cloneId: string): Session | nul
 export type Registration = {
   session: Session
   /**
-   * The POST presented the machine token this session's key binding was made from —
+   * The request authenticated as the clone this session's key binding was made from —
    * i.e. it came from that session's own clone. Only then does the caller learn the
    * session's MCP key (http/hooks.ts), and only then may a gone session be revived.
    */
   authenticated: boolean
-  /** The POST created the session rather than resuming a registered one. */
+  /** The request created the session rather than resuming a registered one. */
   created: boolean
 }
 
 /**
  * The one own-clone check: the presented token's fingerprint matches the binding this
- * session registered with. Registration resume shares it with the transcript write
- * gate (transcripts.ts) — a second copy of this comparison is how the impersonation
- * regressions started, so both surfaces go through this function.
+ * session registered with. Registration resume shares it with the transcript write gate
+ * (transcripts.ts) and the hook-surface gate (http/clone-gate.ts) — a second copy of
+ * this comparison is how the impersonation regressions started, so every surface goes
+ * through this function.
  */
 export function tokenFpMatchesSession(session: Session, tokenFp: string | null): boolean {
   const binding = session.keyBinding ?? null
@@ -73,26 +74,40 @@ export function tokenFpMatchesSession(session: Session, tokenFp: string | null):
 }
 
 /**
- * SessionStart registration. `/v1/hooks/session-start` is unauthenticated by design
- * (§21 fail-open), so `tokenFp` — the fingerprint of the machine token the POST
- * carried, computed by the caller because the secret lives there — is the only thing
- * that distinguishes a session's own clone from anyone else who can name it:
+ * Who a SessionStart request proved it was: the enrolment its clone token resolved to
+ * (docs/AUTH.md). Both fields come from the CREDENTIAL, never from the request body —
+ * the body's `cloneId` is a claim, and the fast path treats a shared clone id as a
+ * shared working tree and hands leases straight over (§5), so an honoured claim is a
+ * lease-theft primitive. Null only where no clone identity is wired at all (unit
+ * fixtures that exercise no MCP or hook-auth surface); such a session gets no binding
+ * and therefore no key.
+ */
+export type CloneIdentity = { cloneId: string; tokenFp: string }
+
+/**
+ * SessionStart registration. `/v1/hooks/session-start` now requires a clone token
+ * (http/clone-gate.ts), so `identity` is the resolved enrolment and the question this
+ * function answers is narrower than it used to be: is this the clone that owns the
+ * named session?
  *
- *  - fresh session id: registered, and BOUND to the presented token if there was one.
- *    A registration with no token gets no binding and therefore no MCP key, which the
- *    seed states by omission rather than by handing out a derivable value.
+ *  - fresh session id: registered under the authenticated clone and BOUND to its token.
+ *    A registration with no clone identity gets no binding and therefore no MCP key,
+ *    which the seed states by omission rather than by handing out a derivable value.
  *  - known session id with the matching token: a resume. Status returns to active,
  *    including from gone, which is the one path that revives an ended session.
- *  - known session id without the matching token: not that clone. Nothing re-binds,
- *    nothing revives, and the response states no key. A live session is still touched:
- *    naming a live session is the same authority every other /v1/hooks/* endpoint has.
+ *  - known session id belonging to another clone: not that clone. Nothing re-binds,
+ *    nothing revives, and the response states no key. The gate refuses this case with a
+ *    403 before it reaches here; the branch stays because defence in depth is what kept
+ *    the earlier key disclosure to one surface instead of three.
  */
 export function registerSession(
   store: Store,
   body: SessionStartBody,
   now: number,
-  tokenFp: string | null = null,
+  identity: CloneIdentity | null = null,
 ): Registration {
+  const tokenFp = identity?.tokenFp ?? null
+  const cloneId = identity?.cloneId ?? body.cloneId
   const existing = store.state.sessions[body.sessionId]
   if (existing) {
     const authenticated = tokenFpMatchesSession(existing, tokenFp)
@@ -124,13 +139,13 @@ export function registerSession(
     return { session: store.state.sessions[body.sessionId] as Session, authenticated: true, created: false }
   }
 
-  const twin = sessionForClone(store.state, body.cloneId)
+  const twin = sessionForClone(store.state, cloneId)
   const session: Session = {
     id: body.sessionId,
     humanId: body.humanName.toLowerCase(),
     humanName: body.humanName,
     machine: body.machine,
-    cloneId: body.cloneId,
+    cloneId,
     agentKind: body.agentKind,
     ...(tokenFp ? { keyBinding: { epoch: FIRST_KEY_EPOCH, tokenFp } } : {}),
     status: 'active',
@@ -167,7 +182,7 @@ export function registerSession(
       {
         entry: {
           at: now,
-          text: `Clone ${body.cloneId.slice(0, 8)} now has two live sessions (${twin.humanName}, ${session.humanName}). MCP identity follows the most recent.`,
+          text: `Clone ${cloneId.slice(0, 8)} now has two live sessions (${twin.humanName}, ${session.humanName}). MCP identity follows the most recent.`,
           sessionId: session.id,
           severity: 'warn',
         },

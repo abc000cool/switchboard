@@ -2,14 +2,16 @@
 // slow path, MCP, board, hook endpoints, and the timers — then listen.
 
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import os from 'node:os'
-import { loadConfig, loadEnvFile } from './config.ts'
+import path from 'node:path'
+import { loadConfig, loadEnvFile, loadOrCreateSecret } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import { createHookHandlers } from './http/hooks.ts'
 import { createServer } from './http/server.ts'
 import { expireLeases, pruneLeases } from './leases.ts'
-import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync } from './sessions.ts'
+import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync, windDownSession } from './sessions.ts'
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
@@ -32,6 +34,9 @@ import { providerLabel } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createSessionIdentity } from './identity.ts'
 import { createBoardRoutes, sanitizeRepo } from './http/board.ts'
+import { createCloneGate } from './http/clone-gate.ts'
+import { createCloneRegistry, createEnrolLimiter, handleEnrol, JOIN_KEY_FILE } from './clones.ts'
+import { upgradeLegacyClone } from './upgrade.ts'
 
 /** Non-internal IPv4 addresses, so the banner can print a URL another machine can use. */
 function lanAddresses(): string[] {
@@ -97,6 +102,29 @@ async function start(): Promise<void> {
   // Control-tier identity (docs/MULTIPLAYER.md §1): per-human operator tokens, minted
   // by `switchboard-hub operator add`, stored hashed in the data dir, never in HubState.
   const operators = createOperatorRegistry(config.dataDir)
+  // Agent-tier identity (docs/AUTH.md): one clone token per checkout, minted by
+  // /v1/enroll against the join key, stored hashed in the data dir, never in HubState.
+  // Every /v1/hooks/* request presents one — without this the lease registry has an
+  // unauthenticated writer, which is the whole ball game.
+  const clones = createCloneRegistry(config.dataDir)
+  const enrolLimiter = createEnrolLimiter()
+  const cloneGate = createCloneGate({
+    registry: clones,
+    fingerprint: (token) => sessionIdentity.fingerprint(token),
+    session: (sessionId) => store.state.sessions[sessionId],
+    now,
+    // §Compatibility, and only when the operator has not turned it off.
+    ...(config.legacyCloneUpgrade
+      ? {
+          upgradeLegacy: (token: string, at: number) =>
+            upgradeLegacyClone(
+              { store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) },
+              token,
+              at,
+            ),
+        }
+      : {}),
+  })
   // Per-session transcript rings (docs/MULTIPLAYER.md §2). Deliberately OUTSIDE
   // HubState: the board-snapshot builders here and in http/board.ts read HubState
   // alone, so ring contents can never enter a snapshot, an SSE snapshot frame, a WAL
@@ -226,6 +254,13 @@ async function start(): Promise<void> {
     newId,
     now,
     sessionIdentity,
+    // `?t=` resolves against the enrolment registry first; the legacy machineTokens map
+    // inside mcp.ts covers a checkout that has not been exchanged yet.
+    cloneOfToken: (token) => {
+      const verified = clones.verify(token)
+      if (!verified || verified.revoked) return null
+      return { cloneId: verified.record.cloneId, machine: verified.record.machine }
+    },
     performSync: doSync,
     performRevert: doRevert,
     resyncSummary,
@@ -305,6 +340,55 @@ async function start(): Promise<void> {
     // The two-tier gate (docs/MULTIPLAYER.md §5): the board key stays the view tier;
     // everything that drives an agent verifies an operator token and is attributed.
     control: { boardKey: config.boardKey, verifyOperator: (token) => operators.verify(token) },
+    cloneGate,
+    enrolments: {
+      enrol: (body, ctx) =>
+        handleEnrol(
+          {
+            registry: clones,
+            // Read per attempt, so a rotation on the hub machine needs no restart.
+            joinKey: () => loadOrCreateSecret(config.dataDir, JOIN_KEY_FILE),
+            limiter: enrolLimiter,
+          },
+          body as Record<string, unknown>,
+          { address: ctx.address, at: now() },
+        ),
+      list: () => clones.list(),
+      revoke: (cloneId, operator) => {
+        const at = now()
+        if (!clones.revoke(cloneId, at)) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              error: `No live enrolment has clone id ${cloneId}. GET /v1/enrolments lists the enrolled checkouts.`,
+            },
+          }
+        }
+        // Cutting a checkout off means its sessions stop holding the team's files, not
+        // merely that its next hook is refused: leases free, in-progress tasks return to
+        // the pool, and the board says so. Without this a revoked clone's leases would
+        // block peers for their full TTL with no one able to refresh or release them.
+        let wound = 0
+        for (const session of Object.values(store.state.sessions)) {
+          if (session.cloneId !== cloneId || session.status === 'gone') continue
+          windDownSession(store, session, at, newId)
+          wound += 1
+        }
+        store.mutate(
+          'activity.add',
+          {
+            entry: {
+              at,
+              text: `Operator ${operator} revoked the enrolment of clone ${cloneId.slice(0, 8)}; ${wound} of its sessions were wound down and its clone token no longer authenticates.`,
+              severity: 'warn',
+            },
+          },
+          at,
+        )
+        return { status: 200, payload: { ok: true, cloneId, sessionsWoundDown: wound } }
+      },
+    },
     // Control actions exist on no agent surface: force-release, cancel and prompts
     // move scope between sessions or steer one, so they take the per-human credential.
     ops: {
@@ -318,15 +402,8 @@ async function start(): Promise<void> {
       },
     },
     transcripts: {
-      write: (body) =>
-        handleTranscriptWrite(
-          {
-            transcripts,
-            sessions: () => store.state.sessions,
-            fingerprint: (token) => sessionIdentity.fingerprint(token),
-          },
-          body,
-        ),
+      write: (body, tokenFp) =>
+        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },
@@ -398,6 +475,11 @@ async function start(): Promise<void> {
     }
     const joinHost = lanAddresses()[0] ?? '<this-host>'
     console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
+    // The join key is not printed with the board URL on purpose: the board key is meant
+    // to be shown on a wall, and this one buys write access to the lease registry.
+    console.log(
+      `[hub] enrolment: ${clones.list().filter((c) => c.revokedAt === undefined).length} clone(s) enrolled; \`switchboard-hub join-key\` prints the key a new checkout joins with${config.legacyCloneUpgrade ? '' : '; legacy machineToken upgrades are refused (--no-legacy-upgrade)'}`,
+    )
     const operatorCount = operators.list().length
     console.log(
       operatorCount === 0
@@ -480,6 +562,37 @@ function operatorCommand(argv: string[]): number {
   }
 }
 
+/**
+ * `switchboard-hub join-key [--rotate]` — the enrolment secret a teammate's checkout
+ * exchanges for its own clone token (docs/AUTH.md). It lives beside board.key at mode
+ * 0600 and is read from disk on every enrolment attempt, so a rotation takes effect on a
+ * running hub: the old key stops enrolling immediately, and every clone token already
+ * minted keeps working, because a clone token is not derived from it.
+ */
+export function joinKeyCommand(argv: string[]): number {
+  const resolved = resolveOperatorDataDir(argv)
+  if (!resolved.ok) {
+    console.error(`[hub] ${resolved.error}`)
+    return 1
+  }
+  const file = path.join(resolved.dir, JOIN_KEY_FILE)
+  if (argv.includes('--rotate')) {
+    try {
+      fs.rmSync(file, { force: true })
+    } catch (err) {
+      console.error(`[hub] ${file} could not be removed: ${String(err)}`)
+      return 1
+    }
+  }
+  const key = loadOrCreateSecret(resolved.dir, JOIN_KEY_FILE)
+  console.log(`[hub] join key: ${key}`)
+  console.log(`[hub] a checkout joins with: switchboard join --hub <hub-url> --key ${key}`)
+  console.log(
+    `[hub] the key is at ${file} (mode 0600) and is read on every enrolment; \`join-key --rotate\` replaces it without a hub restart, and already-minted clone tokens are unaffected.`,
+  )
+  return 0
+}
+
 const cmd = process.argv[2]
 if (cmd === 'start') {
   start().catch((err) => {
@@ -488,8 +601,11 @@ if (cmd === 'start') {
   })
 } else if (cmd === 'operator') {
   process.exit(operatorCommand(process.argv.slice(3)))
+} else if (cmd === 'join-key') {
+  process.exit(joinKeyCommand(process.argv.slice(3)))
 } else {
-  console.log('Usage: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>]')
+  console.log('Usage: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>] [--no-legacy-upgrade]')
   console.log('       switchboard-hub operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]')
+  console.log('       switchboard-hub join-key [--rotate] [--repo <url> | --data-dir <dir>]')
   process.exit(cmd ? 1 : 0)
 }

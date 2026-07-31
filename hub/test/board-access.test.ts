@@ -17,6 +17,7 @@ import { capabilityKeyMatches } from '../src/http/capability.ts'
 import { createServer, handleOps } from '../src/http/server.ts'
 import type { BoardDeps } from '../src/http/board.ts'
 import type { HubState } from '../src/types.ts'
+import { REFUSING_GATE } from './clone-fixture.ts'
 
 const T0 = 1_700_000_000_000
 /** The §6 deployment: the hub pushes with a deploy token embedded in the remote URL. */
@@ -70,6 +71,8 @@ async function boot(boardKey: string): Promise<Harness> {
       fastPath: { count: 0, total: 0, p50: 0, p95: 0, max: 0 },
     }),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).
+    cloneGate: REFUSING_GATE,
     // No operator is registered in this harness: the control tier resolves to nobody,
     // exactly like a hub whose operators.json is empty.
     control: { boardKey, verifyOperator: () => null },

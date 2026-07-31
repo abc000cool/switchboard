@@ -5,12 +5,20 @@
 // ./tiers.ts): VIEW (board key) watches; CONTROL (operator token) additionally reads
 // transcripts, sends prompts, and uses force-release / cancel / revert. Every control
 // action is attributed to the verified operator by name.
+//
+// The AGENT surface has its own credential, resolved by ./clone-gate.ts: every
+// /v1/hooks/* request presents a clone token (docs/AUTH.md), and the check runs here,
+// before dispatch, so a refusal cannot leave a trace. The two credentials are separate
+// on purpose — an operator token drives agents, a clone token only acts as its own
+// clone's sessions, and neither is a substitute for the other.
 
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import type { FastPathLatency } from '../types.ts'
 import type { TranscriptStore, TranscriptWriteBody } from '../transcripts.ts'
+import type { PublicEnrolment } from '../clones.ts'
 import { resolveTiers, type ControlDeps } from './tiers.ts'
+import { bearerFrom, namedSessionId, type CloneAuth, type CloneGate } from './clone-gate.ts'
 import type { createHookHandlers } from './hooks.ts'
 
 /** What /healthz answers: readiness the hub established at startup plus live counters. */
@@ -46,13 +54,35 @@ export type OpsDeps = {
 
 /** Transcript surface (transcripts.ts): clone-token-gated write, control-tier reads. */
 export type TranscriptDeps = {
-  write: (body: TranscriptWriteBody) => { status: number; payload: Record<string, unknown> }
+  write: (
+    body: TranscriptWriteBody,
+    tokenFp: string | null,
+  ) => { status: number; payload: Record<string, unknown> }
   ring: TranscriptStore['ring']
   stream: (sessionId: string, res: http.ServerResponse, after?: number) => void
 }
 
+/**
+ * Enrolment (docs/AUTH.md). `enrol` is the unauthenticated join-key exchange and takes
+ * the caller's address for its own rate limit; the management pair is control tier.
+ */
+export type EnrolmentDeps = {
+  /** The clock stays with the assembly root (index.ts), like every other dated write. */
+  enrol: (body: unknown, ctx: { address: string }) => { status: number; payload: Record<string, unknown> }
+  list: () => PublicEnrolment[]
+  revoke: (cloneId: string, operator: string) => { status: number; payload: Record<string, unknown> }
+}
+
 export type ServerDeps = {
   hooks: ReturnType<typeof createHookHandlers>
+  /**
+   * The hook-surface credential check (http/clone-gate.ts). NOT optional: every hook
+   * endpoint is a writer to the lease registry, and an absent gate is an open port. A
+   * server assembled without one would not compile, which is the point.
+   */
+  cloneGate: CloneGate
+  /** Enrolment endpoints; absent means /v1/enroll and /v1/enrolments 404. */
+  enrolments?: EnrolmentDeps
   /** Readiness reporter. Reads cached state only — /healthz never touches git. */
   health: () => HubHealth
   /** Streamable HTTP MCP endpoint handler (all methods on /v1/mcp). */
@@ -87,6 +117,17 @@ export type PromptBody = {
 
 function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
+}
+
+/**
+ * The address the enrolment rate limit counts against. The socket's peer address only —
+ * no X-Forwarded-For, because nothing here strips or verifies one, and honouring a
+ * caller-set header would let a single attacker present a fresh address per attempt and
+ * turn the limiter into decoration. A hub behind a reverse proxy therefore rate-limits
+ * per PROXY, which is a documented ceiling rather than a silent bypass.
+ */
+function clientAddress(req: http.IncomingMessage): string {
+  return req.socket.remoteAddress ?? 'unknown'
 }
 
 /** Both actions require a reason: the activity feed and the notices quote it verbatim. */
@@ -239,6 +280,12 @@ export function createServer(deps: ServerDeps): http.Server {
           if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
           return json(res, 200, { operator })
         }
+        if (url.pathname === '/v1/enrolments') {
+          if (!deps.control || !deps.enrolments) return json(res, 404, { error: 'not_found' })
+          const { operator } = resolveTiers(url, req.headers, deps.control)
+          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          return json(res, 200, { enrolments: deps.enrolments.list() })
+        }
         const sessionRoute = SESSION_ROUTE.exec(url.pathname)
         if (sessionRoute) {
           if (!deps.control || !deps.transcripts) return json(res, 404, { error: 'not_found' })
@@ -255,12 +302,18 @@ export function createServer(deps: ServerDeps): http.Server {
       }
 
       if (req.method !== 'POST') return json(res, 404, { error: 'not_found' })
-      // Cheap cross-origin guard for the unauthenticated non-hook endpoints: a browser
-      // fetch can only send application/json after a CORS preflight (which nothing
-      // here answers), so requiring it shuts the 'simple request' CSRF door.
-      // /v1/hooks/* is EXEMPT: Claude Code's native `http` hooks post with an
-      // undocumented content-type (the live e2e proved rejecting them breaks the
-      // fast path), and the hook surface is fail-open LAN-trust by design (§21).
+      // Cheap cross-origin guard for the endpoints a browser could otherwise reach with
+      // a 'simple request': a fetch can only send application/json after a CORS
+      // preflight, which nothing here answers.
+      //
+      // /v1/hooks/* stays EXEMPT, and now for a better reason than the old one. It was
+      // exempt because Claude Code's native `http` hooks post with an undocumented
+      // content-type (the live e2e proved rejecting them breaks the fast path). It is
+      // exempt now because every hook request must carry an Authorization header, which
+      // is itself a non-simple header: a cross-origin page cannot set it without a
+      // preflight, and cannot read the clone token out of the clone's local.json to set
+      // it with. The credential is the stronger guard and it subsumes this one, so
+      // adding the content-type check back would refuse requests it has no reason to.
       if (!url.pathname.startsWith('/v1/hooks/')) {
         const contentType = String(req.headers['content-type'] ?? '')
         if (!contentType.toLowerCase().includes('application/json')) {
@@ -269,13 +322,33 @@ export function createServer(deps: ServerDeps): http.Server {
       }
       const body = parseBody(await readRaw(req)) as never
 
+      // The hook-surface gate (docs/AUTH.md). It runs BEFORE dispatch so a refusal is
+      // side-effect-free by construction: no handler runs, so no session is registered,
+      // no lease is taken and no activity line is written for a request that could not
+      // prove which clone it is. A refusal is 401/403 with a factual body, and the CLI
+      // treats it exactly like a network error — spec §21 fail-open is not negotiable,
+      // so an unenrolled clone is ungated and invisible, never blocked.
+      let cloneAuth: CloneAuth | null = null
+      if (url.pathname.startsWith('/v1/hooks/')) {
+        const gated = deps.cloneGate({
+          bearer: bearerFrom(req.headers),
+          sessionId: namedSessionId(body),
+          // The §Compatibility exchange is offered at SessionStart alone: it rotates the
+          // fingerprint every session key derives from, and SessionStart is the one
+          // response that states the resulting key back in the same breath.
+          allowLegacyUpgrade: url.pathname === '/v1/hooks/session-start',
+        })
+        if (!gated.ok) return json(res, gated.status, gated.payload)
+        cloneAuth = gated.auth
+      }
+
       switch (url.pathname) {
         case '/v1/hooks/pre-tool-use':
           return json(res, 200, deps.hooks.preToolUse(body))
         case '/v1/hooks/user-prompt-submit':
           return json(res, 200, deps.hooks.userPromptSubmit(body))
         case '/v1/hooks/session-start':
-          return json(res, 200, deps.hooks.sessionStart(body))
+          return json(res, 200, deps.hooks.sessionStart(body, cloneAuth))
         case '/v1/hooks/post-tool-use':
           return json(res, 200, deps.hooks.postToolUse(body))
         case '/v1/hooks/stop':
@@ -285,10 +358,26 @@ export function createServer(deps: ServerDeps): http.Server {
         case '/v1/hooks/session-end':
           return json(res, 200, deps.hooks.sessionEnd(body))
         case '/v1/hooks/transcript': {
-          // Authenticated inside the handler by the clone's machine token — the same
-          // binding SessionStart proves (transcripts.ts); no tier is involved.
+          // The gate above already proved this clone owns the named session; the handler
+          // re-checks the same binding through the same one comparison (transcripts.ts).
           if (!deps.transcripts) return json(res, 404, { error: 'not_found' })
-          const { status, payload } = deps.transcripts.write(body)
+          const { status, payload } = deps.transcripts.write(body, cloneAuth?.tokenFp ?? null)
+          return json(res, status, payload)
+        }
+        case '/v1/enroll': {
+          if (!deps.enrolments) return json(res, 404, { error: 'not_found' })
+          const { status, payload } = deps.enrolments.enrol(body, { address: clientAddress(req) })
+          return json(res, status, payload)
+        }
+        case '/v1/enrolments/revoke': {
+          if (!deps.control || !deps.enrolments) return json(res, 404, { error: 'not_found' })
+          const { operator } = resolveTiers(url, req.headers, deps.control)
+          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          const cloneId = (body as { cloneId?: unknown }).cloneId
+          if (!nonEmpty(cloneId)) {
+            return json(res, 400, { ok: false, error: 'A revoke action carries a cloneId.' })
+          }
+          const { status, payload } = deps.enrolments.revoke(cloneId.trim(), operator)
           return json(res, status, payload)
         }
         case '/v1/profile':

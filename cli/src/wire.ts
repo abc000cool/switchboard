@@ -12,6 +12,42 @@ export type HookCommon = {
   at: number
 }
 
+/**
+ * POST /v1/enroll (docs/AUTH.md "Wire"). The join key is the shared, hub-printed
+ * enrolment secret; the clone token that comes back is unique to this checkout
+ * and is what every later /v1/hooks/* request presents. 401 means the join key
+ * is wrong — the hub records nothing.
+ */
+export type EnrollBody = {
+  joinKey: string
+  machine: string
+  cloneHint?: string
+}
+
+export type EnrollResponse = {
+  cloneId?: string
+  cloneToken?: string
+  ok?: boolean
+  error?: string
+  detail?: string
+}
+
+/**
+ * The platform's own PreToolUse / UserPromptSubmit stdin JSON, projected to the
+ * fields the hub consumes (hub/src/http/hooks.ts PlatformHookBody). The merged
+ * command hook forwards this in place of the native `http` hook's verbatim
+ * payload, so the hub's wire dialect is unchanged and strictly less leaves the
+ * machine than before (the platform's transcript_path no longer does).
+ */
+export type PlatformHookBody = {
+  session_id?: string
+  cwd?: string
+  hook_event_name?: string
+  tool_name?: string
+  tool_input?: Record<string, unknown>
+  prompt?: string
+}
+
 export type PostToolUseBody = HookCommon & {
   toolName: string
   paths: string[]
@@ -89,6 +125,13 @@ export type HookResponse = {
   syncedTip?: string
   /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
   unknownSession?: boolean
+  /**
+   * docs/AUTH.md "Compatibility": this request presented a legacy machineToken and
+   * the hub exchanged it, in place, for a clone token. Stated exactly once, in the
+   * SessionStart response; the CLI stores it and presents it from then on
+   * (auth.ts). Never present for an already-enrolled clone.
+   */
+  enrolment?: { cloneId: string; cloneToken: string }
   /**
    * An operator's queued prompt, relayed at the turn boundary: the Stop hook
    * answers with {"decision":"block","reason":<this text>} and the session

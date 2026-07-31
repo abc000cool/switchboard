@@ -75,8 +75,10 @@ async function bootAndSeed(): Promise<H.HubHandle> {
     cloneId: 'clone-maya',
     token: 'tok-maya-x2',
   })
-  handle.registerMachineToken(agentA)
-  handle.registerMachineToken(agentB)
+  // What `switchboard join` does for each checkout (docs/AUTH.md): every /v1/hooks/*
+  // request below carries the clone token this mints.
+  handle.enrolAgent(agentA)
+  handle.enrolAgent(agentB)
   return handle
 }
 
@@ -94,7 +96,7 @@ after(async () => {
 // ---- 1. Session lifecycle ----
 
 test('1. session-start registers A and B; the seed context carries board state; /healthz answers', async () => {
-  const resA = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentA, fx.mainSha))
+  const resA = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentA, fx.mainSha), agentA.token)
   assert.equal(resA.status, 200)
   assert.match(String(resA.json.context), /Switchboard board state at session start:/)
   // The boot-time contract parse is already in the seed (settled contracts line).
@@ -106,10 +108,11 @@ test('1. session-start registers A and B; the seed context carries board state; 
     hub.baseUrl,
     '/v1/hooks/user-prompt-submit',
     H.platformPrompt(agentA, 'Building the cart API GET route'),
+    agentA.token,
   )
   assert.equal(prompt.status, 200)
 
-  const resB = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentB, fx.mainSha))
+  const resB = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentB, fx.mainSha), agentB.token)
   assert.equal(resB.status, 200)
   assert.match(String(resB.json.context), /Ansh's session on ansh-mbp is active/)
   assert.match(String(resB.json.context), /Building the cart API GET route/)
@@ -142,7 +145,7 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
   assert.equal(created.json.taskId, 'T-01')
 
   // A edits api/routes.ts: 200 with NO permissionDecision — the silent grant.
-  const grantA = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'))
+  const grantA = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'), agentA.token)
   assert.equal(grantA.status, 200)
   assert.equal(grantA.json.hookSpecificOutput?.permissionDecision, undefined)
   const leaseA = heldLease(agentA)
@@ -151,7 +154,7 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
 
   // B on the same file: deny carrying holder name, machine, TTL expiry, intent,
   // free siblings, and the open-task facts.
-  const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'))
+  const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
   assert.equal(denyB.status, 200)
   const out = denyB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny')
@@ -163,7 +166,7 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
   assert.equal(heldLease(agentA)?.deferredEdits.length, 0, 'a plain deny records no deferred edit')
 
   // B on a different file: silent grant.
-  const grantB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'ui/consumer.ts'))
+  const grantB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'ui/consumer.ts'), agentB.token)
   assert.equal(grantB.status, 200)
   assert.equal(grantB.json.hookSpecificOutput?.permissionDecision, undefined)
   assert.deepEqual(heldLease(agentB)?.paths, ['ui/consumer.ts'])
@@ -209,7 +212,7 @@ test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a re
   // by the suite brief — the coupling input is session.currentTaskId).
   hub.store.mutate('session.task', { sessionId: agentB.sessionId, taskId: 'T-03' }, Date.now())
 
-  const deferB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'))
+  const deferB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
   assert.equal(deferB.status, 200)
   const out = deferB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny') // spec-defer ships as deny (ARCHITECTURE §3b)
@@ -242,7 +245,7 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
     toolName: 'Edit',
     paths: ['api/routes.ts'],
     commit: { sha, files: ['api/routes.ts'], branch: agentA.branch },
-  })
+  }, agentA.token)
   assert.equal(postA.status, 200)
   assert.deepEqual(heldLease(agentA)?.commitRange, { from: sha, to: sha })
   assert.equal(postA.json.leaseSnapshot?.['api/routes.ts']?.sessionId, SESSION_A)
@@ -285,7 +288,7 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
   assert.match(ev.message, /synced to switchboard\/live/)
 
   // The notices drain on B's next stop hook, which also advises the safe-point pull.
-  const stopB = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentB) })
+  const stopB = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentB) }, agentB.token)
   assert.equal(stopB.status, 200)
   assert.match(String(stopB.json.context), /T-02 \(Cart API route\) is done/)
   assert.match(String(stopB.json.context), /synced to switchboard\/live/)
@@ -345,7 +348,7 @@ test('5. red build gate: merge held, origin live unchanged, task in progress, ve
     toolName: 'Edit',
     paths: ['ui/consumer.ts'],
     commit: { sha, files: ['ui/consumer.ts'], branch: agentB.branch },
-  })
+  }, agentB.token)
 
   const liveBefore = lsRemoteLive()
   const release = await H.callTool(await mcpFor(agentB), 'hub_release_scope', { taskDone: true, summary: 'ui wired' })
@@ -441,7 +444,7 @@ test('7. definer lease under a consuming task: drift notice for B and an implici
   // B's claimed task T-03 consumes ui/consumer.ts; A takes a fresh lease on the
   // route-defining file → drift fires before any breaking edit lands (§12).
   assert.equal(hub.store.state.sessions[SESSION_B]?.currentTaskId, 'T-03')
-  const grant = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'))
+  const grant = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'), agentA.token)
   assert.equal(grant.status, 200)
   assert.equal(grant.json.hookSpecificOutput?.permissionDecision, undefined)
 
@@ -481,7 +484,7 @@ test('8. the board resync control sets the one-shot pull advisory; the next hook
   assert.equal(flagged?.sync.pullRequested, true, 'the board control does something real, not just a notice')
 
   // The very next hook response advises the pull and consumes the one-shot flag.
-  const stopA = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentA) })
+  const stopA = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentA) }, agentA.token)
   assert.equal(stopA.json.pullAdvised, true)
   assert.equal(stopA.json.liveTip, hub.liveTip())
   assert.match(String(stopA.json.context), /A pause-and-resync was requested for this session from the board/)
