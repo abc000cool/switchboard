@@ -43,8 +43,17 @@ import { toRoom, toSession } from '../../src/routing.ts'
 import { cancelTask, forceReleaseSession } from '../../src/ops.ts'
 import { queuePrompt } from '../../src/prompts.ts'
 import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from '../../src/transcripts.ts'
-import { requestResync } from '../../src/sessions.ts'
+import { requestResync, windDownSession } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
+import {
+  createCloneRegistry,
+  createEnrolLimiter,
+  handleEnrol,
+  JOIN_KEY_FILE,
+  type CloneRegistry,
+} from '../../src/clones.ts'
+import { createCloneGate } from '../../src/http/clone-gate.ts'
+import { upgradeLegacyClone } from '../../src/upgrade.ts'
 
 // Fully offline, no model keys: unset every key the provider resolution reads, then pin
 // the resolved provider to what a key-free environment yields — 'none'. Every slow-path
@@ -62,6 +71,8 @@ export const OPERATOR_TOKEN = 'itest-operator-token-9f8e7d'
 export const OPERATOR_NAME = 'itest-op'
 /** Mirrors config.sessionSecret: the HMAC behind every session's MCP key (identity.ts). */
 export const SESSION_SECRET = 'itest-session-secret-d4e5f6'
+/** Agent tier (docs/AUTH.md): the enrolment secret a checkout exchanges for a clone token. */
+export const JOIN_KEY = 'itest-join-key-b7c8d9'
 /**
  * The key a session's own SessionStart seed states — what a token-less call presents.
  * Derived here exactly as the hub derives it: id, registration epoch and the
@@ -185,15 +196,24 @@ export function commitAndPush(agent: AgentSim, relPath: string, appendText: stri
 
 // ---- hook wire helpers ----
 
+/**
+ * `token` is the clone token every /v1/hooks/* request presents (docs/AUTH.md). It is
+ * an explicit argument rather than something the harness infers, so a test that means to
+ * post WITHOUT a credential says so by leaving it out.
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- wire JSON is asserted field-by-field in the tests
 export async function post(
   baseUrl: string,
   pathName: string,
   body: unknown,
+  token?: string,
 ): Promise<{ status: number; json: any }> {
   const res = await fetch(baseUrl + pathName, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify(body),
   })
   return { status: res.status, json: await res.json() }
@@ -218,8 +238,9 @@ export function wireCommon(agent: AgentSim): Record<string, unknown> {
   return { sessionId: agent.sessionId, cloneId: agent.cloneId, machine: agent.machine, at: Date.now() }
 }
 
-/** What the real SessionStart hook posts — including the clone's machine token, which
- *  is what binds the session's MCP key to this clone (cli/src/hookmain.ts). */
+/** What the real SessionStart hook posts. The clone's identity is NOT in here: it rides
+ *  the Authorization header, and the hub takes cloneId and the key binding from the
+ *  enrolment that header resolves to (docs/AUTH.md). */
 export function wireSessionStart(agent: AgentSim, baseSha: string): Record<string, unknown> {
   return {
     ...wireCommon(agent),
@@ -228,7 +249,6 @@ export function wireSessionStart(agent: AgentSim, baseSha: string): Record<strin
     workBranch: agent.branch,
     baseSha,
     agentKind: 'claude-code',
-    machineToken: agent.token,
   }
 }
 
@@ -302,7 +322,11 @@ export type HubHandle = {
   slowpath: SlowPath
   liveTip: () => string | null
   repoTree: () => string[]
-  registerMachineToken: (agent: AgentSim) => void
+  /** The enrolment secret /v1/enroll takes (docs/AUTH.md). */
+  joinKey: string
+  clones: CloneRegistry
+  /** Enrol a simulated agent's fixed clone token, as `switchboard join` would. */
+  enrolAgent: (agent: AgentSim) => void
   close: () => Promise<void>
 }
 
@@ -324,6 +348,24 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     SESSION_SECRET,
     (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
   )
+  // Mirrors index.ts: the hook surface takes a clone token, enrolments are hashed in the
+  // data dir, and the join key is a 0600 file read on every enrolment attempt.
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.writeFileSync(path.join(dataDir, JOIN_KEY_FILE), JOIN_KEY + '\n', { mode: 0o600 })
+  const clones = createCloneRegistry(dataDir)
+  const enrolLimiter = createEnrolLimiter()
+  const cloneGate = createCloneGate({
+    registry: clones,
+    fingerprint: (token) => sessionIdentity.fingerprint(token),
+    session: (sessionId) => store.state.sessions[sessionId],
+    now,
+    upgradeLegacy: (token, at) =>
+      upgradeLegacyClone(
+        { store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) },
+        token,
+        at,
+      ),
+  })
 
   const repo = new HubRepo({ remote: fx.origin, dataDir, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH })
   const cloned = await repo.ensureClone()
@@ -428,6 +470,12 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     newId,
     now,
     sessionIdentity,
+    // Mirrors index.ts: `?t=` resolves against the enrolment registry.
+    cloneOfToken: (token) => {
+      const verified = clones.verify(token)
+      if (!verified || verified.revoked) return null
+      return { cloneId: verified.record.cloneId, machine: verified.record.machine }
+    },
     performSync: doSync,
     performRevert: doRevert,
     resyncSummary,
@@ -516,16 +564,32 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
       },
     },
-    transcripts: {
-      write: (body) =>
-        handleTranscriptWrite(
-          {
-            transcripts,
-            sessions: () => store.state.sessions,
-            fingerprint: (token) => sessionIdentity.fingerprint(token),
-          },
-          body,
+    cloneGate,
+    enrolments: {
+      enrol: (body, ctx) =>
+        handleEnrol(
+          { registry: clones, joinKey: () => JOIN_KEY, limiter: enrolLimiter },
+          body as Record<string, unknown>,
+          { address: ctx.address, at: now() },
         ),
+      list: () => clones.list(),
+      revoke: (cloneId) => {
+        const at = now()
+        if (!clones.revoke(cloneId, at)) {
+          return { status: 409, payload: { ok: false, error: `No live enrolment has clone id ${cloneId}.` } }
+        }
+        let wound = 0
+        for (const session of Object.values(store.state.sessions)) {
+          if (session.cloneId !== cloneId || session.status === 'gone') continue
+          windDownSession(store, session, at, newId)
+          wound += 1
+        }
+        return { status: 200, payload: { ok: true, cloneId, sessionsWoundDown: wound } }
+      },
+    },
+    transcripts: {
+      write: (body, tokenFp) =>
+        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },
@@ -550,12 +614,12 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     slowpath,
     liveTip: () => liveTip,
     repoTree: () => repoTree,
-    registerMachineToken: (agent: AgentSim) => {
-      store.mutate(
-        'machineToken.add',
-        { token: { token: agent.token, cloneId: agent.cloneId, machine: agent.machine, createdAt: now() } },
-        now(),
-      )
+    joinKey: JOIN_KEY,
+    clones,
+    enrolAgent: (agent: AgentSim) => {
+      // What /v1/enroll does, with the fixture's fixed token and clone id so the derived
+      // session key stays computable from the agent (sessionKeyOf).
+      clones.enrol({ machine: agent.machine, cloneId: agent.cloneId, token: agent.token, at: now() })
     },
     close: async () => {
       if (closed) return

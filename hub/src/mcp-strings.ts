@@ -8,11 +8,11 @@ function plural(n: number): string {
 }
 
 export function noTokenPresented(): string {
-  return 'No machine token is present in the t query parameter. A registered machine token identifies the calling clone and its active session.'
+  return 'No clone token is present in the t query parameter. An enrolled clone token identifies the calling checkout and its active session.'
 }
 
 export function unknownMachineToken(): string {
-  return 'The presented machine token is not registered with this hub.'
+  return 'The presented clone token matches no enrolment on this hub.'
 }
 
 export function noLiveSessionForToken(machine: string): string {
@@ -20,12 +20,12 @@ export function noLiveSessionForToken(machine: string): string {
 }
 
 /**
- * The token is registered, and a session claims its clone id, but that session is bound
- * to a different token (identity.ts). Clone ids arrive on an unauthenticated endpoint,
- * so the binding is what decides, not the claim.
+ * The token is enrolled, and a session belongs to its clone, but that session is bound
+ * to a different token (identity.ts) — a checkout that re-enrolled, or a legacy record
+ * whose clone id was self-declared. The binding is what decides, not the clone id.
  */
 export function tokenNotBoundToSession(machine: string): string {
-  return `The session registered for the clone bound to this token (machine ${machine}) was registered with a different machine token. A session resolves for the token its own clone presented at SessionStart.`
+  return `The session registered for the clone bound to this token (machine ${machine}) was registered with a different clone token. A session resolves for the token its own clone authenticated with at SessionStart.`
 }
 
 export function sessionNotRegistered(sessionId: string): string {

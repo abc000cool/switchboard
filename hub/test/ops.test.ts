@@ -21,6 +21,7 @@ import { claimTask, createTask } from '../src/tasks.ts'
 import { ensureLease, ownLease } from '../src/leases.ts'
 import { pendingFor } from '../src/notices.ts'
 import type { Notice, Session } from '../src/types.ts'
+import { REFUSING_GATE } from './clone-fixture.ts'
 
 const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
 const T0 = 2_000_000_000_000
@@ -276,6 +277,8 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
       fastPath: hooks.latency(),
     }),
     control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? OPERATOR : null) },
+    // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).
+    cloneGate: REFUSING_GATE,
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: T0 + 30, newId }),

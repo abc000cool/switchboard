@@ -682,7 +682,13 @@ export function GraphSurface({
           }}
         />
 
-        <g transform={`translate(${viewport.w / 2} ${viewport.h / 2}) scale(${cam.k}) translate(${-cam.cx} ${-cam.cy})`}>
+        {/* The camera transform — everything inside it is world space and zooms like a
+            map. Named so the layout and the drawer tests can read the camera off the DOM
+            rather than inferring it from node positions. */}
+        <g
+          className="camera"
+          transform={`translate(${viewport.w / 2} ${viewport.h / 2}) scale(${cam.k}) translate(${-cam.cx} ${-cam.cy})`}
+        >
           <g className="layer-casings">
             {drawn.map((e) =>
               CASED.has(e.kind) && !e.faded ? (

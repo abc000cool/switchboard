@@ -5,6 +5,11 @@
 // Contract with the platform (spec §21): this process NEVER throws and NEVER
 // blocks the agent on a dead hub — every hub call is a 2.5s fail-open fetch,
 // and the top-level catch exits 0 silently.
+//
+// Every hub call carries this clone's token as `Authorization: Bearer`
+// (docs/AUTH.md). A 401 — an unenrolled or revoked clone — is handled exactly
+// like an unreachable hub: fail open, never block an edit. The condition is
+// stated once, at session start, so it is diagnosable rather than silent.
 
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -12,6 +17,7 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import os from 'node:os'
 import path from 'node:path'
 
+import { applyCloneUpgrade, bearerToken } from './auth.ts'
 import {
   bgSyncPidPath,
   heartbeatPidPath,
@@ -37,13 +43,26 @@ import {
   stagedFiles,
   stagedRenames,
 } from './git.ts'
-import { hubPost } from './hub.ts'
+import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
+import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
-import { commitBlockedByLeases, mcpRegistrationIncomplete, mcpToolsFromNextSession } from './strings.ts'
+import {
+  cloneNotEnrolled,
+  commitBlockedByLeases,
+  mcpRegistrationIncomplete,
+  mcpToolsFromNextSession,
+} from './strings.ts'
 import { tailTranscriptFile, TRANSCRIPT_BATCH_MAX, TRANSCRIPT_PENDING_MAX } from './transcript.ts'
 import type { TailState } from './transcript.ts'
-import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody, TranscriptBody } from './wire.ts'
+import type {
+  HookResponse,
+  PlatformHookBody,
+  PostToolUseBody,
+  SessionStartBody,
+  StopBody,
+  TranscriptBody,
+} from './wire.ts'
 
 /**
  * The Stop hook runs inside an 8s platform window (settings.ts); the fetch is
@@ -52,6 +71,16 @@ import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody, Transcr
  * advisory fires again at the next safe point.
  */
 const STOP_FETCH_TIMEOUT_MS = 3_000
+
+/**
+ * The merged PreToolUse hook's own budget for the hub, well inside the 5s the
+ * platform allows the hook (settings.ts). It is deliberately tighter than the
+ * 3s the native http hook used to get: a hub that accepts the connection and
+ * then hangs is the one case where merging could cost latency, and this caps
+ * that at 2s before the local snapshot answers instead. Connection-refused and
+ * DNS failures return in single-digit milliseconds and never reach it.
+ */
+const PRE_TOOL_HUB_TIMEOUT_MS = 2_000
 
 /** Heartbeat cadence; SWITCHBOARD_HEARTBEAT_MS overrides it for tests. */
 const HEARTBEAT_INTERVAL_MS = (() => {
@@ -69,6 +98,8 @@ type HookStdin = {
   tool_name?: string
   tool_input?: Record<string, unknown>
   tool_response?: unknown
+  /** UserPromptSubmit only: the human's prompt text, forwarded for intent capture. */
+  prompt?: string
   /** The session's own JSONL — present on every hook event; persisted at session start. */
   transcript_path?: string
   /** Stop only: true when this stop was already blocked once by a Stop hook. */
@@ -76,7 +107,15 @@ type HookStdin = {
 }
 
 /** Modes fed JSON on stdin by Claude Code; the others must not wait on stdin. */
-const STDIN_MODES = new Set(['pre-l1', 'session-start', 'post-tool-use', 'stop', 'session-end'])
+const STDIN_MODES = new Set([
+  'pre-tool-use',
+  'pre-l1',
+  'user-prompt-submit',
+  'session-start',
+  'post-tool-use',
+  'stop',
+  'session-end',
+])
 
 function readStdin(): Promise<string> {
   return new Promise((resolve) => {
@@ -130,6 +169,51 @@ function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | n
   return ids
 }
 
+/**
+ * Every hub call the bundle makes goes through here: it attaches this clone's
+ * bearer token and persists an upgrade the hub hands back (a legacy machineToken
+ * traded for a clone token, docs/AUTH.md "Compatibility"). `local` is passed in
+ * only where the caller already read it; otherwise it is read fresh, because the
+ * token may have been written by another process since this one started.
+ *
+ * The raw reply is returned so callers can tell a 401 (unenrolled clone) from an
+ * unreachable hub. Neither ever blocks anything — the difference is only what
+ * the session is told.
+ */
+async function hubCallRaw<T>(args: {
+  root: string
+  hubUrl: string
+  endpoint: string
+  body: unknown
+  timeoutMs?: number
+  local?: LocalState | null
+}): Promise<HubHttpReply<T> | null> {
+  const local = args.local !== undefined ? args.local : readLocal(args.root)
+  const reply = await hubPostRaw<T>(
+    args.hubUrl,
+    args.endpoint,
+    args.body,
+    args.timeoutMs ?? HUB_TIMEOUT_MS,
+    bearerToken(local),
+  )
+  applyCloneUpgrade(args.root, reply)
+  return reply
+}
+
+/** hubCallRaw collapsed to the old hubPost contract: null for any non-2xx or failure. */
+async function hubCall<T>(args: {
+  root: string
+  hubUrl: string
+  endpoint: string
+  body: unknown
+  timeoutMs?: number
+  local?: LocalState | null
+}): Promise<T | null> {
+  const reply = await hubCallRaw<T>(args)
+  if (reply === null || reply.status < 200 || reply.status >= 300) return null
+  return reply.body
+}
+
 function hookCommon(sessionId: string, local: LocalState | null, now: number) {
   return {
     sessionId,
@@ -174,17 +258,78 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/* ------------------------------- pre-l1 (L1) ------------------------------- */
+/* --------------------- pre-tool-use (the merged gate) --------------------- */
 
-async function modePreL1(input: HookStdin): Promise<void> {
+/**
+ * The platform's stdin JSON, projected to what the hub consumes. The native
+ * `http` hook used to POST the whole payload; this sends less — the session's
+ * transcript path, for one, stays on the machine.
+ */
+function platformBody(input: HookStdin, event: string): PlatformHookBody {
+  return {
+    ...(input.session_id !== undefined ? { session_id: input.session_id } : {}),
+    ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+    hook_event_name: input.hook_event_name ?? event,
+    ...(input.tool_name !== undefined ? { tool_name: input.tool_name } : {}),
+    ...(input.tool_input !== undefined ? { tool_input: input.tool_input } : {}),
+    ...(typeof input.prompt === 'string' ? { prompt: input.prompt } : {}),
+  }
+}
+
+/** A hub answer is usable only when it is a 2xx carrying a JSON object. */
+function platformAnswer(reply: HubHttpReply<Record<string, unknown>> | null): Record<string, unknown> | null {
+  if (reply === null || reply.status < 200 || reply.status >= 300) return null
+  const body = reply.body
+  return typeof body === 'object' && body !== null && !Array.isArray(body) ? body : null
+}
+
+/**
+ * L0 and L1 in one process (docs/AUTH.md). The hub tier and the cache tier used
+ * to be two hooks running in parallel — a native `http` hook that could carry no
+ * secret, and a command hook reading the local snapshot. They are merged here
+ * because the hub call now needs the clone token, and .claude/settings.json is
+ * committed.
+ *
+ * Precedence, unchanged from when it lived across two processes: the hub's
+ * answer decides if there is one (its deny wins, and its context rides along);
+ * only when the hub does not answer at all — unreachable, timed out, 401, or a
+ * body that is not JSON — does the ≤90s local snapshot get to deny. Neither tier
+ * can grant: a silent hub plus a silent cache is a silent allow, and this
+ * process exits 0 in every one of those cases (spec §21).
+ */
+async function modePreToolUse(input: HookStdin): Promise<void> {
   const root = resolveRoot(input)
+  const config = readConfig(root)
+  const local = readLocal(root)
+
+  const hubAnswer =
+    config === null
+      ? null
+      : platformAnswer(
+          await hubCallRaw<Record<string, unknown>>({
+            root,
+            hubUrl: config.hubUrl,
+            endpoint: '/v1/hooks/pre-tool-use',
+            body: platformBody(input, 'PreToolUse'),
+            timeoutMs: PRE_TOOL_HUB_TIMEOUT_MS,
+            local,
+          }),
+        )
+  if (hubAnswer !== null) {
+    // The hub spoke: its JSON is already the platform's own shape (deny with a
+    // reason, additionalContext, or nothing at all). An empty answer stays
+    // silent rather than printing `{}`.
+    if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer)
+    process.exit(0)
+  }
+
   const filePath = toolFilePath(input)
   const relPath = filePath === null ? null : repoRelative(root, filePath)
   const reason = decidePreL1({
     relPath,
     cache: readCache(root),
     now: Date.now(),
-    ownSessionIds: ownSessionIds(input.session_id, readLocal(root)),
+    ownSessionIds: ownSessionIds(input.session_id, local),
   })
   if (reason === null) process.exit(0)
   emitAndExit({
@@ -196,13 +341,44 @@ async function modePreL1(input: HookStdin): Promise<void> {
   })
 }
 
+/* ----------------------------- user-prompt-submit -------------------------- */
+
+/**
+ * Intent capture, moved off the native `http` hook for the same reason as the
+ * gate: it has to present the clone token. There is no local tier behind it —
+ * an unreachable hub means the prompt simply is not recorded, and the turn
+ * proceeds untouched.
+ */
+async function modeUserPromptSubmit(input: HookStdin): Promise<void> {
+  const root = resolveRoot(input)
+  const config = readConfig(root)
+  if (config === null) process.exit(0)
+  const answer = platformAnswer(
+    await hubCallRaw<Record<string, unknown>>({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: '/v1/hooks/user-prompt-submit',
+      body: platformBody(input, 'UserPromptSubmit'),
+      timeoutMs: PRE_TOOL_HUB_TIMEOUT_MS,
+    }),
+  )
+  if (answer !== null && Object.keys(answer).length > 0) emitAndExit(answer)
+  process.exit(0)
+}
+
 /* ---------------------------- session-start ------------------------------- */
 
+/**
+ * Field-by-field rather than all-or-nothing: `switchboard join` can write a
+ * local.json that holds an enrolment and nothing else, and a hand-edited or
+ * partially-written file must not leave the clone without the machine token the
+ * MCP fallback URL and the transcript POSTs key on.
+ */
 function ensureLocal(root: string, sessionId: string): LocalState {
-  const existing = readLocal(root)
-  const local: LocalState = existing ?? {
-    cloneId: randomUUID(),
-    machineToken: randomBytes(16).toString('hex'),
+  const local: LocalState = { ...(readLocal(root) ?? {}) } as LocalState
+  if (typeof local.cloneId !== 'string' || local.cloneId.length === 0) local.cloneId = randomUUID()
+  if (typeof local.machineToken !== 'string' || local.machineToken.length === 0) {
+    local.machineToken = randomBytes(16).toString('hex')
   }
   local.lastSessionId = sessionId
   writeLocal(root, local)
@@ -335,7 +511,20 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
     agentKind: 'claude-code',
     machineToken: local.machineToken,
   }
-  const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-start', body, 4500)
+  const reply = await hubCallRaw<HookResponse>({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: '/v1/hooks/session-start',
+    body,
+    timeoutMs: 4500,
+    local,
+  })
+  const res = reply !== null && reply.status >= 200 && reply.status < 300 ? reply.body : null
+  // 401 is the one hub answer this session is told about, and only here. Every
+  // later hook fails open in silence, so without this line an unenrolled clone
+  // would work normally and be invisible with no way to notice. An unreachable
+  // hub says nothing: down is not the same as unenrolled and is not claimed to be.
+  const unenrolled = reply?.status === 401
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
 
   // Detached first pump: the session's opening turns reach the board within a
@@ -348,7 +537,9 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   // local-scope fallback that needs a caveat, and only the CLI knows which ran.
   const mcpNote =
     mcp === 'registered' ? mcpToolsFromNextSession() : mcp === 'failed' ? mcpRegistrationIncomplete() : null
-  const context = [res?.context, mcpNote].filter((s): s is string => typeof s === 'string' && s.length > 0).join('\n\n')
+  const context = [res?.context, mcpNote, unenrolled ? cloneNotEnrolled(config.hubUrl) : null]
+    .filter((s): s is string => typeof s === 'string' && s.length > 0)
+    .join('\n\n')
   if (context.length > 0) {
     emitAndExit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
     return
@@ -374,7 +565,7 @@ async function reRegisterSession(root: string, config: SwitchboardConfig, sessio
     agentKind: 'claude-code',
     ...(local?.machineToken ? { machineToken: local.machineToken } : {}),
   }
-  const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-start', body)
+  const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/session-start', body })
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
 }
 
@@ -484,7 +675,7 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
     ...(command !== undefined ? { command: command.slice(0, 500) } : {}),
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? undefined,
   }
-  const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/post-tool-use', body)
+  const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/post-tool-use', body, local })
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
 
@@ -542,7 +733,7 @@ async function modeStop(input: HookStdin): Promise<void> {
     // block (docs/MULTIPLAYER.md §3).
     ...(typeof input.stop_hook_active === 'boolean' ? { stopHookActive: input.stop_hook_active } : {}),
   }
-  const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', body)
+  const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/stop', body, local })
 
   if (res?.pullAdvised) {
     // Stop is a safe point (§5): the pull runs inline here, never mid-edit. The
@@ -567,7 +758,12 @@ async function modeStop(input: HookStdin): Promise<void> {
         : git(root, 'rebase', `origin/${config.liveBranch}`).ok
       if (!pulled) {
         if (!resetSafe) git(root, 'rebase', '--abort')
-        await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', { ...body, pullFailed: true })
+        await hubCall<HookResponse>({
+          root,
+          hubUrl: config.hubUrl,
+          endpoint: '/v1/hooks/stop',
+          body: { ...body, pullFailed: true },
+        })
       } else {
         const baseSha = mergeBaseWithLive(root, config.liveBranch)
         if (local !== null && baseSha !== null) {
@@ -575,10 +771,11 @@ async function modeStop(input: HookStdin): Promise<void> {
           writeLocal(root, local)
         }
         // Success signal: the hub clears the degraded badge and stamps lastPullAt.
-        await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', {
-          ...body,
-          ...(baseSha !== null ? { baseSha } : {}),
-          pullOk: true,
+        await hubCall<HookResponse>({
+          root,
+          hubUrl: config.hubUrl,
+          endpoint: '/v1/hooks/stop',
+          body: { ...body, ...(baseSha !== null ? { baseSha } : {}), pullOk: true },
         })
       }
     }
@@ -611,7 +808,13 @@ async function modeSessionEnd(input: HookStdin): Promise<void> {
   const local = readLocal(root)
   const sessionId = input.session_id ?? local?.lastSessionId
   if (config !== null && sessionId) {
-    await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-end', hookCommon(sessionId, local, Date.now()))
+    await hubCall<HookResponse>({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: '/v1/hooks/session-end',
+      body: hookCommon(sessionId, local, Date.now()),
+      local,
+    })
   }
   const pidFile = heartbeatPidPath(root)
   const pid = readPid(pidFile)
@@ -725,7 +928,13 @@ async function runTranscriptPump(root: string, config: SwitchboardConfig): Promi
     while (pending.length > 0) {
       const turns = pending.slice(0, TRANSCRIPT_BATCH_MAX)
       const body: TranscriptBody = { sessionId, cloneId: local.cloneId, machineToken: token, turns }
-      if ((await hubPost<unknown>(config.hubUrl, '/v1/hooks/transcript', body)) === null) return
+      const sent = await hubCall<unknown>({
+        root,
+        hubUrl: config.hubUrl,
+        endpoint: '/v1/hooks/transcript',
+        body,
+      })
+      if (sent === null) return
       pending = pending.slice(turns.length)
     }
     if (tailed.state.offset !== tail.offset || tailed.state.seq !== tail.seq) {
@@ -782,11 +991,13 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
       process.exit(0)
     }
     const local = readLocal(root)
-    const res = await hubPost<HookResponse>(
-      config.hubUrl,
-      '/v1/hooks/heartbeat',
-      hookCommon(sessionId, local, Date.now()),
-    )
+    const res = await hubCall<HookResponse>({
+      root,
+      hubUrl: config.hubUrl,
+      endpoint: '/v1/hooks/heartbeat',
+      body: hookCommon(sessionId, local, Date.now()),
+      local,
+    })
     consecutiveFailures = res === null ? consecutiveFailures + 1 : 0
     if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
     if (consecutiveFailures >= 20) {
@@ -825,8 +1036,17 @@ async function main(): Promise<void> {
   const input = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {}
 
   switch (mode) {
+    case 'pre-tool-use':
+    // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
+    // It is kept as an alias of the merged mode, not of the old cache-only tier,
+    // so a clone that pulled this bundle but whose settings.json was never
+    // regenerated still gets hub gating and the authenticated call — the stale
+    // `http` group alongside it simply 401s and contributes nothing. Re-running
+    // `switchboard init` replaces both with the single hook.
     case 'pre-l1':
-      return modePreL1(input)
+      return modePreToolUse(input)
+    case 'user-prompt-submit':
+      return modeUserPromptSubmit(input)
     case 'session-start':
       return modeSessionStart(input)
     case 'post-tool-use':

@@ -11,12 +11,21 @@ import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import readline from 'node:readline/promises'
 
-import { bgSyncPidPath, cachePath, heartbeatPidPath, localPath, readConfig, transcriptLockPath } from './files.ts'
+import {
+  bgSyncPidPath,
+  cachePath,
+  heartbeatPidPath,
+  localPath,
+  readConfig,
+  readLocal,
+  transcriptLockPath,
+  writeLocal,
+} from './files.ts'
 import { currentBranch, git } from './git.ts'
 
 const CONFIRM_PROMPT =
-  'reset deletes this clone\'s .switchboard/local.json + cache.json, stops the heartbeat,\n' +
-  'and deletes every local switchboard/* branch. Type y to continue: '
+  'reset clears this clone\'s .switchboard/local.json (keeping its enrolment) and cache.json,\n' +
+  'stops the heartbeat, and deletes every local switchboard/* branch. Type y to continue: '
 
 async function confirmInteractively(): Promise<boolean> {
   if (!process.stdin.isTTY) return false
@@ -105,10 +114,24 @@ export async function runReset(args: {
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`)
   rmSync(transcriptLockPath(root), { force: true })
 
+  // The enrolment survives a reset. It is clone identity, not session state: this
+  // checkout is still the same clone the hub minted a token for, and dropping it
+  // would leave the next session ungated and invisible until somebody noticed and
+  // re-joined. Everything session-shaped in the file — last session id, base sha,
+  // transcript tail, the MCP marker — goes.
+  const priorLocal = readLocal(root)
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync(file)
     rmSync(file, { force: true })
     console.log(`${existed ? 'deleted' : 'absent'}  ${path.relative(root, file)}`)
+  }
+  if (priorLocal?.cloneToken) {
+    writeLocal(root, {
+      cloneId: priorLocal.cloneId,
+      machineToken: priorLocal.machineToken,
+      cloneToken: priorLocal.cloneToken,
+    })
+    console.log(`kept     ${path.relative(root, localPath(root))} enrolment only (clone ${priorLocal.cloneId})`)
   }
 
   // local.json carried the mcpRegistered marker; without dropping the local-scope
@@ -151,6 +174,7 @@ export async function runReset(args: {
   console.log('')
   console.log('Left in place on purpose:')
   console.log('  .switchboard/config.json + hook.mjs + .claude/settings.json — the committed install')
+  console.log('  this clone\'s enrolment (clone id + token) — `switchboard uninstall` removes it with the directory')
   console.log(`  origin's switchboard/* branches — shared; \`git push origin --delete <branch>\` removes one`)
   console.log('  the hub\'s own state — it lives on the hub machine. A full hub reset there:')
   console.log('    1. stop switchboard-hub')

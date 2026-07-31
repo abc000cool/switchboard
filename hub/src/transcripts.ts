@@ -5,9 +5,9 @@
 // no board snapshot, no SSE snapshot frame, no WAL line and no MCP result. They are
 // served only to the CONTROL tier, on demand, over their own SSE topic.
 //
-// Writes are authenticated by the clone's machine token through the SAME binding a
-// SessionStart registration proves (identity.ts + sessions.ts): a session's transcript
-// can only be written by the clone that registered it. There is no second auth path.
+// Writes are authenticated by the clone token through the SAME binding a SessionStart
+// registration proves (identity.ts + sessions.ts): a session's transcript can only be
+// written by the clone that registered it. There is no second auth path.
 
 import type { ServerResponse } from 'node:http'
 import type { Session } from './types.ts'
@@ -134,26 +134,30 @@ export function createTranscriptStore(): TranscriptStore {
 export type TranscriptWriteBody = {
   sessionId?: string
   cloneId?: string
-  machineToken?: string
   turns?: unknown
 }
 
 export type TranscriptWriteDeps = {
   transcripts: TranscriptStore
   sessions: () => Record<string, Session>
-  /** identity.ts fingerprint; the hub secret lives behind it, never here. */
-  fingerprint: (machineToken: string) => string
 }
 
 /**
- * The write gate. The credential is the clone's machine token, checked against the
- * SAME key binding SessionStart registration proves (sessions.ts): naming a session is
- * not being its clone, and a session registered without a token has no transcript
- * writer at all. `cloneId` in the body is a claim and authorises nothing.
+ * The write gate. The credential is the clone token the REQUEST authenticated with
+ * (http/clone-gate.ts), checked against the SAME key binding SessionStart registration
+ * proves (sessions.ts): naming a session is not being its clone, and a session with no
+ * binding has no transcript writer at all. `cloneId` in the body is a claim and
+ * authorises nothing; no credential is read out of the body at all, because a body
+ * field is a second auth path and a second auth path is how this went wrong before.
+ *
+ * The gate ahead of this already refuses a foreign clone with a 403. This check is the
+ * second lock on the same door: it is one function call, and the class of bug it covers
+ * is a future endpoint wired past the gate.
  */
 export function handleTranscriptWrite(
   deps: TranscriptWriteDeps,
   body: TranscriptWriteBody,
+  tokenFp: string | null,
 ): { status: number; payload: Record<string, unknown> } {
   const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
   const session = deps.sessions()[sessionId]
@@ -161,15 +165,12 @@ export function handleTranscriptWrite(
     // Same contract as the other hook endpoints: the daemon re-registers on this flag.
     return { status: 200, payload: { ok: false, unknownSession: true } }
   }
-  const tokenFp = typeof body.machineToken === 'string' && body.machineToken.length > 0
-    ? deps.fingerprint(body.machineToken)
-    : null
   if (!tokenFpMatchesSession(session, tokenFp)) {
     return {
       status: 403,
       payload: {
         ok: false,
-        error: 'The presented machine token does not match the one this session registered with; a transcript is written only by its own clone.',
+        error: 'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
       },
     }
   }

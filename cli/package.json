@@ -1,19 +1,38 @@
 {
-  "name": "switchboard",
+  "name": "switchboard-agent",
   "version": "2.0.0",
-  "description": "Switchboard agent-side CLI — installs the hook tiers (L0 http, L1 cache guard, L2 pre-commit) into a repo and runs them.",
+  "description": "Switchboard agent-side CLI — installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
+  "keywords": [
+    "switchboard",
+    "coding-agents",
+    "claude-code",
+    "hooks",
+    "multi-agent",
+    "coordination"
+  ],
+  "homepage": "https://github.com/abc000cool/roster#readme",
+  "bugs": {
+    "url": "https://github.com/abc000cool/roster/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abc000cool/roster.git",
+    "directory": "cli"
+  },
   "type": "module",
   "bin": {
     "switchboard": "dist/switchboard.mjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
     "test": "node scripts/build.mjs && tsx --test test/cli.test.ts",
-    "prepublishOnly": "npm run typecheck && npm run build"
+    "prepack": "node scripts/build.mjs",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "devDependencies": {
     "@types/node": "^26.1.2",

@@ -39,6 +39,22 @@ export function mcpToolsFromNextSession(): string {
 }
 
 /**
+ * The hub answered 401 to this session's registration (docs/AUTH.md): this clone
+ * holds no clone token the hub recognises. The condition is stated once, here at
+ * session start, because every later hook fails open in silence — an unenrolled
+ * clone is meant to be diagnosable, not invisible to its own agent. No hook ever
+ * blocks on it: a 401 degrades exactly like an unreachable hub.
+ */
+export function cloneNotEnrolled(hubUrl: string): string {
+  return (
+    `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, ` +
+    'so this session is not on the board, holds no leases, and receives no hub notices or peer findings. ' +
+    'Edits are ungated and unaffected — every hook call fails open, exactly as it does when the hub is unreachable. ' +
+    '`switchboard join --hub <url> --key <join-key>` enrols this clone; the join key is printed by `switchboard-hub join-key` on the hub machine.'
+  )
+}
+
+/**
  * The registration command itself failed (no `claude` on PATH for the hook, a
  * name already registered, a timeout). Whether the tools exist in this session
  * is genuinely unknown here, and the string says exactly that.

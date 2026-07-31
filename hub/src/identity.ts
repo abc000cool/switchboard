@@ -11,22 +11,27 @@
 // So the token-less path carries a second value the caller must POSSESS rather than
 // read: a session key. The first version of this module derived that key from the
 // session id alone, which made it possessable in name only — `/v1/hooks/session-start`
-// is unauthenticated by design (§21 fail-open) and answered a POST naming an existing
-// session with that session's own seed, so anyone who could reach the port could ask
-// for a peer's key by naming the peer. The key is therefore derived from a value only
-// the real clone holds, and is stated only to a caller that presents it:
+// was unauthenticated then, and answered a POST naming an existing session with that
+// session's own seed, so anyone who could reach the port could ask for a peer's key by
+// naming the peer. The key is therefore derived from a value only the real clone holds,
+// and is stated only to a caller that presents it:
 //
 //   key = HMAC(secret, `${sessionId}:${epoch}:${tokenFp}`)
 //
-//  - `tokenFp` fingerprints the machine token the clone generated into its gitignored
-//    `.switchboard/local.json` and posts at SessionStart (cli/src/hookmain.ts, 128
-//    random bits). A session-start POST that cannot present that token gets a seed
-//    with no key at all, and re-binds nothing.
+//  - `tokenFp` fingerprints the CLONE TOKEN the request authenticated with — the one
+//    credential a clone holds (docs/AUTH.md), minted by /v1/enroll, stored in the
+//    clone's gitignored `.switchboard/local.json` and hashed at rest on the hub. There
+//    is one notion of what a clone is: the token that opens the hook surface is the same
+//    token this key derives from, so a session's MCP authority and its hook authority
+//    can never disagree about who owns it. (It used to fingerprint a separate,
+//    self-generated `machineToken` that the hub accepted from anyone; docs/AUTH.md
+//    §Compatibility retires those in place.)
 //  - `epoch` is the registration epoch, bumped when the session ends. A key read out
 //    of one session's context is dead the moment that session ends — per-session
 //    revocation, where deleting the hub secret used to be the only revocation there
 //    was. A gone session is also revivable only by the clone that holds its token, so
-//    an unauthenticated POST cannot re-arm a key by reviving the session it belongs to.
+//    a POST from any other clone cannot re-arm a key by reviving the session it
+//    belongs to.
 //
 // What still holds: the key survives a WAL replay and a hub restart (the secret lives
 // in the data dir, mode 0600, like the board key; the fingerprint and the epoch are
@@ -39,23 +44,23 @@
 // binding proves possession of the clone's token at SessionStart, not at call time.
 // And the fingerprint is derived from the same hub secret, so rotating the secret
 // invalidates every existing binding: those sessions keep working over hooks and over
-// `?t=`, and get a working key again at their next fresh registration. This is a
-// binding for a LAN-trust demo surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3
-// still owns that.
+// `?t=`, and get a working key again at their next fresh registration. What this is not
+// is a session-level authorisation model — it is one credential per checkout, scoped to
+// that checkout's sessions; docs/SAAS_UPGRADE.md §3 still owns per-user auth.
 
 import { createHmac } from 'node:crypto'
 import { secretMatches } from './http/capability.ts'
 
 /** Length of the derived key in base64url characters — 24 chars ≈ 144 bits. */
 const KEY_CHARS = 24
-/** Length of a machine-token fingerprint in base64url characters — 32 chars ≈ 192 bits. */
+/** Length of a clone-token fingerprint in base64url characters — 32 chars ≈ 192 bits. */
 const FINGERPRINT_CHARS = 32
 
 /** What a session's key is derived from; lives on the Session, never the key itself. */
 export type SessionKeyBinding = {
   /** Registration epoch. A bump revokes every key stated for an earlier epoch. */
   epoch: number
-  /** Fingerprint of the clone's machine token — the value only the real clone holds. */
+  /** Fingerprint of the clone's token — the value only the real clone holds. */
   tokenFp: string
 }
 
@@ -63,8 +68,8 @@ export type SessionKeyBinding = {
 export const FIRST_KEY_EPOCH = 1
 
 export type SessionIdentity = {
-  /** Fingerprint a presented machine token, for binding and for comparison. */
-  fingerprint: (machineToken: string) => string
+  /** Fingerprint a presented clone token, for binding and for comparison. */
+  fingerprint: (cloneToken: string) => string
   /** This session's key, or null when the session carries no binding (no key exists). */
   keyFor: (sessionId: string) => string | null
   /** Constant-time check of a presented key against the one this session's CURRENT binding derives. */
@@ -76,9 +81,9 @@ export function constantTimeEquals(a: string, b: string): boolean {
   return secretMatches(a, b)
 }
 
-export function fingerprintToken(secret: string, machineToken: string): string {
+export function fingerprintToken(secret: string, cloneToken: string): string {
   return createHmac('sha256', secret)
-    .update(`clone-token:${machineToken}`)
+    .update(`clone-token:${cloneToken}`)
     .digest('base64url')
     .slice(0, FINGERPRINT_CHARS)
 }
@@ -116,7 +121,7 @@ export function createSessionIdentity(
       if (secret.length === 0) return false
       if (!provided) return false
       const binding = bindingOf(sessionId)
-      // No binding, no key: a session registered without its clone's machine token
+      // No binding, no key: a session registered with no clone identity at all
       // authorises nothing on this path rather than authorising a derivable value.
       if (!binding) return false
       return constantTimeEquals(deriveSessionKey(secret, sessionId, binding), provided)

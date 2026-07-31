@@ -9,6 +9,18 @@
 
 import type { OperatorPrompt } from '../../src/types.ts'
 
+/**
+ * One tool use inside a projected turn. `excerpt` exists only when the repo asked for it
+ * (`"transcriptDetail": "verbose"` in .switchboard/config.json — MULTIPLAYER §2 addendum):
+ * a capped, middle-elided slice of what the tool actually printed. In the default
+ * `summary` detail the field is simply absent, and `thinking` blocks are dropped in both.
+ */
+export type ToolUse = {
+  name: string
+  target?: string
+  excerpt?: string
+}
+
 /** One projected conversation turn (MULTIPLAYER §2 wire shape, hub ⇄ board). */
 export type TranscriptTurn = {
   /** Monotonic per session. */
@@ -17,8 +29,47 @@ export type TranscriptTurn = {
   role: 'user' | 'assistant'
   /** Capped hub-side; may end with '…'. */
   text: string
-  tools: { name: string; target?: string }[]
+  tools: ToolUse[]
   truncated?: boolean
+}
+
+/**
+ * The board's own ceiling on a tool_result excerpt. The CLI caps first and the hub caps
+ * after it, but the panel is the last boundary and holds it independently: a caller that
+ * can reach `/v1/hooks/transcript` must not be able to push a megabyte of command output
+ * into an operator's browser.
+ */
+export const TOOL_EXCERPT_CAP = 400
+
+const ELISION = ' … '
+
+/**
+ * Cap an excerpt by eliding its MIDDLE — the head says what ran and the tail says how it
+ * ended, and both are what an operator is reading for. Truncating the tail instead would
+ * throw away the exit status of a long build every time.
+ */
+export function elideMiddle(text: string, cap: number = TOOL_EXCERPT_CAP): string {
+  if (text.length <= cap) return text
+  const room = Math.max(0, cap - ELISION.length)
+  const head = Math.ceil(room / 2)
+  return text.slice(0, head) + ELISION + (room - head > 0 ? text.slice(text.length - (room - head)) : '')
+}
+
+/**
+ * An excerpt is raw program output, so it arrives with whatever bytes the command emitted.
+ * React escapes the markup for us; this strips the control characters a terminal would
+ * have consumed (ANSI colour runs, carriage returns, NULs) so the disclosure shows text
+ * rather than mojibake, then holds the cap.
+ */
+export function excerptText(raw: string): string {
+  const cleaned = raw
+    // ANSI/VT escape runs first: they are markup a terminal would have eaten.
+    .replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/\r\n?/g, '\n')
+    // Everything else in C0/C1 except tab and newline; a NUL or a bell is not text.
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+  return elideMiddle(cleaned)
 }
 
 /**
@@ -73,7 +124,7 @@ export function promptStatusText(p: OperatorPrompt): string {
  * A tool use as a compact chip: the tool's name plus just enough of its target to say
  * what it touched. Paths keep their tail (the informative end); commands truncate.
  */
-export function toolChip(tool: { name: string; target?: string }): { label: string; title: string } {
+export function toolChip(tool: ToolUse): { label: string; title: string } {
   const target = tool.target ?? ''
   if (target === '') return { label: tool.name, title: tool.name }
   const isPath = target.includes('/') && !target.includes(' ')
@@ -113,10 +164,19 @@ export function readTurns(data: unknown): TranscriptTurn[] {
       tools: Array.isArray(t.tools)
         ? t.tools
             .filter(
-              (x): x is { name: string; target?: string } =>
+              (x): x is ToolUse =>
                 x !== null && typeof x === 'object' && typeof (x as { name?: unknown }).name === 'string',
             )
-            .map((x) => ({ name: x.name, ...(typeof x.target === 'string' ? { target: x.target } : {}) }))
+            .map((x) => {
+              // Verbose detail only; absent in `summary`, and cleaned + capped again here
+              // because this is the last boundary before an operator's browser.
+              const excerpt = typeof x.excerpt === 'string' ? excerptText(x.excerpt) : ''
+              return {
+                name: x.name,
+                ...(typeof x.target === 'string' ? { target: x.target } : {}),
+                ...(excerpt !== '' ? { excerpt } : {}),
+              }
+            })
         : [],
       ...(t.truncated === true ? { truncated: true } : {}),
     })

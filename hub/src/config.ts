@@ -61,6 +61,13 @@ export type HubConfig = {
   boardKey: string
   /** HMAC secret behind per-session MCP keys (identity.ts). Never leaves the process. */
   sessionSecret: string
+  /**
+   * docs/AUTH.md §Compatibility: accept a pre-enrolment `machineToken` once and
+   * exchange it for a clone token. Convenient, and exactly as trustworthy as the hub
+   * was before the hook surface authenticated — a hub that ran exposed may hold planted
+   * machineToken records, and `--no-legacy-upgrade` refuses the lot.
+   */
+  legacyCloneUpgrade: boolean
 }
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -86,7 +93,7 @@ export function repoKeyFrom(remote: string): string {
  * call site that compares against it. Regenerating costs a stale projector URL;
  * keeping the blank costs the gate.
  */
-function loadOrCreateSecret(dataDir: string, file: string): string {
+export function loadOrCreateSecret(dataDir: string, file: string): string {
   const keyPath = path.join(dataDir, file)
   if (fs.existsSync(keyPath)) {
     let existing = ''
@@ -154,5 +161,9 @@ export function loadConfig(argv: string[]): HubConfig {
     clonePath: path.join(dataDir, 'repo'),
     boardKey: loadOrCreateSecret(dataDir, 'board.key'),
     sessionSecret: loadOrCreateSecret(dataDir, 'session.key'),
+    // The join key itself is deliberately NOT read here: clones.ts reads it from disk on
+    // every enrolment attempt, so `switchboard-hub join-key --rotate` lands on a running
+    // hub the way `operator add` does.
+    legacyCloneUpgrade: !argv.includes('--no-legacy-upgrade') && process.env.SWITCHBOARD_NO_LEGACY_UPGRADE !== '1',
   }
 }

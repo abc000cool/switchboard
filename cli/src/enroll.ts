@@ -1,0 +1,189 @@
+// `switchboard join` — exchange the shared join key for this clone's own token
+// (docs/AUTH.md). One checkout on one machine is one clone; the token it gets is
+// the durable credential every /v1/hooks/* request presents afterwards.
+//
+// Nothing here can brick a clone: a hub that refuses, times out or answers
+// nonsense leaves local.json exactly as it was, and an unenrolled clone still
+// works — it is simply ungated and invisible (spec §21).
+
+import { randomBytes, randomUUID } from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+
+import type { LocalState } from './files.ts'
+import { readConfig, readLocal, writeLocal } from './files.ts'
+import { gitUserName } from './git.ts'
+import { hubPostRaw } from './hub.ts'
+import { hubDataDirCandidates, readKeyFile } from './hubdir.ts'
+import { appendGitignore } from './init.ts'
+import type { EnrollBody, EnrollResponse } from './wire.ts'
+
+const ENROLL_TIMEOUT_MS = 8000
+
+export const JOIN_KEY_FILE = 'join.key'
+
+export type JoinKeyResolution = { key: string; from: string }
+
+/**
+ * Flag, then env, then the hub's own join.key on THIS machine — the same ladder
+ * `status --sessions` uses for the board key, and the reason the single-machine
+ * case (hub and first clone on one laptop) needs no key typed at all. The file
+ * exists only where the hub runs, so nothing about this reaches across machines.
+ */
+export function discoverJoinKey(args: {
+  explicit?: string
+  repoKey: string
+  env: NodeJS.ProcessEnv
+  homeDir: string
+}): JoinKeyResolution | null {
+  if (args.explicit && args.explicit.trim().length > 0) return { key: args.explicit.trim(), from: '--key' }
+  const fromEnv = args.env.SWITCHBOARD_JOIN_KEY?.trim()
+  if (fromEnv) return { key: fromEnv, from: 'SWITCHBOARD_JOIN_KEY' }
+  const dataDir = args.env.SWITCHBOARD_DATA_DIR?.trim()
+  if (dataDir) {
+    const file = path.join(dataDir, JOIN_KEY_FILE)
+    const key = readKeyFile(file)
+    return key === null ? null : { key, from: file }
+  }
+  for (const dir of hubDataDirCandidates(args.homeDir, args.repoKey, JOIN_KEY_FILE)) {
+    const file = path.join(dir, JOIN_KEY_FILE)
+    const key = readKeyFile(file)
+    if (key !== null) return { key, from: file }
+  }
+  return null
+}
+
+export type EnrollOutcome =
+  | { ok: true; cloneId: string; cloneToken: string }
+  | { ok: false; reason: 'unreachable' | 'rejected' | 'refused' | 'malformed'; detail?: string }
+
+/** One POST /v1/enroll. Never throws; every failure is a reason the caller can state. */
+export async function enrollWithHub(args: {
+  hubUrl: string
+  joinKey: string
+  machine: string
+  cloneHint?: string
+}): Promise<EnrollOutcome> {
+  const body: EnrollBody = {
+    joinKey: args.joinKey,
+    machine: args.machine,
+    ...(args.cloneHint !== undefined ? { cloneHint: args.cloneHint } : {}),
+  }
+  const reply = await hubPostRaw<EnrollResponse>(args.hubUrl, '/v1/enroll', body, ENROLL_TIMEOUT_MS)
+  if (reply === null) return { ok: false, reason: 'unreachable' }
+  if (reply.status === 401 || reply.status === 403) {
+    return { ok: false, reason: 'rejected', detail: reply.body?.detail ?? reply.body?.error }
+  }
+  if (reply.status < 200 || reply.status >= 300) {
+    return { ok: false, reason: 'refused', detail: reply.body?.detail ?? reply.body?.error ?? `HTTP ${reply.status}` }
+  }
+  const cloneToken = reply.body?.cloneToken
+  const cloneId = reply.body?.cloneId
+  if (typeof cloneToken !== 'string' || cloneToken.length === 0) return { ok: false, reason: 'malformed' }
+  return { ok: true, cloneToken, cloneId: typeof cloneId === 'string' && cloneId.length > 0 ? cloneId : randomUUID() }
+}
+
+/**
+ * Store the enrolment. Everything else in local.json survives (the last session
+ * id, the transcript tail), and a machineToken is minted if this clone joined
+ * before it ever ran a session — the MCP fallback URL and the transcript POSTs
+ * still key on it. writeLocal is what makes the file 0600.
+ */
+export function storeEnrolment(root: string, enrolled: { cloneId: string; cloneToken: string }): LocalState {
+  const existing = readLocal(root)
+  const local: LocalState = {
+    ...(existing ?? {}),
+    cloneId: enrolled.cloneId,
+    cloneToken: enrolled.cloneToken,
+    machineToken: existing?.machineToken ?? randomBytes(16).toString('hex'),
+  }
+  writeLocal(root, local)
+  return local
+}
+
+/** Where a join key comes from when there is none — printed rather than guessed at. */
+export function joinKeyMissingLines(hubUrl: string): string[] {
+  return [
+    `no join key was given and none was found on this machine, so nothing was sent to ${hubUrl}.`,
+    'The join key is the hub\'s shared enrolment secret: `switchboard-hub join-key` prints it on the hub machine',
+    `(it is stored there as <data-dir>/${JOIN_KEY_FILE}, default ~/.switchboard-hub/<repoKey>-<hash>/${JOIN_KEY_FILE}).`,
+    'Pass it as --key <join-key>, or set SWITCHBOARD_JOIN_KEY.',
+  ]
+}
+
+export type JoinResult = { code: number; enrolled: boolean }
+
+/**
+ * The body of `switchboard join`, also used by `init --key` so both paths report
+ * identically. Idempotent: a clone that already holds a token is told so and
+ * nothing is sent — re-running never mints a second clone identity for the same
+ * checkout. `force` is the deliberate re-enrolment (a revoked clone, a rotated
+ * join key), and it is the only way past that.
+ */
+export async function runJoin(args: {
+  root: string
+  hubUrl?: string
+  joinKey?: string
+  force?: boolean
+  /** init reports its own next steps; join prints the full block. */
+  quiet?: boolean
+  env?: NodeJS.ProcessEnv
+  homeDir?: string
+}): Promise<JoinResult> {
+  const { root } = args
+  const config = readConfig(root)
+  const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, '')
+  if (!hubUrl) {
+    console.error('no hub configured here — run switchboard init first, or pass --hub <url>')
+    return { code: 1, enrolled: false }
+  }
+
+  const local = readLocal(root)
+  if (local?.cloneToken && args.force !== true) {
+    console.log(`this clone is already enrolled with ${hubUrl} as clone ${local.cloneId}; nothing was sent.`)
+    console.log('--force re-enrols it (a revoked clone, a rotated join key), replacing the stored token.')
+    return { code: 0, enrolled: true }
+  }
+
+  const resolved = discoverJoinKey({
+    explicit: args.joinKey,
+    repoKey: config?.repoKey ?? path.basename(root),
+    env: args.env ?? process.env,
+    homeDir: args.homeDir ?? os.homedir(),
+  })
+  if (resolved === null) {
+    for (const line of joinKeyMissingLines(hubUrl)) console.error(line)
+    return { code: 1, enrolled: false }
+  }
+
+  const humanName = gitUserName(root) ?? os.userInfo().username
+  const outcome = await enrollWithHub({
+    hubUrl,
+    joinKey: resolved.key,
+    machine: os.hostname(),
+    cloneHint: `${humanName}/${path.basename(root)}`,
+  })
+  if (!outcome.ok) {
+    if (outcome.reason === 'unreachable') {
+      console.error(`the hub at ${hubUrl} is unreachable; this clone was not enrolled and local.json is unchanged.`)
+    } else if (outcome.reason === 'rejected') {
+      console.error(
+        `${hubUrl} rejected the join key from ${resolved.from}${outcome.detail ? `: ${outcome.detail}` : ''}. This clone was not enrolled.`,
+      )
+    } else if (outcome.reason === 'malformed') {
+      console.error(`${hubUrl} accepted the join key but returned no clone token; this clone was not enrolled.`)
+    } else {
+      console.error(`${hubUrl} did not enrol this clone: ${outcome.detail}`)
+    }
+    return { code: 1, enrolled: false }
+  }
+
+  appendGitignore(root)
+  storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken })
+  console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`)
+  console.log('The clone token is stored in .switchboard/local.json, mode 0600, gitignored.')
+  if (args.quiet !== true) {
+    console.log('Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.')
+  }
+  return { code: 0, enrolled: true }
+}

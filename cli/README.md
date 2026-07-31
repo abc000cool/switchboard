@@ -18,31 +18,63 @@ Then install the hooks into the target repo:
 
 ```sh
 cd ~/work/your-repo            # the repo your team's agents work in
-switchboard init --hub http://<hub-host>:7420 [--base main] [--build "npm run build"] [--test "npm test"]
+switchboard init --hub http://<hub-host>:7420 [--key <join-key>] [--base main] [--build "npm run build"] [--test "npm test"]
 git add .claude/settings.json .mcp.json .switchboard/config.json .switchboard/hook.mjs CLAUDE.md .gitignore
 git commit -m "switchboard: install hooks"
 ```
 
-Teammate onboarding after that is: clone → `claude` → accept the workspace trust
-dialog. Everything per-clone (registration, work branch, pre-commit guard,
-heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
+Run on the hub machine, that is all of it: `init` finds the hub's own join key in
+its data dir and enrols this clone in the same pass.
+
+Teammate onboarding after that is: clone → `switchboard join --hub <url> --key
+<join-key>` → `claude` → accept the workspace trust dialog. Everything else
+per-clone (registration, work branch, pre-commit guard, heartbeat, MCP wiring)
+happens automatically inside the SessionStart hook.
+
+## Enrolment (`switchboard join`)
+
+Every `/v1/hooks/*` request carries a **clone token** — one checkout on one
+machine (`docs/AUTH.md`). `join` exchanges the hub's shared join key
+(`switchboard-hub join-key` prints it, on the hub machine) for a token unique to
+this checkout and stores it in `.switchboard/local.json`, mode 0600, gitignored.
+
+```sh
+switchboard join --hub http://<hub-host>:7420 --key <join-key>
+switchboard status        # says whether this clone is enrolled
+```
+
+Re-running `join` on an enrolled clone reports that and sends nothing; `--force`
+re-enrols (a revoked clone, a rotated key). The key can also come from
+`SWITCHBOARD_JOIN_KEY`, or from `<data-dir>/join.key` when this machine *is* the
+hub machine.
+
+**A clone that never joins is not blocked — it is ungated and invisible.** Its
+hook calls get 401, every one of them fails open exactly as it does when the hub
+is down, and its edits proceed normally; it holds no leases, appears on no board,
+and receives no notices. The SessionStart hook states that in the session's own
+context, once, so the condition is diagnosable rather than silent.
+
+An existing checkout that predates enrolment holds only the old `machineToken`.
+It presents that, and the hub exchanges it in place for a clone token on the next
+SessionStart; nobody has to re-clone.
 
 ## What init writes
 
 | File | Committed | Contents |
 | --- | --- | --- |
-| `.claude/settings.json` | yes | Hook config (merged into any existing settings): PreToolUse = hub HTTP fast path + local L1 cache guard in parallel; PostToolUse / SessionStart / Stop / SessionEnd = `node .switchboard/hook.mjs <mode>`; UserPromptSubmit = hub HTTP intent capture. All with explicit short timeouts. Plus `enabledMcpjsonServers: ["switchboard"]` and `permissions.allow: ["mcp__switchboard"]`, which pre-approve the server below and its tools — both are appended to whatever is already there. |
+| `.claude/settings.json` | yes | Hook config (merged into any existing settings): one `node .switchboard/hook.mjs <mode>` command hook per event — PreToolUse, PostToolUse, UserPromptSubmit, SessionStart, Stop, SessionEnd — with explicit short timeouts. No `http` hooks and no hub URL: this file is committed, so it can carry neither the clone token nor a secret, and the hub address lives in `config.json` alone. Plus `enabledMcpjsonServers: ["switchboard"]` and `permissions.allow: ["mcp__switchboard"]`, which pre-approve the server below and its tools — both are appended to whatever is already there. |
 | `.mcp.json` | yes | `{mcpServers: {switchboard: {type: "http", url: "<hub>/v1/mcp"}}}`, merged into any existing file. Project scope, so Claude Code reads it at startup and the `hub_*` tools exist in the **first** session in a fresh clone. Carries no secret — see below. |
 | `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. Optional: `"transcripts": false` disables transcript projection (below) for every clone of the repo. |
 | `.switchboard/hook.mjs` | yes | Self-contained node bundle (zero deps) executing every hook mode. |
 | `CLAUDE.md` | yes | A marked section (`<!-- switchboard:start/end -->`) telling this repo's agents when to claim, release (the only sync trigger), talk to peers, and how to read a denial. Appended to an existing file; replaced in place on re-init; removed by `uninstall`. |
 | `.gitignore` | yes | Adds `.switchboard/local.json`, `.switchboard/*.pid`, `.switchboard/cache.json`. |
-| `.switchboard/local.json` | no (ignored) | Per-clone `cloneId` + machine token + last session id + the session's transcript path and last-acknowledged tail position. Created by the SessionStart hook. |
+| `.switchboard/local.json` | no (ignored, mode 0600) | Per-clone `cloneId` + **clone token** + machine token + last session id + the session's transcript path and last-acknowledged tail position. Written by `join` and by the SessionStart hook. The only file in the repo that holds a credential. |
 | `.switchboard/cache.json` | no (ignored) | L1 lease snapshot `{fetchedAt, leases}`; refreshed by every hub hook response. |
 
-Hook timeouts, as installed: PreToolUse 3 s (both parallel hooks) · UserPromptSubmit
-3 s · PostToolUse 8 s · Stop 8 s · SessionStart 10 s · SessionEnd 5 s. The bundle's
-own hub calls cap at 2.5 s inside those.
+Hook timeouts, as installed: PreToolUse 5 s · UserPromptSubmit 5 s · PostToolUse
+8 s · Stop 8 s · SessionStart 10 s · SessionEnd 5 s. The bundle's own hub calls cap
+at 2.5 s inside those, and the PreToolUse one at 2 s so the process always has
+room to fall back to the local snapshot before the platform's window closes.
 
 If `.mcp.json` matches a `.gitignore` rule already in the repo — a common default —
 init says so and keeps going: the file holds no secret, and a clone without it has
@@ -53,8 +85,16 @@ config is never silently discarded.
 
 ## Hook modes (`node .switchboard/hook.mjs <mode>`)
 
-- `pre-l1` — L1 guard: denies an edit to a path the ≤90s-old local snapshot shows
-  leased to another session; otherwise silent. Never grants; a stale snapshot fails open.
+- `pre-tool-use` — the gate, both tiers in one process. Calls the hub's fast path
+  with this clone's token and answers with whatever the hub says; if the hub does
+  not answer at all — unreachable, timed out, 401, or a body that is not JSON —
+  falls back to the ≤90s-old local lease snapshot, which denies an edit to a path
+  another session holds and is otherwise silent. Neither tier can grant: silence
+  from both is a silent allow. Exits 0 in every case. (`pre-l1` is kept as an
+  alias of this mode for a settings.json written before the two hooks merged.)
+- `user-prompt-submit` — intent capture: posts the prompt to the hub with the
+  clone token and relays any context back. No local tier; an unreachable hub
+  means the prompt is simply not recorded.
 - `session-start` — auto-join: ensures `local.json`, records the session's
   `transcript_path`, creates/switches to the `switchboard/<sid8>` work branch
   when on the base branch, records the live merge-base, installs the L2 git
@@ -82,8 +122,10 @@ config is never silently discarded.
 - `pre-commit` — L2 guard for human `git commit`: refuses a commit whose staged
   files include a path leased to another session (fresh snapshot only).
 
-Every mode is fail-open: hub calls carry a 2.5s timeout and any error exits 0
-silently — the hub being down can never brick an agent (spec §21).
+Every mode is fail-open: hub calls carry a 2.5s timeout, every one presents
+`Authorization: Bearer <clone token>`, and any error — including a 401 from an
+unenrolled or revoked clone — exits 0 silently. Neither a hub that is down nor a
+credential the hub refuses can brick an agent (spec §21, docs/AUTH.md).
 
 ## Transcript projection (the operator view)
 
@@ -114,9 +156,10 @@ it. The file is committed, so the choice covers every clone of the repo.
 ## Other commands
 
 ```sh
+switchboard join --hub <url> --key <join-key>   # enrol this clone (idempotent)
 switchboard task "Add variantId to the cart API" --area backend --paths api/cart.ts
 switchboard profile "frontend, owns the design system, prefers small PRs"
-switchboard status                        # config + hub reachability
+switchboard status                        # config + hub reachability + enrolment
 switchboard status --sessions [--key <k>] # + the hub's live session table
 switchboard reset [--yes]                 # clear this clone between demo runs
 switchboard uninstall
@@ -127,9 +170,11 @@ hub's only board-state surface. The key comes from `--key`, `SWITCHBOARD_BOARD_K
 or `<data-dir>/board.key`, which exists **only on the hub machine**; with no key
 available the command prints that limitation rather than guessing.
 
-`reset` deletes this clone's `local.json` + `cache.json`, stops the heartbeat,
-drops the local-scope MCP registration, returns to the base branch and deletes
-local `switchboard/*` branches. It refuses on a dirty tree, requires `--yes` or an
+`reset` clears this clone's `local.json` (keeping only its enrolment — a clone
+token is clone identity, not session state) and `cache.json`, stops the
+heartbeat, drops the local-scope MCP registration, returns to the base branch and
+deletes local `switchboard/*` branches. `uninstall` removes the token outright
+with the whole `.switchboard/` directory. It refuses on a dirty tree, requires `--yes` or an
 interactive confirm, and never touches the hub's data dir or `origin` — it prints
 what to run for those.
 
@@ -148,13 +193,13 @@ takes an optional **`sessionId`** argument, and the hub falls back to it wheneve
 no valid token is presented; the SessionStart context states the session's own id.
 The token path is unchanged and still wins when a token *is* present.
 
-Trust posture, stated plainly: on the token-less path, anyone who can reach the
-hub port and knows a live session id can act as that session. That is the same
-boundary the hook endpoints already sit behind — they are unauthenticated by
-design at demo grade (ARCHITECTURE §3b, "hook endpoints trust the LAN"), and a
-POST to `/v1/hooks/pre-tool-use` with a guessed session id is exactly as
-powerful. It is not a new trust boundary. `docs/SAAS_UPGRADE.md` owns the path to
-per-session auth; the board key still gates the board.
+Trust posture, stated plainly: the MCP token-less path resolves identity from the
+`sessionId` + `sessionKey` pair the SessionStart context states, and that key is
+published to one clone only. The hook surface no longer trusts the LAN at all —
+every `/v1/hooks/*` request presents a clone token (`docs/AUTH.md`), so a POST
+with a guessed session id and no credential is a 401 that records nothing. What
+enrolment does *not* do is make gating mandatory: a clone that never joins is
+ungated, which is the deliberate price of never being able to block an edit.
 
 Two things are still gated by Claude Code's **one-time workspace trust dialog**
 (the honest cost of zero-config join, ARCHITECTURE §3b — the same dialog project

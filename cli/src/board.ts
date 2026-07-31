@@ -7,9 +7,9 @@
 // board.key file when this machine IS the hub machine) and reads one snapshot
 // frame off the stream.
 
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
+import { hubDataDirCandidates, readKeyFile } from './hubdir.ts'
 import { PROTOCOL_VERSION } from './wire.ts'
 
 /** Subset of hub/src/types.ts HubState the table renders; everything is optional on the wire. */
@@ -34,38 +34,6 @@ export type BoardKeyResolution = { key: string; from: string }
 export type SnapshotResult =
   | { ok: true; snapshot: BoardSnapshotLite }
   | { ok: false; reason: 'unreachable' | 'unauthorized' | 'no-snapshot'; detail?: string }
-
-/**
- * Hub data dirs on THIS machine that could belong to this repo. The hub's own
- * repoKey is `<name>-<8 hex of the remote>` (hub/src/config.ts) while the CLI's
- * is the bare name (init.ts), so the match is by prefix. The single-candidate
- * fallback covers sanitiser drift between the two (the CLI keeps dots, the hub
- * does not) on a machine that hosts exactly one hub.
- */
-export function hubDataDirCandidates(homeDir: string, repoKey: string): string[] {
-  const base = path.join(homeDir, '.switchboard-hub')
-  let names: string[] = []
-  try {
-    names = readdirSync(base, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-  } catch {
-    return []
-  }
-  const withKey = names.filter((n) => existsSync(path.join(base, n, 'board.key')))
-  const prefixed = withKey.filter((n) => n === repoKey || n.startsWith(`${repoKey}-`))
-  const chosen = prefixed.length > 0 ? prefixed : withKey.length === 1 ? withKey : []
-  return chosen.map((n) => path.join(base, n))
-}
-
-function readKeyFile(file: string): string | null {
-  try {
-    const key = readFileSync(file, 'utf8').trim()
-    return key.length > 0 ? key : null
-  } catch {
-    return null
-  }
-}
 
 /** Flag, then env, then the hub's board.key on this machine. */
 export function resolveBoardKey(args: {

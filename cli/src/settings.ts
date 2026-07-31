@@ -15,7 +15,7 @@ export const HOOK_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash'
  */
 const MCP_PERMISSION_RULE = `mcp__${MCP_SERVER_NAME}`
 
-type HookEntry = { type: 'http'; url: string; timeout: number } | { type: 'command'; command: string; timeout: number }
+type HookEntry = { type: 'command'; command: string; timeout: number }
 type HookGroup = { matcher?: string; hooks: HookEntry[] }
 export type HooksConfig = Record<string, HookGroup[]>
 export type SettingsJson = Record<string, unknown> & {
@@ -43,17 +43,26 @@ function command(mode: string, timeout: number): HookEntry {
   return { type: 'command', command: `${HOOK_CMD_PREFIX} ${mode}`, timeout }
 }
 
-function http(hubUrl: string, endpoint: string, timeout: number): HookEntry {
-  return { type: 'http', url: `${hubUrl.replace(/\/$/, '')}${endpoint}`, timeout }
-}
-
-/** The exact hook config `switchboard init` installs (ARCHITECTURE §5, spec §§21–22). */
-export function switchboardHookConfig(hubUrl: string): HooksConfig {
+/**
+ * The exact hook config `switchboard init` installs (ARCHITECTURE §5, spec §§21–22).
+ *
+ * Every entry is a `command` hook, and that is the whole point (docs/AUTH.md
+ * "The PreToolUse hook has to change shape"). A native `http` hook cannot carry
+ * the clone token — this file is committed — so the L0 hub call and the L1 cache
+ * guard merged into one process that does both in precedence order. There is no
+ * hub URL in here any more either: it lives only in .switchboard/config.json, so
+ * re-pointing a team at another hub no longer edits committed Claude Code config.
+ *
+ * PreToolUse gets 5s rather than the old 3s so the process always survives long
+ * enough to run its fallback: the hub call inside it caps at 2s (hookmain.ts),
+ * and a hook killed mid-fallback would drop a cache deny it had already decided.
+ */
+export function switchboardHookConfig(): HooksConfig {
   return {
     PreToolUse: [
       {
         matcher: HOOK_MATCHER,
-        hooks: [http(hubUrl, '/v1/hooks/pre-tool-use', 3), command('pre-l1', 3)],
+        hooks: [command('pre-tool-use', 5)],
       },
     ],
     PostToolUse: [
@@ -64,7 +73,7 @@ export function switchboardHookConfig(hubUrl: string): HooksConfig {
     ],
     UserPromptSubmit: [
       {
-        hooks: [http(hubUrl, '/v1/hooks/user-prompt-submit', 3)],
+        hooks: [command('user-prompt-submit', 5)],
       },
     ],
     SessionStart: [
@@ -85,6 +94,12 @@ export function switchboardHookConfig(hubUrl: string): HooksConfig {
   }
 }
 
+/**
+ * `/v1/hooks/` still matches here on purpose: it is how a settings.json written
+ * before the merge — a native http PreToolUse hook and a separate `pre-l1`
+ * command hook — is recognised, so re-running init MIGRATES it (the old groups
+ * are replaced, not appended to) and uninstall removes it.
+ */
 function isSwitchboardGroup(group: HookGroup): boolean {
   const text = JSON.stringify(group)
   return text.includes('.switchboard/hook.mjs') || text.includes('/v1/hooks/')
@@ -95,10 +110,10 @@ function isSwitchboardGroup(group: HookGroup): boolean {
  * unrelated key and every non-Switchboard hook group survives; re-running init
  * replaces prior Switchboard groups instead of duplicating them.
  */
-export function mergeSettings(existing: SettingsJson | null, hubUrl: string): SettingsJson {
+export function mergeSettings(existing: SettingsJson | null): SettingsJson {
   const out: SettingsJson = { ...(existing ?? {}) }
   const hooks: HooksConfig = { ...(out.hooks ?? {}) }
-  const ours = switchboardHookConfig(hubUrl)
+  const ours = switchboardHookConfig()
   for (const [event, groups] of Object.entries(ours)) {
     const kept = (hooks[event] ?? []).filter((g) => !isSwitchboardGroup(g))
     hooks[event] = [...kept, ...groups]

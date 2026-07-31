@@ -37,6 +37,7 @@ import {
   type TranscriptTurn,
 } from '../src/transcripts.ts'
 import type { Session, StopBody } from '../src/types.ts'
+import { makeCloneFixture, type CloneFixture } from './clone-fixture.ts'
 
 const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
 const T0 = 2_100_000_000_000
@@ -75,9 +76,12 @@ function addBoundSession(
   identity: ReturnType<typeof makeIdentity>,
   id: string,
   humanName: string,
-  machineToken: string,
+  cloneToken: string,
 ): Session {
-  return registerSession(store, sessionBody(id, humanName), T0, identity.fingerprint(machineToken)).session
+  return registerSession(store, sessionBody(id, humanName), T0, {
+    cloneId: `clone-${id}`,
+    tokenFp: identity.fingerprint(cloneToken),
+  }).session
 }
 
 function turn(seq: number, text: string): TranscriptTurn {
@@ -209,6 +213,7 @@ type HttpHarness = {
   base: string
   boardActionCalls: Record<string, unknown>[]
   revertCalls: [string, string, string][]
+  clones: CloneFixture
   setNow: (t: number) => void
   close: () => Promise<void>
 }
@@ -218,6 +223,8 @@ async function bootHttp(): Promise<HttpHarness> {
   const identity = makeIdentity(store)
   const transcripts = createTranscriptStore()
   let clockNow = T0 + 30
+  // The real agent-tier gate (docs/AUTH.md), assembled as index.ts assembles it.
+  const clones = makeCloneFixture(store, identity, { now: () => clockNow, newId })
   const hooks = createHookHandlers({
     store,
     newId,
@@ -254,6 +261,8 @@ async function bootHttp(): Promise<HttpHarness> {
     }),
     boardHandle,
     control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? 'ansh' : null) },
+    cloneGate: clones.gate,
+    enrolments: clones.enrolments,
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: clockNow, newId }),
@@ -265,11 +274,8 @@ async function bootHttp(): Promise<HttpHarness> {
       },
     },
     transcripts: {
-      write: (body) =>
-        handleTranscriptWrite(
-          { transcripts, sessions: () => store.state.sessions, fingerprint: (t) => identity.fingerprint(t) },
-          body,
-        ),
+      write: (body, tokenFp) =>
+        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },
@@ -285,6 +291,7 @@ async function bootHttp(): Promise<HttpHarness> {
     store,
     identity,
     transcripts,
+    clones,
     base,
     boardActionCalls,
     revertCalls,
@@ -298,8 +305,16 @@ async function bootHttp(): Promise<HttpHarness> {
   }
 }
 
-function postJson(url: string, body: unknown): Promise<Response> {
-  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+/** `token` is the clone token a /v1/hooks/* request presents (docs/AUTH.md). */
+function postJson(url: string, body: unknown, token?: string): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  })
 }
 
 test('tier enforcement: the board key opens none of the control endpoints; the operator token opens all of them', async () => {
@@ -377,56 +392,65 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
   }
 })
 
-// ---- §2 transcripts: the write gate is the clone's machine token ----
+// ---- §2 transcripts: the write gate is the clone token ----
 
 test('a transcript write is accepted only from the session own clone; naming the session is not being it', async () => {
   const h = await bootHttp()
   try {
     const a = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
     addBoundSession(h.store, h.identity, 'sess-b', 'Dev', 'token-b')
+    h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: 'clone-sess-a' })
+    h.clones.enrol({ machine: 'Dev-mbp', token: 'token-b', cloneId: 'clone-sess-b' })
 
     // The owner's token lands turns.
-    const ok = await postJson(`${h.base}/v1/hooks/transcript`, {
-      sessionId: a.id,
-      cloneId: a.cloneId,
-      machineToken: 'token-a',
-      turns: [turn(1, 'first'), turn(2, 'second')],
-    })
+    const ok = await postJson(
+      `${h.base}/v1/hooks/transcript`,
+      { sessionId: a.id, cloneId: a.cloneId, turns: [turn(1, 'first'), turn(2, 'second')] },
+      'token-a',
+    )
     assert.equal(ok.status, 200)
     assert.deepEqual(await ok.json(), { ok: true, accepted: 2, seq: 2 })
 
     // A PEER's real token — a valid credential for a different session — is refused.
-    const peer = await postJson(`${h.base}/v1/hooks/transcript`, {
-      sessionId: a.id,
-      cloneId: a.cloneId,
-      machineToken: 'token-b',
-      turns: [turn(3, 'forged')],
-    })
+    const peer = await postJson(
+      `${h.base}/v1/hooks/transcript`,
+      { sessionId: a.id, cloneId: a.cloneId, turns: [turn(3, 'forged')] },
+      'token-b',
+    )
     assert.equal(peer.status, 403)
     assert.equal(h.transcripts.ring(a.id).length, 2, 'the forged turn entered the ring')
 
-    // No token at all, and a token for a session that never bound one: refused.
+    // No credential at all is 401 before the handler; an unenrolled one is the same.
     const bare = await postJson(`${h.base}/v1/hooks/transcript`, { sessionId: a.id, turns: [turn(3, 'x')] })
-    assert.equal(bare.status, 403)
+    assert.equal(bare.status, 401)
+    const stranger = await postJson(
+      `${h.base}/v1/hooks/transcript`,
+      { sessionId: a.id, turns: [turn(3, 'x')] },
+      'token-never-enrolled',
+    )
+    assert.equal(stranger.status, 401)
+    assert.equal(h.transcripts.ring(a.id).length, 2, 'a refused write reached the ring')
+
+    // A session that bound no clone at all has no transcript writer.
     const unbound = registerSession(h.store, sessionBody('sess-c', 'Sam'), T0, null).session
-    const toUnbound = await postJson(`${h.base}/v1/hooks/transcript`, {
-      sessionId: unbound.id,
-      machineToken: 'anything',
-      turns: [turn(1, 'x')],
-    })
+    const toUnbound = await postJson(
+      `${h.base}/v1/hooks/transcript`,
+      { sessionId: unbound.id, turns: [turn(1, 'x')] },
+      'token-a',
+    )
     assert.equal(toUnbound.status, 403, 'a bindingless session has no transcript writer')
 
     // An unknown session gets the re-register flag, like the other hook endpoints.
-    const ghost = await postJson(`${h.base}/v1/hooks/transcript`, { sessionId: 'ghost', machineToken: 't', turns: [] })
+    const ghost = await postJson(`${h.base}/v1/hooks/transcript`, { sessionId: 'ghost', turns: [] }, 'token-a')
     assert.equal(ghost.status, 200)
     assert.deepEqual(await ghost.json(), { ok: false, unknownSession: true })
 
     // A daemon restart re-sends old seqs: idempotent, nothing duplicates.
-    const resend = await postJson(`${h.base}/v1/hooks/transcript`, {
-      sessionId: a.id,
-      machineToken: 'token-a',
-      turns: [turn(1, 'first'), turn(2, 'second'), turn(3, 'third')],
-    })
+    const resend = await postJson(
+      `${h.base}/v1/hooks/transcript`,
+      { sessionId: a.id, turns: [turn(1, 'first'), turn(2, 'second'), turn(3, 'third')] },
+      'token-a',
+    )
     assert.deepEqual(await resend.json(), { ok: true, accepted: 1, seq: 3 })
     assert.deepEqual(h.transcripts.ring(a.id).map((t) => t.seq), [1, 2, 3])
   } finally {
@@ -675,7 +699,11 @@ test('a session-start that merely NAMES the session does not consume its prompt;
   assert.ok(!(impostor.context ?? '').includes('Operator ansh sent:'), 'naming the session took its prompt')
   assert.equal(pendingPrompts(h.store.state, sess.id).length, 1, 'the prompt was consumed by an unauthenticated POST')
 
-  const own = h.handlers.sessionStart({ ...sessionBody(sess.id, 'Maya'), machineToken: 'token-a' })
+  const own = h.handlers.sessionStart(sessionBody(sess.id, 'Maya'), {
+    cloneId: 'clone-sess-a',
+    machine: 'Maya-mbp',
+    tokenFp: h.identity.fingerprint('token-a'),
+  })
   assert.match(own.context ?? '', /Operator ansh sent: second wave/)
   assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
 })

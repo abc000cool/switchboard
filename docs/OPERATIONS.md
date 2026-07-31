@@ -1,11 +1,24 @@
 # Switchboard operations runbook
 
+## Where the code comes from
+
+**Nothing is on npm yet.** Both packages are named and shaped for publication —
+`switchboard-hub` (the hub, bin `switchboard-hub`) and `switchboard-agent` (the
+agent-side CLI, bin `switchboard`) — but neither has been published, so
+`npx switchboard-hub` does not work today and the older `npx switchboard` never
+will: that name has been taken on npm since 2011 by an unrelated package, as has
+`switchboard-cli`. The install that works **today** is clone + build, and
+optionally `npm link` to put `switchboard` on PATH. Everything below is written
+against that. What changes on the day someone publishes is listed under
+[Publishing](#publishing).
+
 ## Running the hub
 
 ```bash
 cd hub && npm install
 npx tsx src/index.ts start --repo <git-url-or-path> [flags]
 # or: npm run build && node dist/switchboard-hub.mjs start --repo <...>
+# once published: npx switchboard-hub start --repo <...>
 ```
 
 | Flag | Env | Default | Meaning |
@@ -167,6 +180,31 @@ state (`local.json`, `*.pid`, `cache.json`). Commit all six. `.mcp.json` is
 deliberately **not** ignored; if the repo's own rules ignore it anyway, init says
 so and `git add -f .mcp.json` is the fix — a clone without that file has no
 `hub_*` tools in its first session.
+
+### `.switchboard/config.json` — the committed, secret-free knobs
+
+| Key | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `hubUrl` | url | (from `init --hub`) | Where every hook and MCP call goes. Use the LAN address, never `localhost`. |
+| `repoKey` | string | derived | Names the hub's data dir for this repo. |
+| `baseBranch` / `liveBranch` | branch names | `main` / `switchboard/live` | The pair the sync engine merges between. |
+| `buildCmd` / `testCmd` | shell commands | empty | Advisory local copies of the gate commands; the gate itself runs the hub's flags in the hub's clone. |
+| `transcripts` | `true` \| `false` | `true` | `false` turns transcript projection off for this repo entirely — the board's conversation pane then stays empty and says so. |
+| `transcriptDetail` | `"summary"` \| `"verbose"` | `"summary"` | How much of each turn is projected. See below. |
+
+**`transcriptDetail`.** `summary` — today's behaviour — projects role, capped
+message text, and each tool use as a name plus its target path or command.
+`verbose` adds one thing: a capped excerpt (400 characters, elided in the
+*middle* so both the head and the exit status survive) of what each tool actually
+printed. The board renders it collapsed behind a disclosure on the tool chip, so
+verbose costs nothing until an operator clicks. `thinking` blocks are dropped
+whole in **both** modes, always — that is not a setting.
+
+The honest cost of `verbose`: a tool_result is file contents and command output,
+so turning it on means slices of that output leave the machine and reach any
+operator-tier board link. It is off by default for exactly that reason. Turn it
+on per repo, when watching what a command printed is worth more than keeping it
+local.
 
 Full per-file detail, and every hook mode the bundle implements, is in
 `cli/README.md`.
@@ -355,21 +393,129 @@ escape hatches above. `board/dist` is committed, so a fresh clone serves the boa
 with no build step; after UI changes run `npm run build:board` and commit the
 result (CI fails if it drifts from source).
 
+**The session drawer.** Clicking a session node docks a panel over the right edge
+(docs/MULTIPLAYER.md §§1–3): that session's facts on top — status, task,
+divergence, refusals, held files, lease countdown — then its conversation, then a
+composer that queues a prompt for its next hook. The conversation and the composer
+exist at the **control** tier only; a view-tier link opens the drawer on the facts
+and states, once, which credential the rest needs. On a 1280×720 projector the
+facts block scrolls: the divergence and refusal rows are pinned to the top of it
+on purpose, so what falls below the fold is the file inventory and the controls,
+never a warning. At 1920×1080 the whole block fits.
+
+Tool uses inside a turn render as chips. With `"transcriptDetail": "verbose"` in
+the repo's `.switchboard/config.json`, a chip that has an excerpt behind it
+becomes a disclosure: click it and the capped tool output opens under it. The
+excerpt is displayed, never interpreted — a command that prints HTML prints HTML,
+it does not run it.
+
 ## Testing
 
-| Command | What | Needs |
-| --- | --- | --- |
-| `cd hub && npm run typecheck` | strict TS over the hub and board sources | nothing |
-| `cd hub && npm test` | unit suites: core (+ §16 tone lint), hooks, sync, contracts, slowpath, mcp, board, ops, instrumentation | nothing |
-| `cd hub && npm run test:integration` | full offline loop against a local bare origin | git |
-| `cd hub && node scripts/e2e-live.mjs` | two real Claude Code sessions colliding via installed hooks | signed-in `claude`; ~5 min; `SWITCHBOARD_E2E_SKIP=1` to skip |
-| `cd cli && npm test` | builds the bundles, then the CLI + hook suites | nothing |
+| Command | What | Needs | In CI |
+| --- | --- | --- | --- |
+| `cd hub && npm run typecheck` | strict TS over the hub sources **and** the board's `.tsx` (two programs — the board has DOM types, the hub deliberately does not) | nothing | yes |
+| `cd hub && npm test` | unit suites: core (+ §16 tone lint), hooks, sync, contracts, slowpath, mcp, board, ops, instrumentation | nothing | yes |
+| `cd hub && npm run test:integration` | full offline loop against a local bare origin | git | yes |
+| `cd hub && npm run test:drawer` | the session drawer driven in a real browser against a real hub | playwright + chromium; ~1 min | **no** |
+| `cd hub && node scripts/e2e-live.mjs` | two real Claude Code sessions colliding via installed hooks | signed-in `claude`; ~5 min; `SWITCHBOARD_E2E_SKIP=1` to skip | **no** |
+| `cd cli && npm test` | builds the bundles, then the CLI + hook suites | nothing | yes |
 
-CI (GitHub Actions) runs everything except the live e2e, and additionally asserts
-that the committed bundles — `hub/board/dist` and `cli/dist` — still match their
+CI (GitHub Actions) runs everything marked above, and additionally asserts that
+the committed bundles — `hub/board/dist` and `cli/dist` — still match their
 sources. Both are committed on purpose (a fresh clone serves the board and runs
 the hook without a build), so drift has to fail loudly instead of shipping a stale
 UI or hook.
+
+### What covers the session drawer, and where each part runs
+
+The drawer (docs/MULTIPLAYER.md §§1–3) is the one surface where "it looked right
+in a screenshot" was the whole test. It is now covered in three layers, two of
+them in CI:
+
+| Layer | File | Covers | In CI |
+| --- | --- | --- | --- |
+| pure units | `hub/test/board.test.ts` | the transcript window, prompt ordering and status, the tier gate, tool chips, excerpt elision and control-character stripping, the board-side excerpt cap | yes |
+| rendered tree | `hub/board/test/drawer-render.mjs`, spawned and asserted by `board.test.ts` | the real component tree under `react-dom/server`: which session's facts render, control tier vs view tier vs ended session, the collapsed excerpt disclosure, and that an excerpt is escaped rather than interpreted | yes |
+| live browser | `hub/board/test/drawer-live.mjs` (`npm run test:drawer`) | clicking a node opens the panel, the conversation streams, the composer's POST survives a reload, the camera survives close/reopen, and nothing clips at 1280×720 or 1920×1080 | no |
+
+The rendered-tree layer is a spawned script rather than an import because the
+hub's root tsconfig has no DOM lib on purpose — nothing under `hub/src` may reach
+for `window` — so importing a board `.tsx` into a hub test would turn a deliberate
+boundary into a typecheck failure. The assertions still live in `board.test.ts`;
+only the rendering happens in the child.
+
+`npm run test:drawer` needs a browser engine, which CI does not carry. It boots
+its own hub against a scratch bare repo, enrols two clones the way a teammate's
+checkout does, mints a real operator token, and drives chromium:
+
+```bash
+cd hub && npm i --no-save playwright && npx playwright install chromium
+npm run test:drawer                  # exit 0 = every check passed
+npm run test:drawer -- --keep        # leave the hub up, print the control + view URLs
+SWITCHBOARD_DRAWER_SKIP=1 npm run test:drawer   # states the skip, exits 0
+```
+
+It prints one line per check and exits non-zero if any failed. A check it cannot
+make yet — the verbose tool_result disclosure, until the CLI and hub halves of the
+MULTIPLAYER §2 addendum land — is reported as a stated skip rather than a pass.
+
+## Publishing
+
+Neither package has been published. Both are named, versioned and shaped so that
+publishing is one command per package — but read the two prerequisites first.
+
+| Package | npm name | bin | What it is |
+| --- | --- | --- | --- |
+| `hub/` | `switchboard-hub` | `switchboard-hub` | The coordination hub, board included |
+| `cli/` | `switchboard-agent` | `switchboard` | The agent-side CLI and hook bundle |
+
+The names are deliberate. `switchboard` has been taken on npm since 2011 and
+`switchboard-cli` is taken too, so `npx switchboard` was never going to work; the
+CLI is the thing that runs *beside an agent*, hence `switchboard-agent`. The
+**command** stays `switchboard` — only the package name differs, so every
+`switchboard <cmd>` line in this repo keeps working.
+
+**Before the first publish**, two things are missing on purpose rather than by
+oversight:
+
+1. **There is no LICENSE file and neither `package.json` declares a `license`.**
+   npm will warn, and a package with no license is a package nobody can safely
+   use. Add a LICENSE and the matching `"license"` field first.
+2. **Decide the npm account/org.** These are unscoped names; whoever publishes
+   owns them.
+
+Then, per package:
+
+```bash
+cd hub                      # or cd cli
+npm version patch|minor|major
+npm publish --access public --dry-run   # read the file list first
+npm publish --access public
+```
+
+`prepack` builds the artifacts (the hub bundles `dist/switchboard-hub.mjs` and
+copies `board/dist` into `dist/board`; the CLI bundles `dist/switchboard.mjs` and
+`dist/hook.mjs`), and `prepublishOnly` runs the typecheck and the unit suites, so
+a red tree cannot be published. `files` is the whitelist: the hub ships `dist/`
+only — which is why `hub/dist` being gitignored does not matter — and the CLI
+ships `dist/` plus its README.
+
+Verified, not assumed: the hub's published tarball (5 files, ~537 kB) boots with
+**no `node_modules` at all** — `node dist/switchboard-hub.mjs start --repo …`
+clones, establishes the live branch, answers `/healthz` and serves `/board` from
+`dist/board`. That is what makes `npx switchboard-hub` work on the day it ships.
+
+One honest wart. Because the bin is a self-contained esbuild bundle, the hub's six
+runtime `dependencies` are not needed to *run* it — they are build inputs. They
+are still declared as `dependencies` rather than `devDependencies`, which costs a
+consumer an install they will not execute. That is deliberate: an SDK that does a
+dynamic `require` at runtime would resolve out of `node_modules` and fail without
+it, and a working install is worth more than a small one. Reclassifying them is a
+safe change *after* someone exercises a model call and an MCP session from the
+published tarball.
+
+After publishing, the quickstart in `README.md` gains an npm path; until then the
+clone + `npm link` path in this document is the only one that works.
 
 ## Demo-day checklist
 

@@ -1651,7 +1651,10 @@ input[type='text']:focus {
    and every fact stands in the open. */
 .drawer-facts {
   flex: 0 1 auto;
-  max-height: 40%;
+  /* Raised from 40%: at a 1080p projector height the whole fact block now fits and the
+     mask never fires. At 720p it still scrolls, which is why the alarm rows were moved to
+     the top of the block (card.tsx) — the fold falls on the inventory and the controls. */
+  max-height: 46%;
   overflow-y: auto;
   padding: 10px 13px;
   display: flex;
@@ -1681,12 +1684,25 @@ input[type='text']:focus {
 
 /* the conversation */
 
+/* The conversation is the hero, so it keeps a floor rather than being squeezed by a long
+   fact block; the facts block is the one that scrolls. Below a short viewport the floor
+   drops instead of pushing the composer off the bottom of the panel. */
 .convo {
-  flex: 1 1 auto;
-  min-height: 0;
+  /* A 190px BASIS, not `auto`: with `auto` the pane's own (long) content set the basis, so
+     flex shrink handed the conversation most of the panel and squeezed the fact block to
+     half its content — which is the clip. The basis says what the conversation asks for;
+     min-height says what it will not go below; the fact block takes the rest. */
+  flex: 1 1 190px;
+  min-height: 190px;
   display: flex;
   flex-direction: column;
   position: relative;
+}
+
+@media (max-height: 640px) {
+  .convo {
+    min-height: 120px;
+  }
 }
 
 .convo-scroll {
@@ -1773,6 +1789,64 @@ input[type='text']:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A tool chip with a tool_result excerpt behind it ("transcriptDetail": "verbose").
+   Closed it is the same chip; open it takes its own row so the output is read at full
+   width instead of in a column the width of one chip. */
+.tool-detail {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tool-detail[open] {
+  flex: 1 1 100%;
+}
+
+.tool-chip.open-able {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  cursor: pointer;
+  list-style: none;
+  border-style: dashed;
+}
+
+.tool-chip.open-able::-webkit-details-marker {
+  display: none;
+}
+
+.tool-chip.open-able:hover {
+  color: var(--ink);
+  border-color: var(--border-lit);
+}
+
+.tool-caret {
+  display: inline-block;
+  transition: transform 120ms ease-out;
+  color: var(--ink-3);
+}
+
+.tool-detail[open] .tool-caret {
+  transform: rotate(90deg);
+}
+
+/* Program output from somebody else's machine: shown, never interpreted, and bounded so
+   one long build log cannot become the whole panel. */
+.tool-result {
+  margin: 6px 0 2px;
+  padding: 7px 9px;
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 16px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  background: rgba(0, 0, 0, 0.42);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* An operator prompt in the queue: the one violet-edged row in the stream. Pending

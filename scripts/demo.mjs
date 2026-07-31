@@ -77,7 +77,9 @@ for (const [rel, content] of Object.entries(files)) {
 }
 
 const hubUrl = `http://${flag('host', '127.0.0.1')}:${port}`
-sh(seed, 'node', [CLI, 'init', '--hub', hubUrl, '--test', 'npm test'])
+// --no-join: the seed is a staging checkout, not a working clone. It writes the
+// committed hook config; each real clone enrols itself below, once the hub exists.
+sh(seed, 'node', [CLI, 'init', '--hub', hubUrl, '--test', 'npm test', '--no-join'])
 sh(seed, 'git', ['add', '-A'])
 sh(seed, 'git', ['commit', '-qm', 'seed: cart demo + switchboard'])
 sh(seed, 'git', ['push', '-q', 'origin', 'main'])
@@ -112,6 +114,19 @@ if (!key) {
   process.exit(1)
 }
 
+// The join key exists only once the hub has started; every clone enrols with it.
+let joinKey = ''
+try {
+  const out = sh(REPO, path.join(HUB, 'node_modules/.bin/tsx'), [
+    path.join(HUB, 'src/index.ts'), 'join-key', '--repo', bare, '--data-dir', dataDir,
+  ])
+  const m = /join key:\s*([A-Za-z0-9_-]{16,})/.exec(out)
+  joinKey = m ? m[1] : ''
+} catch {
+  joinKey = ''
+}
+if (!joinKey) console.error('  ! could not read the hub join key; clones will start unenrolled')
+
 // -------------------------------------------------------------------- clones
 const names = ['maya', 'dev', 'ansh', 'sam', 'kai']
 const madeClones = []
@@ -121,6 +136,13 @@ for (let i = 0; i < clones; i++) {
   sh(dir, 'git', ['clone', '-q', bare, cdir])
   sh(cdir, 'git', ['config', 'user.email', `${name}@switchboard.local`])
   sh(cdir, 'git', ['config', 'user.name', name[0].toUpperCase() + name.slice(1)])
+  // Each checkout enrols itself: the hook surface refuses unauthenticated callers,
+  // so a clone that never joins is ungated and invisible (docs/AUTH.md).
+  try {
+    sh(cdir, 'node', [CLI, 'join', '--hub', hubUrl, '--key', joinKey])
+  } catch (err) {
+    console.error(`  ! ${name} could not enrol: ${String(err.stdout || err.message).slice(0, 200)}`)
+  }
   madeClones.push({ name, dir: cdir })
 }
 

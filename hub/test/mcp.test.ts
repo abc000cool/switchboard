@@ -188,19 +188,19 @@ before(async () => {
   const { createMcp } = await import('../src/mcp.ts')
   const mcp = createMcp(deps)
 
-  // Both register the way a real SessionStart does — with their clone's machine
-  // token — because that binding is what a session's key is derived from.
+  // Both register the way a real SessionStart does — under the clone the request
+  // authenticated as — because that binding is what a session's key is derived from.
   registerSession(
     store,
     { sessionId: SESS_A, cloneId: 'clone-a', machine: 'mba', at: T0, humanName: 'Ansh', cwd: '/repo', workBranch: 'switchboard/aaaaaaaa', baseSha: 'abc1234', agentKind: 'claude-code' },
     T0,
-    sessionIdentity.fingerprint('tok-a'),
+    { cloneId: 'clone-a', tokenFp: sessionIdentity.fingerprint('tok-a') },
   )
   registerSession(
     store,
     { sessionId: SESS_B, cloneId: 'clone-b', machine: 'dev-mbp', at: T0, humanName: 'Maya', cwd: '/repo', workBranch: 'switchboard/bbbbbbbb', baseSha: 'abc1234', agentKind: 'claude-code' },
     T0,
-    sessionIdentity.fingerprint('tok-b'),
+    { cloneId: 'clone-b', tokenFp: sessionIdentity.fingerprint('tok-b') },
   )
   store.mutate('machineToken.add', { token: { token: 'tok-a', cloneId: 'clone-a', machine: 'mba', createdAt: T0 } }, T0)
   createTask(store, { id: 'T-01', title: 'Cart API route', area: 'backend', suggestedPaths: ['src/api/cart.ts'] }, T0)
@@ -617,7 +617,7 @@ test('hub_send_note to a gone session states it is gone and lands on the dashboa
     store,
     { sessionId: SESS_C, cloneId: 'clone-c', machine: 'c-mbp', at: clockNow, humanName: 'Bela', cwd: '/repo', workBranch: 'switchboard/cccccccc', baseSha: 'abc1234', agentKind: 'claude-code' },
     clockNow,
-    sessionIdentity.fingerprint('tok-c'),
+    { cloneId: 'clone-c', tokenFp: sessionIdentity.fingerprint('tok-c') },
   )
   store.mutate('session.status', { sessionId: SESS_C, status: 'gone' }, clockNow)
   const dashBefore = store.state.notices.filter((n) => n.toSessionId === 'dashboard').length
@@ -685,7 +685,7 @@ test('a token-less call resolves identity from the sessionId + sessionKey pair, 
     const unresolved = await tokenless.callTool({ name: 'hub_get_board', arguments: {} })
     assert.equal(unresolved.isError, true)
     const unresolvedText = String((unresolved.content as { text: string }[])[0]?.text)
-    assert.match(unresolvedText, /No machine token is present/)
+    assert.match(unresolvedText, /No clone token is present/)
     assert.match(unresolvedText, /sessionId argument/)
     assert.match(unresolvedText, /sessionKey/)
     assert.doesNotMatch(unresolvedText, /\byou\b|please|do not/i)
@@ -896,7 +896,7 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
     store,
     { sessionId: SESS_GONE, cloneId: 'clone-d', machine: 'd-mbp', at: clockNow, humanName: 'Rui', cwd: '/repo', workBranch: 'switchboard/dddddddd', baseSha: 'abc1234', agentKind: 'claude-code' },
     clockNow,
-    sessionIdentity.fingerprint('tok-d'),
+    { cloneId: 'clone-d', tokenFp: sessionIdentity.fingerprint('tok-d') },
   )
   store.mutate('session.status', { sessionId: SESS_GONE, status: 'gone' }, clockNow)
 
