@@ -2,7 +2,7 @@
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 // src/index.ts
-import os2 from "node:os";
+import os3 from "node:os";
 
 // src/board.ts
 import path2 from "node:path";
@@ -174,6 +174,9 @@ function heartbeatPidPath(root) {
 }
 function bgSyncPidPath(root) {
   return path3.join(switchboardDir(root), "bgsync.pid");
+}
+function servePidPath(root) {
+  return path3.join(switchboardDir(root), "serve.pid");
 }
 function transcriptLockPath(root) {
   return path3.join(switchboardDir(root), "transcript.lock");
@@ -581,11 +584,13 @@ function runUninstall(root) {
     else writeJsonFile(mcpFile, stripped);
     mcpRemoved = true;
   }
-  const pid = Number(readPidRaw(heartbeatPidPath(root)));
-  if (Number.isInteger(pid) && pid > 0) {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
+  for (const pidFile of [heartbeatPidPath(root), servePidPath(root)]) {
+    const pid = Number(readPidRaw(pidFile));
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+      }
     }
   }
   rmSync(switchboardDir(root), { recursive: true, force: true });
@@ -805,6 +810,8 @@ async function runReset(args) {
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : "no heartbeat pidfile");
   const bgSyncPid = killPidFile(bgSyncPidPath(root));
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`);
+  const servePid = killPidFile(servePidPath(root));
+  console.log(servePid !== null ? `stopped serve daemon (pid ${servePid})` : "no serve pidfile");
   rmSync2(transcriptLockPath(root), { force: true });
   const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
@@ -861,6 +868,524 @@ async function runReset(args) {
   return problems.length === 0 ? 0 : 1;
 }
 
+// src/serve.ts
+import { spawn, spawnSync as spawnSync3 } from "node:child_process";
+import { accessSync, constants, existsSync as existsSync5, readFileSync as readFileSync6, rmSync as rmSync3, statSync, writeFileSync as writeFileSync4 } from "node:fs";
+import os2 from "node:os";
+import path9 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+
+// src/strings.ts
+function resumeNoClaudeBinary() {
+  return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
+}
+function resumeUnknownSession(args) {
+  return `The switchboard serve daemon found no transcript for session ${args.sessionId} in this clone (searched ${args.searched.join(", ")}), so \`claude --resume\` had nothing to pick up and the resume did not start.`;
+}
+function resumeDirtyTree(args) {
+  const shown = args.paths.slice(0, 5).join(", ");
+  const more = args.paths.length > 5 ? `, and ${args.paths.length - 5} more` : "";
+  const plural = args.paths.length === 1 ? "file" : "files";
+  return `The clone holds uncommitted changes to ${args.paths.length} tracked ${plural} (${shown}${more}). A resumed session micro-commits each edit and rebases at its safe points, which would absorb or replay over them, so the resume of session ${args.sessionId} did not start and the uncommitted work is untouched.`;
+}
+function resumeQueueFull(args) {
+  return `The switchboard serve daemon in this clone is resuming one session and already holds ${args.depth} more, so the resume of session ${args.sessionId} did not start.`;
+}
+function resumeSpawnFailed(args) {
+  return `\`claude --resume ${args.sessionId}\` did not start in this clone: ${args.detail}.`;
+}
+function resumeTimedOut(args) {
+  return `\`claude --resume ${args.sessionId}\` was still running after ${Math.round(args.ms / 1e3)}s and was stopped by the switchboard serve daemon; whatever it had already committed remains in the clone.`;
+}
+function resumeFailed(args) {
+  const how = args.exitCode === null ? "ended without an exit code" : `exited ${args.exitCode}`;
+  return `\`claude --resume ${args.sessionId}\` ${how}${args.detail.length > 0 ? `: ${args.detail}` : "."}`;
+}
+function resumeFinished(args) {
+  const forked = args.resumedSessionId !== void 0 && args.resumedSessionId !== args.sessionId ? ` The resumed run reported session id ${args.resumedSessionId}.` : "";
+  return `\`claude --resume ${args.sessionId}\` completed in ${Math.round(args.ms / 1e3)}s.${forked}`;
+}
+
+// src/serve.ts
+var RESUMER_ENDPOINT = "/v1/hooks/resumer";
+function envMs(name, fallback) {
+  const n = Number(process.env[name] ?? "");
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+var SERVE_POLL_MS = envMs("SWITCHBOARD_SERVE_MS", 5e3);
+var RESUME_TIMEOUT_MS = envMs("SWITCHBOARD_RESUME_TIMEOUT_MS", 9e5);
+var RESUME_QUEUE_MAX = 8;
+var POLL_MIN_MS = 200;
+var POLL_MAX_MS = 6e4;
+var DETAIL_CAP = 400;
+var OUTPUT_CAP = 8e3;
+var PARENT_CLAUDE_VARS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"];
+function clampPollMs(value, fallback) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)));
+}
+function readPid(file) {
+  try {
+    const n = Number(readFileSync6(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+function excerpt(text, cap = DETAIL_CAP) {
+  const clean = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return clean.length > cap ? `${clean.slice(0, cap - 1)}\u2026` : clean;
+}
+function isExecutableFile(file) {
+  try {
+    if (!statSync(file).isFile()) return false;
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveExecutable(name, env) {
+  if (name.includes(path9.sep) || name.includes("/")) {
+    return isExecutableFile(name) ? name : null;
+  }
+  for (const dir of (env.PATH ?? "").split(path9.delimiter)) {
+    if (dir.length === 0) continue;
+    const candidate = path9.join(dir, name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+function dirtyTrackedPaths(root) {
+  const r = spawnSync3("git", ["status", "--porcelain", "--untracked-files=no", "-z"], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 15e3
+  });
+  if (r.error || r.status !== 0 || !r.stdout) return [];
+  const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
+  const paths = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (entry === void 0 || entry.length < 4) continue;
+    paths.push(entry.slice(3));
+    if (entry[0] === "R" || entry[0] === "C") i++;
+  }
+  return paths;
+}
+function transcriptSearchDirs(args) {
+  const dirs = [];
+  const add = (dir) => {
+    if (dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
+  };
+  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path9.dirname(args.recordedPath));
+  const encoded = args.root.replace(/[^A-Za-z0-9]/g, "-");
+  const configDir = args.env.CLAUDE_CONFIG_DIR;
+  if (typeof configDir === "string" && configDir.trim().length > 0) {
+    add(path9.join(configDir.trim(), "projects", encoded));
+  }
+  add(path9.join(args.homeDir, ".claude", "projects", encoded));
+  return dirs;
+}
+function locateSessionTranscript(args) {
+  const dirs = transcriptSearchDirs(args);
+  const existing = [];
+  for (const dir of dirs) {
+    const file = path9.join(dir, `${args.sessionId}.jsonl`);
+    if (existsSync5(file)) return { state: "found", file };
+    if (existsSync5(dir)) existing.push(dir);
+  }
+  return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
+}
+function resumeArgv(sessionId, text) {
+  return [
+    "--resume",
+    sessionId,
+    "-p",
+    text,
+    "--permission-mode",
+    "acceptEdits",
+    // The run's own report of what happened: exit code alone cannot tell a refusal
+    // from a completed turn, and the board is owed the difference.
+    "--output-format",
+    "json"
+  ];
+}
+function resumeEnv(base, root) {
+  const env = { ...base, CLAUDE_PROJECT_DIR: root };
+  for (const name of PARENT_CLAUDE_VARS) delete env[name];
+  return env;
+}
+function tail(buffer, chunk) {
+  const joined = buffer + chunk;
+  return joined.length > OUTPUT_CAP ? joined.slice(joined.length - OUTPUT_CAP) : joined;
+}
+function runClaude(args) {
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(args.bin, args.argv, {
+        cwd: args.root,
+        env: args.env,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (err) {
+      resolve({
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        spawnError: String(err.message ?? err),
+        ms: Date.now() - startedAt
+      });
+      return;
+    }
+    args.onSpawn(child);
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let spawnError = null;
+    child.stdout?.on("data", (c) => stdout = tail(stdout, c.toString("utf8")));
+    child.stderr?.on("data", (c) => stderr = tail(stderr, c.toString("utf8")));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+    }, args.timeoutMs);
+    child.on("error", (err) => {
+      spawnError = String(err.message);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ exitCode: code, stdout, stderr, timedOut, spawnError, ms: Date.now() - startedAt });
+    });
+  });
+}
+function readResultJson(stdout) {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    const sessionId = typeof parsed.session_id === "string" ? parsed.session_id : void 0;
+    const isError = typeof parsed.is_error === "boolean" ? parsed.is_error : void 0;
+    const result = typeof parsed.result === "string" ? parsed.result : void 0;
+    return {
+      ...sessionId !== void 0 ? { sessionId } : {},
+      ...isError !== void 0 ? { isError } : {},
+      ...result !== void 0 ? { result } : {}
+    };
+  } catch {
+    return {};
+  }
+}
+function cloneCredential(root) {
+  const local = readLocal(root);
+  if (local === null || typeof local.cloneToken !== "string" || local.cloneToken.length === 0) return null;
+  return { cloneId: local.cloneId, token: local.cloneToken };
+}
+function jobKey(job) {
+  return `${job.sessionId}:${[...job.promptIds].sort().join(",")}`;
+}
+function validJob(value) {
+  if (typeof value !== "object" || value === null) return false;
+  const j = value;
+  return typeof j.sessionId === "string" && j.sessionId.length > 0 && typeof j.text === "string" && j.text.trim().length > 0 && Array.isArray(j.promptIds) && j.promptIds.every((id) => typeof id === "string");
+}
+async function runJob(ctx, job, report, onSpawn) {
+  const base = { promptIds: job.promptIds, sessionId: job.sessionId };
+  const fail = (detail, extra) => {
+    ctx.log(`resume of ${job.sessionId} did not run: ${detail}`);
+    report({ ...base, outcome: "failed", detail: excerpt(detail), at: Date.now(), ...extra ?? {} });
+  };
+  const bin = resolveExecutable("claude", ctx.env);
+  if (bin === null) return fail(resumeNoClaudeBinary());
+  const dirty = dirtyTrackedPaths(ctx.root);
+  if (dirty.length > 0) return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: dirty }));
+  const located = locateSessionTranscript({
+    root: ctx.root,
+    sessionId: job.sessionId,
+    recordedPath: readLocal(ctx.root)?.transcriptPath,
+    env: ctx.env,
+    homeDir: ctx.homeDir
+  });
+  if (located.state === "missing") {
+    return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }));
+  }
+  ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`);
+  report({ ...base, outcome: "started", at: Date.now() });
+  const run = await runClaude({
+    bin,
+    root: ctx.root,
+    argv: resumeArgv(job.sessionId, job.text),
+    env: resumeEnv(ctx.env, ctx.root),
+    timeoutMs: RESUME_TIMEOUT_MS,
+    onSpawn: (child) => onSpawn(child)
+  });
+  onSpawn(null);
+  if (run.spawnError !== null) {
+    return fail(resumeSpawnFailed({ sessionId: job.sessionId, detail: excerpt(run.spawnError, 200) }));
+  }
+  if (run.timedOut) {
+    return fail(resumeTimedOut({ sessionId: job.sessionId, ms: RESUME_TIMEOUT_MS }), { exitCode: run.exitCode ?? -1 });
+  }
+  const result = readResultJson(run.stdout);
+  const resumed = result.sessionId !== void 0 ? { resumedSessionId: result.sessionId } : {};
+  if (run.exitCode !== 0 || result.isError === true) {
+    const detail = excerpt(run.stderr.length > 0 ? run.stderr : result.result ?? run.stdout, 240);
+    return fail(resumeFailed({ sessionId: job.sessionId, exitCode: run.exitCode, detail }), {
+      exitCode: run.exitCode ?? -1,
+      ...resumed
+    });
+  }
+  ctx.log(`resume of ${job.sessionId} completed in ${Math.round(run.ms / 1e3)}s`);
+  report({
+    ...base,
+    outcome: "finished",
+    detail: excerpt(resumeFinished({ sessionId: job.sessionId, ms: run.ms, ...resumed })),
+    exitCode: 0,
+    at: Date.now(),
+    ...resumed
+  });
+}
+async function serveLoop(ctx) {
+  writeFileSync4(ctx.pidFile, String(process.pid) + "\n");
+  let child = null;
+  let stopping = false;
+  const shutdown = () => {
+    stopping = true;
+    if (child !== null) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+    }
+    if (readPid(ctx.pidFile) === process.pid) rmSync3(ctx.pidFile, { force: true });
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  let pollMs = SERVE_POLL_MS;
+  let pending = [];
+  const queue = [];
+  const seen = /* @__PURE__ */ new Set();
+  let busy = null;
+  let stated = "";
+  const state = (key, line) => {
+    if (stated === key) return;
+    stated = key;
+    ctx.log(line);
+  };
+  for (; ; ) {
+    if (stopping) return 0;
+    if (readPid(ctx.pidFile) !== process.pid) {
+      ctx.log("the serve pidfile no longer names this process; this daemon stopped");
+      return 0;
+    }
+    if (readConfig(ctx.root) === null) {
+      ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
+      rmSync3(ctx.pidFile, { force: true });
+      return 0;
+    }
+    const credential = cloneCredential(ctx.root);
+    if (credential === null) {
+      state("unenrolled", "this clone holds no clone token; the hub cannot be polled until it is enrolled");
+      await sleep(pollMs);
+      continue;
+    }
+    const results = pending;
+    pending = [];
+    const body = {
+      cloneId: credential.cloneId,
+      machine: os2.hostname(),
+      at: Date.now(),
+      pid: process.pid,
+      claudeAvailable: resolveExecutable("claude", ctx.env) !== null,
+      ...busy !== null ? { busySessionId: busy } : {},
+      ...queue.length > 0 ? { queued: queue.length } : {},
+      ...results.length > 0 ? { results } : {}
+    };
+    const reply = await hubPostRaw(
+      ctx.hubUrl,
+      RESUMER_ENDPOINT,
+      body,
+      HUB_TIMEOUT_MS,
+      credential.token
+    );
+    if (reply === null) {
+      pending = [...results, ...pending];
+      state("unreachable", `the hub at ${ctx.hubUrl} is unreachable; this daemon keeps polling`);
+    } else if (reply.status === 404) {
+      pending = [...results, ...pending];
+      state(
+        "no-endpoint",
+        `the hub at ${ctx.hubUrl} answers 404 to ${RESUMER_ENDPOINT}: it does not offer the resumer surface, so no ended session in this clone can be woken from the board`
+      );
+    } else if (reply.status === 401 || reply.status === 403) {
+      pending = [...results, ...pending];
+      state(
+        "refused",
+        `the hub at ${ctx.hubUrl} answered ${reply.status} to this clone's token; nothing was recorded and this daemon keeps polling`
+      );
+    } else if (reply.status < 200 || reply.status >= 300) {
+      pending = [...results, ...pending];
+      state("error", `the hub at ${ctx.hubUrl} answered HTTP ${reply.status} to ${RESUMER_ENDPOINT}`);
+    } else {
+      state("ok", `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`);
+      pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS);
+      const work = Array.isArray(reply.body?.work) ? reply.body.work : [];
+      for (const candidate of work) {
+        if (!validJob(candidate)) continue;
+        const key = jobKey(candidate);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (queue.length >= RESUME_QUEUE_MAX) {
+          pending.push({
+            promptIds: candidate.promptIds,
+            sessionId: candidate.sessionId,
+            outcome: "failed",
+            detail: excerpt(resumeQueueFull({ sessionId: candidate.sessionId, depth: queue.length })),
+            at: Date.now()
+          });
+          continue;
+        }
+        queue.push(candidate);
+      }
+    }
+    if (busy === null && queue.length > 0) {
+      const job = queue.shift();
+      busy = job.sessionId;
+      void runJob(
+        ctx,
+        job,
+        (r) => pending.push(r),
+        (c) => {
+          child = c;
+        }
+      ).catch((err) => {
+        pending.push({
+          promptIds: job.promptIds,
+          sessionId: job.sessionId,
+          outcome: "failed",
+          detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })),
+          at: Date.now()
+        });
+      }).finally(() => {
+        busy = null;
+      });
+    }
+    await sleep(pollMs);
+  }
+}
+function flagValue(argv, name) {
+  const i = argv.indexOf(`--${name}`);
+  if (i < 0) return void 0;
+  const value = argv[i + 1];
+  return value === void 0 || value.startsWith("--") ? void 0 : value;
+}
+function selfPath() {
+  try {
+    return fileURLToPath2(import.meta.url);
+  } catch {
+    return process.argv[1] ?? "";
+  }
+}
+function stopServe(pidFile) {
+  const pid = readPid(pidFile);
+  if (pid === null) {
+    console.log("no switchboard serve daemon is recorded for this clone; nothing was stopped");
+    rmSync3(pidFile, { force: true });
+    return 0;
+  }
+  if (!pidAlive(pid)) {
+    console.log(`the recorded serve daemon (pid ${pid}) is not running; its pidfile was removed`);
+    rmSync3(pidFile, { force: true });
+    return 0;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+  }
+  rmSync3(pidFile, { force: true });
+  console.log(`stopped the switchboard serve daemon (pid ${pid})`);
+  return 0;
+}
+async function runServe(args) {
+  const { root, argv } = args;
+  const env = args.env ?? process.env;
+  const homeDir = args.homeDir ?? os2.homedir();
+  const pidFile = servePidPath(root);
+  const config = readConfig(root);
+  if (config === null) {
+    console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
+    return 1;
+  }
+  if (argv.includes("--stop")) return stopServe(pidFile);
+  const running = readPid(pidFile);
+  if (running !== null && running !== process.pid && pidAlive(running)) {
+    console.error(
+      `a switchboard serve daemon for this clone is already running as pid ${running}; this invocation started nothing.`
+    );
+    console.error("`switchboard serve --stop` stops it.");
+    return 1;
+  }
+  rmSync3(pidFile, { force: true });
+  const hubUrl = (flagValue(argv, "hub") ?? config.hubUrl).replace(/\/$/, "");
+  const credential = cloneCredential(root);
+  if (credential === null) {
+    console.error(
+      "this clone holds no clone token, so it cannot register as a resumer with the hub and nothing was started."
+    );
+    console.error("`switchboard join --hub <url> --key <join-key>` enrols it; `switchboard status` reports the state.");
+    return 1;
+  }
+  if (argv.includes("--detach")) {
+    const self = selfPath();
+    if (self.length === 0) {
+      console.error("the switchboard bundle path could not be resolved, so --detach started nothing");
+      return 1;
+    }
+    const child = spawn(process.execPath, [self, "serve", ...argv.filter((a) => a !== "--detach")], {
+      cwd: root,
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env }
+    });
+    child.unref();
+    if (child.pid === void 0) {
+      console.error("the detached serve daemon did not start");
+      return 1;
+    }
+    writeFileSync4(pidFile, String(child.pid) + "\n");
+    console.log(`switchboard serve is resident for clone ${credential.cloneId} (pid ${child.pid}, hub ${hubUrl}).`);
+    console.log("Prompts sent from the board to an ended session in this clone are resumed by it.");
+    console.log("`switchboard serve --stop` stops it.");
+    return 0;
+  }
+  console.log(`switchboard serve \u2014 clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`);
+  return serveLoop({
+    root,
+    hubUrl,
+    pidFile,
+    env,
+    homeDir,
+    log: (line) => console.log(line)
+  });
+}
+
 // src/index.ts
 var USAGE = `switchboard \u2014 multi-machine agent coordination for one repo
 
@@ -890,6 +1415,16 @@ usage:
       hub's live session table; it reads the key-gated board stream, so it needs
       --key, SWITCHBOARD_BOARD_KEY, or the hub's board.key on this machine.
 
+  switchboard serve [--hub <url>] [--detach] [--stop]
+      Runs this clone's resident resumer. It registers with the hub, beats so the
+      hub knows this clone can be woken, and runs
+      \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
+      here whenever a prompt is sent from the board to a session in this clone that
+      has ended (docs/MULTIPLAYER.md \xA73). One per clone: a second invocation names
+      the running pid and starts nothing. One resume at a time; a resume is refused
+      when the clone has uncommitted changes to tracked files, and every refusal is
+      reported to the hub instead of leaving the prompt pending.
+
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
       the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
@@ -898,7 +1433,7 @@ usage:
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
 `;
-function flagValue(argv, name) {
+function flagValue2(argv, name) {
   const i = argv.indexOf(`--${name}`);
   if (i < 0) return void 0;
   const value = argv[i + 1];
@@ -909,7 +1444,7 @@ function flagValue(argv, name) {
   return value;
 }
 async function cmdInit(argv) {
-  const hubUrl = flagValue(argv, "hub") ?? process.env.SWITCHBOARD_HUB;
+  const hubUrl = flagValue2(argv, "hub") ?? process.env.SWITCHBOARD_HUB;
   if (!hubUrl) {
     console.error("init needs --hub <url> (or SWITCHBOARD_HUB in the environment)");
     return 1;
@@ -918,13 +1453,13 @@ async function cmdInit(argv) {
   const installed = runInit({
     root,
     hubUrl,
-    baseBranch: flagValue(argv, "base") ?? "main",
-    buildCmd: flagValue(argv, "build") ?? "npm run build",
-    testCmd: flagValue(argv, "test") ?? "npm test"
+    baseBranch: flagValue2(argv, "base") ?? "main",
+    buildCmd: flagValue2(argv, "build") ?? "npm run build",
+    testCmd: flagValue2(argv, "test") ?? "npm test"
   });
   if (installed !== 0) return installed;
   if (argv.includes("--no-join")) return 0;
-  const explicitKey = flagValue(argv, "key");
+  const explicitKey = flagValue2(argv, "key");
   console.log("");
   const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true });
   if (joined.enrolled) {
@@ -936,8 +1471,8 @@ async function cmdInit(argv) {
 async function cmdJoin(argv) {
   const result = await runJoin({
     root: process.cwd(),
-    hubUrl: flagValue(argv, "hub") ?? process.env.SWITCHBOARD_HUB,
-    joinKey: flagValue(argv, "key"),
+    hubUrl: flagValue2(argv, "hub") ?? process.env.SWITCHBOARD_HUB,
+    joinKey: flagValue2(argv, "key"),
     force: argv.includes("--force")
   });
   return result.code;
@@ -951,12 +1486,12 @@ async function cmdProfile(argv) {
     return 1;
   }
   const root = process.cwd();
-  const hubUrl = flagValue(argv, "hub") ?? readConfig(root)?.hubUrl;
+  const hubUrl = flagValue2(argv, "hub") ?? readConfig(root)?.hubUrl;
   if (!hubUrl) {
     console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
     return 1;
   }
-  const humanName = gitUserName(root) ?? os2.userInfo().username;
+  const humanName = gitUserName(root) ?? os3.userInfo().username;
   const res = await hubPostRaw(hubUrl, "/v1/profile", { humanName, raw }, 5e3);
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`);
@@ -984,16 +1519,16 @@ async function cmdTask(argv) {
     console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]');
     return 1;
   }
-  const hubUrl = flagValue(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
+  const hubUrl = flagValue2(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
   if (!hubUrl) {
     console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
     return 1;
   }
   const body = {
     title,
-    area: flagValue(argv, "area"),
-    suggestedPaths: (flagValue(argv, "paths") ?? "").split(",").map((p) => p.trim()).filter(Boolean),
-    dependsOn: (flagValue(argv, "depends") ?? "").split(",").map((p) => p.trim()).filter(Boolean)
+    area: flagValue2(argv, "area"),
+    suggestedPaths: (flagValue2(argv, "paths") ?? "").split(",").map((p) => p.trim()).filter(Boolean),
+    dependsOn: (flagValue2(argv, "depends") ?? "").split(",").map((p) => p.trim()).filter(Boolean)
   };
   const res = await hubPostRaw(hubUrl, "/v1/tasks", body, 5e3);
   if (res === null) {
@@ -1009,7 +1544,7 @@ async function cmdTask(argv) {
   return 0;
 }
 async function printSessions(hubUrl, repoKey, explicitKey) {
-  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os2.homedir() });
+  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os3.homedir() });
   if (resolved === null) {
     console.error("");
     console.error("--sessions reads the hub board stream, which is gated by the hub capability key.");
@@ -1055,7 +1590,7 @@ async function cmdStatus(argv) {
   const health = await hubGet(config.hubUrl, "/healthz", 3e3);
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : "health: unreachable");
   if (!argv.includes("--sessions")) return health !== null ? 0 : 1;
-  const sessions = await printSessions(config.hubUrl, config.repoKey, flagValue(argv, "key"));
+  const sessions = await printSessions(config.hubUrl, config.repoKey, flagValue2(argv, "key"));
   return health !== null && sessions === 0 ? 0 : 1;
 }
 async function cmdReset(argv) {
@@ -1078,6 +1613,9 @@ async function main() {
       break;
     case "status":
       process.exit(await cmdStatus(rest));
+      break;
+    case "serve":
+      process.exit(await runServe({ root: process.cwd(), argv: rest }));
       break;
     case "reset":
       process.exit(await cmdReset(rest));

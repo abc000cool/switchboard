@@ -97,6 +97,14 @@ export function bgSyncPidPath(root: string): string {
   return path.join(switchboardDir(root), 'bgsync.pid')
 }
 
+/**
+ * The resident resumer daemon's pidfile (`switchboard serve`, serve.ts). One per
+ * clone, matched by `.switchboard/*.pid` in the .gitignore init writes.
+ */
+export function servePidPath(root: string): string {
+  return path.join(switchboardDir(root), 'serve.pid')
+}
+
 /** Serializes transcript pump passes; holds the running pump's pid (hookmain.ts). */
 export function transcriptLockPath(root: string): string {
   return path.join(switchboardDir(root), 'transcript.lock')

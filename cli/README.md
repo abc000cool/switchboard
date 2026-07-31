@@ -153,6 +153,49 @@ the drop.
 Opt-out: `"transcripts": false` in `.switchboard/config.json` disables all of
 it. The file is committed, so the choice covers every clone of the repo.
 
+## The resident resumer (`switchboard serve`)
+
+A prompt typed on the board reaches a **live** session at its next turn boundary,
+through the Stop hook. A session that has ended fires no hooks at all — and
+sessions end constantly (every `claude -p` run ends; humans close terminals). This
+daemon is what reaches those (`docs/MULTIPLAYER.md` §3, §7):
+
+```sh
+switchboard serve [--hub <url>] [--detach]   # resident; --detach forks and returns
+switchboard serve --stop
+```
+
+It registers with the hub as this clone's resumer over `POST /v1/hooks/resumer` —
+registration, liveness and the poll in one request, on the same clone token every
+other hook call presents — and when the hub hands it a prompt for an ended session
+in this clone it runs, here:
+
+```sh
+claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits --output-format json
+```
+
+The resumed process is an ordinary Claude Code run, so it fires the ordinary hooks:
+its registration, its micro-commits and its transcript reach the hub through
+exactly the paths a live session uses. The daemon adds no channel of its own.
+
+- **One per clone.** `.switchboard/serve.pid`; a second invocation names the
+  running pid and starts nothing. `reset` and `uninstall` stop it.
+- **One resume at a time**, with the rest queued (8 deep) rather than run in
+  parallel or dropped.
+- **Never over uncommitted work.** A resume does not start while the clone has
+  uncommitted changes to *tracked* files: a resumed session micro-commits each edit
+  and rebases at its safe points, which would absorb or replay over them. Untracked
+  files are not a blocker — the same boundary the Stop hook's pull uses.
+- **Nothing sits pending.** Every outcome is reported to the hub, including the
+  refusals that never spawn anything (no `claude` on PATH, a dirty tree, a session
+  id this clone has no transcript for, a full queue) and every failure (spawn
+  error, timeout, non-zero exit with its code and a stripped excerpt). The board
+  states what happened instead of showing a prompt pending forever.
+- **Enrolment required.** The daemon's only job is an authenticated poll, so an
+  unenrolled clone is told to `join` rather than left collecting 401s.
+- A hub with no resumer surface answers 404; that is stated once and polled
+  through, so an old hub is a stated degradation rather than a crash.
+
 ## Other commands
 
 ```sh
@@ -161,6 +204,7 @@ switchboard task "Add variantId to the cart API" --area backend --paths api/cart
 switchboard profile "frontend, owns the design system, prefers small PRs"
 switchboard status                        # config + hub reachability + enrolment
 switchboard status --sessions [--key <k>] # + the hub's live session table
+switchboard serve [--detach] | --stop     # resident resumer for ended sessions
 switchboard reset [--yes]                 # clear this clone between demo runs
 switchboard uninstall
 ```
