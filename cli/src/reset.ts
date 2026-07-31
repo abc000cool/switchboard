@@ -18,6 +18,7 @@ import {
   localPath,
   readConfig,
   readLocal,
+  servePidPath,
   transcriptLockPath,
   writeLocal,
 } from './files.ts'
@@ -112,6 +113,11 @@ export async function runReset(args: {
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : 'no heartbeat pidfile')
   const bgSyncPid = killPidFile(bgSyncPidPath(root))
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`)
+  // The resumer outlives every session by design (serve.ts), which is exactly why a
+  // reset has to stop it: left resident it would keep polling for this clone and
+  // could resume a session into a tree the reset just moved back to the base branch.
+  const servePid = killPidFile(servePidPath(root))
+  console.log(servePid !== null ? `stopped serve daemon (pid ${servePid})` : 'no serve pidfile')
   rmSync(transcriptLockPath(root), { force: true })
 
   // The enrolment survives a reset. It is clone identity, not session state: this

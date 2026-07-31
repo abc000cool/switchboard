@@ -81,13 +81,17 @@ what the platform actually offers, in this order:
    `Operator Ansh sent: …`. Attribution matters — §16 forbids the *hub* from
    issuing imperatives, but a human's instruction, relayed as a human's
    instruction, is honest.
-3. **Ended sessions.** Not faked. The panel states the session ended and offers
-   the command to resume it. (`claude --resume` from a resident daemon is the
-   obvious follow-on and is deliberately out of this pass.)
+3. **Ended sessions (the resident resumer).** A session that has ended fires no
+   hooks, so neither path above exists for it — and sessions end constantly (every
+   `claude -p` run ends; humans close terminals). The prompt is delivered by a
+   process that outlives sessions instead: `switchboard serve`, one resident daemon
+   per clone, which runs
+   `claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits`
+   in that clone. Details in §7.
 
 `POST /v1/ops/prompt { sessionId, text }` with an operator token. The prompt is
 queued, WAL-logged, shown in the panel as pending, and marked delivered when a
-hook takes it.
+hook takes it — or when the resumer takes it (§7).
 
 ## 4. What the session is told
 
@@ -135,6 +139,201 @@ parameter uniformly rather than differently per endpoint.
   `verifyOperator?: (token: string) => string | null`. Revert requires control
   once it is wired in index.ts; until then revert stays view-tier so main never
   goes red mid-build.
+
+## 7. Steering a session that has ended — `switchboard serve`
+
+The board's third delivery path (§3.3). One resident daemon per clone, started by
+whoever owns the machine:
+
+```sh
+switchboard serve [--hub <url>] [--detach]   # resident; --detach forks and returns
+switchboard serve --stop                     # stops it
+```
+
+It refuses to run twice for one clone (`.switchboard/serve.pid`, the heartbeat
+daemon's idiom: a live pid is named and nothing is started; a dead one is taken
+over). It requires an enrolled clone — its only job is an authenticated poll, so
+an unenrolled clone is told to `join` rather than left spinning on 401s. `reset`
+and `uninstall` stop it, because a daemon that outlives sessions by design will
+otherwise outlive the install too.
+
+### What it does
+
+Registration, liveness and the poll are **one request**, on the clone token —
+the same credential every other `/v1/hooks/*` call presents. No second credential
+exists for this:
+
+```
+POST /v1/hooks/resumer      Authorization: Bearer <cloneToken>
+```
+
+Each poll (default every 5s, hub-adjustable) the daemon states what it is and
+what it can do, and the hub answers with work. When a job arrives it runs, in the
+clone:
+
+```
+claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits --output-format json
+```
+
+`--output-format json` is not decoration: exit status alone cannot tell a refused
+run from a completed turn, and the board is owed the difference. The `-p` text is
+the hub's own attributed relay (`Operator Ansh sent: …`) passed through verbatim —
+the CLI words nothing itself, which keeps §16 true of the CLI and §3's attribution
+true of the delivery.
+
+The resumed process is an ordinary Claude Code run, so it fires the ordinary
+hooks: SessionStart re-registers the session, records its transcript path and
+spawns the pump; PostToolUse micro-commits and reports; Stop reports and pulls.
+**Its transcript therefore reaches the hub through exactly the §2 path a live
+session uses** — the daemon has no transcript channel of its own and adds none.
+That is verified twice over, not assumed. In the suite, `cli/test/cli.test.ts`
+drives a `claude` stand-in that fires the same SessionStart hook and asserts the
+resumed turns arrive at `/v1/hooks/transcript` and the session re-registers at
+`/v1/hooks/session-start`. Live, against `scripts/demo.mjs` and the real binary
+(2.1.220), a resume driven by the daemon advanced the clone's acknowledged
+transcript tail from seq 4 to seq 6 on the real hub — an ack the pump only records
+once the hub has taken the turns.
+
+### Safety
+
+- **One resume per clone at a time.** The pidfile makes one daemon; the daemon
+  runs one job and queues the rest (8 deep). A job that arrives while another runs
+  is never started in parallel and never dropped — past the queue depth it is
+  refused out loud.
+- **Never over uncommitted work.** A resume does not start while the clone has
+  uncommitted changes to **tracked** files. A resumed session micro-commits every
+  edit and rebases at its safe points, so a human's uncommitted hand-edit would be
+  absorbed into a commit attributed to that session, or replayed over. Untracked
+  files are deliberately *not* a blocker: that is the same boundary the Stop hook's
+  pull already uses when it chooses between a hard reset and a rebase, and a rule
+  that tripped on any stray build artifact would refuse every resume forever.
+- **Environment hygiene.** The resumed process gets the daemon's environment plus
+  `CLAUDE_PROJECT_DIR` (the hook bundle's spawn idiom), minus `CLAUDECODE`,
+  `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SSE_PORT` — `switchboard serve` is
+  routinely typed into a terminal inside a session, and those three describe *that*
+  process.
+- **Nothing sits pending.** Every path out of a job reports, including the ones
+  that never spawn anything: no `claude` on PATH, a dirty tree, a session id this
+  clone has no transcript for, a full queue, a spawn error, a 15-minute timeout, a
+  non-zero exit (with its code and a stripped 400-char excerpt), and success. The
+  board states what happened instead of showing a prompt pending forever.
+- **An unknown session id is a refusal, an unlocatable one is not.** The daemon
+  looks for `<sessionId>.jsonl` in the directory the last SessionStart recorded,
+  then under `$CLAUDE_CONFIG_DIR/projects/<encoded cwd>` and
+  `~/.claude/projects/<encoded cwd>`. A directory that exists and lacks the file
+  means the id is not this clone's, and the resume is refused with the directories
+  named. If **no** candidate directory exists, absence proves nothing and the
+  resume goes ahead — `claude` gets to answer for itself.
+
+### The wire (CLI half built; hub half specified)
+
+```ts
+// cli/src/wire.ts — implemented and shipped in the bundles
+type ResumerBody = {
+  cloneId: string          // a CLAIM: the hub reads identity from the token, as it does for sessions
+  machine: string
+  at: number
+  pid: number
+  claudeAvailable: boolean // false ⇒ registered and still not wakeable
+  busySessionId?: string   // set while a resume runs; the beat continues throughout
+  queued?: number
+  results?: ResumeReport[] // re-sent until a poll succeeds; never dropped on a dead hub
+}
+type ResumeReport = {
+  promptIds: string[]
+  sessionId: string
+  outcome: 'started' | 'finished' | 'failed'
+  detail?: string          // ≤400 chars, control characters stripped (cli/src/strings.ts)
+  exitCode?: number
+  resumedSessionId?: string // when the platform forked a new id
+  at: number
+}
+type ResumerResponse = {
+  ok?: boolean
+  work?: ResumeJob[]       // at most one job per session; the daemon queues extras
+  pollMs?: number          // clamped by the daemon to [200, 60000]
+}
+type ResumeJob = {
+  promptIds: string[]
+  sessionId: string
+  text: string             // already the attributed relay; passed to -p verbatim
+  operator: string
+  at: number
+}
+```
+
+**The hub half, precisely.** Five changes, none of which the CLI can make:
+
+1. **Route.** `case '/v1/hooks/resumer'` in `hub/src/http/server.ts`, inside the
+   existing `/v1/hooks/` prefix so the clone gate already runs before dispatch:
+   `return json(res, 200, deps.hooks.resumer(body, cloneAuth))`. The body names no
+   session, so `namedSessionId` finds nothing and the gate's ownership check is a
+   no-op — which is correct: this request acts for a *clone*, not a session. A hub
+   that has not shipped this answers 404; the CLI states that once and keeps
+   polling, so old hub + new CLI is a stated degradation, not a break.
+
+2. **Identity from the token, never the body.** The handler reads
+   `auth.cloneId`, exactly as `registerSession` does (`Session.cloneId` comment in
+   `types.ts`). `body.cloneId` is a claim; honouring it would let any enrolled
+   clone collect another clone's prompts and run them on its own disk.
+
+3. **A resumer registry, outside `HubState`.** Suggested `hub/src/resumers.ts`:
+   `Map<cloneId, { cloneId, machine, pid, claudeAvailable, busySessionId, lastSeen }>`,
+   in memory, like `transcripts.ts` and for the same reason — it is liveness,
+   rebuilt within one poll after a restart, and holds nothing anyone can act on
+   later. Putting it in `HubState` would add a WAL line per clone per 5 seconds for
+   a fact that expires in 15. A clone counts as wakeable when
+   `now - lastSeen < 3 × pollMs` (30s at the default) **and** `claudeAvailable`.
+   The board's session rows want a derived `resumable: boolean` (its clone has a
+   live resumer) so the panel can offer the composer on an ended session.
+
+4. **`queuePrompt` accepts a prompt for a `gone` session when its clone has a live
+   resumer** (`hub/src/prompts.ts`, the `session.status === 'gone'` branch). Today
+   that branch refuses outright; it should refuse only when no resumer is resident,
+   and say so in the same factual register — naming `switchboard serve` as what is
+   absent rather than telling anyone to run it. Accepted prompts queue exactly as
+   they do now (notice to the session, activity entry naming the operator).
+
+5. **Hand-off and outcome, through the store.** On a poll, take the pending
+   prompts for that clone's `gone` sessions, oldest first, one session per
+   response, join their texts with the existing `operatorPromptRelay` (the same
+   join `deliverPrompts` uses), and mark them delivered with a third
+   `deliveredVia: 'resume'` (`OperatorPrompt` in `types.ts`, the `prompt.delivered`
+   mutation in `state.ts`). Marking at hand-off is what stops the resumed run's own
+   SessionStart from delivering the same words a second time as context. Then a
+   `prompt.resumeOutcome` mutation `{ promptIds, state, detail, at }` records what
+   the daemon reported, plus an activity entry naming the operator and the outcome
+   (§4 — everything a human does stays visible). A daemon that dies mid-resume
+   leaves a prompt delivered-via-resume with no outcome; the panel should say that
+   plainly. Re-offering it would be worse: nobody can tell, hub-side, whether the
+   agent already did the work.
+
+### What is still unsupported
+
+- **A clone with no resident daemon cannot be woken.** `switchboard serve` is
+  started by a human on that machine; nothing starts it automatically, and there is
+  no reason to think Switchboard should be the thing that installs a launch agent.
+  The board says whether a clone has one, and for clones that do not, §3.3's old
+  behaviour stands: the panel states the end and prints the resume command.
+- **Workspace trust: measured, not assumed.** On Claude Code 2.1.220 a live
+  `claude --resume <id> -p … --permission-mode acceptEdits --output-format json`
+  ran to completion in an **untrusted** demo clone: the trust dialog degraded only
+  the `permissions.allow` entry (stated on stderr), while the project hooks ran,
+  the session re-registered, and its transcript reached the hub. So the dialog is
+  not the blocker this section originally expected. What it does still cost is the
+  `hub_*` pre-approval, exactly as it does for a human-started session. A future
+  version that gates hooks on trust would break this path silently, which is why
+  the daemon reports the exit code and stderr excerpt rather than assuming success.
+- **Resume forks are reported, not reconciled.** 2.1.220 keeps the session id on
+  `--resume` (verified live: `session_id` came back unchanged, and the clone's
+  transcript tail advanced on the same file rather than starting a new one). If a
+  version forks instead, the daemon reports `resumedSessionId` and the hub gets a
+  second session row; nothing merges the two histories.
+- **No cancel.** Once a resume is running, the only way to stop it is
+  `switchboard serve --stop`, which stops the daemon and the run with it. There is
+  no board button for it, and `/v1/ops` `cancel` still means cancel-a-task.
+- **One clone, one prompt at a time.** Two prompts for two ended sessions in the
+  same clone run in sequence, not in parallel; the second waits behind the first.
 
 ## Addendum — verbose transcript detail (`transcriptDetail`)
 

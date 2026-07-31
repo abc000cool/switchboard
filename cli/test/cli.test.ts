@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,7 +23,25 @@ import {
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
 import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
 import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
-import { clock, mcpRegistrationIncomplete, mcpToolsFromNextSession } from '../src/strings.ts'
+import {
+  clampPollMs,
+  dirtyTrackedPaths,
+  excerpt,
+  locateSessionTranscript,
+  resolveExecutable,
+  resumeArgv,
+  resumeEnv,
+  transcriptSearchDirs,
+} from '../src/serve.ts'
+import {
+  clock,
+  mcpRegistrationIncomplete,
+  mcpToolsFromNextSession,
+  resumeDirtyTree,
+  resumeFinished,
+  resumeNoClaudeBinary,
+  resumeUnknownSession,
+} from '../src/strings.ts'
 import {
   projectTranscriptLine,
   tailTranscriptFile,
@@ -1575,6 +1593,19 @@ describe('switchboard reset', () => {
     assert.match(r.stdout, /rm -rf/)
   })
 
+  test('--yes also stops the resident resumer, which outlives sessions by design', async () => {
+    const daemon = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })
+    writeFileSync(path.join(repo, '.switchboard', 'serve.pid'), `${daemon.pid}\n`)
+    const daemonExit = new Promise<void>((resolve) => daemon.on('close', () => resolve()))
+
+    const r = runReset('--yes')
+    assert.equal(r.status, 0, r.stderr)
+    await daemonExit
+
+    assert.equal(existsSync(path.join(repo, '.switchboard', 'serve.pid')), false)
+    assert.match(r.stdout, new RegExp(`stopped serve daemon \\(pid ${daemon.pid}\\)`))
+  })
+
   test('reset is safe to repeat on an already-clean clone', () => {
     const r = runReset('--yes')
     assert.equal(r.status, 0, r.stderr)
@@ -2890,5 +2921,604 @@ describe('bearer token selection and upgrade parsing', () => {
     assert.equal(cloneUpgradeFrom({ status: 200, body: { context: 'hello' } }), null)
     assert.equal(cloneUpgradeFrom({ status: 401, body: null }), null)
     assert.equal(cloneUpgradeFrom(null), null)
+  })
+})
+
+/* ============ switchboard serve — the resident resumer (§3) ============ */
+
+describe('resumer helpers (unit)', () => {
+  test('the resume command line is exactly the documented one', () => {
+    assert.deepEqual(resumeArgv('sess-1', 'Operator Ansh sent: pick the tests back up'), [
+      '--resume',
+      'sess-1',
+      '-p',
+      'Operator Ansh sent: pick the tests back up',
+      '--permission-mode',
+      'acceptEdits',
+      '--output-format',
+      'json',
+    ])
+  })
+
+  test('the resumed process gets CLAUDE_PROJECT_DIR and none of the parent session markers', () => {
+    const env = resumeEnv(
+      {
+        PATH: '/usr/bin',
+        CLAUDECODE: '1',
+        CLAUDE_CODE_ENTRYPOINT: 'cli',
+        CLAUDE_CODE_SSE_PORT: '4242',
+        CLAUDE_PROJECT_DIR: '/somewhere/else',
+        HOME: '/home/x',
+      },
+      '/repo',
+    )
+    assert.equal(env.CLAUDE_PROJECT_DIR, '/repo')
+    assert.equal(env.CLAUDECODE, undefined)
+    assert.equal(env.CLAUDE_CODE_ENTRYPOINT, undefined)
+    assert.equal(env.CLAUDE_CODE_SSE_PORT, undefined)
+    // Everything unrelated survives: this is hygiene, not a scrubbed environment.
+    assert.equal(env.PATH, '/usr/bin')
+    assert.equal(env.HOME, '/home/x')
+  })
+
+  test('a hub poll cadence is clamped, and nonsense falls back', () => {
+    assert.equal(clampPollMs(1500, 5000), 1500)
+    assert.equal(clampPollMs(5, 5000), 200)
+    assert.equal(clampPollMs(10 * 60_000, 5000), 60_000)
+    assert.equal(clampPollMs('soon', 5000), 5000)
+    assert.equal(clampPollMs(undefined, 5000), 5000)
+    assert.equal(clampPollMs(Number.NaN, 5000), 5000)
+  })
+
+  test('a detail is stripped of control characters and capped', () => {
+    assert.equal(excerpt('\u001b[31mred\u001b[0m  text\nhere'), 'red text here')
+    assert.equal(excerpt('a\u0000b\u0007c'), 'a b c')
+    const long = excerpt('x'.repeat(900))
+    assert.equal(long.length, 400)
+    assert.ok(long.endsWith('…'))
+  })
+
+  test('claude resolution follows PATH the way spawn does', () => {
+    const bin = mkdtempSync(path.join(os.tmpdir(), 'swb-bin-'))
+    const other = mkdtempSync(path.join(os.tmpdir(), 'swb-bin2-'))
+    try {
+      assert.equal(resolveExecutable('claude', { PATH: bin }), null)
+      writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\nexit 0\n')
+      assert.equal(resolveExecutable('claude', { PATH: bin }), null, 'a non-executable file is not a binary')
+      chmodSync(path.join(bin, 'claude'), 0o755)
+      assert.equal(resolveExecutable('claude', { PATH: `${other}${path.delimiter}${bin}` }), path.join(bin, 'claude'))
+      assert.equal(resolveExecutable('claude', {}), null)
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+      rmSync(other, { recursive: true, force: true })
+    }
+  })
+
+  test('the dirty-tree rule sees tracked changes and ignores untracked files', () => {
+    const repo = makeRepo()
+    try {
+      assert.deepEqual(dirtyTrackedPaths(repo), [])
+      writeFileSync(path.join(repo, 'untracked.txt'), 'scratch\n')
+      assert.deepEqual(dirtyTrackedPaths(repo), [], 'an untracked file is not work a resume would clobber')
+      writeFileSync(path.join(repo, 'README.md'), 'edited by a human, not committed\n')
+      assert.deepEqual(dirtyTrackedPaths(repo), ['README.md'])
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('a session is unknown only when a directory that exists holds no transcript for it', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'swb-home-'))
+    const cfg = mkdtempSync(path.join(os.tmpdir(), 'swb-cfg-'))
+    try {
+      const root = '/tmp/some.repo'
+      const dirs = transcriptSearchDirs({ root, env: { CLAUDE_CONFIG_DIR: cfg }, homeDir: home })
+      assert.deepEqual(dirs, [
+        path.join(cfg, 'projects', '-tmp-some-repo'),
+        path.join(home, '.claude', 'projects', '-tmp-some-repo'),
+      ])
+
+      // Nothing on disk at all: absence proves nothing, so the resume goes ahead.
+      assert.equal(
+        locateSessionTranscript({ root, sessionId: 's1', env: { CLAUDE_CONFIG_DIR: cfg }, homeDir: home }).state,
+        'unlocatable',
+      )
+      const projects = path.join(cfg, 'projects', '-tmp-some-repo')
+      mkdirSync(projects, { recursive: true })
+      const missing = locateSessionTranscript({ root, sessionId: 's1', env: { CLAUDE_CONFIG_DIR: cfg }, homeDir: home })
+      assert.equal(missing.state, 'missing')
+      assert.deepEqual(missing.state === 'missing' ? missing.searched : [], [projects])
+      writeFileSync(path.join(projects, 's1.jsonl'), '')
+      const found = locateSessionTranscript({ root, sessionId: 's1', env: { CLAUDE_CONFIG_DIR: cfg }, homeDir: home })
+      assert.equal(found.state, 'found')
+
+      // The path the platform handed to SessionStart wins over any derivation.
+      const recorded = path.join(home, 'elsewhere', 's2.jsonl')
+      mkdirSync(path.dirname(recorded), { recursive: true })
+      writeFileSync(recorded, '')
+      const viaRecord = locateSessionTranscript({
+        root,
+        sessionId: 's2',
+        recordedPath: recorded,
+        env: { CLAUDE_CONFIG_DIR: cfg },
+        homeDir: home,
+      })
+      assert.equal(viaRecord.state === 'found' ? viaRecord.file : '', recorded)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+      rmSync(cfg, { recursive: true, force: true })
+    }
+  })
+
+  test('the resumer report strings state what happened and instruct nobody (§16)', () => {
+    assert.match(resumeNoClaudeBinary(), /No `claude` executable resolved/)
+    assert.match(resumeNoClaudeBinary(), /the resume did not start/)
+    assert.match(resumeUnknownSession({ sessionId: 's9', searched: ['/a', '/b'] }), /no transcript for session s9/)
+    assert.match(resumeUnknownSession({ sessionId: 's9', searched: ['/a', '/b'] }), /searched \/a, \/b/)
+    const dirty = resumeDirtyTree({ sessionId: 's9', paths: ['a.ts', 'b.ts'] })
+    assert.match(dirty, /uncommitted changes to 2 tracked files \(a\.ts, b\.ts\)/)
+    assert.match(dirty, /the uncommitted work is untouched/)
+    assert.match(resumeFinished({ sessionId: 's9', ms: 4200 }), /completed in 4s/)
+    // A fork is stated as a fact about the run, never asserted when it did not happen.
+    assert.doesNotMatch(resumeFinished({ sessionId: 's9', ms: 1, resumedSessionId: 's9' }), /reported session id/)
+    assert.match(resumeFinished({ sessionId: 's9', ms: 1, resumedSessionId: 's10' }), /reported session id s10/)
+  })
+})
+
+/**
+ * A `claude` stand-in on PATH. The real binary wants the workspace-trust dialog and
+ * a model, neither of which belongs in a unit suite. What this suite has to pin is
+ * the contract AROUND the spawn: the exact argv, the environment, one run per clone
+ * at a time, and that a resumed run's own hooks carry its transcript to the hub
+ * through the ordinary pump rather than through anything the daemon does. So the
+ * shim records its argv and, on request, drives the same SessionStart hook Claude
+ * Code drives on `--resume`.
+ */
+const CLAUDE_SHIM = [
+  '#!/usr/bin/env node',
+  "'use strict'",
+  "const fs = require('node:fs')",
+  "const path = require('node:path')",
+  "const { spawnSync } = require('node:child_process')",
+  'const args = process.argv.slice(2)',
+  'const append = (o) => fs.appendFileSync(process.env.SHIM_LOG, JSON.stringify(o) + String.fromCharCode(10))',
+  "const sessionId = args[args.indexOf('--resume') + 1] || 'unknown'",
+  'append({',
+  "  event: 'start',",
+  '  at: Date.now(),',
+  '  args,',
+  '  cwd: process.cwd(),',
+  '  claudecode: process.env.CLAUDECODE || null,',
+  '  entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT || null,',
+  '  projectDir: process.env.CLAUDE_PROJECT_DIR || null,',
+  '})',
+  "const sleepMs = Number(process.env.SHIM_SLEEP_MS || '0')",
+  'if (sleepMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs)',
+  "if (process.env.SHIM_DRIVE_HOOKS === '1') {",
+  '  const tfile = process.env.SHIM_TRANSCRIPT',
+  '  const stamp = new Date().toISOString()',
+  '  const lines = [',
+  "    JSON.stringify({ type: 'user', uuid: 'r-u1', timestamp: stamp, sessionId: sessionId, message: { role: 'user', content: args[args.indexOf('-p') + 1] } }),",
+  "    JSON.stringify({ type: 'assistant', uuid: 'r-a1', timestamp: stamp, sessionId: sessionId, message: { role: 'assistant', content: [{ type: 'text', text: 'picked the work back up' }] } }),",
+  '  ]',
+  '  fs.writeFileSync(tfile, lines.join(String.fromCharCode(10)) + String.fromCharCode(10))',
+  "  spawnSync(process.execPath, [path.join(process.cwd(), '.switchboard', 'hook.mjs'), 'session-start'], {",
+  "    input: JSON.stringify({ session_id: sessionId, cwd: process.cwd(), hook_event_name: 'SessionStart', source: 'resume', transcript_path: tfile }),",
+  "    encoding: 'utf8',",
+  '  })',
+  '}',
+  "append({ event: 'end', at: Date.now() })",
+  "const code = Number(process.env.SHIM_EXIT_CODE || '0')",
+  'if (code !== 0) {',
+  "  process.stderr.write(process.env.SHIM_STDERR || 'the shim failed')",
+  '  process.exit(code)',
+  '}',
+  "process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, result: 'ok' }))",
+  '',
+].join('\n')
+
+type ResumerHub = {
+  url: string
+  requests: AuthRequest[]
+  offer: (job: Record<string, unknown>) => void
+  setStatus: (code: number) => void
+  close: () => Promise<void>
+}
+
+/** A hub that speaks the resumer wire: it records every poll (and its credential),
+ *  hands out whatever has been offered, and can answer as one that has no such
+ *  endpoint at all. Every other path answers `{}` so the resumed run's own hooks
+ *  land somewhere. */
+function startResumerHub(): Promise<ResumerHub> {
+  const requests: AuthRequest[] = []
+  const pending: Record<string, unknown>[] = []
+  let status = 200
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      let body: any = null
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
+        body = null
+      }
+      const urlPath = (req.url ?? '').split('?')[0] ?? ''
+      requests.push({ path: urlPath, body, auth: req.headers.authorization })
+      if (urlPath === '/v1/hooks/resumer' && status !== 200) {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'this hub has no resumer surface' }))
+        return
+      }
+      const payload =
+        urlPath === '/v1/hooks/resumer'
+          ? { ok: true, work: pending.splice(0, pending.length), pollMs: 200 }
+          : {}
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(payload))
+    })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number }
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        requests,
+        offer: (job) => pending.push(job),
+        setStatus: (code) => (status = code),
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections()
+            server.close(() => r())
+          }),
+      })
+    })
+  })
+}
+
+describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)', () => {
+  let hub: ResumerHub
+  let repo: string
+  let realRepo: string
+  let binDir: string
+  let emptyBin: string
+  let shimLog: string
+  let configDir: string
+  let projectsDir: string
+
+  const CLONE = { cloneId: 'clone-serve-1', machineToken: 'mt-serve', cloneToken: 'tok-serve' }
+  const SID = 'sess-ended-0001'
+  const servePid = () => path.join(repo, '.switchboard', 'serve.pid')
+
+  const polls = (from = 0) => hub.requests.slice(from).filter((q) => q.path === '/v1/hooks/resumer')
+  const reports = (from = 0) => polls(from).flatMap((q) => ((q.body?.results ?? []) as any[]))
+  const shimEvents = () =>
+    (existsSync(shimLog) ? readFileSync(shimLog, 'utf8') : '')
+      .split('\n')
+      .filter((l) => l.length > 0)
+      .map((l) => JSON.parse(l) as any)
+
+  const job = (over: Record<string, unknown> = {}) => ({
+    promptIds: ['p-1'],
+    sessionId: SID,
+    text: 'Operator Ansh sent: pick the failing test back up',
+    operator: 'Ansh',
+    at: Date.now(),
+    ...over,
+  })
+
+  function serveEnv(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      SWITCHBOARD_SERVE_MS: '120',
+      SWITCHBOARD_HEARTBEAT_MS: '200',
+      SWITCHBOARD_SKIP_MCP: '1',
+      SHIM_LOG: shimLog,
+      CLAUDE_CONFIG_DIR: configDir,
+      ...extra,
+    }
+  }
+
+  function spawnServe(env: Record<string, string>, ...args: string[]) {
+    const child = spawn(process.execPath, [distCli, 'serve', ...args], { cwd: repo, env: cliEnv(env) })
+    const out = { text: '' }
+    child.stdout.on('data', (d: Buffer) => (out.text += d.toString()))
+    child.stderr.on('data', (d: Buffer) => (out.text += d.toString()))
+    return { child, out }
+  }
+
+  function stopServe(child: ReturnType<typeof spawn>): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        rmSync(servePid(), { force: true })
+        killHeartbeat(repo)
+        resolve()
+      }
+      if (child.exitCode !== null || child.signalCode !== null) return done()
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        done()
+      }, 4_000)
+      child.on('close', () => {
+        clearTimeout(timer)
+        done()
+      })
+      child.kill('SIGTERM')
+    })
+  }
+
+  before(async () => {
+    hub = await startResumerHub()
+    repo = installedRepo(hub.url)
+    realRepo = realpathSync(repo)
+    binDir = mkdtempSync(path.join(os.tmpdir(), 'swb-claudebin-'))
+    emptyBin = mkdtempSync(path.join(os.tmpdir(), 'swb-nobin-'))
+    shimLog = path.join(binDir, 'shim.log')
+    const shim = path.join(binDir, 'claude')
+    writeFileSync(shim, CLAUDE_SHIM)
+    chmodSync(shim, 0o755)
+    configDir = mkdtempSync(path.join(os.tmpdir(), 'swb-claudecfg-'))
+    // The platform's own transcript location for THIS working directory. process.cwd()
+    // in the daemon resolves symlinks (/var → /private/var on macOS), so the fixture
+    // has to encode the same real path the daemon will.
+    projectsDir = path.join(configDir, 'projects', realRepo.replace(/[^A-Za-z0-9]/g, '-'))
+    mkdirSync(projectsDir, { recursive: true })
+    writeFileSync(path.join(projectsDir, `${SID}.jsonl`), '')
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+  })
+
+  after(async () => {
+    await hub.close()
+    for (const dir of [repo, binDir, emptyBin, configDir]) rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('a repo with no switchboard install starts nothing', () => {
+    const bare = makeRepo()
+    try {
+      const r = runCli(bare, 'serve')
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /not initialized/)
+    } finally {
+      rmSync(bare, { recursive: true, force: true })
+    }
+  })
+
+  test('an unenrolled clone cannot register as a resumer, and says so instead of spinning', () => {
+    writeLocalJson(repo, { cloneId: 'c', machineToken: 'legacy-only' })
+    const r = runCliWith(repo, serveEnv(), 'serve')
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /no clone token/)
+    assert.match(r.stderr, /switchboard join/)
+    assert.equal(existsSync(servePid()), false)
+  })
+
+  test('--stop with nothing resident states that and changes nothing', () => {
+    writeLocalJson(repo, CLONE)
+    const r = runCliWith(repo, serveEnv(), 'serve', '--stop')
+    assert.equal(r.status, 0)
+    assert.match(r.stdout, /no switchboard serve daemon is recorded/)
+  })
+
+  test('it registers the clone, refuses a second daemon, and --stop stops it', async () => {
+    writeLocalJson(repo, CLONE)
+    const mark = hub.requests.length
+    const { child, out } = spawnServe(serveEnv())
+    try {
+      await waitFor(() => polls(mark).length >= 2)
+      const first = polls(mark)[0]!
+      // Registration, liveness and the poll are one request, on the clone credential.
+      assert.equal(first.auth, `Bearer ${CLONE.cloneToken}`)
+      assert.equal(first.body.cloneId, CLONE.cloneId)
+      assert.equal(first.body.machine, os.hostname())
+      assert.equal(typeof first.body.at, 'number')
+      assert.equal(typeof first.body.pid, 'number')
+      assert.equal(first.body.claudeAvailable, true)
+      assert.equal(first.body.busySessionId, undefined)
+      assert.equal(readFileSync(servePid(), 'utf8').trim(), String(first.body.pid))
+
+      // One resumer per clone: the second invocation names the first and starts nothing.
+      const second = runCliWith(repo, serveEnv(), 'serve')
+      assert.equal(second.status, 1)
+      assert.match(second.stderr, new RegExp(`already running as pid ${first.body.pid}`))
+      assert.match(second.stderr, /--stop/)
+
+      const stopped = runCliWith(repo, serveEnv(), 'serve', '--stop')
+      assert.equal(stopped.status, 0)
+      assert.match(stopped.stdout, /stopped the switchboard serve daemon/)
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null)
+      assert.equal(existsSync(servePid()), false)
+      assert.match(out.text, /registered with .* as the resumer for clone clone-serve-1/)
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a clone with uncommitted tracked changes is not resumed, and the refusal is reported', async () => {
+    writeLocalJson(repo, CLONE)
+    writeFileSync(path.join(repo, 'README.md'), 'a human edit nobody committed\n')
+    const mark = hub.requests.length
+    const shimMark = shimEvents().length
+    const { child } = spawnServe(serveEnv())
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job())
+      await waitFor(() => reports(mark).length > 0)
+      const report = reports(mark)[0]!
+      assert.equal(report.outcome, 'failed')
+      assert.deepEqual(report.promptIds, ['p-1'])
+      assert.equal(report.sessionId, SID)
+      assert.match(report.detail, /uncommitted changes to 1 tracked file \(README\.md\)/)
+      assert.match(report.detail, /the uncommitted work is untouched/)
+      assert.equal(shimEvents().length, shimMark, 'no claude may run against a tree it would clobber')
+      assert.equal(readFileSync(path.join(repo, 'README.md'), 'utf8'), 'a human edit nobody committed\n')
+    } finally {
+      await stopServe(child)
+      gitOut(repo, 'checkout', '--', 'README.md')
+    }
+  })
+
+  test('with no claude on PATH the clone registers as unwakeable and reports the refusal', async () => {
+    writeLocalJson(repo, CLONE)
+    const mark = hub.requests.length
+    const { child } = spawnServe(serveEnv({ PATH: emptyBin }))
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      assert.equal(polls(mark)[0]!.body.claudeAvailable, false)
+      hub.offer(job({ promptIds: ['p-noclaude'] }))
+      await waitFor(() => reports(mark).length > 0)
+      const report = reports(mark)[0]!
+      assert.equal(report.outcome, 'failed')
+      assert.match(report.detail, /No `claude` executable resolved/)
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a session this clone has no transcript for is reported with the directories searched', async () => {
+    writeLocalJson(repo, CLONE)
+    const mark = hub.requests.length
+    const { child } = spawnServe(serveEnv())
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-ghost'], sessionId: 'sess-never-existed' }))
+      await waitFor(() => reports(mark).length > 0)
+      const report = reports(mark)[0]!
+      assert.equal(report.outcome, 'failed')
+      assert.match(report.detail, /no transcript for session sess-never-existed/)
+      assert.match(report.detail, new RegExp(projectsDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+      assert.equal(shimEvents().filter((e) => e.event === 'start').length, 0)
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('the resume runs the documented command, in a clean environment, and reports the outcome', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    const mark = hub.requests.length
+    const { child } = spawnServe(
+      serveEnv({
+        SHIM_DRIVE_HOOKS: '1',
+        SHIM_TRANSCRIPT: path.join(projectsDir, `${SID}.jsonl`),
+        // The daemon is routinely started from a terminal inside a session; those
+        // markers describe THAT process and must not reach the resumed one.
+        CLAUDECODE: '1',
+        CLAUDE_CODE_ENTRYPOINT: 'cli',
+      }),
+    )
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-live'] }))
+      await waitFor(() => shimEvents().some((e) => e.event === 'start'))
+      const started = shimEvents().find((e) => e.event === 'start')!
+      assert.deepEqual(started.args, [
+        '--resume',
+        SID,
+        '-p',
+        'Operator Ansh sent: pick the failing test back up',
+        '--permission-mode',
+        'acceptEdits',
+        '--output-format',
+        'json',
+      ])
+      assert.equal(started.cwd, realRepo)
+      assert.equal(started.projectDir, realRepo)
+      assert.equal(started.claudecode, null)
+      assert.equal(started.entrypoint, null)
+
+      await waitFor(() => reports(mark).some((r) => r.outcome === 'finished'))
+      const outcomes = reports(mark).filter((r) => r.promptIds[0] === 'p-live')
+      assert.deepEqual(
+        outcomes.map((r) => r.outcome),
+        ['started', 'finished'],
+        'a resume is reported when it starts and again when it ends — never only once, never never',
+      )
+      const finished = outcomes[1]!
+      assert.equal(finished.exitCode, 0)
+      assert.equal(finished.resumedSessionId, SID)
+      assert.match(finished.detail, /completed in/)
+
+      // The point of the whole exercise: the resumed run fires the ordinary hooks,
+      // so its transcript reaches the hub through the existing pump — this daemon
+      // has no transcript path of its own and adds none.
+      await waitFor(() => hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/transcript'))
+      const posts = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/transcript')
+      const turns = posts.flatMap((q) => q.body.turns as any[])
+      assert.ok(
+        turns.some((t) => t.role === 'assistant' && t.text.includes('picked the work back up')),
+        'the resumed turn reached /v1/hooks/transcript',
+      )
+      assert.ok(
+        turns.some((t) => t.role === 'user' && t.text.includes('Operator Ansh sent:')),
+        "the operator's own words are in the resumed session's projected transcript",
+      )
+      assert.ok(
+        hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/session-start' && q.body.sessionId === SID),
+        'the resumed session re-registers itself with the hub, as a live one does',
+      )
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('two jobs at once run one at a time, in order', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    writeFileSync(path.join(projectsDir, 'sess-second.jsonl'), '')
+    const mark = hub.requests.length
+    const { child } = spawnServe(serveEnv({ SHIM_SLEEP_MS: '600' }))
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-a'] }))
+      hub.offer(job({ promptIds: ['p-b'], sessionId: 'sess-second' }))
+      await waitFor(() => reports(mark).filter((r) => r.outcome === 'finished').length === 2, 20_000)
+      const events = shimEvents()
+      assert.deepEqual(
+        events.map((e) => e.event),
+        ['start', 'end', 'start', 'end'],
+        'never two resumes in flight in one clone',
+      )
+      assert.equal(events[0]!.args[1], SID)
+      assert.equal(events[2]!.args[1], 'sess-second')
+      // The busy beat keeps flowing while a resume runs — a silent clone reads as
+      // one that cannot be woken.
+      assert.ok(polls(mark).some((q) => typeof q.body.busySessionId === 'string'))
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a resume that exits non-zero is reported with its code and an excerpt', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    const mark = hub.requests.length
+    const { child } = spawnServe(serveEnv({ SHIM_EXIT_CODE: '2', SHIM_STDERR: 'Error: no conversation found to resume' }))
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-fail'] }))
+      await waitFor(() => reports(mark).some((r) => r.outcome === 'failed'))
+      const failed = reports(mark).find((r) => r.outcome === 'failed')!
+      assert.equal(failed.exitCode, 2)
+      assert.match(failed.detail, /exited 2: Error: no conversation found to resume/)
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a hub with no resumer surface is stated once, and the daemon keeps polling', async () => {
+    writeLocalJson(repo, CLONE)
+    hub.setStatus(404)
+    const mark = hub.requests.length
+    const { child, out } = spawnServe(serveEnv())
+    try {
+      await waitFor(() => polls(mark).length >= 3)
+      const stated = out.text.split('\n').filter((l) => l.includes('does not offer the resumer surface'))
+      assert.equal(stated.length, 1, 'the condition is stated on the transition into it, not every poll')
+      assert.match(out.text, /answers 404 to \/v1\/hooks\/resumer/)
+    } finally {
+      hub.setStatus(200)
+      await stopServe(child)
+    }
   })
 })

@@ -1,0 +1,719 @@
+// `switchboard serve` — the per-clone resident resumer (docs/MULTIPLAYER.md §3).
+//
+// Every other delivery path for an operator's prompt rides a hook of a LIVE
+// session: the Stop hook's block reason at a turn boundary, or the next hook's
+// additionalContext mid-turn. A session that has ended fires no hooks at all, so
+// the board could state the end and print `claude --resume` for a human to run by
+// hand, and nothing more. This daemon is the process that runs it.
+//
+// It outlives every session in its clone. One resident process per clone,
+// registered with the hub as that clone's resumer, polling for prompts addressed
+// to sessions with no live session to take them, and running
+//
+//   claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits
+//
+// in the clone. The resumed process fires the ordinary hooks, so its registration,
+// its leases and its transcript reach the hub through exactly the paths a live
+// session uses — nothing here is a second transcript channel, and nothing here
+// writes to the hub on the resumed session's behalf.
+//
+// Same posture as the hooks (spec §21): nothing here can brick a clone. A hub that
+// is down, a hub too old to know the endpoint, a missing `claude`, a refused
+// credential — each is stated once and polled through. No agent is blocked by any
+// of them, because at the moment this daemon acts no agent is running.
+
+import { spawn, spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+import { accessSync, constants, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { readConfig, readLocal, servePidPath } from './files.ts'
+import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
+import {
+  resumeDirtyTree,
+  resumeFailed,
+  resumeFinished,
+  resumeNoClaudeBinary,
+  resumeQueueFull,
+  resumeSpawnFailed,
+  resumeTimedOut,
+  resumeUnknownSession,
+} from './strings.ts'
+import type { ResumeJob, ResumeReport, ResumerBody, ResumerResponse } from './wire.ts'
+
+/** The one endpoint this daemon speaks; clone-token authenticated like every /v1/hooks/*. */
+export const RESUMER_ENDPOINT = '/v1/hooks/resumer'
+
+function envMs(name: string, fallback: number): number {
+  const n = Number(process.env[name] ?? '')
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
+/** Poll cadence; SWITCHBOARD_SERVE_MS overrides it (tests, and a hub on a slow link). */
+export const SERVE_POLL_MS = envMs('SWITCHBOARD_SERVE_MS', 5_000)
+/** How long one resumed run may take before the daemon stops it and reports that. */
+export const RESUME_TIMEOUT_MS = envMs('SWITCHBOARD_RESUME_TIMEOUT_MS', 900_000)
+/** Jobs held behind the one that is running. Beyond this a job is refused, never dropped. */
+export const RESUME_QUEUE_MAX = 8
+
+const POLL_MIN_MS = 200
+const POLL_MAX_MS = 60_000
+const DETAIL_CAP = 400
+const OUTPUT_CAP = 8_000
+
+/** The three variables that describe the Claude Code process which may have started
+ *  THIS daemon (`switchboard serve` typed into a terminal inside a session). They are
+ *  dropped from the resumed process's environment: a nested run that inherits its
+ *  parent's entrypoint markers is not the process the operator asked for. */
+const PARENT_CLAUDE_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT']
+
+/* ------------------------------- small helpers ----------------------------- */
+
+export function clampPollMs(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)))
+}
+
+function readPid(file: string): number | null {
+  try {
+    const n = Number(readFileSync(file, 'utf8').trim())
+    return Number.isInteger(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * ANSI runs and control characters out, whitespace collapsed, capped with an
+ * ellipsis. Every detail that reaches the hub passes through here: a resumed
+ * run's stderr is arbitrary bytes, and the board renders what it is given.
+ */
+export function excerpt(text: string, cap = DETAIL_CAP): string {
+  const clean = text
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return clean.length > cap ? `${clean.slice(0, cap - 1)}…` : clean
+}
+
+function isExecutableFile(file: string): boolean {
+  try {
+    if (!statSync(file).isFile()) return false
+    accessSync(file, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * PATH resolution done the way `spawn` without a shell does it, so what this
+ * reports and what actually runs cannot disagree. A shell alias or function named
+ * `claude` is deliberately not found: neither would be reachable from a spawn.
+ */
+export function resolveExecutable(name: string, env: NodeJS.ProcessEnv): string | null {
+  if (name.includes(path.sep) || name.includes('/')) {
+    return isExecutableFile(name) ? name : null
+  }
+  for (const dir of (env.PATH ?? '').split(path.delimiter)) {
+    if (dir.length === 0) continue
+    const candidate = path.join(dir, name)
+    if (isExecutableFile(candidate)) return candidate
+  }
+  return null
+}
+
+/**
+ * Paths with uncommitted changes to TRACKED files. Untracked files are excluded on
+ * purpose: the boundary here is the same one the Stop hook's pull uses to choose
+ * between a hard reset and a rebase (hookmain.ts), and it is the tracked tree that
+ * a rebase replays over and a micro-commit absorbs.
+ */
+export function dirtyTrackedPaths(root: string): string[] {
+  // spawnSync rather than git(), which trims: a porcelain entry's status field is
+  // two columns wide and the first one is a space for an unstaged edit, so trimming
+  // the stream shifts the very first path by a character (git.ts stagedRenames
+  // takes the same route for the same reason).
+  const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=no', '-z'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  if (r.error || r.status !== 0 || !r.stdout) return []
+  const tokens = r.stdout.split('\0').filter((t) => t.length > 0)
+  const paths: string[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]
+    if (entry === undefined || entry.length < 4) continue
+    paths.push(entry.slice(3))
+    // `-z` puts a rename's source in the NEXT token; it is not its own entry.
+    if (entry[0] === 'R' || entry[0] === 'C') i++
+  }
+  return paths
+}
+
+/**
+ * Where this clone's session transcripts could live: the directory the last
+ * SessionStart recorded (authoritative — the platform handed it to us), then the
+ * platform's own default for this working directory under the configured or
+ * default config dir.
+ */
+export function transcriptSearchDirs(args: {
+  root: string
+  recordedPath?: string | undefined
+  env: NodeJS.ProcessEnv
+  homeDir: string
+}): string[] {
+  const dirs: string[] = []
+  const add = (dir: string): void => {
+    if (dir.length > 0 && !dirs.includes(dir)) dirs.push(dir)
+  }
+  if (typeof args.recordedPath === 'string' && args.recordedPath.length > 0) add(path.dirname(args.recordedPath))
+  const encoded = args.root.replace(/[^A-Za-z0-9]/g, '-')
+  const configDir = args.env.CLAUDE_CONFIG_DIR
+  if (typeof configDir === 'string' && configDir.trim().length > 0) {
+    add(path.join(configDir.trim(), 'projects', encoded))
+  }
+  add(path.join(args.homeDir, '.claude', 'projects', encoded))
+  return dirs
+}
+
+export type TranscriptLocation =
+  | { state: 'found'; file: string }
+  | { state: 'missing'; searched: string[] }
+  | { state: 'unlocatable'; searched: string[] }
+
+/**
+ * Whether this clone knows the session at all. `missing` is a refusal: a directory
+ * that exists and holds no transcript for this id means the id is not this clone's.
+ * `unlocatable` — no candidate directory exists — is NOT a refusal: absence proves
+ * nothing when the place to look cannot be found, so the resume goes ahead and
+ * `claude` gets to answer for itself.
+ */
+export function locateSessionTranscript(args: {
+  root: string
+  sessionId: string
+  recordedPath?: string | undefined
+  env: NodeJS.ProcessEnv
+  homeDir: string
+}): TranscriptLocation {
+  const dirs = transcriptSearchDirs(args)
+  const existing: string[] = []
+  for (const dir of dirs) {
+    const file = path.join(dir, `${args.sessionId}.jsonl`)
+    if (existsSync(file)) return { state: 'found', file }
+    if (existsSync(dir)) existing.push(dir)
+  }
+  return existing.length > 0 ? { state: 'missing', searched: existing } : { state: 'unlocatable', searched: dirs }
+}
+
+/** The exact command line, in one place, so the docs and the tests can pin it. */
+export function resumeArgv(sessionId: string, text: string): string[] {
+  return [
+    '--resume',
+    sessionId,
+    '-p',
+    text,
+    '--permission-mode',
+    'acceptEdits',
+    // The run's own report of what happened: exit code alone cannot tell a refusal
+    // from a completed turn, and the board is owed the difference.
+    '--output-format',
+    'json',
+  ]
+}
+
+/** The ambient environment plus CLAUDE_PROJECT_DIR (the hook bundle's spawn idiom),
+ *  minus the markers of the Claude process that may have started this daemon. */
+export function resumeEnv(base: NodeJS.ProcessEnv, root: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, CLAUDE_PROJECT_DIR: root }
+  for (const name of PARENT_CLAUDE_VARS) delete env[name]
+  return env
+}
+
+/* --------------------------------- the run --------------------------------- */
+
+type ClaudeRun = {
+  exitCode: number | null
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  spawnError: string | null
+  ms: number
+}
+
+function tail(buffer: string, chunk: string): string {
+  const joined = buffer + chunk
+  return joined.length > OUTPUT_CAP ? joined.slice(joined.length - OUTPUT_CAP) : joined
+}
+
+function runClaude(args: {
+  bin: string
+  root: string
+  argv: string[]
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+  onSpawn: (child: ChildProcess) => void
+}): Promise<ClaudeRun> {
+  const startedAt = Date.now()
+  return new Promise((resolve) => {
+    let child: ChildProcess
+    try {
+      child = spawn(args.bin, args.argv, {
+        cwd: args.root,
+        env: args.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      resolve({
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        spawnError: String((err as Error).message ?? err),
+        ms: Date.now() - startedAt,
+      })
+      return
+    }
+    args.onSpawn(child)
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let spawnError: string | null = null
+    child.stdout?.on('data', (c: Buffer) => (stdout = tail(stdout, c.toString('utf8'))))
+    child.stderr?.on('data', (c: Buffer) => (stderr = tail(stderr, c.toString('utf8'))))
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // already gone
+      }
+    }, args.timeoutMs)
+    child.on('error', (err) => {
+      spawnError = String(err.message)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ exitCode: code, stdout, stderr, timedOut, spawnError, ms: Date.now() - startedAt })
+    })
+  })
+}
+
+/** The `--output-format json` result object, read for the two facts it adds. */
+function readResultJson(stdout: string): { sessionId?: string; isError?: boolean; result?: string } {
+  const trimmed = stdout.trim()
+  if (trimmed.length === 0) return {}
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    const sessionId = typeof parsed.session_id === 'string' ? parsed.session_id : undefined
+    const isError = typeof parsed.is_error === 'boolean' ? parsed.is_error : undefined
+    const result = typeof parsed.result === 'string' ? parsed.result : undefined
+    return {
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(isError !== undefined ? { isError } : {}),
+      ...(result !== undefined ? { result } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
+/* ------------------------------- the daemon -------------------------------- */
+
+type ServeContext = {
+  root: string
+  hubUrl: string
+  pidFile: string
+  env: NodeJS.ProcessEnv
+  homeDir: string
+  log: (line: string) => void
+}
+
+/** The bearer credential, re-read per poll: `switchboard join --force` can rotate it
+ *  under a daemon that has been resident for days. */
+function cloneCredential(root: string): { cloneId: string; token: string } | null {
+  const local = readLocal(root)
+  if (local === null || typeof local.cloneToken !== 'string' || local.cloneToken.length === 0) return null
+  return { cloneId: local.cloneId, token: local.cloneToken }
+}
+
+function jobKey(job: ResumeJob): string {
+  return `${job.sessionId}:${[...job.promptIds].sort().join(',')}`
+}
+
+function validJob(value: unknown): value is ResumeJob {
+  if (typeof value !== 'object' || value === null) return false
+  const j = value as Record<string, unknown>
+  return (
+    typeof j.sessionId === 'string' &&
+    j.sessionId.length > 0 &&
+    typeof j.text === 'string' &&
+    j.text.trim().length > 0 &&
+    Array.isArray(j.promptIds) &&
+    j.promptIds.every((id) => typeof id === 'string')
+  )
+}
+
+/**
+ * One job, start to finish. Every path out of it produces a report — including the
+ * three that never spawn anything — because a prompt handed over and never spoken
+ * of again is exactly the "pending forever" this whole feature exists to end.
+ */
+async function runJob(
+  ctx: ServeContext,
+  job: ResumeJob,
+  report: (r: ResumeReport) => void,
+  onSpawn: (child: ChildProcess | null) => void,
+): Promise<void> {
+  const base = { promptIds: job.promptIds, sessionId: job.sessionId }
+  const fail = (detail: string, extra?: Partial<ResumeReport>): void => {
+    ctx.log(`resume of ${job.sessionId} did not run: ${detail}`)
+    report({ ...base, outcome: 'failed', detail: excerpt(detail), at: Date.now(), ...(extra ?? {}) })
+  }
+
+  const bin = resolveExecutable('claude', ctx.env)
+  if (bin === null) return fail(resumeNoClaudeBinary())
+
+  // The safety rule (docs/MULTIPLAYER.md §3): a resumed session micro-commits every
+  // edit and rebases at its safe points, so uncommitted tracked work in this clone
+  // would be absorbed into a commit attributed to that session, or replayed over.
+  const dirty = dirtyTrackedPaths(ctx.root)
+  if (dirty.length > 0) return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: dirty }))
+
+  const located = locateSessionTranscript({
+    root: ctx.root,
+    sessionId: job.sessionId,
+    recordedPath: readLocal(ctx.root)?.transcriptPath,
+    env: ctx.env,
+    homeDir: ctx.homeDir,
+  })
+  if (located.state === 'missing') {
+    return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }))
+  }
+
+  ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`)
+  report({ ...base, outcome: 'started', at: Date.now() })
+  const run = await runClaude({
+    bin,
+    root: ctx.root,
+    argv: resumeArgv(job.sessionId, job.text),
+    env: resumeEnv(ctx.env, ctx.root),
+    timeoutMs: RESUME_TIMEOUT_MS,
+    onSpawn: (child) => onSpawn(child),
+  })
+  onSpawn(null)
+
+  if (run.spawnError !== null) {
+    return fail(resumeSpawnFailed({ sessionId: job.sessionId, detail: excerpt(run.spawnError, 200) }))
+  }
+  if (run.timedOut) {
+    return fail(resumeTimedOut({ sessionId: job.sessionId, ms: RESUME_TIMEOUT_MS }), { exitCode: run.exitCode ?? -1 })
+  }
+  const result = readResultJson(run.stdout)
+  const resumed = result.sessionId !== undefined ? { resumedSessionId: result.sessionId } : {}
+  if (run.exitCode !== 0 || result.isError === true) {
+    const detail = excerpt(run.stderr.length > 0 ? run.stderr : (result.result ?? run.stdout), 240)
+    return fail(resumeFailed({ sessionId: job.sessionId, exitCode: run.exitCode, detail }), {
+      exitCode: run.exitCode ?? -1,
+      ...resumed,
+    })
+  }
+  ctx.log(`resume of ${job.sessionId} completed in ${Math.round(run.ms / 1000)}s`)
+  report({
+    ...base,
+    outcome: 'finished',
+    detail: excerpt(resumeFinished({ sessionId: job.sessionId, ms: run.ms, ...resumed })),
+    exitCode: 0,
+    at: Date.now(),
+    ...resumed,
+  })
+}
+
+/**
+ * The resident loop. It keeps polling while a resume runs — the beat is what tells
+ * the hub this clone can be woken, and a clone that went quiet for the length of a
+ * resume would read as one that cannot.
+ */
+async function serveLoop(ctx: ServeContext): Promise<number> {
+  // Self-register, exactly as the heartbeat daemon does: the value is identical to
+  // what a --detach parent wrote, so the write order between them never matters.
+  writeFileSync(ctx.pidFile, String(process.pid) + '\n')
+
+  let child: ChildProcess | null = null
+  let stopping = false
+  const shutdown = (): void => {
+    stopping = true
+    if (child !== null) {
+      // An explicit stop stops the resumed run too: leaving an orphaned agent
+      // editing the clone after its supervisor is gone is the worse outcome.
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // already gone
+      }
+    }
+    if (readPid(ctx.pidFile) === process.pid) rmSync(ctx.pidFile, { force: true })
+    process.exit(0)
+  }
+  process.on('SIGTERM', shutdown)
+  process.on('SIGINT', shutdown)
+
+  let pollMs = SERVE_POLL_MS
+  let pending: ResumeReport[] = []
+  const queue: ResumeJob[] = []
+  const seen = new Set<string>()
+  let busy: string | null = null
+  let stated = ''
+
+  /** Each distinct unavailability is stated once, on the transition into it. */
+  const state = (key: string, line: string): void => {
+    if (stated === key) return
+    stated = key
+    ctx.log(line)
+  }
+
+  for (;;) {
+    if (stopping) return 0
+    if (readPid(ctx.pidFile) !== process.pid) {
+      ctx.log('the serve pidfile no longer names this process; this daemon stopped')
+      return 0
+    }
+    if (readConfig(ctx.root) === null) {
+      ctx.log('.switchboard/config.json is gone from this clone; this daemon stopped')
+      rmSync(ctx.pidFile, { force: true })
+      return 0
+    }
+    const credential = cloneCredential(ctx.root)
+    if (credential === null) {
+      state('unenrolled', 'this clone holds no clone token; the hub cannot be polled until it is enrolled')
+      await sleep(pollMs)
+      continue
+    }
+
+    const results = pending
+    pending = []
+    const body: ResumerBody = {
+      cloneId: credential.cloneId,
+      machine: os.hostname(),
+      at: Date.now(),
+      pid: process.pid,
+      claudeAvailable: resolveExecutable('claude', ctx.env) !== null,
+      ...(busy !== null ? { busySessionId: busy } : {}),
+      ...(queue.length > 0 ? { queued: queue.length } : {}),
+      ...(results.length > 0 ? { results } : {}),
+    }
+    const reply = await hubPostRaw<ResumerResponse>(
+      ctx.hubUrl,
+      RESUMER_ENDPOINT,
+      body,
+      HUB_TIMEOUT_MS,
+      credential.token,
+    )
+
+    if (reply === null) {
+      pending = [...results, ...pending]
+      state('unreachable', `the hub at ${ctx.hubUrl} is unreachable; this daemon keeps polling`)
+    } else if (reply.status === 404) {
+      pending = [...results, ...pending]
+      state(
+        'no-endpoint',
+        `the hub at ${ctx.hubUrl} answers 404 to ${RESUMER_ENDPOINT}: it does not offer the resumer surface, so no ended session in this clone can be woken from the board`,
+      )
+    } else if (reply.status === 401 || reply.status === 403) {
+      pending = [...results, ...pending]
+      state(
+        'refused',
+        `the hub at ${ctx.hubUrl} answered ${reply.status} to this clone's token; nothing was recorded and this daemon keeps polling`,
+      )
+    } else if (reply.status < 200 || reply.status >= 300) {
+      pending = [...results, ...pending]
+      state('error', `the hub at ${ctx.hubUrl} answered HTTP ${reply.status} to ${RESUMER_ENDPOINT}`)
+    } else {
+      state('ok', `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`)
+      pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS)
+      const work = Array.isArray(reply.body?.work) ? reply.body.work : []
+      for (const candidate of work) {
+        if (!validJob(candidate)) continue
+        const key = jobKey(candidate)
+        if (seen.has(key)) continue
+        seen.add(key)
+        // Never dropped, never run in parallel: a job that arrives while one is
+        // running waits its turn, and one that arrives behind a full queue is
+        // refused out loud so the board can say so.
+        if (queue.length >= RESUME_QUEUE_MAX) {
+          pending.push({
+            promptIds: candidate.promptIds,
+            sessionId: candidate.sessionId,
+            outcome: 'failed',
+            detail: excerpt(resumeQueueFull({ sessionId: candidate.sessionId, depth: queue.length })),
+            at: Date.now(),
+          })
+          continue
+        }
+        queue.push(candidate)
+      }
+    }
+
+    if (busy === null && queue.length > 0) {
+      const job = queue.shift() as ResumeJob
+      busy = job.sessionId
+      void runJob(
+        ctx,
+        job,
+        (r) => pending.push(r),
+        (c) => {
+          child = c
+        },
+      )
+        .catch((err) => {
+          pending.push({
+            promptIds: job.promptIds,
+            sessionId: job.sessionId,
+            outcome: 'failed',
+            detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String((err as Error).message ?? err) })),
+            at: Date.now(),
+          })
+        })
+        .finally(() => {
+          busy = null
+        })
+    }
+
+    await sleep(pollMs)
+  }
+}
+
+/* ---------------------------------- entry ---------------------------------- */
+
+function flagValue(argv: string[], name: string): string | undefined {
+  const i = argv.indexOf(`--${name}`)
+  if (i < 0) return undefined
+  const value = argv[i + 1]
+  return value === undefined || value.startsWith('--') ? undefined : value
+}
+
+/** This bundle's own path, for the --detach re-spawn. */
+function selfPath(): string {
+  try {
+    return fileURLToPath(import.meta.url)
+  } catch {
+    return process.argv[1] ?? ''
+  }
+}
+
+function stopServe(pidFile: string): number {
+  const pid = readPid(pidFile)
+  if (pid === null) {
+    console.log('no switchboard serve daemon is recorded for this clone; nothing was stopped')
+    rmSync(pidFile, { force: true })
+    return 0
+  }
+  if (!pidAlive(pid)) {
+    console.log(`the recorded serve daemon (pid ${pid}) is not running; its pidfile was removed`)
+    rmSync(pidFile, { force: true })
+    return 0
+  }
+  try {
+    process.kill(pid, 'SIGTERM')
+  } catch {
+    // raced its own exit
+  }
+  rmSync(pidFile, { force: true })
+  console.log(`stopped the switchboard serve daemon (pid ${pid})`)
+  return 0
+}
+
+export async function runServe(args: {
+  root: string
+  argv: string[]
+  env?: NodeJS.ProcessEnv
+  homeDir?: string
+}): Promise<number> {
+  const { root, argv } = args
+  const env = args.env ?? process.env
+  const homeDir = args.homeDir ?? os.homedir()
+  const pidFile = servePidPath(root)
+
+  const config = readConfig(root)
+  if (config === null) {
+    console.error('no .switchboard/config.json here — this repo is not initialized')
+    return 1
+  }
+  if (argv.includes('--stop')) return stopServe(pidFile)
+
+  const running = readPid(pidFile)
+  if (running !== null && running !== process.pid && pidAlive(running)) {
+    console.error(
+      `a switchboard serve daemon for this clone is already running as pid ${running}; this invocation started nothing.`,
+    )
+    console.error('`switchboard serve --stop` stops it.')
+    return 1
+  }
+  // A pidfile whose process is gone belongs to a crashed daemon and is taken over.
+  rmSync(pidFile, { force: true })
+
+  const hubUrl = (flagValue(argv, 'hub') ?? config.hubUrl).replace(/\/$/, '')
+
+  // Enrolment is not optional here, unlike in the hooks. A hook without a clone
+  // token still does its local job and fails open; this daemon's ONLY job is the
+  // authenticated poll, so an unenrolled clone would spin forever collecting 401s.
+  const credential = cloneCredential(root)
+  if (credential === null) {
+    console.error(
+      'this clone holds no clone token, so it cannot register as a resumer with the hub and nothing was started.',
+    )
+    console.error('`switchboard join --hub <url> --key <join-key>` enrols it; `switchboard status` reports the state.')
+    return 1
+  }
+
+  if (argv.includes('--detach')) {
+    const self = selfPath()
+    if (self.length === 0) {
+      console.error('the switchboard bundle path could not be resolved, so --detach started nothing')
+      return 1
+    }
+    const child = spawn(process.execPath, [self, 'serve', ...argv.filter((a) => a !== '--detach')], {
+      cwd: root,
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env },
+    })
+    child.unref()
+    if (child.pid === undefined) {
+      console.error('the detached serve daemon did not start')
+      return 1
+    }
+    writeFileSync(pidFile, String(child.pid) + '\n')
+    console.log(`switchboard serve is resident for clone ${credential.cloneId} (pid ${child.pid}, hub ${hubUrl}).`)
+    console.log('Prompts sent from the board to an ended session in this clone are resumed by it.')
+    console.log('`switchboard serve --stop` stops it.')
+    return 0
+  }
+
+  console.log(`switchboard serve — clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`)
+  return serveLoop({
+    root,
+    hubUrl,
+    pidFile,
+    env,
+    homeDir,
+    log: (line) => console.log(line),
+  })
+}

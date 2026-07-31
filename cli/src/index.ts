@@ -12,6 +12,7 @@ import { gitUserName } from './git.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
 import { runReset } from './reset.ts'
+import { runServe } from './serve.ts'
 
 const USAGE = `switchboard — multi-machine agent coordination for one repo
 
@@ -40,6 +41,16 @@ usage:
       Hub reachability plus the local switchboard config. --sessions also prints the
       hub's live session table; it reads the key-gated board stream, so it needs
       --key, SWITCHBOARD_BOARD_KEY, or the hub's board.key on this machine.
+
+  switchboard serve [--hub <url>] [--detach] [--stop]
+      Runs this clone's resident resumer. It registers with the hub, beats so the
+      hub knows this clone can be woken, and runs
+      \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
+      here whenever a prompt is sent from the board to a session in this clone that
+      has ended (docs/MULTIPLAYER.md §3). One per clone: a second invocation names
+      the running pid and starts nothing. One resume at a time; a resume is refused
+      when the clone has uncommitted changes to tracked files, and every refusal is
+      reported to the hub instead of leaving the prompt pending.
 
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
@@ -268,6 +279,9 @@ async function main(): Promise<void> {
       break
     case 'status':
       process.exit(await cmdStatus(rest))
+      break
+    case 'serve':
+      process.exit(await runServe({ root: process.cwd(), argv: rest }))
       break
     case 'reset':
       process.exit(await cmdReset(rest))

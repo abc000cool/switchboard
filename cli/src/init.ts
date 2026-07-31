@@ -6,7 +6,15 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { claudeMdPath, removeClaudeMd, writeClaudeMd } from './claudemd.ts'
-import { configPath, heartbeatPidPath, PRE_COMMIT_MARKER, readJsonFile, switchboardDir, writeJsonFile } from './files.ts'
+import {
+  configPath,
+  heartbeatPidPath,
+  PRE_COMMIT_MARKER,
+  readJsonFile,
+  servePidPath,
+  switchboardDir,
+  writeJsonFile,
+} from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
 import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
@@ -166,13 +174,17 @@ export function runUninstall(root: string): number {
     mcpRemoved = true
   }
 
-  // Stop a live heartbeat daemon before removing its pidfile with the directory.
-  const pid = Number(readPidRaw(heartbeatPidPath(root)))
-  if (Number.isInteger(pid) && pid > 0) {
-    try {
-      process.kill(pid, 'SIGTERM')
-    } catch {
-      // already gone
+  // Stop the live daemons before removing their pidfiles with the directory: the
+  // heartbeat one, and the resumer, which is resident across sessions by design and
+  // would otherwise keep polling for a clone that no longer has an install.
+  for (const pidFile of [heartbeatPidPath(root), servePidPath(root)]) {
+    const pid = Number(readPidRaw(pidFile))
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 'SIGTERM')
+      } catch {
+        // already gone
+      }
     }
   }
   rmSync(switchboardDir(root), { recursive: true, force: true })

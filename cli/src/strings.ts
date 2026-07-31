@@ -54,6 +54,88 @@ export function cloneNotEnrolled(hubUrl: string): string {
   )
 }
 
+/* ------------------- the resident resumer (`switchboard serve`) ------------------ */
+
+/**
+ * What the resumer daemon tells the hub about a resume (docs/MULTIPLAYER.md §3).
+ * These reach the board in place of a prompt that would otherwise sit pending
+ * forever, and reach the resumed session's own activity feed, so they hold to the
+ * same §16 discipline as everything else here: what happened to what, stated once,
+ * with no instruction attached. Each one is capped by the daemon before it is sent.
+ */
+
+/** No `claude` resolved on the daemon's PATH — the clone is registered and still cannot be woken. */
+export function resumeNoClaudeBinary(): string {
+  return (
+    'No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, ' +
+    'so the resume did not start and the session is unchanged.'
+  )
+}
+
+/**
+ * The session id is unknown to this clone: no transcript for it exists under any
+ * directory the CLI can name. Stated with the directories searched, because the
+ * one benign cause — transcripts living somewhere else — is only diagnosable if
+ * the place that was looked at is on screen.
+ */
+export function resumeUnknownSession(args: { sessionId: string; searched: string[] }): string {
+  return (
+    `The switchboard serve daemon found no transcript for session ${args.sessionId} in this clone ` +
+    `(searched ${args.searched.join(', ')}), so \`claude --resume\` had nothing to pick up and the resume did not start.`
+  )
+}
+
+/**
+ * The safety rule, stated as the fact that stopped the resume: a resumed session
+ * micro-commits every edit and rebases at its safe points, so uncommitted work in
+ * the tracked tree would be absorbed into a commit attributed to that session or
+ * replayed over. Untracked files are excluded — the same boundary the Stop hook's
+ * pull uses when it chooses between a reset and a rebase.
+ */
+export function resumeDirtyTree(args: { sessionId: string; paths: string[] }): string {
+  const shown = args.paths.slice(0, 5).join(', ')
+  const more = args.paths.length > 5 ? `, and ${args.paths.length - 5} more` : ''
+  const plural = args.paths.length === 1 ? 'file' : 'files'
+  return (
+    `The clone holds uncommitted changes to ${args.paths.length} tracked ${plural} (${shown}${more}). ` +
+    `A resumed session micro-commits each edit and rebases at its safe points, which would absorb or replay over them, ` +
+    `so the resume of session ${args.sessionId} did not start and the uncommitted work is untouched.`
+  )
+}
+
+/** The queue behind the one running resume is full; this job was refused rather than dropped silently. */
+export function resumeQueueFull(args: { sessionId: string; depth: number }): string {
+  return (
+    `The switchboard serve daemon in this clone is resuming one session and already holds ${args.depth} more, ` +
+    `so the resume of session ${args.sessionId} did not start.`
+  )
+}
+
+/** The spawn itself failed (permissions, a binary that vanished between the check and the run). */
+export function resumeSpawnFailed(args: { sessionId: string; detail: string }): string {
+  return `\`claude --resume ${args.sessionId}\` did not start in this clone: ${args.detail}.`
+}
+
+export function resumeTimedOut(args: { sessionId: string; ms: number }): string {
+  return (
+    `\`claude --resume ${args.sessionId}\` was still running after ${Math.round(args.ms / 1000)}s and was stopped by the ` +
+    'switchboard serve daemon; whatever it had already committed remains in the clone.'
+  )
+}
+
+export function resumeFailed(args: { sessionId: string; exitCode: number | null; detail: string }): string {
+  const how = args.exitCode === null ? 'ended without an exit code' : `exited ${args.exitCode}`
+  return `\`claude --resume ${args.sessionId}\` ${how}${args.detail.length > 0 ? `: ${args.detail}` : '.'}`
+}
+
+export function resumeFinished(args: { sessionId: string; ms: number; resumedSessionId?: string }): string {
+  const forked =
+    args.resumedSessionId !== undefined && args.resumedSessionId !== args.sessionId
+      ? ` The resumed run reported session id ${args.resumedSessionId}.`
+      : ''
+  return `\`claude --resume ${args.sessionId}\` completed in ${Math.round(args.ms / 1000)}s.${forked}`
+}
+
 /**
  * The registration command itself failed (no `claude` on PATH for the hook, a
  * name already registered, a timeout). Whether the tools exist in this session

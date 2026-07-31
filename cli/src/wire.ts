@@ -108,6 +108,80 @@ export type TranscriptBody = {
   turns: TranscriptTurn[]
 }
 
+/**
+ * POST /v1/hooks/resumer — the resident resumer's registration, its liveness beat
+ * and its poll for work, in one request (docs/MULTIPLAYER.md §3). It presents the
+ * same credential every other /v1/hooks/* call does: the clone token as
+ * `Authorization: Bearer`. No second credential exists for this.
+ *
+ * `cloneId` rides along for symmetry with the other hook bodies and is a CLAIM:
+ * the hub reads the clone identity from the token it authenticated, exactly as it
+ * does for a session's registration, and never from this field.
+ */
+export type ResumerBody = {
+  cloneId: string
+  machine: string
+  at: number
+  /** The daemon's own pid on that machine, so the clone's resident process is nameable. */
+  pid: number
+  /**
+   * False when no `claude` executable resolves on the daemon's PATH: the clone is
+   * registered and reachable, and still cannot be woken. The distinction is the
+   * whole point of registering — a board that says "resumable" has to mean it.
+   */
+  claudeAvailable: boolean
+  /** The session this clone is resuming right now. Never more than one at a time. */
+  busySessionId?: string
+  /** How many jobs are waiting behind it, when any are. */
+  queued?: number
+  /** Outcomes of resume attempts since the previous poll; re-sent until a poll succeeds. */
+  results?: ResumeReport[]
+}
+
+export type ResumeOutcome = 'started' | 'finished' | 'failed'
+
+/**
+ * What became of one resume. A prompt handed to a resumer and never spoken of
+ * again is a prompt that looks pending forever, so every path out of a job —
+ * including the three that never spawn anything — reports one of these.
+ */
+export type ResumeReport = {
+  promptIds: string[]
+  sessionId: string
+  outcome: ResumeOutcome
+  /** A factual statement of what happened (cli/src/strings.ts), ≤400 chars. */
+  detail?: string
+  /** Present on a run that actually spawned and exited. */
+  exitCode?: number
+  /** The session id the resumed run reported, when the platform forked a new one. */
+  resumedSessionId?: string
+  at: number
+}
+
+/**
+ * One unit of work: every prompt pending for one ended session, joined by the hub
+ * into the text the resumed run receives. `text` is already the attributed relay
+ * ("Operator <name> sent: …") — the CLI passes it to `-p` verbatim and words
+ * nothing itself, which is what keeps §16 true of the CLI and §3's attribution
+ * true of the delivery.
+ */
+export type ResumeJob = {
+  promptIds: string[]
+  sessionId: string
+  text: string
+  operator: string
+  at: number
+}
+
+export type ResumerResponse = {
+  ok?: boolean
+  /** Work for this clone. The daemon runs one at a time and queues the rest. */
+  work?: ResumeJob[]
+  /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
+  pollMs?: number
+  error?: string
+}
+
 /** `sessionId` is present only where the holder is THIS session: the hub reports a
  *  peer's held path by the holder's human name and never by the peer's session id,
  *  which is half of the token-less MCP identity (hub/src/http/hooks.ts). */
