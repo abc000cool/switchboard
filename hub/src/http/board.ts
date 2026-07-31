@@ -2,7 +2,10 @@
 // stream, and the three human actions — all gated by the capability key printed at
 // hub start, through the ONE shared comparison in ./capability.ts. Snapshots are
 // sanitized: machine tokens, slow-path caches and the git remote URL never leave
-// the process.
+// the process. Transcripts never appear here at all — the per-session rings live
+// outside HubState (../transcripts.ts) and are served only to the control tier.
+// Of the three actions, revert alone moved to the control tier (MULTIPLAYER §5);
+// resync and note remain view-tier, so a room can still nudge without a token.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -81,6 +84,14 @@ export type BoardActionBody = {
 export type BoardDeps = {
   store: Store
   boardKey: string
+  /**
+   * Constant-time operator-token check (operators.ts): the operator's name for a valid
+   * token, null otherwise. Revert moved from the board key to the control tier
+   * (MULTIPLAYER §5) — it rewrites the live branch, and the board key is readable off a
+   * projector. Optional so the board routes stand alone until index.ts wires the
+   * operator registry in; while absent, revert keeps its original view-tier behavior.
+   */
+  verifyOperator?: (opToken: string) => string | null
   actions: {
     resync: (sessionId: string) => Promise<void>
     /** Returns the sync engine's outcome; anything but 'green' is surfaced as ok:false. */
@@ -183,7 +194,7 @@ export function createBoardRoutes(deps: BoardDeps): {
     res.on('error', cleanup)
   }
 
-  const handleAction = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const handleAction = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     let body: BoardActionBody
     try {
       body = JSON.parse(await readBody(req, MAX_ACTION_BODY)) as BoardActionBody
@@ -209,6 +220,18 @@ export function createBoardRoutes(deps: BoardDeps): {
           if (!isNonEmpty(body.reason)) {
             sendJson(res, 400, { ok: false, error: 'A revert action carries a non-empty reason.' })
             return
+          }
+          // Revert requires control once the operator registry is wired (MULTIPLAYER §5):
+          // the board key on a projector must not be enough to rewrite the live branch.
+          if (deps.verifyOperator) {
+            const op = url.searchParams.get('op') ?? ''
+            if (op === '' || deps.verifyOperator(op) === null) {
+              sendJson(res, 401, {
+                ok: false,
+                error: 'A revert action requires a valid operator token (`&op=` in the board URL).',
+              })
+              return
+            }
           }
           // A revert that did not land is not a success: performRevert answers
           // 'error' (bad task, not-done task, fetch/push failure) or 'red' (the
@@ -277,7 +300,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
-        void handleAction(req, res)
+        void handleAction(req, res, url)
         return true
       }
 

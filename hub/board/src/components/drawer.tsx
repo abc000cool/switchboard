@@ -1,0 +1,320 @@
+// The session panel (docs/MULTIPLAYER.md §§1–3): clicking a session node docks this
+// drawer over the right edge — the agent's conversation streaming live, a prompt
+// composer that queues the operator's words for the session's next hook, and the same
+// facts and controls the pinned session card used to carry.
+//
+// Tier discipline: the transcript fetch, the turn stream and the composer exist at the
+// CONTROL tier alone. At view tier the drawer opens on the facts and states, once, why
+// the rest is absent — and no request it makes carries the op token, because it makes
+// none of those requests.
+//
+// The conversation scroller follows the newest turn only while the human is already at
+// the bottom; scrolling up is how a human reads history, and the board never yanks the
+// scrollback out from under them (a `jump to newest` chip is the way back).
+
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { OperatorPrompt } from '../../src/types.ts'
+import {
+  fetchTranscript,
+  fmtClock,
+  laneColor,
+  postPrompt,
+  sessionStreamUrl,
+  type BoardSnapshot,
+} from '../model.ts'
+import {
+  controlGate,
+  mergeTurns,
+  promptStatusText,
+  promptsFor,
+  readTurns,
+  resumeCommand,
+  toolChip,
+  type OperatorTier,
+  type TranscriptTurn,
+} from '../session.ts'
+import { SessionBody } from './card.tsx'
+
+/** How close to the bottom (px) still counts as "following the conversation". */
+const STICK_SLOP_PX = 40
+
+function ToolChips({ tools }: { tools: TranscriptTurn['tools'] }) {
+  if (tools.length === 0) return null
+  return (
+    <div className="turn-tools">
+      {tools.map((t, i) => {
+        const chip = toolChip(t)
+        return (
+          <span className="tool-chip" key={`${i}-${t.name}`} title={chip.title}>
+            {chip.label}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+function TurnRow({ turn, humanName, color }: { turn: TranscriptTurn; humanName: string; color: string }) {
+  const isUser = turn.role === 'user'
+  return (
+    <div className={`turn ${turn.role}`}>
+      <div className="turn-head">
+        <span className="turn-who" style={isUser ? { color } : undefined}>
+          {isUser ? humanName : 'agent'}
+        </span>
+        <span className="turn-at">{fmtClock(turn.at)}</span>
+      </div>
+      {turn.text !== '' && <div className="turn-text">{turn.text}</div>}
+      <ToolChips tools={turn.tools} />
+    </div>
+  )
+}
+
+function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
+  return (
+    <div className={`prompt-row ${prompt.delivered ? 'delivered' : 'pending'}`}>
+      <div className="turn-head">
+        <span className="turn-who">{prompt.operator} · board</span>
+        <span className="turn-at">{fmtClock(prompt.at)}</span>
+      </div>
+      <div className="turn-text">{prompt.text}</div>
+      <div className="prompt-status">{prompt.delivered ? '✓' : '◌'} {promptStatusText(prompt)}</div>
+    </div>
+  )
+}
+
+/**
+ * The conversation pane: ring fetch on open, then the per-session SSE topic. The
+ * `after` cursor ties the two together — the stream replays anything the fetch missed.
+ */
+function Conversation({
+  sessionId,
+  humanName,
+  color,
+  prompts,
+}: {
+  sessionId: string
+  humanName: string
+  color: string
+  prompts: OperatorPrompt[]
+}) {
+  const [turns, setTurns] = useState<TranscriptTurn[]>([])
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [loadError, setLoadError] = useState('')
+  const [streamUp, setStreamUp] = useState(true)
+  const [stuck, setStuck] = useState(true)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const stuckRef = useRef(true)
+  stuckRef.current = stuck
+
+  useEffect(() => {
+    let closed = false
+    let es: EventSource | null = null
+    setTurns([])
+    setPhase('loading')
+    setStuck(true)
+
+    void fetchTranscript(sessionId).then((res) => {
+      if (closed) return
+      if (!res.ok) {
+        setLoadError(res.error)
+        setPhase('failed')
+        return
+      }
+      setTurns(res.turns)
+      setPhase('ready')
+      const after = res.turns.length > 0 ? (res.turns[res.turns.length - 1] as TranscriptTurn).seq : -1
+      es = new EventSource(sessionStreamUrl(sessionId, after))
+      es.onopen = () => setStreamUp(true)
+      es.onerror = () => setStreamUp(false)
+      es.addEventListener('turn', (ev) => {
+        try {
+          const fresh = readTurns(JSON.parse((ev as MessageEvent<string>).data))
+          if (fresh.length > 0) setTurns((cur) => mergeTurns(cur, fresh))
+        } catch {
+          // a malformed frame is dropped; the next one stands alone
+        }
+      })
+    })
+    return () => {
+      closed = true
+      es?.close()
+    }
+  }, [sessionId])
+
+  const last = turns[turns.length - 1]
+  const scrollKey = `${turns.length}:${last?.seq ?? -1}:${prompts.length}:${prompts.filter((p) => p.delivered).length}`
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (el && stuckRef.current) el.scrollTop = el.scrollHeight
+  }, [scrollKey, phase])
+
+  if (phase === 'failed') {
+    return (
+      <div className="convo">
+        <div className="convo-note">{loadError}</div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="convo">
+      <div
+        className="convo-scroll"
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current
+          if (!el) return
+          setStuck(el.scrollHeight - el.scrollTop - el.clientHeight < STICK_SLOP_PX)
+        }}
+      >
+        {phase === 'loading' && <div className="convo-note">loading the conversation…</div>}
+        {phase === 'ready' && turns.length === 0 && prompts.length === 0 && (
+          <div className="convo-note">
+            No turns reported yet. They arrive as {humanName}'s session runs; a repo can also turn transcripts off
+            (`"transcripts": false` in .switchboard/config.json).
+          </div>
+        )}
+        {turns.map((t) => (
+          <TurnRow key={t.seq} turn={t} humanName={humanName} color={color} />
+        ))}
+        {prompts.map((p) => (
+          <PromptRow key={p.id} prompt={p} />
+        ))}
+      </div>
+      {!stuck && (
+        <button
+          className="btn jump-newest"
+          onClick={() => {
+            setStuck(true)
+            const el = scrollRef.current
+            if (el) el.scrollTop = el.scrollHeight
+          }}
+        >
+          ↓ jump to newest
+        </button>
+      )}
+      {!streamUp && <div className="convo-net">the turn stream dropped — reconnecting</div>}
+    </div>
+  )
+}
+
+function Composer({ sessionId, humanName }: { sessionId: string; humanName: string }) {
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState('')
+
+  const send = async (): Promise<void> => {
+    const text = draft.trim()
+    if (text === '' || sending) return
+    setSending(true)
+    setError('')
+    const res = await postPrompt(sessionId, text)
+    setSending(false)
+    if (res.ok) setDraft('')
+    else setError(res.error ?? 'The hub did not accept the prompt.')
+  }
+
+  return (
+    <div className="composer">
+      <textarea
+        rows={2}
+        placeholder={`prompt for ${humanName}'s agent — sent in your name`}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault()
+            void send()
+          }
+        }}
+      />
+      <div className="composer-foot">
+        <span className="composer-hint">enter sends · shift+enter for a new line</span>
+        <button className="btn" disabled={sending || draft.trim() === ''} onClick={() => void send()}>
+          send prompt
+        </button>
+      </div>
+      {error !== '' && <div className="card-note bad">{error}</div>}
+    </div>
+  )
+}
+
+export function SessionDrawer({
+  snapshot,
+  sessionId,
+  nowSrv,
+  tier,
+  onClose,
+}: {
+  snapshot: BoardSnapshot
+  sessionId: string
+  nowSrv: number
+  tier: OperatorTier
+  onClose: () => void
+}) {
+  const s = snapshot.sessions[sessionId]
+  const color = laneColor(snapshot, sessionId)
+  const gate = controlGate(tier)
+  const prompts = promptsFor(snapshot.prompts, sessionId)
+  const ended = s !== undefined && s.status === 'gone'
+
+  return (
+    <div className={`panel drawer${gate !== null ? ' gated' : ''}`} style={{ borderTopColor: color }}>
+      <div className="drawer-head">
+        <span className="crew-dot" style={{ background: color }} />
+        <span className="drawer-name" style={{ color }}>
+          {s?.humanName ?? sessionId.slice(0, 8)}
+        </span>
+        <span className="drawer-sub">{s ? `${s.status} · ${s.machine}` : 'not in the snapshot'}</span>
+        <button className="card-x" title="close the session panel" onClick={onClose}>
+          ✕
+        </button>
+      </div>
+
+      <div className="drawer-facts">
+        <SessionBody
+          snapshot={snapshot}
+          sessionId={sessionId}
+          nowSrv={nowSrv}
+          interactive={true}
+          tier={tier}
+          compact={gate === null}
+        />
+      </div>
+
+      {gate !== null ? (
+        <div className="drawer-gate">
+          <div className="drawer-gate-title">conversation &amp; controls</div>
+          {gate}
+        </div>
+      ) : (
+        <>
+          {/* The seam between the facts block and the transcript, named — a cold viewer
+              otherwise reads one undifferentiated column. `live` only while the session
+              can still produce turns. */}
+          <div className="drawer-strip">conversation{ended || s === undefined ? '' : ' · live'}</div>
+          {s !== undefined && (
+            <Conversation sessionId={sessionId} humanName={s.humanName} color={color} prompts={prompts} />
+          )}
+          {/* An ended session is not driven (MULTIPLAYER §3): the panel states the end
+              and offers the resume command instead of a composer that would queue into
+              nothing. */}
+          {ended || s === undefined ? (
+            <div className="drawer-ended">
+              This session has ended; a queued prompt would have no hook to ride.
+              {s !== undefined && (
+                <>
+                  {' '}
+                  On {s.machine}, <code className="mono">{resumeCommand(sessionId)}</code> picks it back up.
+                </>
+              )}
+            </div>
+          ) : (
+            <Composer sessionId={sessionId} humanName={s.humanName} />
+          )}
+        </>
+      )}
+    </div>
+  )
+}

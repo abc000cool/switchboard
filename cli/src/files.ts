@@ -14,6 +14,8 @@ export type SwitchboardConfig = {
   liveBranch: string
   buildCmd: string
   testCmd: string
+  /** `false` disables transcript projection entirely (docs/MULTIPLAYER.md §2 opt-out). */
+  transcripts?: boolean
 }
 
 /** Gitignored per-clone state. The machine token never leaves this file except toward the hub. */
@@ -23,6 +25,15 @@ export type LocalState = {
   lastSessionId?: string
   baseSha?: string
   mcpRegistered?: boolean
+  /** The platform transcript JSONL for the last session, tailed by transcript pump passes. */
+  transcriptPath?: string
+  /**
+   * Last hub-acknowledged tail position. Every pump pass resumes here and,
+   * because seq assignment is deterministic over (acked state, file bytes),
+   * regenerates identical seqs for anything re-tailed — the hub can drop what
+   * it already holds instead of duplicating turns.
+   */
+  transcriptTail?: { sessionId: string; offset: number; seq: number }
 }
 
 /** L1 lease-snapshot cache; older than CACHE_MAX_AGE_MS it is untrustworthy and ignored. */
@@ -73,6 +84,11 @@ export function heartbeatPidPath(root: string): string {
 
 export function bgSyncPidPath(root: string): string {
   return path.join(switchboardDir(root), 'bgsync.pid')
+}
+
+/** Serializes transcript pump passes; holds the running pump's pid (hookmain.ts). */
+export function transcriptLockPath(root: string): string {
+  return path.join(switchboardDir(root), 'transcript.lock')
 }
 
 export function readConfig(root: string): SwitchboardConfig | null {

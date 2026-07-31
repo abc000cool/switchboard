@@ -13,6 +13,7 @@ import type {
   HubState,
   MachineToken,
   Notice,
+  OperatorPrompt,
   ScopeLease,
   Session,
   SyncEvent,
@@ -25,6 +26,8 @@ import type { Wal } from './wal.ts'
 const ACTIVITY_CAP = 500
 const NOTICE_CAP = 800
 const SYNC_LOG_CAP = 500
+/** Prompt-queue cap: delivered prompts trim first; an undelivered one is never dropped. */
+export const PROMPT_CAP = 200
 /** Denial-log cap: the report script reads the WAL, so trimming state loses no measurement. */
 export const DENIAL_CAP = 500
 
@@ -43,6 +46,7 @@ export function emptyState(repo: HubState['repo']): HubState {
     profiles: {},
     repoContext: '',
     activity: [],
+    prompts: [],
     buildStatus: 'unknown',
     hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
     denials: [],
@@ -231,6 +235,26 @@ const mutators = {
   'activity.add': (s: HubState, p: { entry: ActivityEntry }) => {
     s.activity.push(p.entry)
     if (s.activity.length > ACTIVITY_CAP) s.activity = s.activity.slice(-ACTIVITY_CAP)
+  },
+
+  // Operator prompt queue (docs/MULTIPLAYER.md §3). Same trimming posture as notices:
+  // an undelivered prompt is a human's pending instruction and is never dropped.
+  'prompt.queue': (s: HubState, p: { prompt: OperatorPrompt }) => {
+    s.prompts.push(p.prompt)
+    if (s.prompts.length > PROMPT_CAP) {
+      const excess = s.prompts.length - PROMPT_CAP
+      const dropIds = new Set(s.prompts.filter((x) => x.delivered).slice(0, excess).map((x) => x.id))
+      s.prompts = s.prompts.filter((x) => !dropIds.has(x.id))
+    }
+  },
+  'prompt.delivered': (s: HubState, p: { ids: string[]; deliveredAt: number; via: 'stop_block' | 'context' }) => {
+    const ids = new Set(p.ids)
+    for (const prompt of s.prompts) {
+      if (!ids.has(prompt.id) || prompt.delivered) continue
+      prompt.delivered = true
+      prompt.deliveredAt = p.deliveredAt
+      prompt.deliveredVia = p.via
+    }
   },
 
   'machineToken.add': (s: HubState, p: { token: MachineToken }) => {

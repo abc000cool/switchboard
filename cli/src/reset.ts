@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import readline from 'node:readline/promises'
 
-import { bgSyncPidPath, cachePath, heartbeatPidPath, localPath, readConfig } from './files.ts'
+import { bgSyncPidPath, cachePath, heartbeatPidPath, localPath, readConfig, transcriptLockPath } from './files.ts'
 import { currentBranch, git } from './git.ts'
 
 const CONFIRM_PROMPT =
@@ -103,6 +103,7 @@ export async function runReset(args: {
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : 'no heartbeat pidfile')
   const bgSyncPid = killPidFile(bgSyncPidPath(root))
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`)
+  rmSync(transcriptLockPath(root), { force: true })
 
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync(file)

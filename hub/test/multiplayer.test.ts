@@ -1,0 +1,705 @@
+// The multiplayer control plane (docs/MULTIPLAYER.md), hub half:
+//  §1 operator identity — mint/verify/revoke, hashed at rest, the shared constant-time
+//     compare, and data-dir resolution for the CLI subcommands;
+//  §5 tiers on the HTTP surface — a view-tier caller (board key) is refused every
+//     control action; the operator token drives them, attributed by name;
+//  §2 transcripts — clone-token-gated writes, a bounded ring outside every snapshot,
+//     control-tier reads and the per-session SSE topic;
+//  §3 prompts — queued WAL-logged, delivered exactly once via stopBlockReason at a
+//     turn boundary, or riding `context` when stop_hook_active is true or the
+//     delivery point is any other hook.
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { emptyState, Store } from '../src/state.ts'
+import { Wal, replayWal } from '../src/wal.ts'
+import { createOperatorRegistry, hashOperatorToken, readOperators, resolveOperatorDataDir, OPERATORS_FILE } from '../src/operators.ts'
+import { repoKeyFrom } from '../src/config.ts'
+import { secretMatches } from '../src/http/capability.ts'
+import { operatorTokenFrom, resolveTiers } from '../src/http/tiers.ts'
+import { createSessionIdentity } from '../src/identity.ts'
+import { createHookHandlers } from '../src/http/hooks.ts'
+import { createServer } from '../src/http/server.ts'
+import { sanitizeForBoard } from '../src/http/board.ts'
+import { registerSession } from '../src/sessions.ts'
+import { pendingFor } from '../src/notices.ts'
+import { cancelTask, forceReleaseSession } from '../src/ops.ts'
+import { deliverPrompts, pendingPrompts, queuePrompt, PROMPT_TEXT_MAX } from '../src/prompts.ts'
+import {
+  createTranscriptStore,
+  handleTranscriptWrite,
+  streamTranscript,
+  TRANSCRIPT_RING_TURNS,
+  type TranscriptTurn,
+} from '../src/transcripts.ts'
+import type { Session, StopBody } from '../src/types.ts'
+
+const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
+const T0 = 2_100_000_000_000
+const BOARD_KEY = 'mp-test-board-key-4d5e6f'
+const OP_TOKEN = 'mp-test-operator-token-7g8h9i'
+const SECRET = 'mp-test-session-secret'
+
+let idCounter = 0
+const newId = () => `mid-${++idCounter}`
+
+function freshStore(wal: Wal | null = null): Store {
+  return new Store(emptyState({ ...REPO }), wal)
+}
+
+function makeIdentity(store: Store) {
+  return createSessionIdentity(SECRET, (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null)
+}
+
+function sessionBody(id: string, humanName: string) {
+  return {
+    sessionId: id,
+    cloneId: `clone-${id}`,
+    machine: `${humanName}-mbp`,
+    humanName,
+    cwd: '/repo',
+    workBranch: `switchboard/${id.slice(0, 8)}`,
+    baseSha: 'base0',
+    agentKind: 'claude-code' as const,
+    at: T0,
+  }
+}
+
+/** A session whose clone presented `machineToken` at registration — the real binding. */
+function addBoundSession(
+  store: Store,
+  identity: ReturnType<typeof makeIdentity>,
+  id: string,
+  humanName: string,
+  machineToken: string,
+): Session {
+  return registerSession(store, sessionBody(id, humanName), T0, identity.fingerprint(machineToken)).session
+}
+
+function turn(seq: number, text: string): TranscriptTurn {
+  return { seq, at: T0 + seq, role: seq % 2 === 0 ? 'user' : 'assistant', text, tools: [] }
+}
+
+// ---- §1 operator identity: mint, hash at rest, verify, revoke ----
+
+test('operator tokens: minted once, stored only as sha256 in a 0600 file, verified constant-time to a NAME', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-operators-'))
+  const registry = createOperatorRegistry(dir)
+
+  const added = registry.add('ansh', { at: T0 })
+  assert.equal(added.ok, true)
+  const token = (added as { token: string }).token
+  assert.ok(token.length >= 24, 'the minted token carries real entropy')
+
+  // Hash at rest: the raw token appears nowhere in the data dir; its sha256 does.
+  const file = path.join(dir, OPERATORS_FILE)
+  const raw = fs.readFileSync(file, 'utf8')
+  assert.ok(!raw.includes(token), 'the raw token is at rest in operators.json')
+  assert.ok(raw.includes(hashOperatorToken(token)), 'the stored hash is the sha256 of the token')
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'operators.json is 0600, like board.key')
+
+  // Verify answers the NAME, and only for the exact token.
+  assert.equal(registry.verify(token), 'ansh')
+  assert.equal(registry.verify(`${token}x`), null)
+  assert.equal(registry.verify(token.slice(0, -1)), null)
+  assert.equal(registry.verify(''), null)
+  assert.equal(registry.verify(undefined), null)
+
+  // A second name coexists; a duplicate is refused rather than silently rotated.
+  const maya = registry.add('maya', { at: T0 + 1, token: 'maya-fixed-token-for-test' })
+  assert.equal(maya.ok, true)
+  assert.equal(registry.verify('maya-fixed-token-for-test'), 'maya')
+  const dup = registry.add('ansh', { at: T0 + 2 })
+  assert.equal(dup.ok, false)
+  assert.match((dup as { error: string }).error, /already exists/)
+  assert.deepEqual(registry.list().map((o) => o.name), ['ansh', 'maya'])
+
+  // Revocation is immediate and per-name.
+  assert.equal(registry.revoke('ansh'), true)
+  assert.equal(registry.verify(token), null, 'a revoked token still verifies')
+  assert.equal(registry.verify('maya-fixed-token-for-test'), 'maya', 'revocation is per-operator')
+  assert.equal(registry.revoke('ansh'), false, 'revoking a missing name reports it')
+
+  // A name that could smuggle markup or quotes into notices is refused.
+  const bad = registry.add('a name\nwith "quotes"', { at: T0 })
+  assert.equal(bad.ok, false)
+})
+
+test('the registry re-reads its file per verify: an `operator add` beside a live hub needs no restart', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-operators-live-'))
+  const hubSide = createOperatorRegistry(dir) // the running hub's instance
+  assert.equal(hubSide.verify('late-token'), null)
+
+  const cliSide = createOperatorRegistry(dir) // a separate `operator add` process
+  cliSide.add('late', { at: T0, token: 'late-token' })
+  assert.equal(hubSide.verify('late-token'), 'late', 'the hub instance sees the new operator')
+
+  cliSide.revoke('late')
+  assert.equal(hubSide.verify('late-token'), null, 'the hub instance sees the revocation')
+
+  // A corrupt file reads as no operators, never as an open gate.
+  fs.writeFileSync(path.join(dir, OPERATORS_FILE), 'not json{{{')
+  assert.equal(hubSide.verify('late-token'), null)
+})
+
+test('operators.ts reuses the one capability compare — no second timing-sensitive equality exists', () => {
+  const source = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'operators.ts'), 'utf8')
+  assert.match(source, /secretMatches/, 'the shared helper is what verifies')
+  assert.doesNotMatch(source, /timingSafeEqual/, 'operators.ts grew its own comparison')
+  // And the shared helper itself refuses an empty expectation.
+  assert.equal(secretMatches('', ''), false)
+  assert.equal(secretMatches('x', 'x'), true)
+})
+
+test('resolveOperatorDataDir: --data-dir wins, --repo derives the standard path, a lone hub dir needs no flag', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-ophome-'))
+  assert.deepEqual(resolveOperatorDataDir(['--data-dir', '/x/y'], {}, home), { ok: true, dir: '/x/y' })
+  const viaRepo = resolveOperatorDataDir(['--repo', 'https://github.com/acme/cart.git'], {}, home)
+  assert.deepEqual(viaRepo, {
+    ok: true,
+    dir: path.join(home, '.switchboard-hub', repoKeyFrom('https://github.com/acme/cart.git')),
+  })
+
+  const none = resolveOperatorDataDir([], {}, home)
+  assert.equal(none.ok, false)
+
+  // One data dir carrying a board.key is unambiguous.
+  const only = path.join(home, '.switchboard-hub', 'cart-12345678')
+  fs.mkdirSync(only, { recursive: true })
+  fs.writeFileSync(path.join(only, 'board.key'), 'k\n')
+  assert.deepEqual(resolveOperatorDataDir([], {}, home), { ok: true, dir: only })
+
+  // Two hubs on one machine: the command states the candidates and takes a flag.
+  const second = path.join(home, '.switchboard-hub', 'shop-87654321')
+  fs.mkdirSync(second, { recursive: true })
+  fs.writeFileSync(path.join(second, 'board.key'), 'k\n')
+  const ambiguous = resolveOperatorDataDir([], {}, home)
+  assert.equal(ambiguous.ok, false)
+  assert.match((ambiguous as { error: string }).error, /cart-12345678/)
+})
+
+// ---- §5 tier resolution ----
+
+test('resolveTiers: board key proves view, operator token proves control (and subsumes view)', () => {
+  const deps = { boardKey: BOARD_KEY, verifyOperator: (t: string | undefined) => (t === OP_TOKEN ? 'ansh' : null) }
+  const url = (q: string) => new URL(`http://h/v1/x${q}`)
+
+  assert.deepEqual(resolveTiers(url(''), {}, deps), { view: false, operator: null })
+  assert.deepEqual(resolveTiers(url(`?k=${BOARD_KEY}`), {}, deps), { view: true, operator: null })
+  assert.deepEqual(resolveTiers(url(`?op=${OP_TOKEN}`), {}, deps), { view: true, operator: 'ansh' })
+  assert.deepEqual(resolveTiers(url(`?k=${BOARD_KEY}&op=${OP_TOKEN}`), {}, deps), { view: true, operator: 'ansh' })
+  assert.deepEqual(resolveTiers(url('?op=wrong'), {}, deps), { view: false, operator: null })
+
+  // The Authorization header carries the token where a query param is awkward.
+  assert.deepEqual(resolveTiers(url(''), { authorization: `Bearer ${OP_TOKEN}` }, deps), { view: true, operator: 'ansh' })
+  assert.equal(operatorTokenFrom(url(''), { authorization: 'Bearer   ' }), undefined)
+  assert.equal(operatorTokenFrom(url('?op=q-token'), { authorization: 'Bearer h-token' }), 'q-token')
+})
+
+// ---- the HTTP surface: every new and moved endpoint refuses the view tier ----
+
+type HttpHarness = {
+  store: Store
+  identity: ReturnType<typeof makeIdentity>
+  transcripts: ReturnType<typeof createTranscriptStore>
+  base: string
+  boardActionCalls: Record<string, unknown>[]
+  revertCalls: [string, string, string][]
+  setNow: (t: number) => void
+  close: () => Promise<void>
+}
+
+async function bootHttp(): Promise<HttpHarness> {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const transcripts = createTranscriptStore()
+  let clockNow = T0 + 30
+  const hooks = createHookHandlers({
+    store,
+    newId,
+    now: () => clockNow,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+    identity,
+  })
+  const boardActionCalls: Record<string, unknown>[] = []
+  const revertCalls: [string, string, string][] = []
+  // A stand-in for board.ts's action handler: reads the (replayed) body stream itself,
+  // which is exactly what the pass-through must keep working.
+  const boardHandle = (req: http.IncomingMessage, res: http.ServerResponse, url: URL): boolean => {
+    if (url.pathname !== '/v1/board/actions' || req.method !== 'POST') return false
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      boardActionCalls.push(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, via: 'board' }))
+    })
+    return true
+  }
+  const server = createServer({
+    hooks,
+    health: () => ({
+      ok: true,
+      clone: true,
+      liveBranch: REPO.liveBranch,
+      sessions: 0,
+      rev: store.state.rev,
+      fastPath: hooks.latency(),
+    }),
+    boardHandle,
+    control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? 'ansh' : null) },
+    ops: {
+      forceRelease: ({ sessionId, reason, operator }) =>
+        forceReleaseSession(store, { sessionId, reason, operator, at: clockNow, newId }),
+      cancelTask: ({ taskId, reason, operator }) =>
+        cancelTask(store, { taskId, reason, operator, at: clockNow, newId }),
+      queuePrompt: ({ sessionId, text, operator }) => {
+        const result = queuePrompt(store, { sessionId, text, operator, at: clockNow, newId })
+        return result.ok ? { ok: true, promptId: result.prompt.id } : result
+      },
+    },
+    transcripts: {
+      write: (body) =>
+        handleTranscriptWrite(
+          { transcripts, sessions: () => store.state.sessions, fingerprint: (t) => identity.fingerprint(t) },
+          body,
+        ),
+      ring: (sessionId) => transcripts.ring(sessionId),
+      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+    },
+    boardRevert: async (taskId, reason, operator) => {
+      revertCalls.push([taskId, reason, operator])
+      return { result: 'green' }
+    },
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const base = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`
+  return {
+    store,
+    identity,
+    transcripts,
+    base,
+    boardActionCalls,
+    revertCalls,
+    setNow: (t) => {
+      clockNow = t
+    },
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}
+
+function postJson(url: string, body: unknown): Promise<Response> {
+  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+}
+
+test('tier enforcement: the board key opens none of the control endpoints; the operator token opens all of them', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+
+    // GET /v1/ops/whoami — the token validator.
+    assert.equal((await fetch(`${h.base}/v1/ops/whoami`)).status, 401)
+    assert.equal((await fetch(`${h.base}/v1/ops/whoami?k=${BOARD_KEY}`)).status, 401, 'view tier reached whoami')
+    const who = await fetch(`${h.base}/v1/ops/whoami?op=${OP_TOKEN}`)
+    assert.equal(who.status, 200)
+    assert.deepEqual(await who.json(), { operator: 'ansh' })
+    const whoHeader = await fetch(`${h.base}/v1/ops/whoami`, { headers: { authorization: `Bearer ${OP_TOKEN}` } })
+    assert.equal(whoHeader.status, 200)
+    assert.deepEqual(await whoHeader.json(), { operator: 'ansh' })
+
+    // GET /v1/sessions/:id/transcript and /stream — control only.
+    h.transcripts.append(sess.id, [turn(1, 'hello from the ring')])
+    for (const route of [`/v1/sessions/${sess.id}/transcript`, `/v1/sessions/${sess.id}/stream`]) {
+      assert.equal((await fetch(`${h.base}${route}`)).status, 401, `${route} served with no credential`)
+      assert.equal((await fetch(`${h.base}${route}?k=${BOARD_KEY}`)).status, 401, `${route} served at view tier`)
+    }
+    const ring = await fetch(`${h.base}/v1/sessions/${sess.id}/transcript?op=${OP_TOKEN}`)
+    assert.equal(ring.status, 200)
+    const ringBody = (await ring.json()) as { sessionId: string; turns: TranscriptTurn[] }
+    assert.equal(ringBody.sessionId, sess.id)
+    assert.equal(ringBody.turns.length, 1)
+    assert.equal(ringBody.turns[0]?.text, 'hello from the ring')
+
+    // POST /v1/ops/prompt — control only; view tier changes nothing.
+    const promptView = await postJson(`${h.base}/v1/ops/prompt?k=${BOARD_KEY}`, { sessionId: sess.id, text: 'x' })
+    assert.equal(promptView.status, 401)
+    assert.equal(h.store.state.prompts.length, 0, 'a refused prompt was queued anyway')
+    const promptOk = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: sess.id, text: 'run the tests' })
+    assert.equal(promptOk.status, 200)
+    assert.equal(((await promptOk.json()) as { ok: boolean }).ok, true)
+    assert.equal(h.store.state.prompts.length, 1)
+    assert.equal(h.store.state.prompts[0]?.operator, 'ansh')
+    const noSession = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: 'nobody', text: 'x' })
+    assert.equal(noSession.status, 409)
+    const noText = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: sess.id, text: '   ' })
+    assert.equal(noText.status, 400)
+
+    // POST /v1/ops (moved from the board key — docs/MULTIPLAYER.md §5).
+    const opsView = await postJson(`${h.base}/v1/ops?k=${BOARD_KEY}`, { kind: 'force_release', sessionId: sess.id, reason: 'x' })
+    assert.equal(opsView.status, 401, 'the board key still reaches the escape hatches')
+
+    // /v1/board/actions: note passes through to board.ts at view tier, body intact.
+    const note = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, { kind: 'note', text: 'demo at 5' })
+    assert.equal(note.status, 200)
+    assert.deepEqual(await note.json(), { ok: true, via: 'board' })
+    assert.deepEqual(h.boardActionCalls, [{ kind: 'note', text: 'demo at 5' }], 'the replayed body reached board.ts intact')
+
+    // …but REVERT is a control action now: the view tier is refused before any work.
+    const revertView = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+      kind: 'revert',
+      taskId: 'T-01',
+      reason: 'wrong shape',
+    })
+    assert.equal(revertView.status, 401)
+    assert.deepEqual(h.revertCalls, [])
+    const revertControl = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}&op=${OP_TOKEN}`, {
+      kind: 'revert',
+      taskId: 'T-01',
+      reason: 'wrong shape',
+    })
+    assert.equal(revertControl.status, 200)
+    assert.deepEqual(await revertControl.json(), { ok: true })
+    assert.deepEqual(h.revertCalls, [['T-01', 'wrong shape', 'ansh']], 'the revert runs attributed to the operator')
+    const revertNoReason = await postJson(`${h.base}/v1/board/actions?op=${OP_TOKEN}`, { kind: 'revert', taskId: 'T-01' })
+    assert.equal(revertNoReason.status, 400)
+  } finally {
+    await h.close()
+  }
+})
+
+// ---- §2 transcripts: the write gate is the clone's machine token ----
+
+test('a transcript write is accepted only from the session own clone; naming the session is not being it', async () => {
+  const h = await bootHttp()
+  try {
+    const a = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    addBoundSession(h.store, h.identity, 'sess-b', 'Dev', 'token-b')
+
+    // The owner's token lands turns.
+    const ok = await postJson(`${h.base}/v1/hooks/transcript`, {
+      sessionId: a.id,
+      cloneId: a.cloneId,
+      machineToken: 'token-a',
+      turns: [turn(1, 'first'), turn(2, 'second')],
+    })
+    assert.equal(ok.status, 200)
+    assert.deepEqual(await ok.json(), { ok: true, accepted: 2, seq: 2 })
+
+    // A PEER's real token — a valid credential for a different session — is refused.
+    const peer = await postJson(`${h.base}/v1/hooks/transcript`, {
+      sessionId: a.id,
+      cloneId: a.cloneId,
+      machineToken: 'token-b',
+      turns: [turn(3, 'forged')],
+    })
+    assert.equal(peer.status, 403)
+    assert.equal(h.transcripts.ring(a.id).length, 2, 'the forged turn entered the ring')
+
+    // No token at all, and a token for a session that never bound one: refused.
+    const bare = await postJson(`${h.base}/v1/hooks/transcript`, { sessionId: a.id, turns: [turn(3, 'x')] })
+    assert.equal(bare.status, 403)
+    const unbound = registerSession(h.store, sessionBody('sess-c', 'Sam'), T0, null).session
+    const toUnbound = await postJson(`${h.base}/v1/hooks/transcript`, {
+      sessionId: unbound.id,
+      machineToken: 'anything',
+      turns: [turn(1, 'x')],
+    })
+    assert.equal(toUnbound.status, 403, 'a bindingless session has no transcript writer')
+
+    // An unknown session gets the re-register flag, like the other hook endpoints.
+    const ghost = await postJson(`${h.base}/v1/hooks/transcript`, { sessionId: 'ghost', machineToken: 't', turns: [] })
+    assert.equal(ghost.status, 200)
+    assert.deepEqual(await ghost.json(), { ok: false, unknownSession: true })
+
+    // A daemon restart re-sends old seqs: idempotent, nothing duplicates.
+    const resend = await postJson(`${h.base}/v1/hooks/transcript`, {
+      sessionId: a.id,
+      machineToken: 'token-a',
+      turns: [turn(1, 'first'), turn(2, 'second'), turn(3, 'third')],
+    })
+    assert.deepEqual(await resend.json(), { ok: true, accepted: 1, seq: 3 })
+    assert.deepEqual(h.transcripts.ring(a.id).map((t) => t.seq), [1, 2, 3])
+  } finally {
+    await h.close()
+  }
+})
+
+test('the ring is bounded at 200 turns and malformed turns are dropped, not stored', () => {
+  const transcripts = createTranscriptStore()
+  const many: TranscriptTurn[] = []
+  for (let i = 1; i <= 250; i++) many.push(turn(i, `turn ${i}`))
+  assert.equal(transcripts.append('s-1', many), 250)
+  const ring = transcripts.ring('s-1')
+  assert.equal(ring.length, TRANSCRIPT_RING_TURNS)
+  assert.equal(ring[0]?.seq, 51, 'the oldest turns fell off the front')
+  assert.equal(ring[ring.length - 1]?.seq, 250)
+
+  // Garbage in, nothing stored: bad role, missing seq, non-string text, non-array.
+  assert.equal(
+    transcripts.append('s-2', [
+      { seq: 1, at: T0, role: 'system', text: 'x', tools: [] },
+      { at: T0, role: 'user', text: 'x', tools: [] },
+      { seq: 2, at: T0, role: 'user', text: 42, tools: [] },
+      'not a turn',
+    ]),
+    0,
+  )
+  assert.equal(transcripts.ring('s-2').length, 0)
+  assert.equal(transcripts.append('s-2', 'not an array'), 0)
+
+  // Oversized text is capped hub-side and flagged truncated.
+  transcripts.append('s-3', [turn(1, 'y'.repeat(10_000))])
+  const capped = transcripts.ring('s-3')[0]
+  assert.ok((capped?.text.length ?? 0) <= 4000)
+  assert.equal(capped?.truncated, true)
+})
+
+test('ring contents never reach a board snapshot; queued prompts do (they are the panel pending list)', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const transcripts = createTranscriptStore()
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  transcripts.append(sess.id, [turn(1, 'TRANSCRIPT-MARKER-cc11ee')])
+  queuePrompt(store, { sessionId: sess.id, text: 'PROMPT-MARKER-dd22ff', operator: 'ansh', at: T0 + 1, newId })
+
+  const serialized = JSON.stringify(sanitizeForBoard(store.state))
+  assert.ok(!serialized.includes('TRANSCRIPT-MARKER-cc11ee'), 'a transcript turn rode the board snapshot')
+  assert.ok(serialized.includes('PROMPT-MARKER-dd22ff'), 'the pending prompt is missing from the snapshot')
+  assert.ok(serialized.includes('"prompts"'))
+})
+
+test('GET /v1/sessions/:id/stream: turns arrive as SSE `turn` frames; ?after replays the gap', async () => {
+  const h = await bootHttp()
+  try {
+    const a = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    h.transcripts.append(a.id, [turn(1, 'before-connect'), turn(2, 'also-before')])
+
+    const sse = await new Promise<{ status: number; waitFor: (needle: string) => Promise<string>; close: () => void }>(
+      (resolve, reject) => {
+        const req = http.get(`${h.base}/v1/sessions/${a.id}/stream?op=${OP_TOKEN}&after=1`, (res) => {
+          let buf = ''
+          res.setEncoding('utf8')
+          res.on('data', (c: string) => {
+            buf += c
+          })
+          resolve({
+            status: res.statusCode ?? 0,
+            waitFor: (needle: string) =>
+              new Promise<string>((ok, fail) => {
+                const start = Date.now()
+                const tick = (): void => {
+                  if (buf.includes(needle)) return ok(buf)
+                  if (Date.now() - start > 3000) return fail(new Error(`no SSE frame containing ${needle}; got: ${buf.slice(0, 400)}`))
+                  setTimeout(tick, 10)
+                }
+                tick()
+              }),
+            close: () => req.destroy(),
+          })
+        })
+        req.on('error', reject)
+      },
+    )
+    try {
+      assert.equal(sse.status, 200)
+      // after=1: turn 2 replays on connect; turn 1 does not.
+      const replayed = await sse.waitFor('also-before')
+      assert.ok(!replayed.includes('before-connect'), 'the pre-`after` turn was replayed anyway')
+
+      // A live write fans out to the open stream.
+      h.transcripts.append(a.id, [turn(3, 'live-turn-arrives')])
+      const live = await sse.waitFor('live-turn-arrives')
+      assert.match(live, /event: turn\ndata: \{"seq":3/)
+    } finally {
+      sse.close()
+    }
+  } finally {
+    await h.close()
+  }
+})
+
+// ---- §3 prompts: queue bookkeeping ----
+
+function makeHookHarness() {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  let clockNow = T0
+  const handlers = createHookHandlers({
+    store,
+    newId,
+    now: () => clockNow,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+    identity,
+  })
+  return {
+    store,
+    identity,
+    handlers,
+    setNow: (t: number) => {
+      clockNow = t
+    },
+  }
+}
+
+function wire(id: string): { sessionId: string; cloneId: string; machine: string; at: number } {
+  return { sessionId: id, cloneId: `clone-${id}`, machine: 'mbp', at: T0 }
+}
+
+test('queuePrompt: refusals are factual, a queued prompt states itself to the session and the activity feed', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+
+  const unknown = queuePrompt(store, { sessionId: 'nobody', text: 'x', operator: 'ansh', at: T0, newId })
+  assert.equal(unknown.ok, false)
+  assert.match((unknown as { error: string }).error, /No session nobody/)
+
+  const blank = queuePrompt(store, { sessionId: sess.id, text: '   ', operator: 'ansh', at: T0, newId })
+  assert.equal(blank.ok, false)
+  const tooLong = queuePrompt(store, { sessionId: sess.id, text: 'x'.repeat(PROMPT_TEXT_MAX + 1), operator: 'ansh', at: T0, newId })
+  assert.equal(tooLong.ok, false)
+
+  const queued = queuePrompt(store, { sessionId: sess.id, text: 'check the failing gate first', operator: 'ansh', at: T0 + 5, newId })
+  assert.equal(queued.ok, true)
+  assert.equal(pendingPrompts(store.state, sess.id).length, 1)
+
+  // §4: the steered session is told, factually, operator named — and the room's feed records it.
+  const record = pendingFor(store.state, sess.id).find((n) => n.message.includes('Operator ansh sent this session a prompt'))
+  assert.ok(record, 'the session carries no record that a human steered it')
+  const activity = store.state.activity.find((e) => e.text.startsWith('Operator ansh sent a prompt to'))
+  assert.match(activity?.text ?? '', /Maya's session: "check the failing gate first"/)
+
+  // A gone session is not faked (§3): the refusal names the state.
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 6)
+  const gone = queuePrompt(store, { sessionId: sess.id, text: 'x', operator: 'ansh', at: T0 + 7, newId })
+  assert.equal(gone.ok, false)
+  assert.match((gone as { error: string }).error, /has ended/)
+})
+
+// ---- §3 prompts: delivery, exactly once ----
+
+test('a pending prompt delivers via stopBlockReason at a turn boundary — once, attributed, never twice', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(h.store, { sessionId: sess.id, text: 'run the e2e suite before finishing', operator: 'ansh', at: T0 + 1, newId })
+
+  h.setNow(T0 + 2)
+  const first = h.handlers.stop({ ...wire(sess.id) } as StopBody)
+  assert.equal(first.stopBlockReason, 'Operator ansh sent: run the e2e suite before finishing')
+  assert.ok(!(first.context ?? '').includes('Operator ansh sent:'), 'the prompt text doubled into context')
+
+  const prompt = h.store.state.prompts[0]
+  assert.equal(prompt?.delivered, true)
+  assert.equal(prompt?.deliveredVia, 'stop_block')
+  assert.equal(prompt?.deliveredAt, T0 + 2)
+
+  // Exactly once: the next stop carries nothing.
+  const second = h.handlers.stop({ ...wire(sess.id) } as StopBody)
+  assert.equal(second.stopBlockReason, undefined)
+
+  // Two pending prompts ride one boundary, in queue order, each attributed.
+  queuePrompt(h.store, { sessionId: sess.id, text: 'first', operator: 'ansh', at: T0 + 3, newId })
+  queuePrompt(h.store, { sessionId: sess.id, text: 'second', operator: 'maya', at: T0 + 4, newId })
+  const both = h.handlers.stop({ ...wire(sess.id) } as StopBody)
+  assert.equal(both.stopBlockReason, 'Operator ansh sent: first\nOperator maya sent: second')
+})
+
+test('stop_hook_active true routes the prompt into context instead — the block cap stays unreachable', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(h.store, { sessionId: sess.id, text: 'stop after this test passes', operator: 'ansh', at: T0 + 1, newId })
+
+  const res = h.handlers.stop({ ...wire(sess.id), stopHookActive: true } as StopBody)
+  assert.equal(res.stopBlockReason, undefined, 'a blocked-once stop was blocked again')
+  assert.match(res.context ?? '', /Operator ansh sent: stop after this test passes/)
+  assert.equal(h.store.state.prompts[0]?.deliveredVia, 'context')
+
+  // Still exactly once: a later plain stop has nothing left to deliver.
+  const later = h.handlers.stop({ ...wire(sess.id) } as StopBody)
+  assert.equal(later.stopBlockReason, undefined)
+  assert.ok(!(later.context ?? '').includes('Operator ansh sent:'))
+})
+
+test('mid-turn hooks deliver via context: post-tool-use, pre-tool-use and user-prompt-submit all relay attributed', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+
+  // PostToolUse.
+  queuePrompt(h.store, { sessionId: sess.id, text: 'via post', operator: 'ansh', at: T0 + 1, newId })
+  const post = h.handlers.postToolUse({ ...wire(sess.id), toolName: 'Edit', paths: [] } as never)
+  assert.match(post.context ?? '', /Operator ansh sent: via post/)
+  assert.equal(h.handlers.stop({ ...wire(sess.id) } as StopBody).stopBlockReason, undefined, 'delivered mid-turn, not again at stop')
+
+  // PreToolUse (platform dialect: rides additionalContext).
+  queuePrompt(h.store, { sessionId: sess.id, text: 'via pre', operator: 'ansh', at: T0 + 2, newId })
+  const pre = h.handlers.preToolUse({
+    session_id: sess.id,
+    cwd: '/repo',
+    tool_name: 'Edit',
+    tool_input: { file_path: '/repo/src/a.ts' },
+  }) as { hookSpecificOutput?: { additionalContext?: string } }
+  assert.match(pre.hookSpecificOutput?.additionalContext ?? '', /Operator ansh sent: via pre/)
+
+  // UserPromptSubmit.
+  queuePrompt(h.store, { sessionId: sess.id, text: 'via ups', operator: 'ansh', at: T0 + 3, newId })
+  const ups = h.handlers.userPromptSubmit({ session_id: sess.id, prompt: 'hi' }) as {
+    hookSpecificOutput?: { additionalContext?: string }
+  }
+  assert.match(ups.hookSpecificOutput?.additionalContext ?? '', /Operator ansh sent: via ups/)
+
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+})
+
+test('a session-start that merely NAMES the session does not consume its prompt; its own clone does', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(h.store, { sessionId: sess.id, text: 'waiting for the real clone', operator: 'ansh', at: T0 + 1, newId })
+  // Drain the queue-time record notice so the next assertions see only the relay.
+  h.handlers.postToolUse({ ...wire(sess.id), toolName: 'Edit', paths: [] } as never)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0, 'postToolUse already delivered — reset the fixture')
+
+  queuePrompt(h.store, { sessionId: sess.id, text: 'second wave', operator: 'ansh', at: T0 + 2, newId })
+  const impostor = h.handlers.sessionStart({ ...sessionBody(sess.id, 'Maya') })
+  assert.ok(!(impostor.context ?? '').includes('Operator ansh sent:'), 'naming the session took its prompt')
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1, 'the prompt was consumed by an unauthenticated POST')
+
+  const own = h.handlers.sessionStart({ ...sessionBody(sess.id, 'Maya'), machineToken: 'token-a' })
+  assert.match(own.context ?? '', /Operator ansh sent: second wave/)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+})
+
+test('prompt lifecycle survives the WAL: queued and delivered replay to the same state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-prompt-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(store, { sessionId: sess.id, text: 'delivered before the restart', operator: 'ansh', at: T0 + 1, newId })
+  queuePrompt(store, { sessionId: sess.id, text: 'still pending at the restart', operator: 'ansh', at: T0 + 2, newId })
+  const delivery = deliverPrompts(store, { sessionId: sess.id, hook: 'stop', at: T0 + 3 })
+  assert.ok(delivery.stopBlockReason?.includes('delivered before the restart'))
+  // Both were pending at the boundary, so both delivered; queue a third that stays pending.
+  queuePrompt(store, { sessionId: sess.id, text: 'queued after delivery', operator: 'maya', at: T0 + 4, newId })
+  wal.close()
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
+  assert.deepEqual(j(replayed.state.prompts), j(store.state.prompts))
+  assert.equal(replayed.state.prompts.filter((p) => p.delivered).length, 2)
+  assert.equal(pendingPrompts(replayed.state, sess.id).length, 1)
+  assert.equal(replayed.state.prompts.find((p) => !p.delivered)?.operator, 'maya')
+})

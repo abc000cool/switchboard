@@ -11,8 +11,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Notice, NoticeSeverity } from '../../src/types.ts'
-import { boardKey, serverNow, fmtClock, useNow, type SnapshotFrame } from './model.ts'
-import { buildGraph } from './graph.ts'
+import { boardKey, fetchWhoami, fmtClock, opToken, serverNow, useNow, type SnapshotFrame } from './model.ts'
+import { buildGraph, sessionNodeId } from './graph.ts'
 import { GraphSurface, type Insets } from './components/graph.tsx'
 import { TopBar, type PanelKey } from './components/topbar.tsx'
 import { Legend } from './components/legend.tsx'
@@ -21,7 +21,9 @@ import { ActivityFeed } from './components/feed.tsx'
 import { NotificationsPanel } from './components/notifications.tsx'
 import { FlashZone } from './components/flash.tsx'
 import { RoomLine } from './components/roomline.tsx'
-import { roomSummary } from './readouts.ts'
+import { SessionDrawer } from './components/drawer.tsx'
+import { latestActivity, roomSummary } from './readouts.ts'
+import type { OperatorTier } from './session.ts'
 
 const FLASH_KINDS = new Set<Notice['kind']>(['overlap_denied', 'semantic_conflict', 'contract_proposed'])
 /** Total life of one flash, entrance and exit animations included (see .flash in board.css). */
@@ -85,6 +87,21 @@ function App() {
   )
   const [insets, setInsets] = useState<Insets>(BARE_INSETS)
   const [winW, setWinW] = useState(() => window.innerWidth)
+  // MULTIPLAYER §1: the op token in the hash decides the tier. `checking` until the hub
+  // answers whoami, so the drawer never claims control it has not proven.
+  const [tier, setTier] = useState<OperatorTier>(() => (opToken() === null ? { kind: 'view' } : { kind: 'checking' }))
+
+  useEffect(() => {
+    if (tier.kind !== 'checking') return
+    let stale = false
+    void fetchWhoami().then((operator) => {
+      if (stale) return
+      setTier(operator === null ? { kind: 'invalid' } : { kind: 'control', operator })
+    })
+    return () => {
+      stale = true
+    }
+  }, [tier.kind])
 
   useEffect(() => {
     const onResize = (): void => setWinW(window.innerWidth)
@@ -102,12 +119,14 @@ function App() {
 
   // Measured after commit so the panels that just mounted are the ones being measured;
   // the equality guard is what stops measure → setState → measure from looping.
+  // `focusNodeId` is a dependency because focusing a session mounts the drawer, which
+  // is itself a `.panel` the graph must slide out from under.
   useLayoutEffect(() => {
     setInsets((cur) => {
       const next = measureInsets(bannerUp, roomUp)
       return sameInsets(cur, next) ? cur : next
     })
-  }, [panels, winW, frame, bannerUp, roomUp])
+  }, [panels, winW, frame, bannerUp, roomUp, focusNodeId])
 
   useEffect(() => {
     // EventSource reconnects on its own after a drop; the hub answers every fresh
@@ -168,7 +187,12 @@ function App() {
       return next
     })
 
-  const drillId = focusNodeId !== null && focusNodeId.startsWith('s:') ? focusNodeId.slice(2) : null
+  // Focusing a session opens the session drawer (MULTIPLAYER §§1–3); it takes over the
+  // right edge, so the right-docked panels stand down while it is up — their toggle
+  // state survives and they return the moment the drawer closes.
+  const drawerSessionId = focusNodeId !== null && focusNodeId.startsWith('s:') ? focusNodeId.slice(2) : null
+  const drillId = drawerSessionId
+  const drawerUp = drawerSessionId !== null
 
   return (
     <div className={`board${bannerUp ? ' banner-up' : ''}`}>
@@ -178,13 +202,17 @@ function App() {
         nowSrv={nowSrv}
         focusId={focusNodeId}
         insets={insets}
+        tier={tier}
+        showLatest={!panels.has('feed')}
         onFocus={setFocusNodeId}
+        onToggleKey={() => togglePanel('legend')}
       />
 
       <TopBar
         snapshot={snapshot}
         graph={graph}
         open={panels}
+        tier={tier}
         onToggle={togglePanel}
         onAllOff={() => setPanels(new Set())}
       />
@@ -206,7 +234,7 @@ function App() {
 
       {panels.has('contracts') && <ContractPanel snapshot={snapshot} onFocusContract={setFocusNodeId} />}
       {panels.has('feed') && <ActivityFeed snapshot={snapshot} onFocusSession={setFocusNodeId} />}
-      {panels.has('notices') && (
+      {panels.has('notices') && !drawerUp && (
         <NotificationsPanel
           snapshot={snapshot}
           sevFilter={sevFilter}
@@ -224,7 +252,17 @@ function App() {
           onClearDrill={() => setFocusNodeId(null)}
         />
       )}
-      {panels.has('legend') && <Legend />}
+      {panels.has('legend') && !drawerUp && <Legend />}
+
+      {drawerSessionId !== null && (
+        <SessionDrawer
+          snapshot={snapshot}
+          sessionId={drawerSessionId}
+          nowSrv={nowSrv}
+          tier={tier}
+          onClose={() => setFocusNodeId(null)}
+        />
+      )}
 
       <FlashZone notice={flashes[0] ?? null} />
     </div>

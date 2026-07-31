@@ -26,9 +26,9 @@ import {
   truncate,
   type BoardSnapshot,
 } from '../model.ts'
+import { CONTROL_HINT, type OperatorTier } from '../session.ts'
 import { denialsForSession, denialsOnPath } from '../readouts.ts'
 import { placeCard } from '../labels.ts'
-
 
 /**
  * The card body scrolls, so anything a click reveals can open below the fold — a control
@@ -233,16 +233,32 @@ function DenialBlock({ snapshot, sessionId }: { snapshot: BoardSnapshot; session
   )
 }
 
-function SessionBody({
+/**
+ * The session's facts and per-session controls. Rendered in two places: the hover card
+ * (interactive=false, facts only) and the session drawer (interactive=true) — the drawer
+ * replaced the pinned session card when the conversation pane arrived (MULTIPLAYER §§1–3).
+ * Controls render at the control tier alone; the drawer states the view-tier fact once,
+ * so this body stays silent about what it is not showing.
+ */
+export function SessionBody({
   snapshot,
   sessionId,
   nowSrv,
   interactive,
+  tier,
+  compact,
 }: {
   snapshot: BoardSnapshot
   sessionId: string
   nowSrv: number
   interactive: boolean
+  tier: OperatorTier
+  /**
+   * The drawer at control tier: the header already names the machine and the
+   * conversation opens with the human's own prompt, so those two rows stand down and
+   * the space goes to the facts nothing else carries (lease TTL, divergence).
+   */
+  compact?: boolean
 }) {
   const s = snapshot.sessions[sessionId]
   if (!s) return <div className="card-empty">This session is no longer in the hub snapshot.</div>
@@ -252,25 +268,29 @@ function SessionBody({
   const task = s.currentTaskId ? snapshot.tasks[s.currentTaskId] : undefined
   const degraded = snapshot.hubHealth.degradedSessions.includes(sessionId)
   const level = divergenceLevel(s)
+  const controls = interactive && tier.kind === 'control'
   return (
     <>
-      <Row k="machine" v={`${s.machine} · ${s.agentKind}`} />
+      {!compact && <Row k="machine" v={`${s.machine} · ${s.agentKind}`} />}
       <Row k="status" v={`${s.status} · ${s.health.state.replace(/_/g, '-')}`} />
-      <Row k="task" v={task ? `${task.id} — ${task.title}` : 'no claimed task'} />
-      {s.lastPrompt !== '' && <div className="card-quote">“{truncate(s.lastPrompt, 180)}”</div>}
+      <Row k="task" v={task ? `${task.id} — ${task.title}` : 'none claimed'} />
+      {!compact && s.lastPrompt !== '' && <div className="card-quote">“{truncate(s.lastPrompt, 180)}”</div>}
       {paths.length > 0 ? (
-        <div className="card-paths">
-          {paths.slice(0, 6).map((p) => (
-            <div key={p} className="mono">
-              {p}
-            </div>
-          ))}
-          {paths.length > 6 && <div className="mono">+{paths.length - 6} more</div>}
-        </div>
+        <>
+          <Row k="holding" v={`${paths.length} file${paths.length === 1 ? '' : 's'} (leased)`} />
+          <div className="card-paths">
+            {paths.slice(0, 6).map((p) => (
+              <div key={p} className="mono">
+                {p}
+              </div>
+            ))}
+            {paths.length > 6 && <div className="mono">+{paths.length - 6} more</div>}
+          </div>
+        </>
       ) : (
-        <Row k="paths" v="no paths leased" />
+        <Row k="holding" v="no files (no live lease)" />
       )}
-      {soonest !== null && <Row k="lease TTL" v={`${fmtCountdown(soonest - nowSrv)} remaining`} />}
+      {soonest !== null && <Row k="holds them for" v={`${fmtCountdown(soonest - nowSrv)} (lease TTL)`} />}
       <div className={`card-diverge ${level}`}>
         <b>{s.sync.behindLive}</b> commits behind live · {fmtAgo(nowSrv - s.sync.lastPullAt)} since last pull
         {!s.sync.lastPullOk && <div>the last safe-point pull failed</div>}
@@ -282,8 +302,8 @@ function SessionBody({
         </div>
       )}
       {s.health.lastError !== undefined && <div className="card-note bad">{truncate(s.health.lastError, 160)}</div>}
-      {interactive && <ResyncControl sessionId={sessionId} humanName={s.humanName} />}
-      {interactive && (
+      {controls && <ResyncControl sessionId={sessionId} humanName={s.humanName} />}
+      {controls && (
         <OperatorActions>
           {paths.length > 0 ? (
             <ForceReleaseControl sessionId={sessionId} humanName={s.humanName} pathCount={paths.length} />
@@ -300,14 +320,17 @@ function TaskBody({
   snapshot,
   taskId,
   interactive,
+  tier,
 }: {
   snapshot: BoardSnapshot
   taskId: string
   interactive: boolean
+  tier: OperatorTier
 }) {
   const t = snapshot.tasks[taskId]
   if (!t) return <div className="card-empty">This task is no longer in the hub snapshot.</div>
   const claimant = t.claimedBy ? snapshot.sessions[t.claimedBy] : undefined
+  const control = tier.kind === 'control'
   return (
     <>
       <Row k="area" v={t.area} />
@@ -331,11 +354,18 @@ function TaskBody({
           <div>{truncate(t.handoffPacket, 420)}</div>
         </div>
       )}
-      {/* Only a green-synced task has commits on live to revert (revert.ts's guard). */}
-      {interactive && t.status === 'done' && t.liveSha !== undefined && <RevertControl taskId={t.id} />}
+      {/* Only a green-synced task has commits on live to revert (revert.ts's guard).
+          Revert moved to the control tier with the operator token (MULTIPLAYER §5), so
+          the view tier gets the stated fact where the button would be. */}
+      {interactive &&
+        t.status === 'done' &&
+        t.liveSha !== undefined &&
+        (control ? <RevertControl taskId={t.id} /> : <div className="card-note">{CONTROL_HINT}</div>)}
       {interactive && (
         <OperatorActions>
-          {t.status === 'done' ? (
+          {!control ? (
+            <div className="card-note">{CONTROL_HINT}</div>
+          ) : t.status === 'done' ? (
             <div className="card-note">
               {t.id} is done: its work is on {snapshot.repo.liveBranch}, so revert is what unmakes it — the revert
               commit goes through the build gate, and cancel touches no git at all.
@@ -397,11 +427,13 @@ function PathBody({
   repoPath,
   nowSrv,
   interactive,
+  tier,
 }: {
   snapshot: BoardSnapshot
   repoPath: string
   nowSrv: number
   interactive: boolean
+  tier: OperatorTier
 }) {
   const lease = leaseOnPath(snapshot, repoPath, nowSrv)
   const holder = lease ? snapshot.sessions[lease.sessionId] : undefined
@@ -427,7 +459,7 @@ function PathBody({
           )}
         </>
       ) : (
-        <Row k="lease" v="no live lease on this path" />
+        <Row k="held" v="free — nobody is editing it (no live lease)" />
       )}
       {denials.length > 0 && (
         <div className="card-denials">
@@ -438,7 +470,11 @@ function PathBody({
       {consumes.length > 0 && <Row k="consumes" v={consumes.map((c) => c.name).join(', ')} />}
       {interactive && lease && holder && (
         <OperatorActions>
-          <ForceReleaseControl sessionId={holder.id} humanName={holder.humanName} pathCount={holderPaths} />
+          {tier.kind === 'control' ? (
+            <ForceReleaseControl sessionId={holder.id} humanName={holder.humanName} pathCount={holderPaths} />
+          ) : (
+            <div className="card-note">{CONTROL_HINT}</div>
+          )}
         </OperatorActions>
       )}
     </>
@@ -454,6 +490,7 @@ export function FloatingCard({
   sr,
   viewport,
   interactive,
+  tier,
   onClose,
 }: {
   node: GraphNode
@@ -466,6 +503,7 @@ export function FloatingCard({
   sr: number
   viewport: { w: number; h: number }
   interactive: boolean
+  tier: OperatorTier
   onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
@@ -503,12 +541,14 @@ export function FloatingCard({
       </div>
       <div className="card-body">
         {node.kind === 'session' && (
-          <SessionBody snapshot={snapshot} sessionId={node.refId} nowSrv={nowSrv} interactive={interactive} />
+          <SessionBody snapshot={snapshot} sessionId={node.refId} nowSrv={nowSrv} interactive={interactive} tier={tier} />
         )}
-        {node.kind === 'task' && <TaskBody snapshot={snapshot} taskId={node.refId} interactive={interactive} />}
+        {node.kind === 'task' && (
+          <TaskBody snapshot={snapshot} taskId={node.refId} interactive={interactive} tier={tier} />
+        )}
         {node.kind === 'contract' && <ContractBody snapshot={snapshot} contractId={node.refId} nowSrv={nowSrv} />}
         {node.kind === 'path' && (
-          <PathBody snapshot={snapshot} repoPath={node.refId} nowSrv={nowSrv} interactive={interactive} />
+          <PathBody snapshot={snapshot} repoPath={node.refId} nowSrv={nowSrv} interactive={interactive} tier={tier} />
         )}
       </div>
     </div>

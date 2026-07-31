@@ -43,7 +43,8 @@
 // binding for a LAN-trust demo surface, not SaaS-grade auth — docs/SAAS_UPGRADE.md §3
 // still owns that.
 
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac } from 'node:crypto'
+import { secretMatches } from './http/capability.ts'
 
 /** Length of the derived key in base64url characters — 24 chars ≈ 144 bits. */
 const KEY_CHARS = 24
@@ -70,11 +71,9 @@ export type SessionIdentity = {
   matches: (sessionId: string, provided: string | undefined) => boolean
 }
 
-/** Length-safe constant-time compare; length inequality is not itself a secret. */
+/** Length-safe constant-time compare — the one shared comparison (http/capability.ts). */
 export function constantTimeEquals(a: string, b: string): boolean {
-  const left = Buffer.from(a, 'utf8')
-  const right = Buffer.from(b, 'utf8')
-  return left.length === right.length && timingSafeEqual(left, right)
+  return secretMatches(a, b)
 }
 
 export function fingerprintToken(secret: string, machineToken: string): string {

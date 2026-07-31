@@ -21,6 +21,7 @@ import { drainForSession, needsCompaction } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
+import { deliverPrompts } from '../prompts.ts'
 import type { SessionIdentity } from '../identity.ts'
 import { createTask } from '../tasks.ts'
 import { toDashboard, toSession } from '../routing.ts'
@@ -149,6 +150,12 @@ export function createHookHandlers(deps: HookDeps) {
   const latency = createLatencyWindow()
   const progress = createProgressTracker()
 
+  /** Notices first, then operator prompt relays: undefined when both are empty. */
+  function joinContext(drained: string | undefined, promptLines: string[]): string | undefined {
+    const joined = [drained, ...promptLines].filter(Boolean).join('\n')
+    return joined || undefined
+  }
+
   /**
    * Drain this session's pending notices, letting §17 compaction precede delivery:
    * a pile over the threshold is held for one hook while the compact job runs, and
@@ -221,7 +228,12 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
 
-      const additionalContext = drainWithCompaction(sessionId)
+      // A queued operator prompt rides this hook's context too (docs/MULTIPLAYER.md §3
+      // fallback 2): mid-turn is a legitimate delivery point, attributed by name.
+      const additionalContext = joinContext(
+        drainWithCompaction(sessionId),
+        deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
+      )
       const out: Record<string, unknown> = { hookEventName: 'PreToolUse' }
       if (result.decision !== 'allow') {
         // Spec-defer ships as deny with the queue-behind-lease facts (ARCHITECTURE §3b).
@@ -239,7 +251,10 @@ export function createHookHandlers(deps: HookDeps) {
       const sessionId = body.session_id ?? ''
       touchSession(store, sessionId, at)
       if (body.prompt) capturePrompt(store, sessionId, body.prompt, at)
-      const additionalContext = drainWithCompaction(sessionId)
+      const additionalContext = joinContext(
+        drainWithCompaction(sessionId),
+        deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
+      )
       return additionalContext
         ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
         : {}
@@ -278,6 +293,9 @@ export function createHookHandlers(deps: HookDeps) {
       const context = [
         buildSessionSeed(deps, session.id, authenticated),
         ownCall ? drainForSession(store, session.id, at).context : '',
+        // A prompt queued while the session was between registrations delivers here —
+        // but only to its own clone: a POST that merely names the session takes nothing.
+        ownCall ? deliverPrompts(store, { sessionId: session.id, hook: 'other', at }).contextLines.join('\n') : '',
       ]
         .filter(Boolean)
         .join('\n\n')
@@ -398,7 +416,10 @@ export function createHookHandlers(deps: HookDeps) {
       progress.observe(store, { sessionId: body.sessionId, now: at, newId })
 
       return {
-        context: drainWithCompaction(body.sessionId),
+        context: joinContext(
+          drainWithCompaction(body.sessionId),
+          deliverPrompts(store, { sessionId: body.sessionId, hook: 'other', at }).contextLines,
+        ),
         leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
         ...pullAdvice(deps, body.sessionId),
       }
@@ -437,8 +458,18 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
       deps.enqueue({ kind: 'semantic_sweep', payload: {} }) // §3 Tier 3 fires on Stop
+      // Turn boundary: the primary prompt-delivery point (docs/MULTIPLAYER.md §3).
+      // stop_hook_active true means this stop was already blocked once, so the prompt
+      // rides context instead — the consecutive-block cap stays unreachable from here.
+      const delivery = deliverPrompts(store, {
+        sessionId: body.sessionId,
+        hook: 'stop',
+        stopHookActive: body.stopHookActive,
+        at,
+      })
       return {
-        context: drainWithCompaction(body.sessionId),
+        ...(delivery.stopBlockReason ? { stopBlockReason: delivery.stopBlockReason } : {}),
+        context: joinContext(drainWithCompaction(body.sessionId), delivery.contextLines),
         leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
         ...pullAdvice(deps, body.sessionId),
       }

@@ -12,7 +12,9 @@
     --accent:#5eead4; --accent2:#818cf8; --glow:rgba(94,234,212,.14);
   }
   *{margin:0;padding:0;box-sizing:border-box}
-  html{scroll-behavior:smooth}
+  /* Smooth scrolling is enabled by JS after load: a deep link into the details
+     view must land instantly, not glide across four thousand pixels. */
+  html.smooth{scroll-behavior:smooth}
   body{
     background:var(--bg); color:var(--ink);
     font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
@@ -26,10 +28,25 @@
   header{display:flex;align-items:center;justify-content:space-between;padding:28px 0}
   .wordmark{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;letter-spacing:.2px}
   .mark{width:26px;height:26px;flex:none}
-  nav a{color:var(--dim);text-decoration:none;font-size:14px;border:1px solid var(--line);
+  nav.gh a{color:var(--dim);text-decoration:none;font-size:14px;border:1px solid var(--line);
     padding:7px 14px;border-radius:8px;transition:color .15s,border-color .15s}
-  nav a:hover{color:var(--ink);border-color:var(--faint)}
-  .hero{padding:64px 0 20px}
+  nav.gh a:hover{color:var(--ink);border-color:var(--faint)}
+
+  /* ---- tabs ---- */
+  .tabs-row{position:sticky;top:0;z-index:20;margin:0 -24px;padding:10px 24px;
+    background:rgba(11,14,20,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+  .tabs{display:inline-flex;gap:4px;border:1px solid var(--line);border-radius:10px;
+    padding:4px;background:var(--bg2)}
+  .tabs a{color:var(--dim);text-decoration:none;font-size:14px;font-weight:600;
+    padding:7px 18px;border-radius:7px;transition:color .15s,background .15s}
+  .tabs a:hover{color:var(--ink)}
+  .tabs a.active{color:var(--ink);background:var(--panel);box-shadow:inset 0 0 0 1px var(--line)}
+  .js .view{display:none}
+  .js .view.active{display:block}
+  /* without JS the two views stack; give the second a visible seam */
+  html:not(.js) #details{border-top:1px solid var(--line);margin-top:72px}
+
+  .hero{padding:56px 0 20px}
   .kicker{color:var(--accent);font-size:13px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;margin-bottom:18px}
   h1{font-size:clamp(30px,5.4vw,46px);line-height:1.14;font-weight:750;letter-spacing:-.02em;max-width:20ch}
   h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2));
@@ -77,7 +94,45 @@
     justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--faint);font-size:13.5px}
   footer a{color:var(--dim);text-decoration:none}
   footer a:hover{color:var(--ink)}
-  @media (max-width:560px){.hero{padding-top:40px}.pitch{font-size:16.5px}}
+
+  /* ---- details view ---- */
+  .d-head{padding:52px 0 8px}
+  .d-head h1{max-width:26ch}
+  .d-head .pitch{font-size:17px}
+  .toc{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px;margin:30px 0 8px}
+  .toc a{display:flex;gap:10px;align-items:baseline;padding:10px 12px;border:1px solid var(--line);
+    border-radius:10px;color:var(--dim);text-decoration:none;font-size:13.5px;line-height:1.4;
+    transition:color .15s,border-color .15s}
+  .toc a b{color:var(--accent);font:600 12px ui-monospace,"SF Mono",Menlo,Consolas,monospace;flex:none}
+  .toc a:hover{color:var(--ink);border-color:var(--faint)}
+  .d-sec{margin:72px 0 0;scroll-margin-top:72px}
+  .d-sec .kicker{font-size:12px;margin-bottom:10px}
+  .d-sec h3{font-size:clamp(21px,3vw,25px);font-weight:700;letter-spacing:-.015em;margin-bottom:14px;line-height:1.25}
+  .d-sec h4{font-size:16px;font-weight:650;margin:26px 0 8px}
+  .d-sec p{color:var(--dim);margin:0 0 14px;max-width:76ch}
+  .d-sec p strong,.d-sec li strong{color:var(--ink);font-weight:600}
+  .d-sec ul,.d-sec ol{margin:0 0 14px 20px;color:var(--dim);max-width:74ch}
+  .d-sec li{margin:6px 0}
+  .d-sec code,.fact code{font:.86em ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+    color:var(--ink);background:rgba(255,255,255,.045);border:1px solid var(--line);
+    padding:1px 6px;border-radius:6px;white-space:nowrap}
+  .fact{border-left:2px solid var(--accent);background:var(--bg2);border-radius:0 10px 10px 0;
+    padding:12px 16px;margin:0 0 14px;color:var(--dim);font-size:14px;max-width:72ch;font-style:italic}
+  .fact code{font-style:normal}
+  .tbl{overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin:4px 0 16px;background:var(--bg2)}
+  .tbl table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:600px}
+  .tbl th{text-align:left;color:var(--faint);font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;
+    padding:10px 14px;border-bottom:1px solid var(--line)}
+  .tbl td{padding:9px 14px;border-bottom:1px solid var(--line);color:var(--dim);vertical-align:top;line-height:1.5}
+  .tbl tr:last-child td{border-bottom:none}
+  .tbl td b{color:var(--ink);font-weight:600}
+  .tbl td code{font:.92em ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:var(--ink);
+    background:rgba(255,255,255,.045);border:1px solid var(--line);padding:1px 5px;border-radius:5px;white-space:nowrap}
+  .d-end{margin:72px 0 64px;display:flex;gap:16px;flex-wrap:wrap;align-items:center;color:var(--faint);font-size:14px}
+  .d-end a{color:var(--dim);text-decoration:none;border:1px solid var(--line);padding:8px 16px;border-radius:9px}
+  .d-end a:hover{color:var(--ink);border-color:var(--faint)}
+  @media (max-width:700px){.d-sec code,.fact code{white-space:normal;overflow-wrap:anywhere}}
+  @media (max-width:560px){.hero{padding-top:36px}.pitch{font-size:16.5px}.d-head{padding-top:36px}}
 </style>
 </head>
 <body>
@@ -95,8 +150,17 @@
       </svg>
       Switchboard
     </div>
-    <nav><a href="https://github.com/abc000cool/roster">GitHub &nearr;</a></nav>
+    <nav class="gh"><a href="https://github.com/abc000cool/roster">GitHub &nearr;</a></nav>
   </header>
+
+  <div class="tabs-row">
+    <nav class="tabs" aria-label="Page views">
+      <a href="#overview" data-tab="overview" class="active" aria-current="true">Overview</a>
+      <a href="#details" data-tab="details">Details</a>
+    </nav>
+  </div>
+
+  <main id="overview" class="view active">
 
   <section class="hero">
     <div class="kicker">Multiplayer coding agents</div>
@@ -109,6 +173,7 @@
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="#quickstart">Get started</a>
+      <a class="btn btn-ghost" href="#details">Read the details</a>
       <a class="btn btn-ghost" href="https://github.com/abc000cool/roster">View the code</a>
     </div>
   </section>
@@ -140,7 +205,7 @@
     </div>
   </section>
 
-  <section id="quickstart">
+  <section id="quickstart" style="scroll-margin-top:72px">
     <h2>Quickstart</h2>
     <div class="quick">
       <div class="quick-bar"><span>terminal</span><button class="copy" id="copy">Copy</button></div>
@@ -162,6 +227,579 @@
     </div>
   </section>
 
+  </main>
+
+  <section id="details" class="view" aria-label="Details">
+
+  <div class="d-head">
+    <div class="kicker">The details</div>
+    <h1>What Switchboard actually does, <em>and how</em></h1>
+    <p class="pitch">
+      The overview says what Switchboard is for. This is the long version — the
+      primitives, the architecture, the failure handling, and the limits — written
+      for a technical reader deciding whether the design holds up. Where something
+      is deliberately not built, it says so.
+    </p>
+    <nav class="toc" aria-label="Sections">
+      <a href="#d-problem"><b>01</b> The problem, and the claim</a>
+      <a href="#d-leases"><b>02</b> Scope leases &amp; two speeds</a>
+      <a href="#d-conflicts"><b>03</b> Three tiers of conflict</a>
+      <a href="#d-sync"><b>04</b> The hybrid sync layer</a>
+      <a href="#d-contracts"><b>05</b> Contract negotiation</a>
+      <a href="#d-notices"><b>06</b> The notice system</a>
+      <a href="#d-control"><b>07</b> The multiplayer control plane</a>
+      <a href="#d-board"><b>08</b> The board</a>
+      <a href="#d-reliability"><b>09</b> Reliability &amp; degradation</a>
+      <a href="#d-limits"><b>10</b> Honest limits</a>
+    </nav>
+  </div>
+
+  <section class="d-sec" id="d-problem">
+    <div class="kicker">01 · The problem</div>
+    <h3>Parallel agents are solved on one machine. Parallel <em>people's</em> agents are not.</h3>
+    <p>
+      Running several coding agents on one laptop, for one person, is a solved problem.
+      The unsolved one is a team: N agents across M people's machines, all writing to the
+      same repository. That setup fails in two distinct ways. The obvious one is
+      <strong>collision</strong> — two agents editing the same file, discovered as a merge
+      conflict after both have finished. The expensive one is <strong>integration
+      debt</strong> — an agent building for an hour against a snapshot of the repo that no
+      longer exists, making decisions on top of code a teammate's agent already changed,
+      and discovering all of it at push time.
+    </p>
+    <p>
+      The claim, in one sentence: <strong>Switchboard runs N agents across M people's
+      machines, on one repo, keeps them continuously in sync, and the work fits together
+      while it's being built — not at the end.</strong>
+    </p>
+    <p>
+      The design philosophy behind everything below is one line: <strong>real-time for
+      information, task-boundary for bytes.</strong> Agents learn about relevant changes
+      the instant they happen; they receive the actual code only at stable, build-verified
+      moments. Continuous awareness, stable ground to build on.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-leases">
+    <div class="kicker">02 · The core primitive</div>
+    <h3>Scope leases, and the two-speed architecture behind them</h3>
+    <p>
+      A <strong>scope lease</strong> is an exclusive, time-limited, hub-granted right for
+      one session to modify a set of paths. Leases are created without being requested:
+      an agent edits a file, the <code>PreToolUse</code> hook fires before the edit lands,
+      and the hub either creates a lease and stays silent or refuses and explains. The
+      agent experiences coordination as a property of the repo, not a protocol it must
+      follow — enforcement never depends on the agent cooperating, knowing Switchboard
+      exists, or being a well-behaved model.
+    </p>
+    <ul>
+      <li><strong>Created</strong> implicitly on first edit to an unclaimed path, or pre-leased
+        when a task is claimed (a task's <code>suggestedPaths</code> come with it).</li>
+      <li><strong>Refreshed</strong> on every subsequent edit by the same session (the TTL —
+        10 minutes by default — resets).</li>
+      <li><strong>Expired</strong> when the TTL lapses with no activity: paths free automatically
+        and any claimed task returns to the open pool.</li>
+      <li><strong>Released</strong> early via the <code>hub_release_scope</code> tool — which is
+        also what triggers a sync when the task is done.</li>
+      <li><strong>Deferred</strong> when an edit is queued behind a blocking lease instead of
+        being refused outright (section 03).</li>
+    </ul>
+    <p>
+      Why the lock matters more than it looks: leases guarantee that no two sessions ever
+      hold the same file at the same time, which means every automated merge downstream is
+      over <strong>disjoint file sets</strong> and is therefore always clean. The lock
+      system is what makes continuous sync safe — no merge engine required.
+    </p>
+    <h4>The lock is dumb and instant; the intelligence runs behind it</h4>
+    <p>
+      A model call inside a blocking hook costs seconds per edit; multiplied across every
+      edit from every agent, that is an unusable product. So the architecture splits into
+      two speeds. The <strong>fast path</strong> runs inside <code>PreToolUse</code>,
+      synchronously, before the edit is allowed: resolve the session, test the paths
+      against every held lease, grant / refresh / defer / deny, attach any queued notices
+      within budget. Pure in-memory lookups — no model, no disk, no awaits.
+    </p>
+    <p>
+      The <strong>slow path</strong> is an async queue behind it, where everything
+      intelligent lives: collision adjudication, semantic conflict detection, contract
+      drift analysis, stale-context detection, the post-sync integration check, notice
+      compaction, handoff packets. Results are delivered on the <em>next</em> hook the
+      relevant session fires. Nothing on the slow path ever adds latency to an edit —
+      permission is separated from judgment.
+    </p>
+    <p>
+      Latency, honestly: the sub-50ms budget is <strong>hub processing time</strong>.
+      End-to-end, a gated edit also pays process spawn for the parallel local guard
+      (~50–80ms) plus HTTP round-trip — the target is under 300ms on a LAN. And the
+      hub-side number is measured rather than asserted: every fast-path decision lands in
+      a fixed 512-sample ring, percentiles are computed on read, and the p95 is
+      permanently on the board's top rail and on <code>/healthz</code>. If it is not
+      comfortably under 50ms, that is the claim failing, not the network.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-conflicts">
+    <div class="kicker">03 · Conflict handling</div>
+    <h3>Three tiers, from a deterministic lock to a model-only catch</h3>
+    <h4>Tier 1 — prevention, deterministic</h4>
+    <p>
+      An edit overlapping a held lease is denied — with a factual reason that carries
+      everything the denied agent needs to re-plan on its own: who holds the path, on
+      which machine, until when, what their recorded intent is, which sibling paths are
+      free, and which tasks are open and unassigned. Fast path only, no model, no human.
+    </p>
+    <p class="fact">
+      "This path is leased by Maya's session on <code>maya-mbp</code> until 14:32. Her
+      recorded intent: refactor the cart reducer. <code>cart/selectors.ts</code> is not
+      leased. T-07 is open and unassigned."
+    </p>
+    <h4>Tier 2 — coupling and sequencing</h4>
+    <p>
+      When two workstreams are genuinely coupled, a lock just serializes them, and
+      serialization is not coordination. Two mechanisms handle coupling. <strong>Contract
+      drift warnings:</strong> a lease granted over a path that <em>defines</em> a
+      registered contract queues notices for every session holding a consumer path — two
+      agents in different files, about to break each other, warned before it happens.
+      This is the failure git cannot see. <strong>Defer over deny:</strong> when a
+      <code>dependsOn</code> edge or a shared contract links the two tasks, the edit is
+      queued behind the blocking lease instead of refused; when that lease releases, the
+      deferred session receives a sequencing notice carrying the new contract shape.
+      Refusal becomes ordered handoff.
+    </p>
+    <p>
+      A platform honesty note: Claude Code's <code>PreToolUse</code> supports
+      allow / deny / ask — there is no native "defer". A deferred edit is therefore
+      delivered as a deny whose reason states the queue facts, while the hub records the
+      deferred edit and fires the sequencing notice the moment the blocking lease frees.
+      The <em>ask</em> option is deliberately not used: it would page the human, which is
+      exactly what defer exists to avoid.
+    </p>
+    <h4>Tier 3 — the conflict that shares no file</h4>
+    <p>
+      One model call over every active session's last prompt, recorded intent, and held
+      paths asks: which pairs of these workstreams will produce incompatible results
+      <strong>even where they touch no common file?</strong> The canonical example: agent
+      A's intent is "add optimistic cart update", agent B's is "add a loading spinner to
+      add-to-cart". Different files. No lease overlap. A guaranteed fight over the same
+      interaction state. Only a model can catch this. It fires on <code>Stop</code>, on
+      lease grant, and after every sync (where the same question is pointed at
+      just-merged code plus everyone's in-flight intents), and is cached by intent-set
+      hash so unchanged workstreams never re-trigger a call. Without a model key this
+      tier is skipped entirely — no keyword-guess false positives.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-sync">
+    <div class="kicker">04 · Sync</div>
+    <h3>The hybrid sync layer: micro-commits, task boundaries, and a gate</h3>
+    <p>
+      What it kills: the agent that works for an hour against a stale snapshot and
+      reworks everything at push time. Contract <em>information</em> streams to agents in
+      real time (sections 03 and 05); <em>code</em> moves automatically at task
+      boundaries, build-verified and conflict-free by construction. Per-edit code sync is
+      deliberately not built — pulling half-finished work breaks other agents' builds
+      mid-task, and the information layer already covers awareness.
+    </p>
+    <h4>Micro-commits</h4>
+    <p>
+      Every agent edit becomes a git commit on a session-local work branch
+      (<code>switchboard/&lt;sid&gt;</code>), made by an async <code>PostToolUse</code>
+      hook that never blocks the edit, with a structured message attributing the session.
+      The branch is pushed best-effort after each commit, so the hub can sync from origin
+      without ever pulling from an agent's machine. Micro-commits are what make the rest
+      cheap: line-level attribution, precisely delimited revert ranges, exact handoff
+      diffs, and a directly measurable "commits behind".
+    </p>
+    <h4>Task-boundary sync</h4>
+    <p>
+      Sync triggers when a session finishes a task (<code>hub_release_scope</code> with
+      the task done), claims its next task (claiming is a boundary — the old task syncs
+      first), or asks for a resync. <strong>Never on a timer, never mid-task.</strong>
+      The hub's own clone fetches origin — refusing to merge while origin is still behind
+      the session's last reported micro-commit — candidate-merges the session branch onto
+      the shared live branch (<code>switchboard/live</code>), and runs the build gate.
+    </p>
+    <p>
+      <strong>The build gate</strong> runs the repo's build and test commands against the
+      candidate merge, with a timeout and one automatic retry on a red run or a timeout.
+      Green: the work lands as one squashed, attributed commit, the live branch is
+      pushed, every session gets a one-line <code>sync_event</code> (files, contracts
+      touched, task completed), the task flips done, and its commit range and handoff
+      packet are stored. Red: the merge is held, the task stays in progress, the lease is
+      retained, and the author's session receives the failure output verbatim — nobody
+      else ever sees the broken state. <strong>The live branch is green by
+      construction.</strong>
+    </p>
+    <p>
+      <strong>Auto-pull:</strong> every other clone fetches and rebases onto live at its
+      next safe point — between tool calls, never mid-edit. The invariant that makes this
+      safe: the set of paths a session has locally modified is exactly its held lease
+      set, and lease sets are mutually exclusive, so the rebase touches disjoint files
+      and cannot conflict. Renames and deletes count as edits to both old and new paths,
+      so they cannot slip around the invariant. A failed pull flips that session's card
+      to a degraded badge and never retries mid-edit; the agent keeps working on its held
+      paths, which remain safe by construction.
+    </p>
+    <h4>Revert</h4>
+    <p>
+      One command — <code>hub_revert_session_task</code>, or a confirmed button on the
+      board — undoes everything one agent did on one task: a range revert over its
+      micro-commits, pushed through the same build gate as any sync. The task returns to
+      open, the lease frees, a finding tells the room what was reverted and why, and
+      stale-context flags fire at any session that had already built on the reverted
+      code. Two limits, stated plainly: revert is task-granular, not per-edit; and it
+      cannot un-read code — an agent that saw the reverted code retains the memory of it,
+      which is exactly why the flag accompanies every revert.
+    </p>
+    <h4>Divergence</h4>
+    <p>
+      Each session's card shows how many commits its clone is behind live and the time
+      since its last successful pull. When a sync lands, the numbers converge back to
+      zero on screen — a glance, not a guess.
+    </p>
+    <p>
+      One honest dependency: the sync engine has no timer. Merges happen when a model
+      calls <code>hub_release_scope</code> or claims its next task — which is why
+      <code>switchboard init</code> commits a marked CLAUDE.md section telling the repo's
+      agents when to claim and when to release. That section is load-bearing, not
+      decorative: a repo whose agents never release never merges.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-contracts">
+    <div class="kicker">05 · Contracts</div>
+    <h3>Agree on the interface before either side writes code</h3>
+    <p>
+      The contract registry is <strong>derived, not seeded</strong>: a lightweight parse
+      over export statements, HTTP route definitions, component props, and env vars runs
+      at hub startup and again after every sync, producing each contract with its
+      defining file and consumer files. Nobody maintains a registry by hand.
+    </p>
+    <p>
+      The negotiation inverts the usual failure. Instead of the frontend reacting to
+      backend changes after they land, both sides converge on the shape first and build
+      to it in parallel:
+    </p>
+    <ol>
+      <li><strong>Proposal.</strong> An agent about to define a contract declares its shape —
+        explicitly via <code>hub_propose_contract</code>, or implicitly when the hub sees a
+        lease granted over a defining path that other sessions' tasks touch.</li>
+      <li><strong>Broadcast.</strong> The contract goes to <code>proposed</code> and notices route
+        to every session whose claimed task consumes or co-defines it, stated as facts with
+        a settling deadline.</li>
+      <li><strong>Response.</strong> Consumers can start building against the proposed shape
+        immediately, or push back via <code>hub_respond_contract</code> — "T-02 also requires a
+        quantity field on the response." Pushback re-broadcasts; if the parties disagree,
+        the adjudicator weighs in asynchronously.</li>
+      <li><strong>Settling.</strong> The proposal flips to <code>agreed</code> when the window
+        closes (60–90 seconds) or when every currently-active session whose task touches
+        the contract has had a hook fire — whichever comes first. <strong>Silence is
+        consent;</strong> nobody is parked waiting on a laptop that isn't open.</li>
+      <li><strong>Implementation.</strong> When the defining code lands through a build-gated
+        sync, the contract flips to <code>implemented</code>. A later change re-enters at
+        <code>proposed</code> with a version bump: <code>proposed → agreed → implemented →
+        changed</code>.</li>
+    </ol>
+    <p>
+      <strong>Late joiners</strong> inherit settled state as fact: the SessionStart seed
+      carries the full contract registry with lifecycle states, so everything agreed or
+      implemented arrives as established ground truth — like a human joining after
+      standup and reading the notes. Open proposals are joinable inside the remaining
+      window. Changing a settled contract requires a change proposal through the same
+      machinery — never a unilateral edit, because peers may have already written code
+      against it. And an agent that edits a definer file <em>without</em> a handshake
+      automatically opens an implicit proposal: rogue drift folds back into the
+      negotiation instead of bypassing it.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-notices">
+    <div class="kicker">06 · Communication</div>
+    <h3>The notice system: facts only, a hard budget, two audiences</h3>
+    <p>
+      The hub talks to agents, and that is its own discipline: <strong>every agent-facing
+      string is a factual statement of state</strong> — no commands, no second person, no
+      policy language. The concrete reason: imperative out-of-band text reads as a
+      prompt-injection attempt, and the agent surfaces it to its human instead of acting
+      on it. "Do not edit this file" gets shown to the user; "This file is leased by
+      Maya's session until 14:32" triggers a re-plan. State first, options as facts,
+      conclusion left to the agent. This rule is enforced by a unit test that scans every
+      agent-facing string module for imperative patterns.
+    </p>
+    <h4>Fourteen kinds</h4>
+    <div class="tbl"><table>
+      <tr><th>Kind</th><th>Fires when</th><th>Routed to</th></tr>
+      <tr><td><code>overlap_denied</code></td><td>a Tier-1 denial</td><td>the denied session + dashboard</td></tr>
+      <tr><td><code>semantic_conflict</code></td><td>Tier 3 or the post-sync check finds incompatible workstreams</td><td>both affected sessions + the flash zone</td></tr>
+      <tr><td><code>contract_proposed</code></td><td>a handshake or change proposal opens</td><td>every definer/consumer session</td></tr>
+      <tr><td><code>contract_changed</code></td><td>contract drift, or a lifecycle flip</td><td>consumer sessions</td></tr>
+      <tr><td><code>sequencing</code></td><td>a defer resolves, a handoff packet lands, a dependency unblocks</td><td>the dependent session</td></tr>
+      <tr><td><code>sync_event</code></td><td>a sync lands, a pull completes, a revert lands</td><td>all sessions (one line) + dashboard</td></tr>
+      <tr><td><code>stale_context</code></td><td>a session's assumptions are invalidated by a sync or revert</td><td>the affected session</td></tr>
+      <tr><td><code>peer_disconnected</code> / <code>peer_reconnected</code></td><td>a session goes stale/gone, or returns</td><td>dashboard always; sessions whose tasks or contracts depend on the peer</td></tr>
+      <tr><td><code>agent_error</code></td><td>API errors, repeated tool failures, retry loops</td><td>dashboard always; dependent sessions only</td></tr>
+      <tr><td><code>finding</code></td><td>an agent flags something relevant to others</td><td>targeted: a session, everyone touching a path, or the room</td></tr>
+      <tr><td><code>help_wanted</code></td><td>an agent declares itself blocked</td><td>the blocking-lease holder, or the area owner</td></tr>
+      <tr><td><code>progress</code></td><td>task status, inferred from edit counts and build signals — never self-reported</td><td>dashboard only</td></tr>
+      <tr><td><code>info</code></td><td>everything else</td><td>dashboard; sessions only if targeted</td></tr>
+    </table></div>
+    <h4>The push budget</h4>
+    <p>
+      The push channel into an agent's context is platform-capped, and overflow silently
+      degrades — so the budget is engineered, not hoped for. <strong>Hard budget: 4,000
+      characters per response, asserted in code.</strong> Over-budget content is dropped
+      whole by priority, never truncated mid-sentence, and every drop is logged. Priority
+      ordering means a blocking notice always gets through; deduplication by (kind,
+      related session, contract) means the same warning never ships twice, newest wins.
+      Four or more pending notices are compacted on the slow path into one paragraph
+      under 800 characters. Anything that still doesn't fit collapses to a one-line
+      pointer — and the agent pulls the full detail with <code>hub_get_notices</code>.
+      Hooks are the budget-constrained push channel; the MCP surface (12
+      <code>hub_*</code> tools over Streamable HTTP — board state, contracts, claims,
+      releases, notes, findings, help requests, resync, revert) is the unlimited pull
+      channel.
+    </p>
+    <h4>Two-audience routing</h4>
+    <p>
+      <strong>The dashboard gets everything.</strong> Firehose — humans filter visually,
+      and it costs zero agent context. <strong>Agents get only what is actionable for
+      their current task.</strong> Every notice is filtered against the receiving
+      session's held paths, claimed task, dependency edges, and consumed contracts before
+      it enters the push queue — a deterministic lookup over the graphs, no model call. A
+      frontend agent doesn't hear that a fixture agent had one API timeout; it absolutely
+      hears that the backend agent it depends on disconnected mid-task. Without this
+      rule, "lots of status" and the 4,000-character budget are at war; with it, the
+      system gets to be chatty <em>and</em> safe. Progress notices can never enter an
+      agent's budget at all — dashboard-only, throttled, asserted by test.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-control">
+    <div class="kicker">07 · Multiplayer</div>
+    <h3>The control plane: watch any agent, steer any agent, from one screen</h3>
+    <p>
+      The board stops being only a window. It is the place a human watches every agent's
+      conversation and steers any of them — from one screen, across machines. Because
+      driving someone's agent is not the same as watching it, access splits into two
+      tiers with two different credentials:
+    </p>
+    <div class="tbl"><table>
+      <tr><th>Tier</th><th>Credential</th><th>What it can do</th></tr>
+      <tr><td><b>view</b></td><td>the board key in the URL hash — the projector link</td>
+        <td>the graph, tasks, contracts, notices, activity, plus the two original
+        window-side controls (a note to the room, a resync nudge). No transcripts.</td></tr>
+      <tr><td><b>control</b></td><td>a per-human operator token added to the hash</td>
+        <td>everything above, plus read a session's conversation, send it a prompt, and
+        use force-release / cancel / revert.</td></tr>
+    </table></div>
+    <p>
+      The rationale for a second credential: the board key is designed to be projected
+      into a room. Anything that can drive an agent on someone else's laptop must not be
+      readable off a wall. Operator tokens are minted per human on the hub machine
+      (<code>switchboard-hub operator add ansh</code>), stored only as sha256 hashes —
+      never in hub state, never in a board snapshot — and every control action appends an
+      audit entry naming the operator.
+    </p>
+    <h4>Watching a conversation</h4>
+    <p>
+      Each session's resident daemon tails that session's own transcript and posts
+      <strong>projected turns</strong>, never raw lines: role, capped text, and tool uses
+      as a name plus a target. Thinking blocks are dropped entirely, and tool results are
+      reduced to ok/failed plus a size — the raw transcript carries file contents,
+      command output, and whatever secrets passed through, and none of that needs to
+      leave the machine for the feature to work. The hub keeps a bounded ring of 200
+      turns per session, outside the board snapshot, served only to the control tier
+      while a session panel is open. A repo can opt out entirely with
+      <code>"transcripts": false</code> in its config.
+    </p>
+    <h4>Steering an agent</h4>
+    <p>
+      A prompt typed on the board becomes the agent's next instruction, delivered through
+      what the platform actually offers: at a turn boundary via the documented Stop-hook
+      continuation mechanism, or mid-turn as attached context between tool calls. Either
+      way it arrives attributed by name — <em>"Operator Ansh sent: …"</em>. That
+      attribution is load-bearing: the hub itself never issues an imperative (section
+      06), but a human's instruction, relayed as that human's words, is honest. Ended
+      sessions are not faked — the panel states the session ended and shows the command
+      to resume it.
+    </p>
+    <p>
+      And nothing is silent: an agent whose work is steered is told, factually, what a
+      human did to it — a delivered prompt, a force-release, a revert — with the
+      operator's name, and every action lands in the activity feed. Silent remote control
+      of a running agent is the kind of thing that makes a tool untrustworthy.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-board">
+    <div class="kicker">08 · The board</div>
+    <h3>A graph, not lanes — because the room asks what is coupled to what</h3>
+    <p>
+      The first board was the obvious one: a lane per session. It was built, and
+      replaced, because lanes answer "who is busy" while the question a room actually
+      asks is "what is coupled to what". The dependency between two tasks, the contract
+      two sessions are negotiating, the file a denial just fought over — those are
+      <em>edges</em>, and a lane layout has nowhere to put an edge. So the board is a
+      force-directed map of live hub state.
+    </p>
+    <section class="board">
+    <figure>
+      <img src="board.png" width="1760" height="990" loading="lazy"
+        alt="The Switchboard board: a dark force-directed graph of sessions, tasks, contracts and leased files, with a red dashed conflict edge between two sessions, floating panels for contracts, activity and notifications, and a top rail showing the measured fast-path p95.">
+      <figcaption>
+        Reading the map: <b>discs</b> are sessions (one color per human — pulsing while
+        active, dashed when stale), <b>rounded squares</b> are tasks, <b>diamonds</b> are
+        contracts moving through their lifecycle, <b>pills</b> are leased files. Edges
+        are claims, dependencies, held leases, and contract defines/consumes; the
+        <b>red dashed edge</b> is a conflict, and it fades ~25 seconds after the notice
+        that created it — the map shows collisions happening, not permanent scars.
+      </figcaption>
+    </figure>
+    </section>
+    <ul>
+      <li><strong>State is never conveyed by color alone.</strong> Shape carries kind and a
+        short badge word carries state, so the board survives a projector and a
+        colorblind viewer.</li>
+      <li><strong>The graph derivation is pure</strong> — snapshot in, nodes and edges out, no
+        DOM, no ambient clock — so the whole model is unit-testable and a given snapshot
+        always yields the same graph. The physics anneals and then <em>sleeps</em>: a
+        settled board schedules no animation frames and costs the projector machine
+        nothing.</li>
+      <li><strong>Two coordinate spaces.</strong> Glyphs and edges zoom like a map; labels are
+        placed in screen space at a fixed pixel size and are never drawn over a node.
+        Legibility does not degrade with zoom.</li>
+      <li><strong>Panels float over the map</strong> — activity feed, notifications with a
+        severity filter and the note box, contracts, legend — and the graph refits itself
+        into the space that is left. A denial, semantic conflict, or contract proposal
+        takes over a large flash region for three seconds, readable from the back of the
+        room. The top rail carries the repo, live build status, and the measured
+        fast-path p95.</li>
+      <li><strong>Controls live on the cards</strong>: pause-and-resync on a session, confirmed
+        revert-with-reason on a done task, and the operator escape hatches behind the same
+        two-click confirm-and-reason pattern.</li>
+    </ul>
+    <p>
+      Access is a capability link, no login: the hub prints
+      <code>http://&lt;host&gt;:&lt;port&gt;/board#k=&lt;key&gt;</code> at start. The key
+      rides the URL <em>hash</em>, so the page load that fetches the bundle never carries
+      it; the SPA passes it on the event stream and actions, compared in constant time.
+      The static bundle itself is served ungated because it contains only the UI — no
+      state flows without the key.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-reliability">
+    <div class="kicker">09 · Reliability</div>
+    <h3>Fail open, degrade in tiers</h3>
+    <p>
+      HTTP hooks fail open by platform design: if the hub is unreachable, the edit
+      proceeds, and that cannot be turned off. Switchboard's position is that this is the
+      correct default — <strong>a coordination plane sitting in the write path of every
+      edit must never be able to brick a team.</strong> So enforcement degrades in tiers
+      rather than vanishing:
+    </p>
+    <div class="tbl"><table>
+      <tr><th>Tier</th><th>Mechanism</th><th>Active when</th><th>Guarantee</th></tr>
+      <tr><td><b>L0</b></td><td>HTTP hook to the live hub</td><td>normal</td>
+        <td>authoritative: real-time leases, notices, adjudication, sync</td></tr>
+      <tr><td><b>L1</b></td><td>local lease-snapshot cache + command hook</td><td>hub unreachable</td>
+        <td>denies edits to paths known held within the last 90 seconds; never grants,
+        only denies or stays silent</td></tr>
+      <tr><td><b>L2</b></td><td>git pre-commit guard</td><td>always</td>
+        <td>refuses a commit containing changes to another session's leased paths</td></tr>
+    </table></div>
+    <p>
+      L0 and L1 run in parallel on the same <code>PreToolUse</code> event; the platform's
+      precedence rule (deny beats allow) means either can block with zero extra wiring.
+      The cache is seeded at session start and refreshed after every edit, so it is never
+      more than one edit stale — and a cache older than 90 seconds is treated as
+      untrustworthy and fails open. Bounded degradation, honestly stated. Every hook
+      carries an explicit short timeout, so a wedged hub degrades to L1 instead of
+      freezing an agent; and <code>PreToolUse</code> fires even under
+      <code>--dangerously-skip-permissions</code>, so a hook deny survives permission
+      bypass.
+    </p>
+    <p>
+      <strong>Sync under failure:</strong> with the hub down, task-boundary syncs simply
+      don't trigger. Sessions keep working on their held paths, micro-commits accumulate
+      locally, leases hold via L1, and syncs flush when the hub returns.
+      <strong>Availability loss costs freshness, never correctness.</strong>
+    </p>
+    <p>
+      <strong>Sessions and state:</strong> heartbeats and hook traffic walk each session
+      through active → idle → stale → gone. At stale, dependents get a
+      <code>peer_disconnected</code> notice; at gone, leases free and in-progress tasks
+      return to the pool with their micro-commits preserved — the branch survives, so the
+      work doesn't vanish with the laptop. On the hub side, every state mutation is
+      appended to a write-ahead log and replayed on restart, with ids and timestamps
+      passed as parameters so replay is deterministic.
+    </p>
+  </section>
+
+  <section class="d-sec" id="d-limits">
+    <div class="kicker">10 · Honest limits</div>
+    <h3>What is deliberately not built, and where the edges are</h3>
+    <h4>Non-goals</h4>
+    <ul>
+      <li><strong>Not a merge engine.</strong> Git still merges; leases just guarantee the merges
+        are trivial. No CRDTs, no operational transforms, no semantic diffing of code.</li>
+      <li><strong>Not per-edit code sync.</strong> Real-time bytes reintroduce the
+        half-finished-code problem the build gate exists to prevent. Real-time is for
+        information; task boundaries are for code.</li>
+      <li><strong>Not a sandbox.</strong> Agents write to real working trees.</li>
+      <li><strong>No auth, no roles, no multi-repo</strong> in the current scope — and
+        <code>switchboard/live</code> merges back to <code>main</code> by a human pull
+        request, on the team's schedule. The hub stops at live on purpose.</li>
+    </ul>
+    <h4>Contention thrash</h4>
+    <p>
+      Many agents on a small, dense codebase produce a denial storm: refused,
+      re-planning, colliding again. Defer-over-deny and the contract handshake reduce it;
+      they do not eliminate it. Until finer-grained leases or contention-aware dispatch
+      exist, Switchboard is more valuable on a large codebase with wide separation than
+      on a small one with dense coupling.
+    </p>
+    <h4>Enforcement is advisory</h4>
+    <p>
+      The tier ladder narrows the window; it is not a hard guarantee. A clone with a
+      custom git hooks path bypasses the pre-commit tier, and files changed by shell
+      commands are attributed after the fact by the micro-commit hook rather than
+      pre-gated — bounded honesty over false precision. Hard enforcement via permission
+      rules is a roadmap item, opt-in.
+    </p>
+    <h4>False denials are measured, not denied</h4>
+    <p>
+      File-level leases refuse some work that would have been safe — two workstreams
+      merely co-located in one file. Rather than pretend otherwise, every Tier-1 denial
+      is logged with both sides' intents, the adjudicator's verdict (incompatible vs.
+      co-located) is attached when it lands, and an offline report computes the
+      false-denial rate over the log. That number decides whether symbol-level lease
+      granularity is the next investment.
+    </p>
+    <h4>Security posture: demo-grade, and stated</h4>
+    <p>
+      The hook endpoints trust the LAN. MCP identity is a per-session key derived from
+      the clone's machine token, published only into that session's own context, and dead
+      the moment the session ends — so a key that leaks out of a context window cannot be
+      re-armed. The board needs its capability key, the control plane needs a per-human
+      operator token, and secrets are stored hashed or derived, never raw. The honest
+      limit: anyone who can read an agent's context window can act as that session while
+      it lives, and anyone on the LAN can reach the hook surface. That is demo-grade by
+      declared scope, not an oversight — the path to per-session auth is written down in
+      the repo (<code>docs/SAAS_UPGRADE.md</code>) and deliberately not built into this
+      version. Revert, likewise, cannot erase memory: a session that read since-reverted
+      code retains it, and the stale-context flag mitigates but cannot fully cure.
+    </p>
+  </section>
+
+  <div class="d-end">
+    <a href="#overview">&larr; Back to overview</a>
+    <a href="https://github.com/abc000cool/roster">Read the code &nearr;</a>
+    <span>The spec, architecture doc, and operations runbook in the repo carry the full detail.</span>
+  </div>
+
+  </section>
+
   <footer>
     <div>Switchboard — coordination for coding agents.</div>
     <div><a href="https://github.com/abc000cool/roster">github.com/abc000cool/roster</a></div>
@@ -169,15 +807,43 @@
 
 </div>
 <script>
-  document.getElementById('copy').addEventListener('click',function(){
-    var t=document.getElementById('cmds').innerText.split('\n')
-      .filter(function(l){return l.indexOf('$')===0})
-      .map(function(l){return l.slice(2)}).join('\n');
-    navigator.clipboard.writeText(t).then(function(){
-      var b=document.getElementById('copy');b.textContent='Copied';
-      setTimeout(function(){b.textContent='Copy'},1400);
-    });
-  });
+  (function(){
+    document.documentElement.classList.add('js');
+    var views={overview:document.getElementById('overview'),details:document.getElementById('details')};
+    var tabs=Array.prototype.slice.call(document.querySelectorAll('.tabs a'));
+    function show(name){
+      for(var k in views){views[k].classList.toggle('active',k===name);}
+      tabs.forEach(function(t){
+        var on=t.getAttribute('data-tab')===name;
+        t.classList.toggle('active',on);
+        if(on){t.setAttribute('aria-current','true');}else{t.removeAttribute('aria-current');}
+      });
+    }
+    function activate(hash){
+      var id=(hash||'').replace(/^#/,'');
+      var target=id?document.getElementById(id):null;
+      var name=(target&&views.details.contains(target))?'details':'overview';
+      show(name);
+      if(target&&target!==views.overview&&target!==views.details){target.scrollIntoView();}
+      else if(id==='overview'||id==='details'){window.scrollTo(0,0);}
+    }
+    window.addEventListener('hashchange',function(){activate(location.hash);});
+    activate(location.hash);
+    function armSmooth(){requestAnimationFrame(function(){document.documentElement.classList.add('smooth');});}
+    if(document.readyState==='complete'){armSmooth();}
+    else{window.addEventListener('load',armSmooth);}
+
+    var copy=document.getElementById('copy');
+    if(copy){copy.addEventListener('click',function(){
+      var t=document.getElementById('cmds').innerText.split('\n')
+        .filter(function(l){return l.indexOf('$')===0})
+        .map(function(l){return l.slice(2)}).join('\n');
+      navigator.clipboard.writeText(t).then(function(){
+        copy.textContent='Copied';
+        setTimeout(function(){copy.textContent='Copy'},1400);
+      });
+    });}
+  })();
 </script>
 </body>
 </html>

@@ -50,7 +50,10 @@ import {
   releaseTargetId,
   type NodePress,
 } from '../pointer.ts'
-import type { BoardSnapshot } from '../model.ts'
+import { fmtClock, laneColor, type BoardSnapshot } from '../model.ts'
+import { latestActivity } from '../readouts.ts'
+import { sessionNodeId } from '../graph.ts'
+import type { OperatorTier } from '../session.ts'
 import { FloatingCard } from './card.tsx'
 
 const MIN_ZOOM = 0.25
@@ -248,14 +251,22 @@ export function GraphSurface({
   nowSrv,
   focusId,
   insets,
+  tier,
+  showLatest,
   onFocus,
+  onToggleKey,
 }: {
   graph: Graph
   snapshot: BoardSnapshot
   nowSrv: number
   focusId: string | null
   insets: Insets
+  tier: OperatorTier
+  /** False while the activity panel is open — the pill would repeat its top row. */
+  showLatest: boolean
   onFocus: (nodeId: string | null) => void
+  /** The mini-key pill opens the full "how to read the map" panel. */
+  onToggleKey: () => void
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
@@ -604,13 +615,16 @@ export function GraphSurface({
   const CASED: ReadonlySet<EdgeKind> = new Set<EdgeKind>(['claims', 'depends'])
   const conflicts = drawn.filter((d) => d.kind === 'conflict')
 
+  // A focused session opens the session drawer (app.tsx) rather than a pinned card, so
+  // only the other kinds pin here; hover cards still cover every kind.
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
-  if (focusNode) cardNodes.push({ node: focusNode, interactive: true })
+  if (focusNode && focusNode.kind !== 'session') cardNodes.push({ node: focusNode, interactive: true })
   if (hoverId !== null && hoverId !== focusId) {
     const hovered = nodeById.get(hoverId)
     if (hovered) cardNodes.push({ node: hovered, interactive: false })
   }
+  const latest = showLatest ? latestActivity(snapshot) : null
 
   return (
     <div className="graph-wrap" ref={wrapRef}>
@@ -786,8 +800,14 @@ export function GraphSurface({
         <div className="graph-empty">
           <div className="graph-empty-title">No sessions have registered with this hub.</div>
           <div className="graph-empty-sub">
-            Nodes appear here as sessions register, tasks are claimed, leases are taken, and contracts are parsed from{' '}
-            {snapshot.repo.liveBranch}.
+            This board is a live map of the coding agents working in <b>{snapshot.repo.name}</b> — who is active,
+            which files they hold, what is blocked, and what just changed. It fills in as sessions join.
+          </div>
+          <div className="graph-empty-next">
+            A teammate joins by cloning the repo and starting <code className="mono">claude</code> in it — the
+            session registers itself and appears here. (First time on a repo:{' '}
+            <code className="mono">switchboard init --hub {typeof window === 'undefined' ? '<hub-url>' : window.location.origin}</code>{' '}
+            once, committed, wires the whole team.)
           </div>
           {/* The wait is the one moment nothing is competing for the screen, so the empty
               board spends it teaching the four shapes the full one is made of. */}
@@ -815,30 +835,72 @@ export function GraphSurface({
         </div>
       )}
 
-      {/* Instructions for handling nodes are noise on a board that has none. */}
-      <div className="graph-hint" hidden={graph.nodes.length === 0}>
-        <span className="hint-text">drag a node to pin it · double-click to release · drag the background to pan · wheel to zoom</span>
-        {/* A double-click is a gesture with no affordance: if it misses, or the pointer
-            never finds the glyph again, this is the way back out of a frozen layout. */}
-        {pinned > 0 && (
+      {/* The bottom rail: what the shapes mean (always on — a key nobody has to find),
+          the pointer gestures, and the newest change. Hidden on an empty board, whose
+          own state teaches the shapes with nothing competing for the screen. */}
+      <div
+        className="bottom-rail"
+        style={{ left: insets.left + 12, right: insets.right + 12 }}
+        hidden={graph.nodes.length === 0}
+      >
+        <button
+          className="pill key-pill"
+          onClick={onToggleKey}
+          title="Shape = what it is · word = its state · colour = whose it is. Opens the full key."
+        >
+          {/* The words are spans so the rail's container query can drop them whole
+              when a drawer squeezes the row — glyphs never clip mid-run. */}
+          <span className="key-glyph">●</span> <span className="key-word">person</span>{' '}
+          <span className="key-glyph">■</span> <span className="key-word">task</span>{' '}
+          <span className="key-glyph">◆</span> <span className="key-word">contract</span>{' '}
+          <span className="key-glyph">▭</span> <span className="key-word">file</span>
+          <span className="key-more">key</span>
+        </button>
+        <div className="pill graph-hint">
+          <span className="hint-text">drag a node to pin · double-click to release · wheel to zoom</span>
+          {/* A double-click is a gesture with no affordance: if it misses, or the pointer
+              never finds the glyph again, this is the way back out of a frozen layout. */}
+          {pinned > 0 && (
+            <button
+              className="btn ghost"
+              onClick={() => {
+                if (releaseAllPins(bodiesRef.current.values()) > 0) wake()
+              }}
+            >
+              release {pinned} pin{pinned === 1 ? '' : 's'}
+            </button>
+          )}
           <button
             className="btn ghost"
             onClick={() => {
-              if (releaseAllPins(bodiesRef.current.values()) > 0) wake()
+              userMovedRef.current = false
+              fit()
             }}
           >
-            release {pinned} pin{pinned === 1 ? '' : 's'}
+            fit
           </button>
+        </div>
+        {latest !== null ? (
+          <button
+            className="pill latest-pill"
+            title={latest.text}
+            onClick={() => {
+              if (latest.sessionId !== undefined) onFocus(sessionNodeId(latest.sessionId))
+            }}
+          >
+            <span className="latest-k">last</span>
+            <span className="latest-t mono">{fmtClock(latest.at)}</span>
+            {latest.sessionId !== undefined && snapshot.sessions[latest.sessionId] !== undefined && (
+              <span className="latest-who" style={{ color: laneColor(snapshot, latest.sessionId) }}>
+                {snapshot.sessions[latest.sessionId]?.humanName}
+              </span>
+            )}
+            <span className="latest-text">{latest.text}</span>
+          </button>
+        ) : (
+          // Keeps the flex row balanced so the gesture pill stays centred.
+          <span className="pill-spacer" />
         )}
-        <button
-          className="btn ghost"
-          onClick={() => {
-            userMovedRef.current = false
-            fit()
-          }}
-        >
-          fit
-        </button>
       </div>
 
       {cardNodes.map(({ node, interactive }) => {
@@ -850,6 +912,7 @@ export function GraphSurface({
             node={node}
             snapshot={snapshot}
             nowSrv={nowSrv}
+            tier={tier}
             sx={p.x}
             sy={p.y}
             // The card clears the hit circle, not the glyph: covering the hit circle is

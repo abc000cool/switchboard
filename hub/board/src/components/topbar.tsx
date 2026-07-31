@@ -12,27 +12,66 @@
 
 import type { BoardSnapshot } from '../model.ts'
 import type { Graph } from '../graph.ts'
+import type { OperatorTier } from '../session.ts'
 import { denialTally, fastPathReadout } from '../readouts.ts'
 
 export type PanelKey = 'feed' | 'notices' | 'contracts' | 'legend'
+
+/**
+ * Which credential this page is running on (MULTIPLAYER §1), always stated: a control
+ * link names its operator — every action is attributed to that name — and a view link
+ * says it is one, so nobody discovers the difference by pressing a dead control.
+ */
+function TierChip({ tier }: { tier: OperatorTier }) {
+  if (tier.kind === 'control') {
+    return (
+      <span
+        className="chip tier-control"
+        title="This link carries your operator token. Prompts and controls act in this name, and the affected session is told it."
+      >
+        controlling as <b>{tier.operator}</b>
+      </span>
+    )
+  }
+  if (tier.kind === 'invalid') {
+    return (
+      <span
+        className="chip tier-invalid"
+        title="The &op= token in this URL is not one this hub recognises, so this page has view access only."
+      >
+        ▲ op token rejected
+      </span>
+    )
+  }
+  return (
+    <span
+      className="chip tier-view prio-2"
+      title="This link carries the board key alone: the live map, without conversations or controls. An operator token (&op= in the URL) adds them."
+    >
+      view-only
+    </span>
+  )
+}
 
 const PANEL_LABELS: Record<PanelKey, string> = {
   feed: 'activity',
   notices: 'notices',
   contracts: 'contracts',
-  legend: 'legend',
+  legend: 'key',
 }
 
 export function TopBar({
   snapshot,
   graph,
   open,
+  tier,
   onToggle,
   onAllOff,
 }: {
   snapshot: BoardSnapshot
   graph: Graph
   open: ReadonlySet<PanelKey>
+  tier: OperatorTier
   onToggle: (key: PanelKey) => void
   onAllOff: () => void
 }) {
@@ -86,6 +125,7 @@ export function TopBar({
         </span>
       </div>
       <div className="topbar-right">
+        {tier.kind !== 'checking' && <TierChip tier={tier} />}
         {(Object.keys(PANEL_LABELS) as PanelKey[]).map((key) => (
           <button
             key={key}

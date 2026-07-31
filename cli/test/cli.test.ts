@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,6 +23,13 @@ import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.
 import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
 import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
 import { clock, mcpRegistrationIncomplete, mcpToolsFromNextSession } from '../src/strings.ts'
+import {
+  projectTranscriptLine,
+  tailTranscriptFile,
+  TRANSCRIPT_BATCH_MAX,
+  TRANSCRIPT_TARGET_CAP,
+  TRANSCRIPT_TEXT_CAP,
+} from '../src/transcript.ts'
 
 const pkgRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distCli = path.join(pkgRoot, 'dist', 'switchboard.mjs')
@@ -643,6 +650,8 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.ok(ignore.includes('.switchboard/local.json'))
     assert.ok(ignore.includes('.switchboard/*.pid'))
     assert.ok(ignore.includes('.switchboard/cache.json'))
+    // The pump lock must never be swept into a Bash micro-commit.
+    assert.ok(ignore.includes('.switchboard/transcript.lock'))
     // .mcp.json is committed on purpose: it is the only MCP registration the FIRST
     // session in a fresh clone can see, and it holds no secret.
     assert.ok(!ignore.includes('.mcp.json'))
@@ -1558,6 +1567,699 @@ describe('switchboard reset', () => {
       assert.match(r.stderr, /not initialized/)
     } finally {
       rmSync(bare, { recursive: true, force: true })
+    }
+  })
+})
+
+/* --------------------- transcript projection + streaming ------------------- */
+
+/**
+ * Records with the exact shapes real platform transcripts carry
+ * (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl, verified 2026-07-30):
+ * queue-operation, attachment, user (string content and tool_result blocks),
+ * assistant (thinking / text / tool_use blocks) and last-prompt. The MUST-NOT-
+ * LEAVE markers stand in for the private material each record kind carries;
+ * the projection tests assert none of them ever appears in a projected turn.
+ */
+function transcriptFixtureRecords(cwd: string, sessionId: string): Record<string, unknown>[] {
+  const base = {
+    parentUuid: null as string | null,
+    isSidechain: false,
+    userType: 'external',
+    cwd,
+    sessionId,
+    version: '2.1.34',
+    gitBranch: `switchboard/${sessionId.slice(0, 8)}`,
+  }
+  return [
+    {
+      type: 'queue-operation',
+      operation: 'enqueue',
+      content: 'QUEUE-OP-MUST-NOT-LEAVE',
+      sessionId,
+      timestamp: '2026-07-30T10:00:00.000Z',
+    },
+    {
+      ...base,
+      type: 'attachment',
+      uuid: 'u-att-1',
+      timestamp: '2026-07-30T10:00:01.000Z',
+      attachment: { type: 'queued-command', content: 'ATTACHMENT-MUST-NOT-LEAVE' },
+    },
+    {
+      ...base,
+      type: 'user',
+      uuid: 'u-1',
+      promptId: 'p-1',
+      permissionMode: 'default',
+      timestamp: '2026-07-30T10:00:02.000Z',
+      message: { role: 'user', content: 'Fix the cart total rounding bug' },
+    },
+    {
+      ...base,
+      type: 'assistant',
+      uuid: 'a-1',
+      requestId: 'req_1',
+      effort: 'medium',
+      timestamp: '2026-07-30T10:00:03.000Z',
+      message: {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-x',
+        content: [
+          { type: 'thinking', thinking: 'THINKING-MUST-NOT-LEAVE probably bankers rounding', signature: 'EqQBCkgIBBAB==' },
+          { type: 'text', text: 'The rounding happens in cart.ts.' },
+          { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: path.join(cwd, 'src', 'cart.ts') } },
+        ],
+      },
+    },
+    {
+      ...base,
+      type: 'user',
+      uuid: 'u-2',
+      promptId: 'p-1',
+      sourceToolAssistantUUID: 'a-1',
+      timestamp: '2026-07-30T10:00:04.000Z',
+      toolUseResult: 'TOOL-RESULT-MUST-NOT-LEAVE',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: [{ type: 'text', text: 'TOOL-RESULT-MUST-NOT-LEAVE const stripeKey = "sk-live-1234"' }],
+          },
+        ],
+      },
+    },
+    {
+      ...base,
+      type: 'assistant',
+      uuid: 'a-2',
+      requestId: 'req_2',
+      effort: 'medium',
+      timestamp: '2026-07-30T10:00:05.000Z',
+      message: {
+        id: 'msg_2',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-x',
+        content: [{ type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'npm test -- ' + 'x'.repeat(150) } }],
+      },
+    },
+    {
+      ...base,
+      type: 'assistant',
+      uuid: 'a-3',
+      requestId: 'req_3',
+      effort: 'medium',
+      timestamp: '2026-07-30T10:00:06.000Z',
+      message: {
+        id: 'msg_3',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-x',
+        content: [{ type: 'text', text: 'y'.repeat(TRANSCRIPT_TEXT_CAP + 300) }],
+      },
+    },
+    { type: 'last-prompt', sessionId, leafUuid: 'a-3', lastPrompt: 'LAST-PROMPT-MUST-NOT-LEAVE' },
+  ]
+}
+
+const FIXTURE_MARKERS = [
+  'QUEUE-OP-MUST-NOT-LEAVE',
+  'ATTACHMENT-MUST-NOT-LEAVE',
+  'THINKING-MUST-NOT-LEAVE',
+  'TOOL-RESULT-MUST-NOT-LEAVE',
+  'sk-live-1234',
+  'LAST-PROMPT-MUST-NOT-LEAVE',
+]
+
+describe('transcript projection and tailing', () => {
+  const ROOT = path.join(os.tmpdir(), 'swb-fixture-root')
+  const lines = transcriptFixtureRecords(ROOT, 'sess-fixture-0001').map((r) => JSON.stringify(r))
+
+  test('projection keeps role, capped text and tool targets — thinking and tool_result never leave', () => {
+    const turns = lines
+      .map((l) => projectTranscriptLine(l, ROOT, 42))
+      .filter((t): t is NonNullable<typeof t> => t !== null)
+
+    // Only the user/assistant records that project to something: the string-content
+    // user turn, the thinking+text+tool assistant turn, the Bash tool-only turn and
+    // the long-text turn. The tool_result-only user record projects to NOTHING.
+    assert.equal(turns.length, 4)
+    assert.deepEqual(
+      turns.map((t) => t.role),
+      ['user', 'assistant', 'assistant', 'assistant'],
+    )
+
+    const serialized = JSON.stringify(turns)
+    for (const marker of FIXTURE_MARKERS) {
+      assert.ok(!serialized.includes(marker), `${marker} leaked into the projection`)
+    }
+
+    assert.equal(turns[0]!.text, 'Fix the cart total rounding bug')
+    assert.equal(turns[0]!.at, Date.parse('2026-07-30T10:00:02.000Z'))
+
+    assert.equal(turns[1]!.text, 'The rounding happens in cart.ts.')
+    assert.deepEqual(turns[1]!.tools, [{ name: 'Read', target: 'src/cart.ts' }]) // repo-relative
+
+    const bash = turns[2]!.tools[0]!
+    assert.equal(bash.name, 'Bash')
+    assert.equal(bash.target!.length, TRANSCRIPT_TARGET_CAP + 1) // capped + ellipsis
+    assert.ok(bash.target!.endsWith('…'))
+
+    assert.equal(turns[3]!.text.length, TRANSCRIPT_TEXT_CAP + 1)
+    assert.ok(turns[3]!.text.endsWith('…'))
+    assert.equal(turns[3]!.truncated, true)
+    assert.equal(turns[1]!.truncated, undefined) // only set when capping happened
+  })
+
+  test('a file_path outside the repo is reduced to its basename', () => {
+    const rec = {
+      type: 'assistant',
+      timestamp: '2026-07-30T10:00:07.000Z',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/home/someone/.aws/credentials' } }],
+      },
+    }
+    const turn = projectTranscriptLine(JSON.stringify(rec), ROOT, 42)
+    assert.ok(turn)
+    assert.deepEqual(turn.tools, [{ name: 'Read', target: 'credentials' }])
+  })
+
+  test('tail consumes only complete lines; a resumed tail continues seq with no duplicates', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'swb-tail-'))
+    const file = path.join(dir, 'session.jsonl')
+    try {
+      // Records 0..4 complete, record 5 (the Bash tool turn) cut mid-line.
+      const splitLine = lines[5]!
+      writeFileSync(file, lines.slice(0, 5).join('\n') + '\n' + splitLine.slice(0, 40))
+
+      const t1 = tailTranscriptFile(file, { offset: 0, seq: 0 }, ROOT, 42)
+      assert.deepEqual(
+        t1.turns.map((t) => t.seq),
+        [1, 2],
+      )
+      assert.ok(!JSON.stringify(t1.turns).includes('Bash'), 'the partial line must not be consumed')
+
+      // The completed line plus the rest of the file arrives.
+      appendFileSync(file, splitLine.slice(40) + '\n' + lines.slice(6).join('\n') + '\n')
+      const t2 = tailTranscriptFile(file, t1.state, ROOT, 42)
+      assert.deepEqual(
+        t2.turns.map((t) => t.seq),
+        [3, 4],
+      )
+      const all = [...t1.turns, ...t2.turns]
+      assert.equal(all.filter((t) => JSON.stringify(t.tools).includes('Bash')).length, 1) // split record exactly once
+      const seqs = all.map((t) => t.seq)
+      assert.equal(new Set(seqs).size, seqs.length, 'no duplicate seq across tails')
+
+      // Fully consumed: another tail with the final state yields nothing.
+      const t3 = tailTranscriptFile(file, t2.state, ROOT, 42)
+      assert.deepEqual(t3.turns, [])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a malformed line is skipped; records around it survive', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'swb-tail-bad-'))
+    const file = path.join(dir, 'session.jsonl')
+    try {
+      writeFileSync(file, lines[2] + '\n' + 'this is {not json\n' + lines[3] + '\n')
+      const t = tailTranscriptFile(file, { offset: 0, seq: 0 }, ROOT, 42)
+      assert.deepEqual(
+        t.turns.map((x) => x.seq),
+        [1, 2],
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a replaced (smaller) file restarts from byte zero with seq still rising', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'swb-tail-repl-'))
+    const file = path.join(dir, 'session.jsonl')
+    try {
+      writeFileSync(file, lines[2] + '\n' + lines[3] + '\n')
+      const t1 = tailTranscriptFile(file, { offset: 0, seq: 0 }, ROOT, 42)
+      assert.equal(t1.state.seq, 2)
+      writeFileSync(file, lines[2] + '\n') // strictly smaller than the consumed offset
+      const t2 = tailTranscriptFile(file, t1.state, ROOT, 42)
+      assert.deepEqual(
+        t2.turns.map((x) => x.seq),
+        [3],
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a missing transcript file yields no turns and an unchanged state', () => {
+    const state = { offset: 7, seq: 3 }
+    const t = tailTranscriptFile(path.join(os.tmpdir(), 'swb-does-not-exist.jsonl'), state, ROOT, 42)
+    assert.deepEqual(t.turns, [])
+    assert.deepEqual(t.state, state)
+  })
+})
+
+describe('transcript streaming (heartbeat daemon) and operator prompt delivery', () => {
+  let repo: string
+  let transcriptDir: string
+  let tfile: string
+  let hub: Awaited<ReturnType<typeof startMockHub>>
+  const responses = new Map<string, unknown>()
+  const SID = 'sess-transcr-0001'
+  const fixtureLines = () => transcriptFixtureRecords(repo, SID).map((r) => JSON.stringify(r))
+
+  function spawnHeartbeat() {
+    return spawn(
+      process.execPath,
+      [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(process.pid)],
+      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+    )
+  }
+
+  const transcriptPosts = (from = 0) => hub.requests.slice(from).filter((q) => q.path === '/v1/hooks/transcript')
+
+  before(async () => {
+    hub = await startMockHub(responses)
+    repo = makeRepo()
+    transcriptDir = mkdtempSync(path.join(os.tmpdir(), 'swb-transcripts-'))
+    tfile = path.join(transcriptDir, `${SID}.jsonl`)
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(transcriptDir, { recursive: true, force: true })
+  })
+
+  test('session-start persists transcript_path into local.json', async () => {
+    responses.set('/v1/hooks/session-start', {})
+    const r = await runHook(repo, 'session-start', {
+      session_id: SID,
+      cwd: repo,
+      hook_event_name: 'SessionStart',
+      transcript_path: tfile,
+    })
+    assert.equal(r.status, 0, r.stderr)
+    killHeartbeat(repo)
+    const local = readJson(path.join(repo, '.switchboard', 'local.json'))
+    assert.equal(local.transcriptPath, tfile)
+    assert.equal(local.lastSessionId, SID)
+  })
+
+  test('the daemon tails, projects and batches turns; nothing private leaves; seq survives appends', async () => {
+    const lines = fixtureLines()
+    writeFileSync(tfile, lines.join('\n') + '\n')
+    const mark = hub.requests.length
+    const child = spawnHeartbeat()
+    try {
+      await waitFor(() => transcriptPosts(mark).length > 0)
+      const first = transcriptPosts(mark)[0]!
+
+      // Exact wire shape (docs/MULTIPLAYER.md §2): machine-token auth, no extras.
+      const local = readJson(path.join(repo, '.switchboard', 'local.json'))
+      assert.deepEqual(Object.keys(first.body).sort(), ['cloneId', 'machineToken', 'sessionId', 'turns'])
+      assert.equal(first.body.sessionId, SID)
+      assert.equal(first.body.cloneId, local.cloneId)
+      assert.equal(first.body.machineToken, local.machineToken)
+      assert.deepEqual(
+        first.body.turns.map((t: any) => t.seq),
+        [1, 2, 3, 4],
+      )
+
+      // The backlog grows past one batch: 30 more user turns arrive at once.
+      const extra = []
+      for (let i = 0; i < 30; i++) {
+        extra.push(
+          JSON.stringify({
+            type: 'user',
+            uuid: `u-x${i}`,
+            timestamp: '2026-07-30T10:01:00.000Z',
+            sessionId: SID,
+            message: { role: 'user', content: `follow-up ${i}` },
+          }),
+        )
+      }
+      appendFileSync(tfile, extra.join('\n') + '\n')
+      await waitFor(() => {
+        const turns = transcriptPosts(mark).flatMap((q) => q.body.turns as any[])
+        return turns.length === 34
+      })
+
+      const posts = transcriptPosts(mark)
+      assert.ok(posts.length >= 2, 'a 30-turn backlog cannot fit one batch')
+      for (const p of posts) assert.ok(p.body.turns.length <= TRANSCRIPT_BATCH_MAX)
+      const seqs = posts.flatMap((q) => (q.body.turns as any[]).map((t) => t.seq))
+      assert.deepEqual(
+        seqs,
+        Array.from({ length: 34 }, (_, i) => i + 1),
+        'monotonic seq, no duplicates, across appends and batches',
+      )
+
+      // Not one byte of the private material crossed the wire.
+      const everything = JSON.stringify(posts)
+      for (const marker of FIXTURE_MARKERS) {
+        assert.ok(!everything.includes(marker), `${marker} leaked to the hub`)
+      }
+
+      // The acked tail position is persisted for daemon restarts.
+      await waitFor(() => {
+        const l = readJson(path.join(repo, '.switchboard', 'local.json'))
+        return l.transcriptTail?.seq === 34
+      })
+      const persisted = readJson(path.join(repo, '.switchboard', 'local.json')).transcriptTail
+      assert.deepEqual(persisted, { sessionId: SID, offset: statSync(tfile).size, seq: 34 })
+    } finally {
+      child.kill('SIGKILL')
+      rmSync(path.join(repo, '.switchboard', 'heartbeat.pid'), { force: true })
+    }
+  })
+
+  test('a restarted daemon resumes from the acked offset — no re-sent turns', async () => {
+    const mark = hub.requests.length
+    const child = spawnHeartbeat()
+    try {
+      // New content written while no daemon was running.
+      appendFileSync(
+        tfile,
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-after-restart',
+          timestamp: '2026-07-30T10:02:00.000Z',
+          sessionId: SID,
+          message: { role: 'user', content: 'after the restart' },
+        }) + '\n',
+      )
+      await waitFor(() => transcriptPosts(mark).length > 0)
+      const turns = transcriptPosts(mark).flatMap((q) => q.body.turns as any[])
+      assert.deepEqual(
+        turns.map((t) => [t.seq, t.text]),
+        [[35, 'after the restart']],
+      )
+    } finally {
+      child.kill('SIGKILL')
+      rmSync(path.join(repo, '.switchboard', 'heartbeat.pid'), { force: true })
+    }
+  })
+
+  test('"transcripts": false disables projection entirely while heartbeats continue', async () => {
+    const configFile = path.join(repo, '.switchboard', 'config.json')
+    const config = readJson(configFile)
+    writeFileSync(configFile, JSON.stringify({ ...config, transcripts: false }))
+    appendFileSync(
+      tfile,
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-optout',
+        timestamp: '2026-07-30T10:03:00.000Z',
+        sessionId: SID,
+        message: { role: 'user', content: 'this must not be projected' },
+      }) + '\n',
+    )
+    const mark = hub.requests.length
+    const child = spawnHeartbeat()
+    try {
+      await waitFor(() => hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/heartbeat').length >= 3)
+      assert.equal(transcriptPosts(mark).length, 0, 'opted out — nothing may reach /v1/hooks/transcript')
+    } finally {
+      child.kill('SIGKILL')
+      rmSync(path.join(repo, '.switchboard', 'heartbeat.pid'), { force: true })
+      writeFileSync(configFile, JSON.stringify(config))
+    }
+  })
+
+  test('stop relays an operator prompt as a block and passes stop_hook_active through', async () => {
+    responses.set('/v1/hooks/stop', { stopBlockReason: 'Operator Ansh sent: run the failing test before continuing.' })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', {
+      session_id: SID,
+      cwd: repo,
+      hook_event_name: 'Stop',
+      stop_hook_active: false,
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), {
+      decision: 'block',
+      reason: 'Operator Ansh sent: run the failing test before continuing.',
+    })
+    const stop = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/stop')!
+    assert.equal(stop.body.stopHookActive, false)
+  })
+
+  test('an already-blocked stop reports stopHookActive: true to the hub', async () => {
+    responses.set('/v1/hooks/stop', {})
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop', stop_hook_active: true })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '') // no block answered, normal stop
+    const stop = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/stop')!
+    assert.equal(stop.body.stopHookActive, true)
+  })
+
+  test('a malformed stopBlockReason fails open to a normal stop', async () => {
+    for (const bad of [{ stopBlockReason: 42 }, { stopBlockReason: '' }, { stopBlockReason: null }]) {
+      responses.set('/v1/hooks/stop', bad)
+      const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(r.stdout, '', `stopBlockReason ${JSON.stringify(bad)} must not emit a block`)
+    }
+    responses.delete('/v1/hooks/stop')
+  })
+
+  test('a hub answering garbage instead of JSON fails open to a normal stop', async () => {
+    const srv = http.createServer((_req, res) => {
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/json')
+      res.end('this is } not json')
+    })
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const port = (srv.address() as { port: number }).port
+    const garbageRepo = makeRepo()
+    try {
+      mkdirSync(path.join(garbageRepo, '.switchboard'), { recursive: true })
+      const cfg = readJson(path.join(repo, '.switchboard', 'config.json'))
+      writeFileSync(
+        path.join(garbageRepo, '.switchboard', 'config.json'),
+        JSON.stringify({ ...cfg, hubUrl: `http://127.0.0.1:${port}` }),
+      )
+      copyFileSync(path.join(repo, '.switchboard', 'hook.mjs'), path.join(garbageRepo, '.switchboard', 'hook.mjs'))
+      const r = await runHook(garbageRepo, 'stop', { session_id: SID, cwd: garbageRepo, hook_event_name: 'Stop' })
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(r.stdout, '')
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()))
+      rmSync(garbageRepo, { recursive: true, force: true })
+    }
+  })
+})
+
+/* ------------------- transcript-pump: prompt-time one-shots ---------------- */
+
+describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
+  let repo: string
+  let transcriptDir: string
+  let tfile: string
+  let hub: Awaited<ReturnType<typeof startMockHub>>
+  const responses = new Map<string, unknown>()
+  const SID = 'sess-pumponce-001'
+  let appended = 0
+
+  const localFile = () => path.join(repo, '.switchboard', 'local.json')
+  const lockFile = () => path.join(repo, '.switchboard', 'transcript.lock')
+  const transcriptPosts = (from = 0) => hub.requests.slice(from).filter((q) => q.path === '/v1/hooks/transcript')
+  const postedSeqs = (from = 0) => transcriptPosts(from).flatMap((q) => (q.body.turns as any[]).map((t) => t.seq))
+
+  function appendUserTurn(text: string): void {
+    appendFileSync(
+      tfile,
+      JSON.stringify({
+        type: 'user',
+        uuid: `u-pump-${appended++}`,
+        timestamp: '2026-07-30T12:00:00.000Z',
+        sessionId: SID,
+        message: { role: 'user', content: text },
+      }) + '\n',
+    )
+  }
+
+  before(async () => {
+    hub = await startMockHub(responses)
+    repo = makeRepo()
+    transcriptDir = mkdtempSync(path.join(os.tmpdir(), 'swb-pump-'))
+    tfile = path.join(transcriptDir, `${SID}.jsonl`)
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(transcriptDir, { recursive: true, force: true })
+  })
+
+  test('session-start pumps the transcript within seconds — its stdout and exit stay the platform shape', async () => {
+    writeFileSync(tfile, transcriptFixtureRecords(repo, SID).map((r) => JSON.stringify(r)).join('\n') + '\n')
+    responses.set('/v1/hooks/session-start', { context: 'Board state: T-01 open.' })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'session-start', {
+      session_id: SID,
+      cwd: repo,
+      hook_event_name: 'SessionStart',
+      transcript_path: tfile,
+    })
+    assert.equal(r.status, 0, r.stderr)
+    // The pump is detached: the hook's own contract with the platform is untouched.
+    assert.deepEqual(JSON.parse(r.stdout), {
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'Board state: T-01 open.' },
+    })
+    // Well inside the 20s heartbeat interval — the lag this mode exists to kill.
+    await waitFor(() => postedSeqs(mark).length >= 4, 5_000)
+    assert.deepEqual(postedSeqs(mark), [1, 2, 3, 4], 'the lock serialized the start-time pumps: each turn once')
+    await waitFor(() => readJson(localFile()).transcriptTail?.seq === 4)
+    assert.deepEqual(readJson(localFile()).transcriptTail, { sessionId: SID, offset: statSync(tfile).size, seq: 4 })
+    killHeartbeat(repo)
+    await waitFor(() => !existsSync(lockFile()))
+  })
+
+  test('a transcript-pump run POSTs new turns and advances the persisted offset', async () => {
+    const before = readJson(localFile()).transcriptTail
+    appendUserTurn('pump me promptly')
+    appendUserTurn('and me')
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'transcript-pump')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '') // never a hook payload — nothing waits on this process
+    assert.deepEqual(postedSeqs(mark), [5, 6])
+    const body = transcriptPosts(mark)[0]!.body
+    const local = readJson(localFile())
+    assert.equal(body.sessionId, SID)
+    assert.equal(body.machineToken, local.machineToken)
+    assert.deepEqual(local.transcriptTail, { sessionId: SID, offset: statSync(tfile).size, seq: 6 })
+    assert.ok(local.transcriptTail.offset > before.offset)
+    assert.equal(existsSync(lockFile()), false, 'the pump releases its lock')
+  })
+
+  test('two concurrent pumps: each turn is sent once and the offset advances once, never backwards', async () => {
+    appendUserTurn('raced 1')
+    appendUserTurn('raced 2')
+    appendUserTurn('raced 3')
+    const mark = hub.requests.length
+    const [a, b] = await Promise.all([runHook(repo, 'transcript-pump'), runHook(repo, 'transcript-pump')])
+    assert.equal(a.status, 0, a.stderr)
+    assert.equal(b.status, 0, b.stderr)
+    assert.equal(a.stdout + b.stdout, '')
+    const seqs = [...postedSeqs(mark)].sort((x, y) => x - y)
+    assert.deepEqual(seqs, [7, 8, 9], 'no duplicated or double-advanced seq across racing pumps')
+    assert.deepEqual(readJson(localFile()).transcriptTail, { sessionId: SID, offset: statSync(tfile).size, seq: 9 })
+  })
+
+  test('a fresh lock held by a live process makes a pump exit silently without touching anything', async () => {
+    writeFileSync(lockFile(), String(process.pid) + '\n') // this test process: alive, mtime now
+    const tailBefore = readJson(localFile()).transcriptTail
+    appendUserTurn('locked out')
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'transcript-pump')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '')
+    assert.equal(transcriptPosts(mark).length, 0, 'the lock holder owns the pass; this pump does nothing')
+    assert.deepEqual(readJson(localFile()).transcriptTail, tailBefore)
+    assert.equal(readFileSync(lockFile(), 'utf8'), String(process.pid) + '\n', 'the held lock was not broken')
+
+    rmSync(lockFile(), { force: true })
+    const r2 = await runHook(repo, 'transcript-pump')
+    assert.equal(r2.status, 0, r2.stderr)
+    assert.deepEqual(postedSeqs(mark), [10], 'the same turn flows once the lock is free')
+  })
+
+  test('a stale lock is broken: dead holder immediately, live holder after the staleness window', async () => {
+    const dead = spawnSync(process.execPath, ['-e', ''], { timeout: 20_000 })
+    assert.ok(typeof dead.pid === 'number' && dead.pid > 0)
+    writeFileSync(lockFile(), String(dead.pid) + '\n')
+    appendUserTurn('past a dead holder')
+    let mark = hub.requests.length
+    let r = await runHook(repo, 'transcript-pump')
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(postedSeqs(mark), [11])
+    assert.equal(existsSync(lockFile()), false)
+
+    // A live pid protects a lock only while it is fresh: a pump wedged past the
+    // 30s window (or a reused pid) loses it.
+    writeFileSync(lockFile(), String(process.pid) + '\n')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lockFile(), old, old)
+    appendUserTurn('past a wedged holder')
+    mark = hub.requests.length
+    r = await runHook(repo, 'transcript-pump')
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(postedSeqs(mark), [12])
+    assert.equal(existsSync(lockFile()), false)
+  })
+
+  test('post-tool-use spawns the pump alongside bg-sync — its own stdout and exit are unchanged', async () => {
+    responses.set('/v1/hooks/post-tool-use', {})
+    appendUserTurn('after a tool ran')
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'post-tool-use', {
+      session_id: SID,
+      cwd: repo,
+      tool_name: 'Bash',
+      tool_input: { command: 'true' },
+      tool_response: { exit_code: 0 },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '')
+    await waitFor(() => postedSeqs(mark).includes(13), 5_000)
+  })
+
+  test('stop spawns the pump — a normal stop stays a silent exit 0', async () => {
+    responses.set('/v1/hooks/stop', {})
+    appendUserTurn('at the turn boundary')
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '')
+    await waitFor(() => postedSeqs(mark).includes(14), 5_000)
+  })
+
+  test('"transcripts": false disables the one-shot pump and the prompt-time spawns', async () => {
+    const configFile = path.join(repo, '.switchboard', 'config.json')
+    const config = readJson(configFile)
+    writeFileSync(configFile, JSON.stringify({ ...config, transcripts: false }))
+    appendUserTurn('this must not be projected')
+    const mark = hub.requests.length
+    try {
+      const pump = await runHook(repo, 'transcript-pump')
+      assert.equal(pump.status, 0, pump.stderr)
+      assert.equal(pump.stdout, '')
+      const post = await runHook(repo, 'post-tool-use', {
+        session_id: SID,
+        cwd: repo,
+        tool_name: 'Bash',
+        tool_input: { command: 'true' },
+        tool_response: { exit_code: 0 },
+      })
+      assert.equal(post.status, 0, post.stderr)
+      const stop = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+      assert.equal(stop.status, 0, stop.stderr)
+      await new Promise((res) => setTimeout(res, 400)) // a wrongly spawned pump would have posted by now
+      assert.equal(transcriptPosts(mark).length, 0, 'opted out — nothing may reach /v1/hooks/transcript')
+      assert.equal(readJson(localFile()).transcriptTail.seq, 14, 'the tail did not move')
+    } finally {
+      writeFileSync(configFile, JSON.stringify(config))
     }
   })
 })

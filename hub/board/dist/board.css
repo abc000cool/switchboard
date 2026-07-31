@@ -432,6 +432,23 @@ button {
   opacity: 0.8;
 }
 
+/* What a newcomer does next; the commands read as commands. */
+.graph-empty-next {
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--ink-3);
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.graph-empty-next code {
+  color: var(--ink-2);
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
 /* A one-line statement of a real state, never a placeholder over a populated graph. */
 .graph-note {
   position: absolute;
@@ -451,11 +468,47 @@ button {
   z-index: 4;
 }
 
-.graph-hint {
+/* ---- the bottom rail: key · gestures · newest change ---- */
+
+.bottom-rail {
   position: absolute;
-  left: 50%;
   bottom: 12px;
-  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  z-index: 4;
+  pointer-events: none;
+  /* The rail's width is set inline from the panel insets, so viewport media queries
+     cannot see a drawer squeezing it; the rail is its own query container and the
+     stages below drop whole words instead of letting a pill clip mid-glyph. */
+  container-type: inline-size;
+  container-name: bottomrail;
+}
+
+.bottom-rail[hidden] {
+  display: none;
+}
+
+/* First squeeze: the gesture words go (the buttons stay); the key keeps its words. */
+@container bottomrail (max-width: 1240px) {
+  .bottom-rail .hint-text {
+    display: none;
+  }
+}
+
+/* Hard squeeze (a drawer on a 1280 projector): the key drops to glyphs + the word
+   `key`, and the newest-change pill gives up width before anything clips. */
+@container bottomrail (max-width: 900px) {
+  .bottom-rail .key-word {
+    display: none;
+  }
+  .bottom-rail .latest-pill {
+    max-width: 320px;
+  }
+}
+
+.pill {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -467,9 +520,96 @@ button {
   color: var(--ink-3);
   font-size: 16px;
   white-space: nowrap;
-  max-width: calc(100vw - 24px);
   overflow: hidden;
-  z-index: 4;
+  pointer-events: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.graph-hint {
+  margin: 0 auto;
+}
+
+/* The always-on key: four glyphs and their plain words, one press from the full panel.
+   A legend behind a toggle answers questions nobody asks; this one is simply there.
+   It never shrinks — a truncated key teaches half a vocabulary — so the two pills
+   beside it are the ones that give back width. */
+.key-pill {
+  gap: 7px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.graph-hint .hint-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.latest-pill {
+  min-width: 130px;
+}
+
+.key-pill:hover {
+  border-color: var(--border-lit);
+  color: var(--ink-2);
+}
+
+.key-glyph {
+  color: var(--accent);
+  margin-left: 4px;
+}
+
+.key-glyph:first-child {
+  margin-left: 0;
+}
+
+.key-more {
+  margin-left: 8px;
+  padding: 1px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-lit);
+  color: var(--accent);
+}
+
+/* The newest change, for when the activity panel is closed: time, actor, one line. */
+.latest-pill {
+  gap: 8px;
+  max-width: 400px;
+  cursor: pointer;
+}
+
+.latest-pill:hover {
+  border-color: var(--border-lit);
+}
+
+.latest-k {
+  color: var(--ink-3);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  flex: 0 0 auto;
+}
+
+.latest-t {
+  color: var(--ink-3);
+  flex: 0 0 auto;
+}
+
+.latest-who {
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.latest-text {
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pill-spacer {
+  flex: 0 0 1px;
 }
 
 /* ---- top bar ---- */
@@ -564,10 +704,6 @@ button {
   font-family: inherit;
 }
 
-.graph-hint[hidden] {
-  display: none;
-}
-
 .toggle {
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.04);
@@ -611,6 +747,27 @@ button {
 
 .chip.build-unknown {
   color: var(--ink-3);
+}
+
+/* Which credential this page runs on (MULTIPLAYER §1) — named operator, view link, or a
+   rejected token. The rejected state carries a mark as well as a color. */
+.chip.tier-control {
+  color: var(--accent-2);
+  border-color: rgba(125, 211, 252, 0.45);
+}
+
+.chip.tier-control b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.chip.tier-view {
+  color: var(--ink-3);
+}
+
+.chip.tier-invalid {
+  color: var(--warm);
+  border-color: rgba(251, 191, 36, 0.5);
 }
 
 /* ---- the room line ---- */
@@ -1186,12 +1343,20 @@ input[type='text']:focus {
   flex: 0 0 auto;
 }
 
-.legend-glyph.session {
+.legend-glyph.person {
   color: var(--accent-2);
 }
 
-.legend-glyph.path {
+.legend-glyph.file {
   color: var(--ink-3);
+}
+
+/* The one sentence that decodes the whole map: shape, word, colour. */
+.legend-intro {
+  color: var(--ink-2);
+  line-height: 1.45;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border);
 }
 
 .legend-edge {
@@ -1435,6 +1600,320 @@ input[type='text']:focus {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* ---- the session panel (docs/MULTIPLAYER.md §§1–3) ---- */
+
+/* Docks over the right edge, full height: facts on top, the conversation as the hero,
+   the composer pinned to the bottom. It is a .panel so the graph's inset measurement
+   already knows to fit the map beside it; the right-docked panels stand down while it
+   is up (app.tsx). */
+.drawer {
+  top: 62px;
+  right: 12px;
+  bottom: 12px;
+  width: 460px;
+  border-top: 3px solid var(--border-lit);
+  z-index: 6;
+}
+
+.board.banner-up .drawer {
+  top: 100px;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
+.drawer-name {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.drawer-sub {
+  color: var(--ink-3);
+  font-size: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* The same body the session card used to carry, capped so the conversation stays the
+   hero; it scrolls when a long lease list or an error pushes past the cap. A gated
+   drawer (view tier) has no conversation competing for the height, so the cap lifts
+   and every fact stands in the open. */
+.drawer-facts {
+  flex: 0 1 auto;
+  max-height: 40%;
+  overflow-y: auto;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-bottom: 1px solid var(--border);
+  /* Deep enough that a row crossing the cap reads as "continues below", not as a
+     sliced-off row — the loudest unfinished tell a panel can show (see .notice-rows). */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent 100%);
+}
+
+.drawer.gated .drawer-facts {
+  max-height: none;
+}
+
+/* The named seam between the facts block and the transcript. */
+.drawer-strip {
+  flex: 0 0 auto;
+  padding: 7px 13px 5px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+/* the conversation */
+
+.convo {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.convo-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.convo-note {
+  color: var(--ink-3);
+  font-size: 16px;
+  padding: 12px 2px;
+  line-height: 1.5;
+}
+
+/* One projected turn. The role word carries who is speaking; the user side also takes
+   its human's colour on the name and a heavier left edge, so the two voices survive a
+   projector that flattens the background tints. */
+.turn {
+  border-left: 3px solid rgba(255, 255, 255, 0.14);
+  padding: 2px 0 2px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.turn.user {
+  border-left-color: rgba(255, 255, 255, 0.38);
+}
+
+.turn-head {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  font-size: 16px;
+}
+
+.turn-who {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.turn.assistant .turn-who {
+  color: var(--ink-3);
+}
+
+.turn-at {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 16px;
+}
+
+.turn-text {
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.turn.assistant .turn-text {
+  color: var(--ink-2);
+}
+
+.turn-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tool-chip {
+  font-family: var(--mono);
+  font-size: 16px;
+  color: var(--ink-2);
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 1px 8px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* An operator prompt in the queue: the one violet-edged row in the stream. Pending
+   breathes nothing — the ◌/✓ mark and the stated status carry it. */
+.prompt-row {
+  border-left: 3px solid var(--accent);
+  background: rgba(167, 139, 250, 0.08);
+  border-radius: 0 8px 8px 0;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prompt-row .turn-who {
+  color: var(--accent);
+}
+
+.prompt-row.delivered {
+  border-left-color: rgba(167, 139, 250, 0.4);
+  background: rgba(167, 139, 250, 0.04);
+}
+
+.prompt-status {
+  font-size: 16px;
+  color: var(--ink-3);
+}
+
+.prompt-row.pending .prompt-status {
+  color: var(--accent);
+}
+
+.jump-newest {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 2;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+}
+
+.convo-net {
+  flex: 0 0 auto;
+  padding: 5px 13px;
+  font-size: 16px;
+  color: #1a1116;
+  background: var(--warm);
+}
+
+/* the composer */
+
+.composer {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.composer textarea {
+  font: inherit;
+  font-size: 16px;
+  color: var(--ink);
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  resize: none;
+  line-height: 1.4;
+}
+
+.composer textarea:focus {
+  outline: none;
+  border-color: var(--border-lit);
+}
+
+.composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.composer-hint {
+  color: var(--ink-3);
+  font-size: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.composer-foot .btn {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* view tier: the stated fact where the conversation would be */
+
+.drawer-gate {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 15px;
+  color: var(--ink-2);
+  font-size: 16px;
+  line-height: 1.55;
+}
+
+.drawer-gate-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin-bottom: 8px;
+}
+
+/* an ended session: stated, with the resume command, never a dead composer */
+
+.drawer-ended {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  padding: 12px 13px;
+  color: var(--ink-2);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.drawer-ended code {
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 7px;
+  color: var(--ink);
+}
+
+@media (max-width: 1380px) {
+  .drawer {
+    width: 420px;
+  }
 }
 
 /* ---- flash zone ---- */

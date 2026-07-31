@@ -249,17 +249,22 @@ export function taskProgress(args: {
   return parts.join(' ')
 }
 
-// ---- Operator escape hatches (§24 controls; board-authenticated, never agent-callable) ----
+// ---- Operator control actions (§24 controls + docs/MULTIPLAYER.md §1; control-tier
+// authenticated, never agent-callable). Every one names the operator: a session whose
+// scope a human moved learns which human moved it. ----
 
-/** The holder's copy: its own lease was released by a human at the board. */
+/** The holder's copy: its own lease was released by a named operator at the board. */
 export function leaseForceReleasedToHolder(args: {
   paths: string[]
   reason: string
+  operator: string
   task: Task | null
   sequencingNotices: number
 }): string {
-  const { paths, reason, task, sequencingNotices } = args
-  const parts = [`The lease on ${list(paths)} held by this session was released from the board. Reason given: ${reason}.`]
+  const { paths, reason, operator, task, sequencingNotices } = args
+  const parts = [
+    `The lease on ${list(paths)} held by this session was released from the board by operator ${operator}. Reason given: ${reason}.`,
+  ]
   if (task) parts.push(`${task.id} (${task.title}) returned to the open pool.`)
   parts.push(`Those paths are unleased now.`)
   if (sequencingNotices > 0) {
@@ -275,11 +280,12 @@ export function leaseForceReleasedToRoom(args: {
   paths: string[]
   holder: Session
   reason: string
+  operator: string
   task: Task | null
 }): string {
-  const { paths, holder, reason, task } = args
+  const { paths, holder, reason, operator, task } = args
   const parts = [
-    `The lease on ${list(paths)} held by ${holder.humanName}'s session was released from the board. Reason given: ${reason}.`,
+    `The lease on ${list(paths)} held by ${holder.humanName}'s session was released from the board by operator ${operator}. Reason given: ${reason}.`,
   ]
   if (task) parts.push(`${task.id} (${task.title}) returned to the open pool.`)
   parts.push('Those paths are unleased now.')
@@ -294,11 +300,12 @@ export function leaseForceReleasedToRoom(args: {
 export function taskCancelled(args: {
   task: Task
   reason: string
+  operator: string
   claimant: Session | null
   freedPaths: string[]
 }): string {
-  const { task, reason, claimant, freedPaths } = args
-  const parts = [`${task.id} (${task.title}) was cancelled from the board. Reason given: ${reason}.`]
+  const { task, reason, operator, claimant, freedPaths } = args
+  const parts = [`${task.id} (${task.title}) was cancelled from the board by operator ${operator}. Reason given: ${reason}.`]
   parts.push(
     claimant
       ? `The task returned to the open pool from ${claimant.humanName}'s session.`
@@ -307,4 +314,22 @@ export function taskCancelled(args: {
   if (freedPaths.length > 0) parts.push(`Its lease on ${list(freedPaths)} was released.`)
   parts.push('No branch, commit or merge was changed by the cancellation; micro-commits stay on the session branch.')
   return parts.join(' ')
+}
+
+// ---- Operator prompts (docs/MULTIPLAYER.md §3) ----
+
+/**
+ * A prompt typed by a human operator, relayed verbatim. §16 forbids the HUB from
+ * issuing imperatives; a human's instruction, attributed to that human by name, is that
+ * human's statement rather than the hub's. The attribution prefix is what makes the
+ * relay honest, so it rides every delivery path — stop-boundary and context alike —
+ * and is never dropped.
+ */
+export function operatorPromptRelay(args: { operator: string; text: string }): string {
+  return `Operator ${args.operator} sent: ${args.text}`
+}
+
+/** The session's own record that a human steered it; the text itself arrives via the relay. */
+export function operatorPromptRecord(args: { operator: string; at: number }): string {
+  return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)}. Its text is relayed in a hook response, attributed by name.`
 }

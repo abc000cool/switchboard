@@ -38,6 +38,38 @@ export type StopBody = HookCommon & {
   pullFailed?: boolean
   /** Set after a safe-point pull succeeded: hub clears the degraded badge, updates lastPullAt. */
   pullOk?: boolean
+  /**
+   * The platform's `stop_hook_active`, passed through verbatim: true when this
+   * stop was already blocked once, in which case the hub delivers a queued
+   * operator prompt as context instead of another block (docs/MULTIPLAYER.md §3).
+   */
+  stopHookActive?: boolean
+}
+
+/**
+ * One projected conversation turn (docs/MULTIPLAYER.md §2). Projection keeps
+ * role, capped text, and tool uses as name + target; thinking blocks and
+ * tool_result contents never leave the machine.
+ */
+export type TranscriptTurn = {
+  seq: number
+  at: number
+  role: 'user' | 'assistant'
+  text: string
+  tools: { name: string; target?: string }[]
+  truncated?: boolean
+}
+
+/**
+ * POST /v1/hooks/transcript. Authenticated by the clone's machine token — the
+ * same credential SessionStart proves — so a session's transcript can only be
+ * written by its own clone.
+ */
+export type TranscriptBody = {
+  sessionId: string
+  cloneId: string
+  machineToken: string
+  turns: TranscriptTurn[]
 }
 
 /** `sessionId` is present only where the holder is THIS session: the hub reports a
@@ -57,4 +89,10 @@ export type HookResponse = {
   syncedTip?: string
   /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
   unknownSession?: boolean
+  /**
+   * An operator's queued prompt, relayed at the turn boundary: the Stop hook
+   * answers with {"decision":"block","reason":<this text>} and the session
+   * continues with the operator's words (docs/MULTIPLAYER.md §3).
+   */
+  stopBlockReason?: string
 }

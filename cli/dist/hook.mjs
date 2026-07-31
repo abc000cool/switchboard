@@ -4,9 +4,9 @@ const require = createRequire(import.meta.url);
 // src/hookmain.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync as readFileSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync, readFileSync as readFileSync2, rmSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import os from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/files.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -40,6 +40,9 @@ function heartbeatPidPath(root) {
 }
 function bgSyncPidPath(root) {
   return path.join(switchboardDir(root), "bgsync.pid");
+}
+function transcriptLockPath(root) {
+  return path.join(switchboardDir(root), "transcript.lock");
 }
 function readConfig(root) {
   return readJsonFile(configPath(root));
@@ -241,12 +244,130 @@ function projectMcpDeclaresHub(root, hubUrl) {
   return projectMcpUrl(root) === mcpEndpoint(hubUrl);
 }
 
+// src/transcript.ts
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import path4 from "node:path";
+var TRANSCRIPT_TEXT_CAP = 1200;
+var TRANSCRIPT_TARGET_CAP = 120;
+var TRANSCRIPT_BATCH_MAX = 25;
+var TRANSCRIPT_PENDING_MAX = 200;
+var TAIL_READ_MAX = 1024 * 1024;
+function capTarget(s) {
+  return s.length > TRANSCRIPT_TARGET_CAP ? s.slice(0, TRANSCRIPT_TARGET_CAP) + "\u2026" : s;
+}
+function toolTarget(input, root) {
+  if (typeof input !== "object" || input === null) return void 0;
+  const i = input;
+  const fp = i.file_path ?? i.notebook_path;
+  if (typeof fp === "string" && fp.length > 0) {
+    return capTarget(repoRelative(root, fp) ?? path4.basename(fp));
+  }
+  if (typeof i.command === "string" && i.command.length > 0) return capTarget(i.command);
+  return void 0;
+}
+function projectTranscriptLine(line, root, fallbackAt) {
+  const trimmed = line.trim();
+  if (trimmed === "") return null;
+  let record;
+  try {
+    record = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof record === "object" && record !== null) return projectRecord(record, root, fallbackAt);
+  return null;
+}
+function projectRecord(r, root, fallbackAt) {
+  const role = r.type === "user" ? "user" : r.type === "assistant" ? "assistant" : null;
+  if (role === null) return null;
+  const message = r.message;
+  if (typeof message !== "object" || message === null) return null;
+  const content = message.content;
+  const textParts = [];
+  const tools = [];
+  if (typeof content === "string") {
+    textParts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (typeof block !== "object" || block === null) continue;
+      const b = block;
+      if (b.type === "text" && typeof b.text === "string") {
+        textParts.push(b.text);
+      } else if (b.type === "tool_use") {
+        const name = typeof b.name === "string" && b.name.length > 0 ? b.name : "unknown";
+        const target = toolTarget(b.input, root);
+        tools.push(target === void 0 ? { name } : { name, target });
+      }
+    }
+  }
+  let text = textParts.join("\n").trim();
+  let truncated = false;
+  if (text.length > TRANSCRIPT_TEXT_CAP) {
+    text = text.slice(0, TRANSCRIPT_TEXT_CAP) + "\u2026";
+    truncated = true;
+  }
+  if (text === "" && tools.length === 0) return null;
+  const at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+  return {
+    at: Number.isFinite(at) ? at : fallbackAt,
+    role,
+    text,
+    tools,
+    ...truncated ? { truncated: true } : {}
+  };
+}
+function tailTranscriptFile(file, state, root, fallbackAt) {
+  let size;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return { turns: [], state };
+  }
+  let offset = Number.isFinite(state.offset) && state.offset >= 0 ? Math.floor(state.offset) : 0;
+  let seq = Number.isFinite(state.seq) && state.seq >= 0 ? Math.floor(state.seq) : 0;
+  if (size < offset) offset = 0;
+  let discardFirstLine = false;
+  if (offset === 0 && size > TAIL_READ_MAX) {
+    offset = size - TAIL_READ_MAX;
+    discardFirstLine = true;
+  }
+  if (size <= offset) return { turns: [], state: { offset, seq } };
+  const buf = Buffer.alloc(Math.min(size - offset, TAIL_READ_MAX));
+  let read = 0;
+  try {
+    const fd = openSync(file, "r");
+    try {
+      read = readSync(fd, buf, 0, buf.length, offset);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { turns: [], state: { offset, seq } };
+  }
+  const window = read === buf.length ? buf : buf.subarray(0, read);
+  const lastNl = window.lastIndexOf(10);
+  if (lastNl < 0) {
+    if (window.length === TAIL_READ_MAX) return { turns: [], state: { offset: offset + window.length, seq } };
+    return { turns: [], state: { offset, seq } };
+  }
+  const consumed = window.subarray(0, lastNl + 1);
+  let lines = consumed.toString("utf8").split("\n");
+  if (discardFirstLine) lines = lines.slice(1);
+  const turns = [];
+  for (const line of lines) {
+    const projected = projectTranscriptLine(line, root, fallbackAt);
+    if (projected !== null) turns.push({ seq: ++seq, ...projected });
+  }
+  return { turns, state: { offset: offset + consumed.length, seq } };
+}
+
 // src/hookmain.ts
 var STOP_FETCH_TIMEOUT_MS = 3e3;
 var HEARTBEAT_INTERVAL_MS = (() => {
   const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
   return Number.isFinite(n) && n > 0 ? n : 2e4;
 })();
+var TRANSCRIPT_LOCK_STALE_MS = 3e4;
 var STDIN_MODES = /* @__PURE__ */ new Set(["pre-l1", "session-start", "post-tool-use", "stop", "session-end"]);
 function readStdin() {
   return new Promise((resolve) => {
@@ -301,7 +422,7 @@ function hookCommon(sessionId, local, now) {
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path4.join(root, ".switchboard", "hook.mjs");
+  const hookPath = path5.join(root, ".switchboard", "hook.mjs");
   if (!existsSync(hookPath)) return null;
   try {
     const child = spawn(process.execPath, [hookPath, ...args], {
@@ -374,7 +495,7 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path4.resolve(root, gitDir.out, "hooks", "pre-commit");
+  const hookFile = path5.resolve(root, gitDir.out, "hooks", "pre-commit");
   if (existsSync(hookFile)) {
     const current = readFileSync2(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
@@ -432,6 +553,9 @@ async function modeSessionStart(input) {
   const workBranch = ensureWorkBranch(root, config, sessionId);
   const baseSha = mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? "unknown";
   local.baseSha = baseSha;
+  if (typeof input.transcript_path === "string" && input.transcript_path.length > 0) {
+    local.transcriptPath = input.transcript_path;
+  }
   writeLocal(root, local);
   installPreCommitGuard(root);
   startHeartbeat(root, sessionId);
@@ -448,6 +572,7 @@ async function modeSessionStart(input) {
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/session-start", body, 4500);
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
+  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
   const mcpNote = mcp === "registered" ? mcpToolsFromNextSession() : mcp === "failed" ? mcpRegistrationIncomplete() : null;
   const context = [res?.context, mcpNote].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
   if (context.length > 0) {
@@ -554,6 +679,7 @@ async function modePostToolUse(input) {
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
+  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: res.context } });
     return;
@@ -588,7 +714,11 @@ async function modeStop(input) {
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
-    baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
+    baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0,
+    // Passed through verbatim so the hub can honour the platform's block cap:
+    // an already-blocked stop gets a queued prompt as context, never as another
+    // block (docs/MULTIPLAYER.md §3).
+    ...typeof input.stop_hook_active === "boolean" ? { stopHookActive: input.stop_hook_active } : {}
   };
   const res = await hubPost(config.hubUrl, "/v1/hooks/stop", body);
   if (res?.pullAdvised) {
@@ -615,6 +745,11 @@ async function modeStop(input) {
       }
     }
   }
+  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
+  if (typeof res?.stopBlockReason === "string" && res.stopBlockReason.length > 0) {
+    emitAndExit({ decision: "block", reason: res.stopBlockReason });
+    return;
+  }
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: res.context } });
     return;
@@ -640,6 +775,78 @@ async function modeSessionEnd(input) {
   rmSync(pidFile, { force: true });
   process.exit(0);
 }
+function acquireTranscriptLock(root) {
+  const file = transcriptLockPath(root);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync2(file, String(process.pid) + "\n", { flag: "wx" });
+      return true;
+    } catch {
+    }
+    const holder = readPid(file);
+    let age = 0;
+    try {
+      age = Date.now() - statSync2(file).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
+    rmSync(file, { force: true });
+  }
+  return false;
+}
+function releaseTranscriptLock(root) {
+  const file = transcriptLockPath(root);
+  if (readPid(file) === process.pid) rmSync(file, { force: true });
+}
+function persistTranscriptTail(root, sessionId, tail) {
+  const fresh = readLocal(root);
+  if (fresh === null) return;
+  const prev = fresh.transcriptTail;
+  if (prev !== void 0 && prev.sessionId === sessionId && prev.offset >= tail.offset) return;
+  fresh.transcriptTail = { sessionId, offset: tail.offset, seq: tail.seq };
+  writeLocal(root, fresh);
+}
+async function runTranscriptPump(root, config) {
+  if (config.transcripts === false) return;
+  const local = readLocal(root);
+  if (local === null) return;
+  const sessionId = local.lastSessionId;
+  const file = local.transcriptPath;
+  const token = local.machineToken;
+  if (!sessionId || typeof file !== "string" || file.length === 0 || typeof token !== "string" || token.length === 0) {
+    return;
+  }
+  if (!acquireTranscriptLock(root)) return;
+  try {
+    const seed = (readLocal(root) ?? local).transcriptTail;
+    const tail = { offset: 0, seq: 0 };
+    if (seed !== void 0 && seed.sessionId === sessionId && Number.isFinite(seed.offset) && seed.offset >= 0 && Number.isFinite(seed.seq) && seed.seq >= 0) {
+      tail.offset = seed.offset;
+      tail.seq = seed.seq;
+    }
+    const tailed = tailTranscriptFile(file, tail, root, Date.now());
+    let pending = tailed.turns;
+    if (pending.length > TRANSCRIPT_PENDING_MAX) pending = pending.slice(pending.length - TRANSCRIPT_PENDING_MAX);
+    while (pending.length > 0) {
+      const turns = pending.slice(0, TRANSCRIPT_BATCH_MAX);
+      const body = { sessionId, cloneId: local.cloneId, machineToken: token, turns };
+      if (await hubPost(config.hubUrl, "/v1/hooks/transcript", body) === null) return;
+      pending = pending.slice(turns.length);
+    }
+    if (tailed.state.offset !== tail.offset || tailed.state.seq !== tail.seq) {
+      persistTranscriptTail(root, sessionId, tailed.state);
+    }
+  } finally {
+    releaseTranscriptLock(root);
+  }
+}
+async function modeTranscriptPump() {
+  const root = resolveRoot({});
+  const config = readConfig(root);
+  if (config !== null) await runTranscriptPump(root, config);
+  process.exit(0);
+}
 async function modeHeartbeat(argv) {
   const root = resolveRoot({});
   const config = readConfig(root);
@@ -648,6 +855,13 @@ async function modeHeartbeat(argv) {
   const claudePid = Number(flag(argv, "claude-pid") ?? "");
   const pidFile = heartbeatPidPath(root);
   writeFileSync2(pidFile, String(process.pid) + "\n");
+  const pump = async () => {
+    try {
+      await runTranscriptPump(root, config);
+    } catch {
+    }
+  };
+  await pump();
   let consecutiveFailures = 0;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
@@ -669,6 +883,7 @@ async function modeHeartbeat(argv) {
       rmSync(pidFile, { force: true });
       process.exit(0);
     }
+    await pump();
   }
 }
 async function modePreCommit() {
@@ -704,6 +919,8 @@ async function main() {
       return modeSessionEnd(input);
     case "heartbeat":
       return modeHeartbeat(argv);
+    case "transcript-pump":
+      return modeTranscriptPump();
     case "bg-sync":
       return modeBgSync();
     case "pre-commit":

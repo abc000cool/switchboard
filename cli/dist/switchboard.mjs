@@ -167,6 +167,9 @@ function heartbeatPidPath(root) {
 function bgSyncPidPath(root) {
   return path2.join(switchboardDir(root), "bgsync.pid");
 }
+function transcriptLockPath(root) {
+  return path2.join(switchboardDir(root), "transcript.lock");
+}
 function readConfig(root) {
   return readJsonFile(configPath(root));
 }
@@ -445,7 +448,12 @@ function stripSwitchboardHooks(existing) {
 }
 
 // src/init.ts
-var GITIGNORE_LINES = [".switchboard/local.json", ".switchboard/*.pid", ".switchboard/cache.json"];
+var GITIGNORE_LINES = [
+  ".switchboard/local.json",
+  ".switchboard/*.pid",
+  ".switchboard/cache.json",
+  ".switchboard/transcript.lock"
+];
 function settingsPath(root) {
   return path5.join(root, ".claude", "settings.json");
 }
@@ -514,6 +522,10 @@ function runInit(args) {
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
   console.log(`  CLAUDE.md:  ${claudeMd} (${path5.relative(root, claudeMdPath(root))})`);
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`);
+  console.log("  transcripts: while a session runs, projected conversation turns (role, capped text,");
+  console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
+  console.log("              blocks, tool outputs and file contents never leave the machine.");
+  console.log('              `"transcripts": false` in .switchboard/config.json disables this.');
   console.log("");
   console.log("Next steps:");
   console.log("  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.");
@@ -651,6 +663,7 @@ async function runReset(args) {
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : "no heartbeat pidfile");
   const bgSyncPid = killPidFile(bgSyncPidPath(root));
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`);
+  rmSync2(transcriptLockPath(root), { force: true });
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync4(file);
     rmSync2(file, { force: true });

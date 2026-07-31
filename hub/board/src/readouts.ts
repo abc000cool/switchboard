@@ -136,6 +136,17 @@ export function ambientCount(notices: Notice[]): number {
   return n
 }
 
+/**
+ * The most recent thing that happened, for the corner readout that answers "what just
+ * changed?" when the activity panel is closed. Null when nothing has happened yet —
+ * the readout is then absent rather than inventing a first event.
+ */
+export function latestActivity(snapshot: BoardSnapshot): ActivityEntry | null {
+  let latest: ActivityEntry | null = null
+  for (const a of snapshot.activity) if (latest === null || a.at >= latest.at) latest = a
+  return latest
+}
+
 // ---- the room line ----
 //
 // A graph answers "what is coupled to what" better than anything else on this board, and

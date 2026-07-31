@@ -17,7 +17,12 @@ import type { SettingsJson } from './settings.ts'
 // .mcp.json is deliberately NOT here: it is meant to be committed (mcpjson.ts —
 // it holds no secret, and a clone that does not have it has no hub_* tools in
 // its first session). Only per-clone state is ignored.
-const GITIGNORE_LINES = ['.switchboard/local.json', '.switchboard/*.pid', '.switchboard/cache.json']
+const GITIGNORE_LINES = [
+  '.switchboard/local.json',
+  '.switchboard/*.pid',
+  '.switchboard/cache.json',
+  '.switchboard/transcript.lock',
+]
 
 function settingsPath(root: string): string {
   return path.join(root, '.claude', 'settings.json')
@@ -121,6 +126,10 @@ export function runInit(args: {
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
   console.log(`  CLAUDE.md:  ${claudeMd} (${path.relative(root, claudeMdPath(root))})`)
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`)
+  console.log('  transcripts: while a session runs, projected conversation turns (role, capped text,')
+  console.log('              tool names + targets) stream to the hub for the operator view. Thinking')
+  console.log('              blocks, tool outputs and file contents never leave the machine.')
+  console.log('              `"transcripts": false` in .switchboard/config.json disables this.')
   console.log('')
   console.log('Next steps:')
   console.log('  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')
