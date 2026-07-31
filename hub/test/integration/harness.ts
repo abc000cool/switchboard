@@ -41,6 +41,8 @@ import { ask, askJson, setProvider } from '../../src/model/ask.ts'
 import { resolveProvider } from '../../src/model/provider.ts'
 import { toRoom, toSession } from '../../src/routing.ts'
 import { cancelTask, forceReleaseSession } from '../../src/ops.ts'
+import { queuePrompt } from '../../src/prompts.ts'
+import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from '../../src/transcripts.ts'
 import { requestResync } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 
@@ -55,6 +57,9 @@ setProvider(resolveProvider(process.env))
 export const LIVE_BRANCH = 'switchboard/live'
 export const BASE_BRANCH = 'main'
 export const BOARD_KEY = 'itest-board-key-a1b2c3'
+/** Control tier (docs/MULTIPLAYER.md §1): the harness registers exactly one operator. */
+export const OPERATOR_TOKEN = 'itest-operator-token-9f8e7d'
+export const OPERATOR_NAME = 'itest-op'
 /** Mirrors config.sessionSecret: the HMAC behind every session's MCP key (identity.ts). */
 export const SESSION_SECRET = 'itest-session-secret-d4e5f6'
 /**
@@ -288,6 +293,10 @@ export type HubHandle = {
   baseUrl: string
   port: number
   boardKey: string
+  /** The one registered operator's control-tier credential (docs/MULTIPLAYER.md §1). */
+  operatorToken: string
+  operatorName: string
+  transcripts: ReturnType<typeof createTranscriptStore>
   /** Mutable gate config shared with SyncDeps — tests flip testCmd per scenario. */
   gateConfig: { buildCmd?: string; testCmd?: string; gateTimeoutMs: number }
   slowpath: SlowPath
@@ -479,6 +488,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     },
   })
 
+  const transcripts = createTranscriptStore()
   const server = createServer({
     hooks,
     // Mirrors index.ts: readiness is established at boot and cached, never re-derived
@@ -493,11 +503,33 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    // Mirrors index.ts: view = board key, control = operator token, everything
+    // control-tier attributed to the operator by name.
+    control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OPERATOR_TOKEN ? OPERATOR_NAME : null) },
     ops: {
-      key: BOARD_KEY,
-      forceRelease: ({ sessionId, reason }) => forceReleaseSession(store, { sessionId, reason, at: now(), newId }),
-      cancelTask: ({ taskId, reason }) => cancelTask(store, { taskId, reason, at: now(), newId }),
+      forceRelease: ({ sessionId, reason, operator }) =>
+        forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
+      cancelTask: ({ taskId, reason, operator }) =>
+        cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      queuePrompt: ({ sessionId, text, operator }) => {
+        const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
+        return result.ok ? { ok: true, promptId: result.prompt.id } : result
+      },
     },
+    transcripts: {
+      write: (body) =>
+        handleTranscriptWrite(
+          {
+            transcripts,
+            sessions: () => store.state.sessions,
+            fingerprint: (token) => sessionIdentity.fingerprint(token),
+          },
+          body,
+        ),
+      ring: (sessionId) => transcripts.ring(sessionId),
+      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+    },
+    boardRevert: (taskId, reason, operator) => doRevert({ taskId, invoker: `operator ${operator}`, reason }),
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port
@@ -511,6 +543,9 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     baseUrl: `http://127.0.0.1:${port}`,
     port,
     boardKey: BOARD_KEY,
+    operatorToken: OPERATOR_TOKEN,
+    operatorName: OPERATOR_NAME,
+    transcripts,
     gateConfig,
     slowpath,
     liveTip: () => liveTip,

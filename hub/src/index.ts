@@ -13,6 +13,9 @@ import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync } from
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
+import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
+import { queuePrompt } from './prompts.ts'
+import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from './transcripts.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
 import { runGate } from './sync/buildgate.ts'
@@ -91,6 +94,14 @@ async function start(): Promise<void> {
     config.sessionSecret,
     (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
   )
+  // Control-tier identity (docs/MULTIPLAYER.md §1): per-human operator tokens, minted
+  // by `switchboard-hub operator add`, stored hashed in the data dir, never in HubState.
+  const operators = createOperatorRegistry(config.dataDir)
+  // Per-session transcript rings (docs/MULTIPLAYER.md §2). Deliberately OUTSIDE
+  // HubState: the board-snapshot builders here and in http/board.ts read HubState
+  // alone, so ring contents can never enter a snapshot, an SSE snapshot frame, a WAL
+  // line or a hub_get_board result. They are served only on the control-tier routes.
+  const transcripts = createTranscriptStore()
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
@@ -291,14 +302,37 @@ async function start(): Promise<void> {
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
-    // Operator escape hatches share the board's capability key (ARCHITECTURE §9) and
-    // exist on no agent surface: force-release and cancel move scope between sessions.
+    // The two-tier gate (docs/MULTIPLAYER.md §5): the board key stays the view tier;
+    // everything that drives an agent verifies an operator token and is attributed.
+    control: { boardKey: config.boardKey, verifyOperator: (token) => operators.verify(token) },
+    // Control actions exist on no agent surface: force-release, cancel and prompts
+    // move scope between sessions or steer one, so they take the per-human credential.
     ops: {
-      key: config.boardKey,
-      forceRelease: ({ sessionId, reason }) =>
-        forceReleaseSession(store, { sessionId, reason, at: now(), newId }),
-      cancelTask: ({ taskId, reason }) => cancelTask(store, { taskId, reason, at: now(), newId }),
+      forceRelease: ({ sessionId, reason, operator }) =>
+        forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
+      cancelTask: ({ taskId, reason, operator }) =>
+        cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      queuePrompt: ({ sessionId, text, operator }) => {
+        const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
+        return result.ok ? { ok: true, promptId: result.prompt.id } : result
+      },
     },
+    transcripts: {
+      write: (body) =>
+        handleTranscriptWrite(
+          {
+            transcripts,
+            sessions: () => store.state.sessions,
+            fingerprint: (token) => sessionIdentity.fingerprint(token),
+          },
+          body,
+        ),
+      ring: (sessionId) => transcripts.ring(sessionId),
+      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+    },
+    // The board panel's revert is control-gated in http/server.ts; the operator's name
+    // rides into the sync engine so the revert lands attributed like every control action.
+    boardRevert: (taskId, reason, operator) => doRevert({ taskId, invoker: `operator ${operator}`, reason }),
   })
 
   // The latency window is read on the hot path and published on a timer: measuring costs
@@ -342,7 +376,9 @@ async function start(): Promise<void> {
       // Nothing else in the model shrinks: without this, every departed session and
       // every ended lease rides the board payload, the SSE frames and the WAL replay
       // forever. Tasks are kept on purpose — they are the board's memory.
-      pruneSessions(store, at)
+      // A pruned session takes its transcript ring with it: the ring is keyed by a
+      // session the hub no longer knows, so nothing else would ever free it.
+      for (const sessionId of pruneSessions(store, at)) transcripts.drop(sessionId)
       pruneLeases(store, at)
     }, 5_000),
     setInterval(() => settleSweep(store, now(), newId), 1_000),
@@ -362,6 +398,12 @@ async function start(): Promise<void> {
     }
     const joinHost = lanAddresses()[0] ?? '<this-host>'
     console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
+    const operatorCount = operators.list().length
+    console.log(
+      operatorCount === 0
+        ? `[hub] operators: none registered — \`switchboard-hub operator add <name>\` mints a control token (drives sessions from the board)`
+        : `[hub] operators: ${operators.list().map((o) => o.name).join(', ')} — control links add \`&op=<token>\` to the board URL`,
+    )
     console.log(
       providerLabel() === 'none'
         ? '[hub] model: none — adjudication, semantic conflicts and packets use their deterministic fallbacks'
@@ -380,13 +422,74 @@ async function start(): Promise<void> {
   process.on('SIGTERM', shutdown)
 }
 
+/**
+ * `switchboard-hub operator add <name> | list | revoke <name>` — operator tokens are
+ * minted here, on the hub machine, never over HTTP (docs/MULTIPLAYER.md §1). The
+ * registry re-reads its file on every verify, so these commands take effect on a
+ * running hub without a restart.
+ */
+function operatorCommand(argv: string[]): number {
+  const resolved = resolveOperatorDataDir(argv.slice(1))
+  if (!resolved.ok) {
+    console.error(`[hub] ${resolved.error}`)
+    return 1
+  }
+  const registry = createOperatorRegistry(resolved.dir)
+  const sub = argv[0]
+  const name = argv[1] && !argv[1].startsWith('--') ? argv[1] : undefined
+  switch (sub) {
+    case 'add': {
+      if (!name) {
+        console.error('[hub] Usage: switchboard-hub operator add <name> [--repo <url> | --data-dir <dir>]')
+        return 1
+      }
+      const result = registry.add(name, { at: Date.now() })
+      if (!result.ok) {
+        console.error(`[hub] ${result.error}`)
+        return 1
+      }
+      console.log(`[hub] operator ${name} added (${resolved.dir}/operators.json holds the sha256 hash, never the token).`)
+      console.log(`[hub] token, shown once: ${result.token}`)
+      console.log(`[hub] a control link is the board URL with \`&op=${result.token}\` appended to the #k= hash; HTTP callers may send it as an Authorization bearer header instead.`)
+      return 0
+    }
+    case 'list': {
+      const all = registry.list()
+      if (all.length === 0) {
+        console.log('[hub] no operators are registered. `switchboard-hub operator add <name>` mints a token.')
+        return 0
+      }
+      for (const op of all) console.log(`[hub] ${op.name}  (added ${new Date(op.createdAt).toISOString()})`)
+      return 0
+    }
+    case 'revoke': {
+      if (!name) {
+        console.error('[hub] Usage: switchboard-hub operator revoke <name> [--repo <url> | --data-dir <dir>]')
+        return 1
+      }
+      if (!registry.revoke(name)) {
+        console.error(`[hub] no operator named ${name} exists in ${resolved.dir}/operators.json.`)
+        return 1
+      }
+      console.log(`[hub] operator ${name} revoked; the token stops verifying immediately.`)
+      return 0
+    }
+    default:
+      console.error('[hub] Usage: switchboard-hub operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]')
+      return 1
+  }
+}
+
 const cmd = process.argv[2]
 if (cmd === 'start') {
   start().catch((err) => {
     console.error('[hub] fatal:', err)
     process.exit(1)
   })
+} else if (cmd === 'operator') {
+  process.exit(operatorCommand(process.argv.slice(3)))
 } else {
   console.log('Usage: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>]')
+  console.log('       switchboard-hub operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]')
   process.exit(cmd ? 1 : 0)
 }

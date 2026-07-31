@@ -70,10 +70,13 @@ async function boot(boardKey: string): Promise<Harness> {
       fastPath: { count: 0, total: 0, p50: 0, p95: 0, max: 0 },
     }),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    // No operator is registered in this harness: the control tier resolves to nobody,
+    // exactly like a hub whose operators.json is empty.
+    control: { boardKey, verifyOperator: () => null },
     ops: {
-      key: boardKey,
       forceRelease: () => ({ ok: true, detail: 'released' }),
       cancelTask: () => ({ ok: true, detail: 'cancelled' }),
+      queuePrompt: () => ({ ok: true, promptId: 'p-1' }),
     },
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -237,13 +240,13 @@ test('an authorised SSE frame carries no remote either — the redaction is in t
 
 // The operator endpoint's own gate is unchanged by any of this; asserted here so the
 // parity claim above is anchored on both sides rather than only on the board's.
-test('handleOps still refuses a reasonless action, independent of the key check', () => {
+test('handleOps still refuses a reasonless action, independent of the tier check', () => {
   const ops = {
-    key: 'k',
     forceRelease: () => ({ ok: true as const, detail: 'released' }),
     cancelTask: () => ({ ok: true as const, detail: 'cancelled' }),
+    queuePrompt: () => ({ ok: true as const, promptId: 'p-1' }),
   }
-  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1' }).status, 400)
-  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1', reason: '  ' }).status, 400)
-  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1', reason: 'wedged' }).status, 200)
+  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1' }, 'ansh').status, 400)
+  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1', reason: '  ' }, 'ansh').status, 400)
+  assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1', reason: 'wedged' }, 'ansh').status, 200)
 })

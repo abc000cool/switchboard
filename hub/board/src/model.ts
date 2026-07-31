@@ -5,18 +5,32 @@
 import { useEffect, useState } from 'react'
 import type { BoardSnapshot, SnapshotFrame } from '../../src/http/board.ts'
 import type { Notice, ScopeLease, Session } from '../../src/types.ts'
+import { parseHashParams, readOperatorName, readTurns, type TranscriptTurn } from './session.ts'
 
 export type { BoardSnapshot, SnapshotFrame }
 
 export const FALLBACK_LANE_COLOR = '#9aa3b4'
 
 export function boardKey(): string {
-  return new URLSearchParams(window.location.hash.replace(/^#/, '')).get('k') ?? ''
+  return parseHashParams(window.location.hash).k
+}
+
+/**
+ * The operator token (MULTIPLAYER §1): read from the hash on demand, held nowhere else —
+ * never localStorage, never a cookie, never a request the view tier makes. Only the
+ * explicit control-tier calls below put it on the wire.
+ */
+export function opToken(): string | null {
+  return parseHashParams(window.location.hash).op
 }
 
 export async function postAction(body: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
   try {
-    const res = await fetch(`/v1/board/actions?k=${encodeURIComponent(boardKey())}`, {
+    // Revert is the one board action that moved to the control tier (MULTIPLAYER §5);
+    // resync and note stay on the view tier and never carry the op token.
+    const op = body.kind === 'revert' ? opToken() : null
+    const opQ = op !== null ? `&op=${encodeURIComponent(op)}` : ''
+    const res = await fetch(`/v1/board/actions?k=${encodeURIComponent(boardKey())}${opQ}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -41,12 +55,86 @@ export type OpsResult = { ok: boolean; detail?: string; error?: string }
 
 export async function postOps(body: OpsRequest): Promise<OpsResult> {
   try {
-    const res = await fetch(`/v1/ops?k=${encodeURIComponent(boardKey())}`, {
+    // The escape hatches moved from the board key to the operator token (MULTIPLAYER
+    // §5), so control is one credential everywhere. The board key still rides along:
+    // it is the view credential and safe on any request this page makes.
+    const op = opToken()
+    const opQ = op !== null ? `&op=${encodeURIComponent(op)}` : ''
+    const res = await fetch(`/v1/ops?k=${encodeURIComponent(boardKey())}${opQ}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     })
     return (await res.json()) as OpsResult
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// ---- control tier (MULTIPLAYER §5): the op token is required, the board key is not ----
+
+/** Resolve the operator token to its name, or null when the hub rejects it. */
+export async function fetchWhoami(): Promise<string | null> {
+  const op = opToken()
+  if (op === null) return null
+  try {
+    const res = await fetch(`/v1/ops/whoami?op=${encodeURIComponent(op)}`)
+    if (!res.ok) return null
+    return readOperatorName(await res.json())
+  } catch {
+    return null
+  }
+}
+
+export type TranscriptFetch = { ok: true; turns: TranscriptTurn[] } | { ok: false; error: string }
+
+/** The session's held ring, for panel open (MULTIPLAYER §5). */
+export async function fetchTranscript(sessionId: string): Promise<TranscriptFetch> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/sessions/${encodeURIComponent(sessionId)}/transcript?op=${encodeURIComponent(op)}`)
+    const body: unknown = await res.json().catch(() => null)
+    if (!res.ok) {
+      const msg =
+        body !== null && typeof body === 'object' && typeof (body as { error?: unknown }).error === 'string'
+          ? (body as { error: string }).error
+          : `The hub answered ${res.status} for this session's transcript.`
+      return { ok: false, error: msg }
+    }
+    return { ok: true, turns: readTurns(body) }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/**
+ * SSE of new turns while a panel is open (transcripts.ts: one `event: turn` frame per
+ * turn; `?after=<seq>` replays ring turns above that mark so nothing is missed between
+ * the ring fetch and the stream opening). EventSource cannot set headers, so `?op=`.
+ */
+export function sessionStreamUrl(sessionId: string, after: number): string {
+  const op = opToken()
+  return `/v1/sessions/${encodeURIComponent(sessionId)}/stream?op=${encodeURIComponent(op ?? '')}&after=${after}`
+}
+
+export type PromptResult = { ok: boolean; id?: string; error?: string }
+
+/** Queue a prompt for a session (MULTIPLAYER §3). */
+export async function postPrompt(sessionId: string, text: string): Promise<PromptResult> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/ops/prompt?op=${encodeURIComponent(op)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, text }),
+    })
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; promptId?: string; error?: string } | null
+    if (!res.ok || body === null || body.ok !== true) {
+      return { ok: false, error: body?.error ?? `The hub answered ${res.status} for the prompt.` }
+    }
+    return { ok: true, ...(typeof body.promptId === 'string' ? { id: body.promptId } : {}) }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }

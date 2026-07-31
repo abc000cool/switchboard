@@ -1,6 +1,6 @@
 // Hook entry — bundled to dist/hook.mjs, installed as .switchboard/hook.mjs and
 // invoked as `node .switchboard/hook.mjs <mode>` by Claude Code hooks, git's
-// pre-commit, and its own detached spawns (heartbeat, bg-sync).
+// pre-commit, and its own detached spawns (heartbeat, bg-sync, transcript-pump).
 //
 // Contract with the platform (spec §21): this process NEVER throws and NEVER
 // blocks the agent on a dead hub — every hub call is a 2.5s fail-open fetch,
@@ -8,7 +8,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -19,6 +19,7 @@ import {
   readCache,
   readConfig,
   readLocal,
+  transcriptLockPath,
   writeCache,
   writeLocal,
 } from './files.ts'
@@ -40,7 +41,9 @@ import { hubPost } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
 import { commitBlockedByLeases, mcpRegistrationIncomplete, mcpToolsFromNextSession } from './strings.ts'
-import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody } from './wire.ts'
+import { tailTranscriptFile, TRANSCRIPT_BATCH_MAX, TRANSCRIPT_PENDING_MAX } from './transcript.ts'
+import type { TailState } from './transcript.ts'
+import type { HookResponse, PostToolUseBody, SessionStartBody, StopBody, TranscriptBody } from './wire.ts'
 
 /**
  * The Stop hook runs inside an 8s platform window (settings.ts); the fetch is
@@ -56,6 +59,9 @@ const HEARTBEAT_INTERVAL_MS = (() => {
   return Number.isFinite(n) && n > 0 ? n : 20_000
 })()
 
+/** A transcript lock older than this belongs to a crashed or wedged pump and is broken. */
+const TRANSCRIPT_LOCK_STALE_MS = 30_000
+
 type HookStdin = {
   session_id?: string
   cwd?: string
@@ -63,6 +69,10 @@ type HookStdin = {
   tool_name?: string
   tool_input?: Record<string, unknown>
   tool_response?: unknown
+  /** The session's own JSONL — present on every hook event; persisted at session start. */
+  transcript_path?: string
+  /** Stop only: true when this stop was already blocked once by a Stop hook. */
+  stop_hook_active?: boolean
 }
 
 /** Modes fed JSON on stdin by Claude Code; the others must not wait on stdin. */
@@ -304,6 +314,11 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   const workBranch = ensureWorkBranch(root, config, sessionId)
   const baseSha = mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? 'unknown'
   local.baseSha = baseSha
+  // Captured before the heartbeat daemon spawns below: the daemon tails this
+  // file and POSTs projected turns (docs/MULTIPLAYER.md §2, transcript.ts).
+  if (typeof input.transcript_path === 'string' && input.transcript_path.length > 0) {
+    local.transcriptPath = input.transcript_path
+  }
   writeLocal(root, local)
 
   installPreCommitGuard(root)
@@ -322,6 +337,11 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   }
   const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/session-start', body, 4500)
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
+
+  // Detached first pump: the session's opening turns reach the board within a
+  // second of the start instead of one heartbeat interval later. Fire-and-forget
+  // — no blocking hook ever waits on a pump.
+  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
 
   // The hub's seed names the hub_* tools as the pull channel. On the project-scope
   // path that is already true in this session, so nothing is added. It is only the
@@ -469,8 +489,11 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
 
   // Network git work (push session branch, fetch live) always happens detached —
-  // the blocking hook's only network touch is the single hub POST above.
+  // the blocking hook's only network touch is the single hub POST above. The
+  // transcript pump rides the same pattern so the turn that used this tool is
+  // on the board before the next one starts.
   spawnDetachedHook(root, ['bg-sync'])
+  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
 
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: res.context } })
@@ -514,6 +537,10 @@ async function modeStop(input: HookStdin): Promise<void> {
   const body: StopBody = {
     ...hookCommon(sessionId, local, now),
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? undefined,
+    // Passed through verbatim so the hub can honour the platform's block cap:
+    // an already-blocked stop gets a queued prompt as context, never as another
+    // block (docs/MULTIPLAYER.md §3).
+    ...(typeof input.stop_hook_active === 'boolean' ? { stopHookActive: input.stop_hook_active } : {}),
   }
   const res = await hubPost<HookResponse>(config.hubUrl, '/v1/hooks/stop', body)
 
@@ -557,6 +584,18 @@ async function modeStop(input: HookStdin): Promise<void> {
     }
   }
 
+  // The turn just ended is the moment the board wants it; detached, so a slow
+  // or dead hub can never hold the stop hook.
+  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
+
+  // Prompt delivery at the turn boundary (docs/MULTIPLAYER.md §3): the hub
+  // relays an operator's words as the block reason and the session continues
+  // with them. Anything else — hub error, timeout, a malformed or empty
+  // reason — is a normal stop: fail-open, exactly like every other hub path.
+  if (typeof res?.stopBlockReason === 'string' && res.stopBlockReason.length > 0) {
+    emitAndExit({ decision: 'block', reason: res.stopBlockReason })
+    return
+  }
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: res.context } })
     return
@@ -587,6 +626,124 @@ async function modeSessionEnd(input: HookStdin): Promise<void> {
   process.exit(0)
 }
 
+/* ----------------------------- transcript pump ---------------------------- */
+
+/**
+ * Pump passes overlap by design — heartbeat intervals plus the detached
+ * prompt-time spawns — so one lockfile serializes them. A held lock is
+ * respected only while its holder is alive AND fresh: a dead holder (crashed
+ * pump) or one older than TRANSCRIPT_LOCK_STALE_MS (wedged, or a reused pid)
+ * is broken, because a duplicate send is safe (the hub is idempotent on seq)
+ * while a permanently held lock would end projection for the session.
+ */
+function acquireTranscriptLock(root: string): boolean {
+  const file = transcriptLockPath(root)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, String(process.pid) + '\n', { flag: 'wx' })
+      return true
+    } catch {
+      // exists — fall through to the staleness check
+    }
+    const holder = readPid(file)
+    let age = 0
+    try {
+      age = Date.now() - statSync(file).mtimeMs
+    } catch {
+      continue // vanished between the create attempt and the stat — retry the create
+    }
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false
+    rmSync(file, { force: true })
+  }
+  return false
+}
+
+function releaseTranscriptLock(root: string): void {
+  const file = transcriptLockPath(root)
+  // Only the pass's own lock is removed: after a stale break, the file may
+  // already belong to a newer pump.
+  if (readPid(file) === process.pid) rmSync(file, { force: true })
+}
+
+/**
+ * Called only under the transcript lock. Monotonic per session: the persisted
+ * offset never moves backwards, so a late or duplicate pass can only re-send
+ * turns (which the hub ignores by seq), never rewind the tail.
+ */
+function persistTranscriptTail(root: string, sessionId: string, tail: TailState): void {
+  const fresh = readLocal(root)
+  if (fresh === null) return
+  const prev = fresh.transcriptTail
+  if (prev !== undefined && prev.sessionId === sessionId && prev.offset >= tail.offset) return
+  fresh.transcriptTail = { sessionId, offset: tail.offset, seq: tail.seq }
+  writeLocal(root, fresh)
+}
+
+/**
+ * One transcript pump pass (docs/MULTIPLAYER.md §2): tail the session's JSONL
+ * from the last hub-acked position in local.json, POST the turns in batches,
+ * and persist the new position only once every sent turn is acked — a failed
+ * POST leaves the whole window to be re-tailed by a later pass, and because
+ * seq assignment is deterministic over (acked state, file bytes), a re-send
+ * carries identical seqs the hub already holds. Runs from the heartbeat daemon
+ * each interval and as a detached one-shot at session start, after each tool
+ * use and at stop, so turns reach the board within about a second instead of
+ * one heartbeat interval later.
+ */
+async function runTranscriptPump(root: string, config: SwitchboardConfig): Promise<void> {
+  // `"transcripts": false` in .switchboard/config.json switches the whole
+  // projection path off (docs/MULTIPLAYER.md §2 opt-out).
+  if (config.transcripts === false) return
+  const local = readLocal(root)
+  if (local === null) return
+  const sessionId = local.lastSessionId
+  const file = local.transcriptPath
+  const token = local.machineToken
+  if (!sessionId || typeof file !== 'string' || file.length === 0 || typeof token !== 'string' || token.length === 0) {
+    return
+  }
+  if (!acquireTranscriptLock(root)) return
+  try {
+    // Seeded under the lock: a pump that just released may have advanced the
+    // tail after this pass's first read of local.json.
+    const seed = (readLocal(root) ?? local).transcriptTail
+    const tail: TailState = { offset: 0, seq: 0 }
+    if (
+      seed !== undefined &&
+      seed.sessionId === sessionId &&
+      Number.isFinite(seed.offset) &&
+      seed.offset >= 0 &&
+      Number.isFinite(seed.seq) &&
+      seed.seq >= 0
+    ) {
+      tail.offset = seed.offset
+      tail.seq = seed.seq
+    }
+    const tailed = tailTranscriptFile(file, tail, root, Date.now())
+    let pending = tailed.turns
+    if (pending.length > TRANSCRIPT_PENDING_MAX) pending = pending.slice(pending.length - TRANSCRIPT_PENDING_MAX)
+    while (pending.length > 0) {
+      const turns = pending.slice(0, TRANSCRIPT_BATCH_MAX)
+      const body: TranscriptBody = { sessionId, cloneId: local.cloneId, machineToken: token, turns }
+      if ((await hubPost<unknown>(config.hubUrl, '/v1/hooks/transcript', body)) === null) return
+      pending = pending.slice(turns.length)
+    }
+    if (tailed.state.offset !== tail.offset || tailed.state.seq !== tail.seq) {
+      persistTranscriptTail(root, sessionId, tailed.state)
+    }
+  } finally {
+    releaseTranscriptLock(root)
+  }
+}
+
+/** One detached pump pass, spawned fire-and-forget by the prompt-time hooks. */
+async function modeTranscriptPump(): Promise<void> {
+  const root = resolveRoot({})
+  const config = readConfig(root)
+  if (config !== null) await runTranscriptPump(root, config)
+  process.exit(0)
+}
+
 /* -------------------------------- heartbeat ------------------------------- */
 
 async function modeHeartbeat(argv: string[]): Promise<void> {
@@ -599,6 +756,18 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   // Self-register: identical value to what session-start writes, so the write
   // order between parent and child never matters.
   writeFileSync(pidFile, String(process.pid) + '\n')
+
+  const pump = async (): Promise<void> => {
+    try {
+      await runTranscriptPump(root, config)
+    } catch {
+      // Transcript projection must never stop the heartbeat daemon.
+    }
+  }
+  // First pump before the first sleep: the prompt-time spawns usually beat it,
+  // but a session's opening turns still reach the board now rather than one
+  // interval in.
+  await pump()
 
   let consecutiveFailures = 0
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -624,6 +793,8 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
       rmSync(pidFile, { force: true })
       process.exit(0)
     }
+    // Backstop pump: catches turns written between prompt-time spawns.
+    await pump()
   }
 }
 
@@ -666,6 +837,8 @@ async function main(): Promise<void> {
       return modeSessionEnd(input)
     case 'heartbeat':
       return modeHeartbeat(argv)
+    case 'transcript-pump':
+      return modeTranscriptPump()
     case 'bg-sync':
       return modeBgSync()
     case 'pre-commit':

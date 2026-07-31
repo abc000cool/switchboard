@@ -62,6 +62,17 @@ export type Registration = {
 }
 
 /**
+ * The one own-clone check: the presented token's fingerprint matches the binding this
+ * session registered with. Registration resume shares it with the transcript write
+ * gate (transcripts.ts) — a second copy of this comparison is how the impersonation
+ * regressions started, so both surfaces go through this function.
+ */
+export function tokenFpMatchesSession(session: Session, tokenFp: string | null): boolean {
+  const binding = session.keyBinding ?? null
+  return binding !== null && tokenFp !== null && constantTimeEquals(binding.tokenFp, tokenFp)
+}
+
+/**
  * SessionStart registration. `/v1/hooks/session-start` is unauthenticated by design
  * (§21 fail-open), so `tokenFp` — the fingerprint of the machine token the POST
  * carried, computed by the caller because the secret lives there — is the only thing
@@ -84,9 +95,7 @@ export function registerSession(
 ): Registration {
   const existing = store.state.sessions[body.sessionId]
   if (existing) {
-    const binding = existing.keyBinding ?? null
-    const authenticated =
-      binding !== null && tokenFp !== null && constantTimeEquals(binding.tokenFp, tokenFp)
+    const authenticated = tokenFpMatchesSession(existing, tokenFp)
     if (!authenticated) {
       if (existing.status !== 'gone') {
         store.mutate('session.touch', { sessionId: body.sessionId, at: now }, now)

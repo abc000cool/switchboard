@@ -33,11 +33,11 @@ heartbeat, MCP wiring) happens automatically inside the SessionStart hook.
 | --- | --- | --- |
 | `.claude/settings.json` | yes | Hook config (merged into any existing settings): PreToolUse = hub HTTP fast path + local L1 cache guard in parallel; PostToolUse / SessionStart / Stop / SessionEnd = `node .switchboard/hook.mjs <mode>`; UserPromptSubmit = hub HTTP intent capture. All with explicit short timeouts. Plus `enabledMcpjsonServers: ["switchboard"]` and `permissions.allow: ["mcp__switchboard"]`, which pre-approve the server below and its tools — both are appended to whatever is already there. |
 | `.mcp.json` | yes | `{mcpServers: {switchboard: {type: "http", url: "<hub>/v1/mcp"}}}`, merged into any existing file. Project scope, so Claude Code reads it at startup and the `hub_*` tools exist in the **first** session in a fresh clone. Carries no secret — see below. |
-| `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. |
+| `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. Optional: `"transcripts": false` disables transcript projection (below) for every clone of the repo. |
 | `.switchboard/hook.mjs` | yes | Self-contained node bundle (zero deps) executing every hook mode. |
 | `CLAUDE.md` | yes | A marked section (`<!-- switchboard:start/end -->`) telling this repo's agents when to claim, release (the only sync trigger), talk to peers, and how to read a denial. Appended to an existing file; replaced in place on re-init; removed by `uninstall`. |
 | `.gitignore` | yes | Adds `.switchboard/local.json`, `.switchboard/*.pid`, `.switchboard/cache.json`. |
-| `.switchboard/local.json` | no (ignored) | Per-clone `cloneId` + machine token + last session id. Created by the SessionStart hook. |
+| `.switchboard/local.json` | no (ignored) | Per-clone `cloneId` + machine token + last session id + the session's transcript path and last-acknowledged tail position. Created by the SessionStart hook. |
 | `.switchboard/cache.json` | no (ignored) | L1 lease snapshot `{fetchedAt, leases}`; refreshed by every hub hook response. |
 
 Hook timeouts, as installed: PreToolUse 3 s (both parallel hooks) · UserPromptSubmit
@@ -55,28 +55,61 @@ config is never silently discarded.
 
 - `pre-l1` — L1 guard: denies an edit to a path the ≤90s-old local snapshot shows
   leased to another session; otherwise silent. Never grants; a stale snapshot fails open.
-- `session-start` — auto-join: ensures `local.json`, creates/switches to the
-  `switchboard/<sid8>` work branch when on the base branch, records the live
-  merge-base, installs the L2 git pre-commit guard, starts the heartbeat daemon,
-  registers the session with the hub, seeds the L1 cache, injects the hub's
-  board-state context, and — only for clones that predate the committed
-  `.mcp.json` — registers the hub MCP server at local scope once per clone.
+- `session-start` — auto-join: ensures `local.json`, records the session's
+  `transcript_path`, creates/switches to the `switchboard/<sid8>` work branch
+  when on the base branch, records the live merge-base, installs the L2 git
+  pre-commit guard, starts the heartbeat daemon, registers the session with the
+  hub, seeds the L1 cache, injects the hub's board-state context, and — only
+  for clones that predate the committed `.mcp.json` — registers the hub MCP
+  server at local scope once per clone.
 - `post-tool-use` — micro-commit: stages + commits the edited file
   (`[switchboard] session=<sid> <tool>: <path>`), reports the commit / Bash exit
   code / renames to the hub, refreshes the L1 cache, then spawns `bg-sync` detached.
 - `bg-sync` — detached: pushes the session branch to origin and fetches
   `switchboard/live`. The blocking hooks never touch the git network themselves.
-- `stop` — reports to the hub; when the hub advises a pull, fetches + rebases
+- `stop` — reports to the hub (passing the platform's `stop_hook_active`
+  through); when the hub advises a pull, fetches + rebases
   `origin/switchboard/live` inline (a safe point). A failed rebase is aborted and
-  reported with `pullFailed: true`.
+  reported with `pullFailed: true`. When the hub answers with `stopBlockReason` —
+  an operator's prompt queued from the board, attributed by name — the hook
+  answers `{"decision":"block","reason":<that text>}` and the session continues
+  with the operator's words; any hub error or malformed answer is a normal stop.
 - `session-end` — notifies the hub and stops the heartbeat daemon.
 - `heartbeat` — detached daemon; posts liveness every 20s; exits when its pidfile
-  disappears or after 20 consecutive failures.
+  disappears or after 20 consecutive failures. Also runs transcript projection
+  (below) each interval, after the heartbeat POST — a failed transcript POST
+  leaves turns pending for the next interval and never blocks the heartbeat.
 - `pre-commit` — L2 guard for human `git commit`: refuses a commit whose staged
   files include a path leased to another session (fresh snapshot only).
 
 Every mode is fail-open: hub calls carry a 2.5s timeout and any error exits 0
 silently — the hub being down can never brick an agent (spec §21).
+
+## Transcript projection (the operator view)
+
+The board's session panel shows each session's conversation
+(`docs/MULTIPLAYER.md` §2). The heartbeat daemon tails the session's own JSONL
+transcript from its last byte offset and POSTs **projected turns** — never raw
+lines — to `/v1/hooks/transcript`, authenticated by the clone's machine token.
+
+Projection is the privacy boundary (`src/transcript.ts`):
+
+- kept: role, message text (capped at 1200 chars), tool uses as name + target
+  (a repo-relative file path, or a command capped at 120 chars; a path outside
+  the repo is reduced to its basename)
+- dropped whole: `thinking` blocks, `tool_result` contents, attachment /
+  queue-operation records — file contents, command output and whatever secrets
+  passed through the session never leave the machine
+
+Turns carry a monotonic per-session `seq`, batch up to 25 per POST, and only a
+hub-acknowledged tail position is persisted — a restarted daemon re-tails from
+the last acked byte and regenerates identical seqs, so the hub can drop what it
+already holds. While the hub is unreachable the backlog is capped at the newest
+200 turns (the size of the hub's own per-session ring) and the seq gap records
+the drop.
+
+Opt-out: `"transcripts": false` in `.switchboard/config.json` disables all of
+it. The file is committed, so the choice covers every clone of the repo.
 
 ## Other commands
 

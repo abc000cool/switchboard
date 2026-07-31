@@ -1,12 +1,14 @@
 // Operator escape hatches. Before these, a wedged lease or a task claimed by a dead
 // clone could only be cleared by waiting out a TTL or deleting the clone. Both actions
-// are hub-state only — no git, no model, no build gate — and both are board-authenticated
-// (http/server.ts POST /v1/ops, capability key). Deliberately NOT an MCP tool: an agent
-// that can force-release a lease or cancel a task can take scope from a peer, which is
-// the one thing the lease registry exists to prevent.
+// are hub-state only — no git, no model, no build gate — and both are CONTROL-tier
+// authenticated (http/server.ts POST /v1/ops, operator token — docs/MULTIPLAYER.md §5
+// moved them off the board key). Deliberately NOT an MCP tool: an agent that can
+// force-release a lease or cancel a task can take scope from a peer, which is the one
+// thing the lease registry exists to prevent.
 //
-// Both actions require a reason, land in the activity feed attributed to the board, and
-// state themselves to the affected session and to the room as facts (§16).
+// Both actions require a reason, land in the activity feed attributed to the OPERATOR
+// by name, and state themselves — operator named — to the affected session and to the
+// room as facts (§16).
 
 import type { ScopeLease, Session, Task } from './types.ts'
 import type { Store } from './state.ts'
@@ -34,9 +36,9 @@ function waitingSessions(lease: ScopeLease, holderId: string): number {
  */
 export function forceReleaseSession(
   store: Store,
-  args: OpsArgs & { sessionId: string; reason: string },
+  args: OpsArgs & { sessionId: string; reason: string; operator: string },
 ): OpsResult {
-  const { sessionId, reason, at, newId } = args
+  const { sessionId, reason, operator, at, newId } = args
   const session = store.state.sessions[sessionId]
   if (!session) return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
 
@@ -68,7 +70,7 @@ export function forceReleaseSession(
     {
       entry: {
         at,
-        text: `The board force-released ${session.humanName}'s lease on ${freedPaths.join(', ')}. Reason given: ${reason}.${
+        text: `Operator ${operator} force-released ${session.humanName}'s lease on ${freedPaths.join(', ')}. Reason given: ${reason}.${
           returnedTasks.length > 0 ? ` ${returnedTasks.join(', ')} returned to the open pool.` : ''
         }`,
         sessionId,
@@ -85,7 +87,7 @@ export function forceReleaseSession(
       id: newId(),
       kind: 'info',
       severity: 'warn',
-      message: leaseForceReleasedToHolder({ paths: freedPaths, reason, task: noticeTask, sequencingNotices }),
+      message: leaseForceReleasedToHolder({ paths: freedPaths, reason, operator, task: noticeTask, sequencingNotices }),
       relatedPaths: freedPaths,
       at,
     },
@@ -97,7 +99,7 @@ export function forceReleaseSession(
       id: newId(),
       kind: 'info',
       severity: 'info',
-      message: leaseForceReleasedToRoom({ paths: freedPaths, holder: session, reason, task: noticeTask }),
+      message: leaseForceReleasedToRoom({ paths: freedPaths, holder: session, reason, operator, task: noticeTask }),
       relatedSessionId: sessionId,
       relatedPaths: freedPaths,
       at,
@@ -121,8 +123,11 @@ export function forceReleaseSession(
  * landed code. A task whose work already landed is undone by the revert control, which
  * rebuilds and re-gates the commit; cancel touches no git at all.
  */
-export function cancelTask(store: Store, args: OpsArgs & { taskId: string; reason: string }): OpsResult {
-  const { taskId, reason, at, newId } = args
+export function cancelTask(
+  store: Store,
+  args: OpsArgs & { taskId: string; reason: string; operator: string },
+): OpsResult {
+  const { taskId, reason, operator, at, newId } = args
   const task = store.state.tasks[taskId]
   if (!task) return { ok: false, error: `No task ${taskId} is on this board.` }
   if (task.status === 'done') {
@@ -154,7 +159,7 @@ export function cancelTask(store: Store, args: OpsArgs & { taskId: string; reaso
     {
       entry: {
         at,
-        text: `The board cancelled ${task.id} (${task.title}). Reason given: ${reason}.${
+        text: `Operator ${operator} cancelled ${task.id} (${task.title}). Reason given: ${reason}.${
           claimant ? ` It was claimed by ${claimant.humanName}'s session.` : ''
         }`,
         ...(claimant ? { sessionId: claimant.id } : {}),
@@ -164,7 +169,7 @@ export function cancelTask(store: Store, args: OpsArgs & { taskId: string; reaso
     at,
   )
 
-  const message = taskCancelled({ task, reason, claimant, freedPaths })
+  const message = taskCancelled({ task, reason, operator, claimant, freedPaths })
   if (claimant) {
     toSession(
       store,

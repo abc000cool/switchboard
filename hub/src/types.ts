@@ -177,6 +177,25 @@ export type ActivityEntry = {
   severity: NoticeSeverity
 }
 
+/**
+ * A prompt a human operator typed for one session (docs/MULTIPLAYER.md §3). Queued in
+ * HubState so it is WAL-logged and visible in the board panel as pending; delivery is
+ * decided hub-side and marked EXACTLY once — at a turn boundary via the Stop hook's
+ * `stopBlockReason`, or mid-turn riding a hook response's `context`, always attributed
+ * to the operator by name. The text is the operator's words, never the hub's.
+ */
+export type OperatorPrompt = {
+  id: string
+  sessionId: string
+  at: number
+  /** The verified operator name the token resolved to — attribution, not a claim. */
+  operator: string
+  text: string
+  delivered: boolean
+  deliveredAt?: number
+  deliveredVia?: 'stop_block' | 'context'
+}
+
 export type MachineToken = {
   token: string
   cloneId: string
@@ -229,6 +248,8 @@ export type HubState = {
   profiles: Record<string, TeamMemberProfile>
   repoContext: string
   activity: ActivityEntry[]
+  /** Operator prompt queue, newest last, capped (docs/MULTIPLAYER.md §3). */
+  prompts: OperatorPrompt[]
   buildStatus: 'unknown' | 'passing' | 'failing'
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
   /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */
@@ -322,6 +343,13 @@ export type StopBody = HookCommon & {
   pullFailed?: boolean
   /** Set after a safe-point pull succeeded: clears the degraded badge, updates lastPullAt. */
   pullOk?: boolean
+  /**
+   * Claude Code's stop_hook_active, relayed by the CLI: true when this stop was
+   * already blocked once. A pending operator prompt then rides `context` instead of
+   * `stopBlockReason`, so the hub can never walk toward the consecutive-block cap
+   * (docs/MULTIPLAYER.md §3).
+   */
+  stopHookActive?: boolean
 }
 
 /** What the hub returns to every hook call; cli/hook.ts translates this to Claude Code stdout JSON. */
@@ -346,6 +374,13 @@ export type HookResponse = {
   syncedTip?: string
   /** The hub does not know this session (missed SessionStart); the CLI re-registers. */
   unknownSession?: boolean
+  /**
+   * Only on Stop responses: a queued operator prompt delivered at this turn boundary.
+   * The CLI answers the platform with {"decision":"block","reason":<this>} so the
+   * session continues with the operator's words (docs/MULTIPLAYER.md §3). Already
+   * attributed by name; never set when the request said stopHookActive.
+   */
+  stopBlockReason?: string
 }
 
 export const PROTOCOL_VERSION = 2

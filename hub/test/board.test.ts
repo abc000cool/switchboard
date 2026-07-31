@@ -72,10 +72,26 @@ import {
   fastPathReadout,
   fmtMs,
   isAmbient,
+  latestActivity,
   noticeMark,
   noticeRowClass,
   roomSummary,
 } from '../board/src/readouts.ts'
+import {
+  CONTROL_HINT,
+  TRANSCRIPT_RING,
+  controlGate,
+  mergeTurns,
+  parseHashParams,
+  promptStatusText,
+  promptsFor,
+  readOperatorName,
+  readTurns,
+  resumeCommand,
+  toolChip,
+  type TranscriptTurn,
+} from '../board/src/session.ts'
+import type { OperatorPrompt } from '../src/types.ts'
 import type { Graph, GraphNode } from '../board/src/graph.ts'
 
 const HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -107,13 +123,14 @@ type Harness = {
   close: () => Promise<void>
 }
 
-function startHarness(): Promise<Harness> {
+function startHarness(opts?: { verifyOperator?: (opToken: string) => string | null }): Promise<Harness> {
   const store = makeStore()
   const calls: Harness['calls'] = { resync: [], revert: [], note: [] }
   const revertResult: Harness['revertResult'] = { value: { result: 'green' } }
   const deps: BoardDeps = {
     store,
     boardKey: BOARD_KEY,
+    ...(opts?.verifyOperator ? { verifyOperator: opts.verifyOperator } : {}),
     actions: {
       resync: async (sessionId) => {
         calls.resync.push(sessionId)
@@ -280,6 +297,47 @@ test('a revert that does not land answers ok:false with the engine reason, never
     const ok = await postRevert('T-01')
     assert.equal(ok.status, 200)
     assert.deepEqual(await ok.json(), { ok: true })
+  } finally {
+    await h.close()
+  }
+})
+
+test('revert requires a valid operator token once the operator registry is wired (MULTIPLAYER §5)', async () => {
+  const h = await startHarness({ verifyOperator: (op) => (op === 'op-good' ? 'ansh' : null) })
+  const revert = (query: string) =>
+    fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}${query}`, {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'revert', taskId: 'T-01', reason: 'wrong contract shape' }),
+    })
+  try {
+    // The board key alone — a projector credential — can no longer rewrite the live branch.
+    const bare = await revert('')
+    assert.equal(bare.status, 401)
+    const bareBody = (await bare.json()) as { ok: boolean; error?: string }
+    assert.equal(bareBody.ok, false)
+    assert.match(bareBody.error ?? '', /operator token/)
+    assert.equal(h.calls.revert.length, 0)
+
+    const forged = await revert('&op=op-forged')
+    assert.equal(forged.status, 401)
+    assert.equal(h.calls.revert.length, 0)
+
+    const real = await revert('&op=op-good')
+    assert.equal(real.status, 200)
+    assert.deepEqual(await real.json(), { ok: true })
+    assert.deepEqual(h.calls.revert, [['T-01', 'wrong contract shape']])
+
+    // The other two originals stay view-tier: a room can still nudge without a token.
+    const resync = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'resync', sessionId: 's-1' }),
+    })
+    assert.equal(resync.status, 200)
+    const note = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'note', text: 'demo at 5' }),
+    })
+    assert.equal(note.status, 200)
   } finally {
     await h.close()
   }
@@ -1622,4 +1680,151 @@ test('a session boxed in on every side still gets its name, out past the ring th
     if (d.id === node.id) continue
     assert.ok(!rectHitsDisc(label.box, d), 'the name was placed on top of a glyph')
   }
+})
+
+// ---- the session panel's data model (board/src/session.ts, MULTIPLAYER §§1–3) ----
+
+const turn = (seq: number, extra: Partial<TranscriptTurn> = {}): TranscriptTurn => ({
+  seq,
+  at: 1000 + seq,
+  role: 'assistant',
+  text: `turn ${seq}`,
+  tools: [],
+  ...extra,
+})
+
+test('the hash carries both credentials and the parse splits them; an empty op is no op', () => {
+  assert.deepEqual(parseHashParams('#k=board-key&op=op-tok'), { k: 'board-key', op: 'op-tok' })
+  assert.deepEqual(parseHashParams('#k=board-key'), { k: 'board-key', op: null })
+  assert.deepEqual(parseHashParams('#op=&k=x'), { k: 'x', op: null })
+  assert.deepEqual(parseHashParams(''), { k: '', op: null })
+})
+
+test('mergeTurns dedupes by seq, keeps order, and holds the same window the hub does', () => {
+  const merged = mergeTurns([turn(1), turn(3)], [turn(2), turn(3, { text: 'resent differently' }), turn(4)])
+  assert.deepEqual(merged.map((t) => t.seq), [1, 2, 3, 4])
+  // A replayed seq is the same turn: the copy already held wins.
+  assert.equal(merged[2]!.text, 'turn 3')
+
+  const flood = mergeTurns([], Array.from({ length: TRANSCRIPT_RING + 30 }, (_, i) => turn(i)))
+  assert.equal(flood.length, TRANSCRIPT_RING)
+  assert.equal(flood[0]!.seq, 30, 'the window drops the oldest turns, never the newest')
+})
+
+test('a tool use reads as name plus target tail; commands truncate instead of wrapping', () => {
+  assert.deepEqual(toolChip({ name: 'Edit', target: 'src/api/cart.ts' }), {
+    label: 'Edit · api/cart.ts',
+    title: 'Edit · src/api/cart.ts',
+  })
+  assert.deepEqual(toolChip({ name: 'TaskCreate' }), { label: 'TaskCreate', title: 'TaskCreate' })
+  const long = toolChip({ name: 'Bash', target: 'npm run build:board && npm run build && node scripts/x.mjs' })
+  assert.ok(long.label.length <= 'Bash · '.length + 42)
+  assert.ok(long.label.endsWith('…'))
+  assert.ok(long.title.includes('scripts/x.mjs'), 'the full command survives in the title')
+})
+
+test('readTurns accepts the ring envelope, a bare array and a single SSE frame, and drops junk', () => {
+  const wire = { seq: 7, at: 7007, role: 'user', text: 'hi', tools: [{ name: 'Edit', target: 'a/b.ts' }] }
+  assert.deepEqual(readTurns({ ok: true, turns: [wire] }), [
+    { seq: 7, at: 7007, role: 'user', text: 'hi', tools: [{ name: 'Edit', target: 'a/b.ts' }] },
+  ])
+  assert.equal(readTurns([wire])[0]!.seq, 7)
+  assert.equal(readTurns(wire).length, 1, 'a single `event: turn` frame parses alone')
+  assert.deepEqual(readTurns({ seq: 9, role: 'narrator', text: 'no' }), [], 'an unknown role is dropped')
+  assert.deepEqual(readTurns('nonsense'), [])
+  assert.deepEqual(readTurns(null), [])
+  // Tool entries missing a name are dropped rather than rendered blank.
+  assert.deepEqual(readTurns({ ...wire, tools: [{ target: 'x' }, { name: 'Read' }] })[0]!.tools, [{ name: 'Read' }])
+})
+
+test('readOperatorName takes the documented whoami spellings and rejects everything else', () => {
+  assert.equal(readOperatorName({ ok: true, operator: 'ansh' }), 'ansh')
+  assert.equal(readOperatorName({ name: 'maya' }), 'maya')
+  assert.equal(readOperatorName({ ok: false, error: 'no such operator' }), null)
+  assert.equal(readOperatorName({}), null)
+  assert.equal(readOperatorName('ansh'), null)
+})
+
+const prompt = (id: string, extra: Partial<OperatorPrompt> = {}): OperatorPrompt => ({
+  id,
+  sessionId: 's-1',
+  at: 100,
+  operator: 'ansh',
+  text: `prompt ${id}`,
+  delivered: false,
+  ...extra,
+})
+
+test('promptsFor slices one session out of the queue in delivery order', () => {
+  const queue = [
+    prompt('p-3', { at: 300 }),
+    prompt('p-other', { sessionId: 's-2' }),
+    prompt('p-1', { at: 100, delivered: true, deliveredVia: 'stop_block' }),
+    prompt('p-2', { at: 200 }),
+  ]
+  assert.deepEqual(promptsFor(queue, 's-1').map((p) => p.id), ['p-1', 'p-2', 'p-3'])
+  assert.deepEqual(promptsFor(queue, 's-9'), [])
+})
+
+test('a prompt row states its delivery as a fact: queued, turn boundary, or context', () => {
+  assert.match(promptStatusText(prompt('p')), /pending/)
+  assert.equal(promptStatusText(prompt('p', { delivered: true, deliveredVia: 'stop_block' })), 'delivered at a turn boundary')
+  assert.equal(promptStatusText(prompt('p', { delivered: true, deliveredVia: 'context' })), 'delivered as context')
+})
+
+test('the tier gate is silent at control and states the missing credential everywhere else', () => {
+  assert.equal(controlGate({ kind: 'control', operator: 'ansh' }), null)
+  for (const tier of [{ kind: 'view' } as const, { kind: 'invalid' } as const, { kind: 'checking' } as const]) {
+    const gate = controlGate(tier)
+    assert.ok(gate !== null && gate.length > 0, `${tier.kind} states its gate`)
+  }
+  assert.match(controlGate({ kind: 'view' }) ?? '', /operator token/)
+  assert.match(controlGate({ kind: 'invalid' }) ?? '', /not one this hub recognises/)
+  assert.match(CONTROL_HINT, /operator token/)
+})
+
+test('an ended session is offered its real resume command, never a fake composer', () => {
+  assert.equal(resumeCommand('abc-123'), 'claude --resume abc-123')
+})
+
+test('operator prompts ride the board snapshot, so pending flips to delivered with the frame', () => {
+  // Deliberate (types.ts OperatorPrompt): the queue is WAL-logged state, not a transcript
+  // — the drawer renders pending rows from the same snapshot that moves everything else.
+  const store = makeStore()
+  store.mutate(
+    'prompt.queue',
+    { prompt: { id: 'p-1', sessionId: 's-1', at: 2000, operator: 'ansh', text: 'OPERATOR-WORDS-e2e', delivered: false } },
+    2000,
+  )
+  const sanitized = sanitizeForBoard(store.state)
+  assert.equal(sanitized.prompts.length, 1)
+  assert.equal(sanitized.prompts[0]!.text, 'OPERATOR-WORDS-e2e')
+  assert.equal(sanitized.prompts[0]!.delivered, false)
+  // The delivery mark arrives by the same road: one mutation, the next frame carries it.
+  store.mutate('prompt.delivered', { ids: ['p-1'], deliveredAt: 2500, via: 'stop_block' }, 2500)
+  const after = promptsFor(sanitizeForBoard(store.state).prompts, 's-1')
+  assert.equal(after[0]!.delivered, true)
+  assert.equal(promptStatusText(after[0]!), 'delivered at a turn boundary')
+})
+
+test('latestActivity answers "what just changed" and is absent before anything has', () => {
+  assert.equal(latestActivity(snap()), null)
+  const s = snap({
+    activity: [
+      { at: 100, text: 'first', severity: 'info' },
+      { at: 300, text: 'newest', sessionId: 's-1', severity: 'warn' },
+      { at: 200, text: 'middle', severity: 'info' },
+    ],
+  })
+  assert.equal(latestActivity(s)?.text, 'newest')
+})
+
+test('the built bundle carries the session drawer and never a localStorage write for the op token', () => {
+  // build-board.mjs already ran in the bundle test above; this asserts what it produced.
+  const bundle = fs.readFileSync(path.join(HUB_ROOT, 'board', 'dist', 'app.js'), 'utf8')
+  assert.ok(bundle.includes('/transcript?op='), 'the ring fetch never made it into the bundle')
+  assert.ok(bundle.includes('/stream?op='), 'the per-session stream never made it into the bundle')
+  assert.ok(bundle.includes('/v1/ops/prompt'), 'the composer cannot reach the prompt endpoint')
+  assert.ok(bundle.includes('/v1/ops/whoami'), 'the tier check cannot reach whoami')
+  assert.ok(!bundle.includes('localStorage'), 'the op token must live in memory only (MULTIPLAYER §1)')
 })
