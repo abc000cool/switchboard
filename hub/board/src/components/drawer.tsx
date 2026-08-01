@@ -21,20 +21,25 @@ import {
   postPrompt,
   postResumeCancel,
   sessionStreamUrl,
+  useServerNow,
   type BoardSnapshot,
 } from '../model.ts'
 import {
   controlGate,
   mergeTurns,
+  pendingMark,
+  pendingStatusText,
   promptDetailText,
   promptMark,
   promptStatusText,
   promptsFor,
   readTurns,
+  reconcilePending,
   resumeCommand,
   resumeControlState,
   toolChip,
   type OperatorTier,
+  type PendingPrompt,
   type TranscriptTurn,
 } from '../session.ts'
 import { ConfirmAction, SessionBody } from './card.tsx'
@@ -115,6 +120,54 @@ function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
 }
 
 /**
+ * A prompt this browser has sent that the snapshot has not carried back yet. It sits
+ * where the queue's own row will sit, in the same shape, so the row does not move when
+ * the frame lands and replaces it — the operator sees one row settle, not two appear.
+ *
+ * A failed send keeps its words and offers them again. Nothing an operator typed is
+ * thrown away by an error on this board.
+ */
+function PendingRow({
+  prompt,
+  waitedMs,
+  onRetry,
+  onDiscard,
+}: {
+  prompt: PendingPrompt
+  waitedMs: number
+  onRetry: () => void
+  onDiscard: () => void
+}) {
+  const failed = prompt.phase === 'failed'
+  return (
+    <div className={`prompt-row local ${failed ? 'failed' : 'pending'}`}>
+      <div className="turn-head">
+        <span className="turn-who">{prompt.operator} · board</span>
+        <span className="turn-at">{fmtClock(prompt.at)}</span>
+      </div>
+      <div className="turn-text">{prompt.text}</div>
+      <div className="prompt-status">
+        {pendingMark(prompt)} {pendingStatusText(prompt, waitedMs)}
+      </div>
+      {failed && (
+        <>
+          {/* The hub's own words for the refusal, not a paraphrase of them. */}
+          {prompt.error !== undefined && prompt.error !== '' && <div className="prompt-detail">{prompt.error}</div>}
+          <div className="prompt-again">
+            <button className="btn" onClick={onRetry}>
+              send it again
+            </button>
+            <button className="btn ghost" onClick={onDiscard}>
+              discard
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+/**
  * The conversation pane: ring fetch on open, then the per-session SSE topic. The
  * `after` cursor ties the two together — the stream replays anything the fetch missed.
  */
@@ -123,12 +176,21 @@ function Conversation({
   humanName,
   color,
   prompts,
+  pending,
+  nowSrv,
+  onRetry,
+  onDiscard,
   onResumable,
 }: {
   sessionId: string
   humanName: string
   color: string
   prompts: OperatorPrompt[]
+  /** Sent from this browser, not yet in the snapshot (session.ts). */
+  pending: PendingPrompt[]
+  nowSrv: number
+  onRetry: (key: string) => void
+  onDiscard: (key: string) => void
   /** The hub reports whether this clone runs a daemon that can wake an ended session. */
   onResumable?: (resumable: boolean) => void
 }) {
@@ -182,7 +244,10 @@ function Conversation({
   // own detail to a row already on screen (§7, §8), so the resume states count as new
   // content — without them the pane stops following exactly when a run is being stopped.
   const resumeKey = prompts.map((p) => p.resume?.state ?? '-').join('')
-  const scrollKey = `${turns.length}:${last?.seq ?? -1}:${prompts.length}:${prompts.filter((p) => p.delivered).length}:${resumeKey}`
+  // A locally-held row is content too: it appears the instant the operator sends, and a
+  // pane that did not follow it would drop their own words below the fold.
+  const pendingKey = pending.map((p) => p.phase).join('')
+  const scrollKey = `${turns.length}:${last?.seq ?? -1}:${prompts.length}:${prompts.filter((p) => p.delivered).length}:${resumeKey}:${pendingKey}`
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight
@@ -208,7 +273,7 @@ function Conversation({
         }}
       >
         {phase === 'loading' && <div className="convo-note">loading the conversation…</div>}
-        {phase === 'ready' && turns.length === 0 && prompts.length === 0 && (
+        {phase === 'ready' && turns.length === 0 && prompts.length === 0 && pending.length === 0 && (
           <div className="convo-note">
             No turns reported yet. They arrive as {humanName}'s session runs; a repo can also turn transcripts off
             (`"transcripts": false` in .switchboard/config.json).
@@ -219,6 +284,15 @@ function Conversation({
         ))}
         {prompts.map((p) => (
           <PromptRow key={p.id} prompt={p} />
+        ))}
+        {pending.map((p) => (
+          <PendingRow
+            key={p.key}
+            prompt={p}
+            waitedMs={nowSrv - p.at}
+            onRetry={() => onRetry(p.key)}
+            onDiscard={() => onDiscard(p.key)}
+          />
         ))}
       </div>
       {!stuck && (
@@ -238,25 +312,43 @@ function Conversation({
   )
 }
 
-function Composer({ sessionId, humanName }: { sessionId: string; humanName: string }) {
+/**
+ * The prompt composer. It hands the words to the drawer and clears in the same tick: the
+ * row that carries them from there is already on screen (PendingRow), so the operator can
+ * type the next prompt while the first is still on the wire, and nothing is riding on this
+ * textarea's contents by the time it empties. Whether the send landed is the row's news to
+ * report, and it reports it in either direction.
+ */
+function Composer({
+  humanName,
+  composeSeq,
+  onSend,
+}: {
+  humanName: string
+  /** Bumped when the caret was asked for from outside — the command palette's ⌘⏎. */
+  composeSeq: number
+  onSend: (text: string) => void
+}) {
   const [draft, setDraft] = useState('')
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState('')
+  const boxRef = useRef<HTMLTextAreaElement | null>(null)
 
-  const send = async (): Promise<void> => {
+  // Only ever on a bump, never on mount: the drawer opens over a graph a person may be
+  // reading, and a panel that steals the caret on sight steals their next keystroke too.
+  useEffect(() => {
+    if (composeSeq > 0) boxRef.current?.focus()
+  }, [composeSeq])
+
+  const send = (): void => {
     const text = draft.trim()
-    if (text === '' || sending) return
-    setSending(true)
-    setError('')
-    const res = await postPrompt(sessionId, text)
-    setSending(false)
-    if (res.ok) setDraft('')
-    else setError(res.error ?? 'The hub did not accept the prompt.')
+    if (text === '') return
+    setDraft('')
+    onSend(text)
   }
 
   return (
     <div className="composer">
       <textarea
+        ref={boxRef}
         rows={2}
         placeholder={`prompt for ${humanName}'s agent — sent in your name`}
         value={draft}
@@ -264,17 +356,16 @@ function Composer({ sessionId, humanName }: { sessionId: string; humanName: stri
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault()
-            void send()
+            send()
           }
         }}
       />
       <div className="composer-foot">
         <span className="composer-hint">enter sends · shift+enter for a new line</span>
-        <button className="btn" disabled={sending || draft.trim() === ''} onClick={() => void send()}>
+        <button className="btn" disabled={draft.trim() === ''} onClick={send}>
           send prompt
         </button>
       </div>
-      {error !== '' && <div className="card-note bad">{error}</div>}
     </div>
   )
 }
@@ -339,21 +430,61 @@ function ResumeCancelControl({
 export function SessionDrawer({
   snapshot,
   sessionId,
-  nowSrv,
+  clockOffset,
   tier,
+  composeSeq = 0,
   onClose,
 }: {
   snapshot: BoardSnapshot
   sessionId: string
-  nowSrv: number
+  /** This panel ages by itself — a lease TTL, a pull counter, a send waiting on its frame. */
+  clockOffset: number
   tier: OperatorTier
+  /** Bumped when the command palette asked for the caret in this session's composer. */
+  composeSeq?: number
   onClose: () => void
 }) {
+  const nowSrv = useServerNow(clockOffset)
   const s = snapshot.sessions[sessionId]
   const color = laneColor(snapshot, sessionId)
   const gate = controlGate(tier)
   const prompts = promptsFor(snapshot.prompts, sessionId)
   const ended = s !== undefined && s.status === 'gone'
+  // Sends this browser has made that the snapshot has not carried back yet. Keyed by
+  // session rather than scoped to the open one, so moving the panel from one session to
+  // another while a send is in flight — or after one failed — does not throw away the
+  // record of what was typed. Closing the panel does, which is a person dismissing it.
+  const [pending, setPending] = useState<PendingPrompt[]>([])
+  const minePending = pending.filter((p) => p.sessionId === sessionId)
+
+  // The hub's queue is the authority the moment it carries the prompt; the local row
+  // stands down as its own replacement arrives, in the same frame.
+  useEffect(() => {
+    setPending((cur) => reconcilePending(cur, snapshot.prompts))
+  }, [snapshot.prompts])
+
+  const deliver = (key: string, text: string): void => {
+    void postPrompt(sessionId, text).then((res) => {
+      setPending((cur) =>
+        cur.map((p) =>
+          p.key !== key
+            ? p
+            : res.ok
+              ? { ...p, phase: 'queued', ...(res.id !== undefined ? { promptId: res.id } : {}) }
+              : { ...p, phase: 'failed', error: res.error ?? 'The hub did not accept the prompt.' },
+        ),
+      )
+    })
+  }
+
+  const send = (text: string): void => {
+    // The operator name is the one the hub verified for this link, so the row is
+    // attributed exactly as the queue's own row will be.
+    const operator = tier.kind === 'control' ? tier.operator : ''
+    const key = `local-${nowSrv}-${Math.random().toString(36).slice(2, 8)}`
+    setPending((cur) => [...cur, { key, sessionId, operator, text, at: nowSrv, phase: 'sending' }])
+    deliver(key, text)
+  }
   // Set from the control-tier transcript read: whether this clone runs a resident
   // daemon that can wake an ended session (MULTIPLAYER §3.3).
   const [resumable, setResumable] = useState(false)
@@ -404,6 +535,15 @@ export function SessionDrawer({
               humanName={s.humanName}
               color={color}
               prompts={prompts}
+              pending={minePending}
+              nowSrv={nowSrv}
+              onRetry={(key) => {
+                const p = pending.find((q) => q.key === key)
+                if (p === undefined) return
+                setPending((cur) => cur.map((q) => (q.key === key ? { ...q, phase: 'sending' } : q)))
+                deliver(key, p.text)
+              }}
+              onDiscard={(key) => setPending((cur) => cur.filter((q) => q.key !== key))}
               onResumable={setResumable}
             />
           )}
@@ -426,7 +566,7 @@ export function SessionDrawer({
                 This session has ended. {s.machine} runs a switchboard serve daemon, so a
                 prompt sent here wakes it with <code className="mono">claude --resume</code>.
               </div>
-              <Composer sessionId={sessionId} humanName={s.humanName} />
+              <Composer humanName={s.humanName} composeSeq={composeSeq} onSend={send} />
             </>
           ) : ended || s === undefined ? (
             <div className="drawer-ended">
@@ -440,7 +580,7 @@ export function SessionDrawer({
               )}
             </div>
           ) : (
-            <Composer sessionId={sessionId} humanName={s.humanName} />
+            <Composer humanName={s.humanName} composeSeq={composeSeq} onSend={send} />
           )}
         </>
       )}

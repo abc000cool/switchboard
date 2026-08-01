@@ -338,6 +338,27 @@ export function buildGraph(snapshot: BoardSnapshot, nowSrv: number): Graph {
   return { nodes, edges: edges.filter((e) => ids.has(e.source) && ids.has(e.target)) }
 }
 
+/**
+ * The next moment this snapshot's graph changes on the clock alone, or null when it never
+ * does. Only two things here age: a held lease reaches its expiry, and a conflict edge
+ * reaches the end of its window. Both are known in advance, so a caller can sleep until
+ * exactly then rather than rebuilding once a second to find out that nothing moved.
+ * Always strictly after `nowSrv`, which is what makes sleeping on it terminate.
+ */
+export function nextGraphChangeAt(snapshot: BoardSnapshot, nowSrv: number): number | null {
+  let soonest: number | null = null
+  const consider = (at: number): void => {
+    if (at > nowSrv && (soonest === null || at < soonest)) soonest = at
+  }
+  for (const lease of Object.values(snapshot.leases)) if (lease.status === 'held') consider(lease.expiresAt)
+  for (const notice of snapshot.notices) {
+    if (notice.kind === 'semantic_conflict' || notice.kind === 'overlap_denied') {
+      consider(notice.at + CONFLICT_WINDOW_MS)
+    }
+  }
+  return soonest
+}
+
 /** Node ids one hop from `nodeId`, including itself — the focus dimming set. */
 export function neighborhood(graph: Graph, nodeId: string): Set<string> {
   const out = new Set<string>([nodeId])

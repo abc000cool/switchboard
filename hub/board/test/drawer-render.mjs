@@ -29,6 +29,13 @@ console.error = (...args) => {
 }
 
 const NOW = 1_700_000_000_000
+// The panel reads the hub clock itself now, through its own one-second tick, and is handed
+// only the offset between the two clocks. So the probe pins this machine's clock and hands
+// over the offset that puts the hub at NOW — the ages and TTLs it renders are then the same
+// fixed strings they were when the timestamp arrived as a prop.
+const WALL = 1_700_000_500_000
+Date.now = () => WALL
+const CLOCK_OFFSET = NOW - WALL
 
 const session = (extra = {}) => ({
   id: 's-maya',
@@ -116,7 +123,7 @@ const drawer = (tier, extra = {}, sessionId = 's-maya') =>
     h(SessionDrawer, {
       snapshot: snapshot(extra),
       sessionId,
-      nowSrv: NOW,
+      clockOffset: CLOCK_OFFSET,
       tier,
       onClose: () => {},
     }),

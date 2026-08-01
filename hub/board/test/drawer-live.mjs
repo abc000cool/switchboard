@@ -271,7 +271,9 @@ async function open(url, w, h) {
   const errors = []
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text().slice(0, 200)))
   page.on('pageerror', (e) => errors.push('PAGEERROR: ' + e.message.slice(0, 200)))
-  await page.goto(url, { waitUntil: 'networkidle' })
+  // Not `networkidle`: the board holds its snapshot EventSource open for as long as it is
+  // on screen, so the network never goes quiet. The settle below is what waits instead.
+  await page.goto(url, { waitUntil: 'domcontentloaded' })
   await page.waitForSelector(NODE, { timeout: 15_000 })
   await sleep(2500) // let the layout anneal and sleep
   page.errors = errors
@@ -342,7 +344,7 @@ const count = (page, sel) => page.locator(sel).count()
   check('the composer clears on a prompt the hub accepted', draft === '', JSON.stringify(draft))
   // The hub holds it, not just this browser: a reload rebuilds the panel from the
   // snapshot alone, and the prompt is still in the queue it renders.
-  await page.reload({ waitUntil: 'networkidle' })
+  await page.reload({ waitUntil: 'domcontentloaded' })
   await page.waitForSelector(NODE, { timeout: 15_000 })
   await sleep(2500)
   await openDrawer(page)

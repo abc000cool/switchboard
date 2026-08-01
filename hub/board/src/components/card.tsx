@@ -24,6 +24,7 @@ import {
   postAction,
   postOps,
   truncate,
+  useServerNow,
   type BoardSnapshot,
 } from '../model.ts'
 import { CONTROL_HINT, type OperatorTier } from '../session.ts'
@@ -496,7 +497,7 @@ function PathBody({
 export function FloatingCard({
   node,
   snapshot,
-  nowSrv,
+  clockOffset,
   sx,
   sy,
   sr,
@@ -507,7 +508,12 @@ export function FloatingCard({
 }: {
   node: GraphNode
   snapshot: BoardSnapshot
-  nowSrv: number
+  /**
+   * The card is where the board's per-second clock lives: a lease TTL and an ago-counter
+   * have to age while a human reads them, and nothing else on the surface does. Ticking
+   * here means one open card re-renders, not the graph behind it.
+   */
+  clockOffset: number
   /** Node centre in screen pixels. */
   sx: number
   sy: number
@@ -520,6 +526,7 @@ export function FloatingCard({
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const [size, setSize] = useState({ w: 340, h: 220 })
+  const nowSrv = useServerNow(clockOffset)
 
   useLayoutEffect(() => {
     const el = ref.current

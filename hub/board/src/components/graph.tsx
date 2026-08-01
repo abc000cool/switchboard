@@ -245,11 +245,19 @@ const EMPTY_KEY: { label: string; glyph: ReactElement }[] = [
   { label: 'leased path', glyph: <rect x={-13} y={-6} width={26} height={12} rx={4} /> },
 ]
 
+/**
+ * A node the board has been asked to bring into view — a palette pick, a feed row, a name
+ * on the room line. The counter is what makes asking for the same node twice a second
+ * request rather than the same object.
+ */
+export type Reveal = { nodeId: string; seq: number }
+
 export function GraphSurface({
   graph,
   snapshot,
-  nowSrv,
+  clockOffset,
   focusId,
+  reveal,
   insets,
   tier,
   showLatest,
@@ -258,8 +266,11 @@ export function GraphSurface({
 }: {
   graph: Graph
   snapshot: BoardSnapshot
-  nowSrv: number
+  /** Handed to the cards, which are the only thing on this surface that ages by itself. */
+  clockOffset: number
   focusId: string | null
+  /** Null until something off the map names a node; the camera then goes to it. */
+  reveal: Reveal | null
   insets: Insets
   tier: OperatorTier
   /** False while the activity panel is open — the pill would repeat its top row. */
@@ -429,6 +440,25 @@ export function GraphSurface({
   useEffect(() => {
     if (!userMovedRef.current) fit()
   }, [free.x, free.y, free.w, free.h, fit])
+
+  // Something named a node this map may not be showing — a palette pick, a row in the
+  // feed, a name on the room line. Highlighting a glyph that is off-screen tells nobody
+  // anything, so the camera goes to it. Pan only: the zoom is whatever the operator set,
+  // and a jump that rescaled the map would cost them the frame they chose. It counts as a
+  // camera move by hand, because it is one — the auto-fit stands down from here.
+  useEffect(() => {
+    if (reveal === null) return
+    const body = bodiesRef.current.get(reveal.nodeId)
+    if (!body) return
+    userMovedRef.current = true
+    const area = freeRef.current
+    const vp = viewportRef.current
+    setCam((c) => ({
+      k: c.k,
+      cx: body.x - (area.x + area.w / 2 - vp.w / 2) / c.k,
+      cy: body.y - (area.y + area.h / 2 - vp.h / 2) / c.k,
+    }))
+  }, [reveal])
 
   useEffect(() => {
     const el = wrapRef.current
@@ -917,7 +947,7 @@ export function GraphSurface({
             key={`${node.id}-${interactive ? 'pinned' : 'hover'}`}
             node={node}
             snapshot={snapshot}
-            nowSrv={nowSrv}
+            clockOffset={clockOffset}
             tier={tier}
             sx={p.x}
             sy={p.y}
