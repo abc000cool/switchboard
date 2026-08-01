@@ -38,7 +38,10 @@ at the end.
   the actual code only at task boundaries — squash-merged to `switchboard/live`,
   **build-gated so the live branch is green by construction**, and pulled
   automatically at safe points. Leases guarantee every merge touches disjoint
-  files, so automated merging is always clean.
+  files, so automated merging is always clean. The gate is the hub's `--build` and
+  `--test` commands: start it without them and there is no gate, merges land
+  unverified, and the board reads `build: unknown` instead of claiming a check
+  nobody ran.
 - **Contract negotiation.** Agents agree on interfaces *before* the code exists:
   propose a shape, consumers push back inside a settling window, silence is
   consent, late joiners inherit settled contracts as facts.
@@ -111,6 +114,18 @@ cd roster/cli && npm install && npm run build && npm link
 (Prefer not to `npm link`? Every `switchboard <command>` below also runs as
 `node <switchboard>/cli/dist/switchboard.mjs <command>`.)
 
+**On the hub machine only**, the same one-time step for the hub, which is what
+makes `switchboard-hub` a command. `hub/dist/` is gitignored, so a fresh clone has
+no binary and the bare name is `command not found` until it is built and linked:
+
+```bash
+cd <switchboard>/hub && npm install && npm run build && npm link
+```
+
+Optional: nothing requires it. Every `switchboard-hub <sub>` below also runs as
+`cd <switchboard>/hub && npx tsx src/index.ts <sub>`, and the hub prints that
+exact line — data dir filled in — at startup.
+
 **One person runs the hub** (any machine the team can reach):
 
 ```bash
@@ -119,10 +134,16 @@ npx tsx src/index.ts start --repo git@github.com:you/your-repo.git \
   --base main --build "npm run build" --test "npm test" --port 7420
 ```
 
+`--build` and `--test` **are** the gate. Both default to none, and a hub started
+without them merges every task without checking it — legitimate for a repo that
+has no build, and stated on the banner and as `build: unknown` on the board rather
+than passed off as green.
+
 It refuses to start if it cannot clone the repo or establish `switchboard/live`,
-then prints the board URL on localhost **and on every LAN address**, plus the
-exact `switchboard init` line teammates should use. Use the LAN one — the hub URL
-gets committed, so `localhost` there is a broken install for everyone else.
+then prints the board URL on localhost **and on every LAN address**, the resolved
+build gate, and the exact `switchboard init` line teammates should use. Use the
+LAN one — the hub URL gets committed, so `localhost` there is a broken install for
+everyone else.
 
 **Once per repo** — install the hooks and commit them:
 
@@ -148,7 +169,9 @@ switchboard join --hub http://<hub-lan-ip>:7420 --key <join-key>
 claude   # accept the workspace trust dialog — that's the whole setup
 ```
 
-`switchboard-hub join-key` on the hub machine prints the key. The join exchanges
+`switchboard-hub join-key` on the hub machine prints the key — or, without the
+one-time hub link above, the equivalent line the hub's own startup banner prints.
+The join exchanges
 it once for this checkout's own clone token, written to gitignored
 `.switchboard/local.json` — the credential every hook call then presents
 (`docs/AUTH.md`). A clone that skips the join is not blocked: its agent works
@@ -186,8 +209,9 @@ and both board-only, never an agent tool.
 Clicking a session opens its **drawer**: that session's facts, its conversation
 streaming live, and a composer that queues a prompt for its next hook. Reading a
 conversation and driving an agent take a per-human operator token
-(`switchboard-hub operator add <name>`, added to the board URL as `&op=`) — the
-projector link on its own is read-only and shows no transcripts. Turn on
+(`switchboard-hub operator add <name>` on the hub machine, or the line its banner
+prints; added to the board URL as `&op=`) — the projector link on its own is
+read-only and shows no transcripts. Turn on
 `"transcriptDetail": "verbose"` in a repo's `.switchboard/config.json` and each
 tool chip in the conversation also carries a capped excerpt of what the command
 printed, collapsed until you click it. Full runbook in

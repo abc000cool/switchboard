@@ -1,9 +1,9 @@
 // The fast path (spec §2): synchronous, in-memory, no model, no disk, no awaits.
 // Everything intelligent happens elsewhere; this file is deliberately dumb and instant.
 
-import type { HubState, Task } from './types.ts'
+import type { HubState, Task, TaskArea } from './types.ts'
 import type { Store } from './state.ts'
-import { ensureLease, findBlockingLease, freeSiblings } from './leases.ts'
+import { activeLeases, ensureLease, findBlockingLease, freeSiblings } from './leases.ts'
 import { recordDenial } from './denials.ts'
 import { denialReason, deferReason } from './messages.ts'
 import { toDashboard } from './routing.ts'
@@ -41,10 +41,28 @@ export function tasksCoupled(state: HubState, a: Task | null, b: Task | null): b
   return false
 }
 
-function openUnassignedTasks(state: HubState, cap = 3): Task[] {
-  return Object.values(state.tasks)
-    .filter((t) => t.status === 'open' && !t.claimedBy)
+/**
+ * Open, unclaimed tasks that a denial can name as available work. A task whose every
+ * suggested path is already under a held lease is not available — naming it would
+ * answer one blocked path with another — so it is left out, and tasks with some free
+ * path rank below tasks with no leased path at all, the denied session's own area
+ * first within each. "Free" here is freeSiblings' notion, a path under no held lease,
+ * so both lists in one denial mean the same thing by unleased.
+ */
+function openUnassignedTasks(state: HubState, now: number, area: TaskArea | null, cap = 3): Task[] {
+  const leased = new Set(activeLeases(state, now).flatMap((l) => l.paths))
+  const ranked: { task: Task; rank: number }[] = []
+  for (const task of Object.values(state.tasks)) {
+    if (task.status !== 'open' || task.claimedBy) continue
+    const free = task.suggestedPaths.filter((p) => !leased.has(p)).length
+    // A task suggesting no path at all is unblocked by construction, not blocked by all.
+    if (task.suggestedPaths.length > 0 && free === 0) continue
+    ranked.push({ task, rank: (free === task.suggestedPaths.length ? 0 : 2) + (task.area === area ? 0 : 1) })
+  }
+  return ranked
+    .sort((a, b) => a.rank - b.rank) // stable: equal ranks keep board order, as before
     .slice(0, cap)
+    .map((e) => e.task)
 }
 
 /**
@@ -191,7 +209,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
         holder,
         lease: blocker,
         freeSiblings: freeSiblings(state, repoTree, path, now),
-        openTasks: openUnassignedTasks(state),
+        openTasks: openUnassignedTasks(state, now, requesterTask?.area ?? null),
       }),
       blockedBy: holder.id,
     }

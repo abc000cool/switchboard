@@ -8,8 +8,10 @@ agent-side CLI, bin `switchboard`) — but neither has been published, so
 `npx switchboard-hub` does not work today and the older `npx switchboard` never
 will: that name has been taken on npm since 2011 by an unrelated package, as has
 `switchboard-cli`. The install that works **today** is clone + build, and
-optionally `npm link` to put `switchboard` on PATH. Everything below is written
-against that. What changes on the day someone publishes is listed under
+optionally `npm link` to put `switchboard` on PATH — and, on the hub machine,
+`switchboard-hub`, whose bin target `hub/dist/` is gitignored and therefore absent
+from a fresh clone until it is built. Everything below is written against that.
+What changes on the day someone publishes is listed under
 [Publishing](#publishing).
 
 ## Running the hub
@@ -21,15 +23,50 @@ npx tsx src/index.ts start --repo <git-url-or-path> [flags]
 # once published: npx switchboard-hub start --repo <...>
 ```
 
+### Making `switchboard-hub` a real command (one time, hub machine only)
+
+The hub's own subcommands — `join-key`, which prints the secret every teammate's
+checkout needs, and `operator add`, which mints the token for driving sessions
+from the board — are documented as `switchboard-hub <sub>`. That name is the
+package's bin, and its target `hub/dist/` is **gitignored**, so in a fresh clone
+the bin does not exist and `switchboard-hub` is `command not found`. Building is
+what creates it; linking is what puts it on PATH:
+
+```bash
+cd <switchboard>/hub && npm install && npm run build && npm link
+switchboard-hub join-key --repo <the same --repo the hub runs>
+```
+
+Skipping this is fine — nothing requires the bin. Every subcommand also runs
+straight from source, and **the hub's startup banner prints the exact form that
+works on the machine it is running on**, data dir included:
+
+```bash
+cd <switchboard>/hub && npx tsx src/index.ts join-key --data-dir ~/.switchboard-hub/<repoKey>
+```
+
+Pass `--repo` or `--data-dir` whenever more than one hub has ever run on the
+machine: with neither, the subcommands scan `~/.switchboard-hub` and refuse when
+the answer is ambiguous rather than guessing which team's keys to print.
+
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `--repo` | `SWITCHBOARD_REPO` | (required) | Git remote **or local path** of the team repo the hub coordinates |
 | `--base` | — | `main` | Branch `switchboard/live` is created from |
 | `--live` | — | `switchboard/live` | The always-green shared branch |
 | `--port` | `SWITCHBOARD_PORT` | `7420` | HTTP port (hooks, MCP, board, ops) |
-| `--build` / `--test` | `SWITCHBOARD_BUILD_CMD` / `SWITCHBOARD_TEST_CMD` | none | Build-gate commands run in the hub's clone at every sync; empty = that step skipped (green) |
+| `--build` / `--test` | `SWITCHBOARD_BUILD_CMD` / `SWITCHBOARD_TEST_CMD` | none | Build-gate commands run in the hub's clone at every sync. **Both default to none, which is a hub with no gate** — see below |
 | `--gate-timeout-ms` | — | `300000` | Per-gate timeout; one automatic retry on a red exit **or** a timeout, then red |
 | `--data-dir` | `SWITCHBOARD_DATA_DIR` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
+
+**A hub started with neither `--build` nor `--test` has no build gate.** Merges
+still land — a repo with no build command is a real configuration, and refusing
+would strand every task — but nothing checks the merged tree, so the board's build
+status reads `unknown` rather than `passing`, the activity feed records each
+unverified merge, and the "green by construction" guarantee does not apply. The
+startup banner states the resolved gate either way, and `GET /healthz` carries
+`buildGate: {configured, commands}`. A blank or whitespace-only flag value
+configures nothing and counts as none.
 
 Flags outrank environment variables. `repoKey` is `<repo-name>-<8 hex of the
 remote's sha256>`, so two remotes ending in the same name never share a data dir —
@@ -53,20 +90,27 @@ live branch from the base — a hub that is up but cannot merge or gate is worse
 than one that is down, because the board looks healthy. On success it prints, in
 order: the port; the repo and branch pair; how many files and derived contracts
 the clone yielded; the board URL on `localhost`; **the same URL on every
-non-internal IPv4 address of this machine**; the `switchboard init --hub
-http://<lan-ip>:<port>` line teammates should use; and the resolved model provider
-(naming the env file the key came from) or a line stating that every model path is
-on its deterministic fallback.
+non-internal IPv4 address of this machine**; **the resolved build gate** — the
+commands, or a line stating there is none and that merges therefore land
+unverified; the `switchboard init --hub http://<lan-ip>:<port>` line teammates
+should use; the enrolment and operator lines, each carrying a `join-key` /
+`operator add` command **derived from how this hub process was launched** rather
+than the bin name, so it runs whether or not anything was linked; and the resolved
+model provider (naming the env file the key came from) or a line stating that
+every model path is on its deterministic fallback.
 
 Use the LAN address, not `localhost`. `switchboard init` bakes the hub URL into
 files that get committed, so a `localhost` URL there is a broken install for every
 machine but one.
 
 `GET /healthz` is open and answers readiness, not just liveness:
-`{ok, clone, liveBranch, sessions, rev, fastPath}` — `ok` is true only once the
-clone and live branch are both established. `fastPath` carries the measured
-hub-side decision latency (see below). It never shells out to git, so it is safe
-to poll.
+`{ok, clone, liveBranch, sessions, rev, fastPath, buildGate}` — `ok` is true only
+once the clone and live branch are both established. `fastPath` carries the
+measured hub-side decision latency (see below). `buildGate` is
+`{configured, commands}`: whether this hub gates merges at all, and how many
+commands it runs. The command **strings** are deliberately not published here —
+`/healthz` is the one unauthenticated route and a gate command is arbitrary
+operator shell. It never shells out to git, so it is safe to poll.
 
 ## Model provider (slow path only)
 
@@ -350,6 +394,11 @@ rides every board payload, every SSE frame and every WAL replay forever.
 - **Red gate:** the merge is held, the task stays in progress, the lease is
   retained, and the author's session receives the failure output verbatim. Fix,
   then release again. The live branch never goes red.
+- **No gate:** with neither `--build` nor `--test` there is nothing to be red.
+  The merge lands, the board's build status goes to `unknown`, and the feed gets a
+  warning line naming the missing flags. `unknown` and `failing` are different
+  facts — nothing checked, versus a check that ran and said no — and the board
+  renders them differently.
 - **Revert:** `hub_revert_session_task {taskId, reason}` or the board button
   (confirm + reason required). Reverts go through the same gate; dependents get
   stale-context flags.
@@ -576,6 +625,8 @@ same file, and a red gate needs a test command that actually fails.
 | A dead session still holds a file everyone needs | its lease TTL has not lapsed and liveness has not walked it to gone | force-release it from its card (or `POST /v1/ops`) with a reason |
 | A task is claimed by a clone that is not coming back | claim outlives the session | cancel it from its card (or `POST /v1/ops`); a *done* task needs revert instead |
 | Session shows stale but is working | heartbeat daemon died | it restarts on the next session start; hook traffic alone also revives the session |
+| `switchboard-hub: command not found` | the bin's target `hub/dist/` is gitignored, so a fresh clone has no binary | `cd hub && npm install && npm run build && npm link`, or copy the `join-key` / `operator add` line the hub's own startup banner prints |
+| Board says `build: unknown` and never `passing` | the hub was started with neither `--build` nor `--test`, so no gate ran | expected and stated in the banner; restart with the gate flags to get `passing` back |
 | Sync reports red but tests pass locally | gate commands differ from local ones | gate runs `--build`/`--test` from *hub* flags in the *hub's* clone |
 | A git step hangs, then reports a timeout | the hub's git hit a credential prompt or an unreachable remote | every git call caps at 20 s and fails as a normal red; fix credentials on the hub machine |
 | Everything gone after hub restart | wrong `--data-dir` | state follows the data dir; point it back |

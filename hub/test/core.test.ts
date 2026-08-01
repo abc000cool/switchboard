@@ -202,6 +202,77 @@ test('fast path: independent overlap denies with the §16 facts', () => {
   assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
 })
 
+/** The task ids a denial names, in the order it names them. */
+function namedTasks(reason: string): string[] {
+  return [...reason.matchAll(/T-\d+/g)].map((m) => m[0])
+}
+
+test('fast path: a denial names no task whose every suggested path is leased', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  // The only open task points at exactly the file the denial is about.
+  createTask(store, { id: 'T-07', title: 'Rework the cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  assert.deepEqual(namedTasks(r.reason!), [])
+  assert.doesNotMatch(r.reason!, /Open and unassigned/)
+})
+
+test('fast path: a denial names free tasks, the area of the denied session first, still capped at three', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  const b = addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-10', title: 'Checkout', area: 'backend', suggestedPaths: ['src/checkout.ts'] }, T0)
+  createTask(store, { id: 'T-11', title: 'Widget', area: 'frontend', suggestedPaths: ['ui/widget.tsx'] }, T0)
+  createTask(store, { id: 'T-12', title: 'Totals', area: 'backend', suggestedPaths: ['src/totals.ts'] }, T0)
+  createTask(store, { id: 'T-13', title: 'Fixtures', area: 'tests', suggestedPaths: ['test/cart.test.ts'] }, T0)
+  // Dev is working a frontend task, so frontend is its area.
+  createTask(store, { id: 'T-20', title: 'Cart UI', area: 'frontend', suggestedPaths: ['src/cart.ts'] }, T0)
+  store.mutate('task.update', { taskId: 'T-20', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
+  store.mutate('session.task', { sessionId: b.id, taskId: 'T-20' }, T0)
+
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  assert.deepEqual(namedTasks(r.reason!), ['T-11', 'T-10', 'T-12'])
+})
+
+test('fast path: a partly leased task is named after the fully free ones — the rest of its paths are workable now', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  createTask(
+    store,
+    { id: 'T-30', title: 'Cart and totals', area: 'backend', suggestedPaths: ['src/cart.ts', 'src/totals.ts'] },
+    T0,
+  )
+  createTask(store, { id: 'T-31', title: 'Checkout', area: 'backend', suggestedPaths: ['src/checkout.ts'] }, T0)
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  assert.deepEqual(namedTasks(r.reason!), ['T-31', 'T-30'])
+})
+
 test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), deduped per session', () => {
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')

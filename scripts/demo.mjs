@@ -87,6 +87,24 @@ console.log(`fixture repo pushed to ${bare}`)
 
 // ---------------------------------------------------------------------- hub
 const dataDir = path.join(dir, 'hub-data')
+
+// The board key alone is the view tier. The session drawer, the live conversation, the
+// prompt composer, force-release, cancel and revert are control tier and verify an
+// operator token (docs/MULTIPLAYER.md §1), so the demo mints one for whoever drives it.
+// Minted before the hub starts so its startup summary names the operator; the registry
+// re-reads the file on every verify, so the order is a convenience, not a requirement.
+let opToken = ''
+try {
+  const out = sh(REPO, path.join(HUB, 'node_modules/.bin/tsx'), [
+    path.join(HUB, 'src/index.ts'), 'operator', 'add', 'demo', '--repo', bare, '--data-dir', dataDir,
+  ])
+  const m = /token, shown once:\s*([A-Za-z0-9_-]{16,})/.exec(out)
+  opToken = m ? m[1] : ''
+} catch {
+  opToken = ''
+}
+if (!opToken) console.error('  ! could not mint an operator token; the board will open view-only')
+
 const hubLog = fs.openSync(path.join(dir, 'hub.log'), 'a')
 const hub = spawn(
   path.join(HUB, 'node_modules/.bin/tsx'),
@@ -181,7 +199,15 @@ fs.writeFileSync(statePath, JSON.stringify({ hubPid: hub.pid, hubUrl, key, dir }
 // -------------------------------------------------------------------- report
 const line = '─'.repeat(72)
 console.log(`\n${line}\n  SWITCHBOARD DEMO READY\n${line}`)
-console.log(`\n  Board (open on the projector):\n    ${hubUrl}/board#k=${key}\n`)
+console.log(`\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`)
+if (opToken) {
+  console.log(`  Control link — operator "demo". Drives agents: session drawer, live conversation,`)
+  console.log(`  prompt composer, force-release, cancel, revert. Keep it off the screen:`)
+  console.log(`    ${hubUrl}/board#k=${key}&op=${opToken}\n`)
+} else {
+  console.log(`  There is no control link: minting an operator token failed, so the board opens`)
+  console.log(`  view-only. \`switchboard-hub operator add <name> --data-dir ${dataDir}\` mints one.\n`)
+}
 console.log(`  ${tasksCreated} tasks are on the board. Start an agent in each clone:\n`)
 for (const c of madeClones) console.log(`    cd ${c.dir} && claude`)
 console.log(`\n  Accept the workspace-trust dialog on first run in each clone.`)

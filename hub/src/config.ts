@@ -72,6 +72,59 @@ export type HubConfig = {
   legacyCloneUpgrade: boolean
 }
 
+/** The gate commands in run order — empty means neither --build nor --test was given. */
+export function gateCommands(config: Pick<HubConfig, 'buildCmd' | 'testCmd'>): string[] {
+  return [config.buildCmd, config.testCmd].filter((c): c is string => !!c && c.trim().length > 0)
+}
+
+/** Quoted for a shell unless it is already a bare word one would pass through unchanged. */
+export function shellArg(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function onPath(name: string, pathEnv: string): boolean {
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (dir.length === 0) continue
+    try {
+      fs.accessSync(path.join(dir, name), fs.constants.X_OK)
+      return true
+    } catch {
+      continue
+    }
+  }
+  return false
+}
+
+/**
+ * How to invoke this hub's own subcommands (`join-key`, `operator add`) from where it
+ * stands, as a command prefix.
+ *
+ * `switchboard-hub` is the package's bin name and its target `hub/dist/` is gitignored,
+ * so in a fresh clone that name resolves to nothing — printing it hands the teammate who
+ * needs the join key a command that cannot run. Resolution, most-runnable first:
+ *   1. a real `switchboard-hub` on PATH (the package was built and linked),
+ *   2. `npx tsx <entry>` from the package whose node_modules holds the tsx loader this
+ *      process was launched with — the `cd` is what makes that npx resolve offline,
+ *   3. this process's own argv verbatim, which covers the built bundle run by path.
+ */
+export function selfInvocation(
+  argv: string[] = process.argv,
+  execArgv: string[] = process.execArgv,
+  pathEnv: string = process.env.PATH ?? '',
+): string {
+  if (onPath('switchboard-hub', pathEnv)) return 'switchboard-hub'
+  const script = argv[1]
+  if (!script) return 'switchboard-hub'
+  const loader = execArgv.find((a) => a.includes('/node_modules/tsx/'))
+  const pkgDir = loader?.replace(/^file:\/\//, '').split('/node_modules/')[0]
+  if (pkgDir) {
+    const rel = path.relative(pkgDir, script)
+    const entry = rel.length > 0 && !rel.startsWith('..') ? rel : script
+    return `cd ${shellArg(pkgDir)} && npx tsx ${shellArg(entry)}`
+  }
+  return [argv[0] ?? 'node', ...execArgv, script].map(shellArg).join(' ')
+}
+
 function flagValue(argv: string[], name: string): string | undefined {
   const i = argv.indexOf(name)
   if (i === -1 || i + 1 >= argv.length) return undefined
@@ -134,7 +187,7 @@ export function loadConfig(argv: string[]): HubConfig {
   const remote = flagValue(argv, '--repo') ?? process.env.SWITCHBOARD_REPO
   if (!remote) {
     throw new Error(
-      'A repo is required: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "npm run build"] [--test "npm test"]',
+      `A repo is required: ${selfInvocation()} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "npm run build"] [--test "npm test"]`,
     )
   }
   const repoKey = repoKeyFrom(remote)

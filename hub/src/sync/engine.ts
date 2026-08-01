@@ -284,7 +284,7 @@ export async function performSync(
     taskId: taskId ?? '',
     files,
     contractsTouched: contracts,
-    buildResult: 'green',
+    buildResult: gate.commandsRun > 0 ? 'green' : 'ungated',
     kind: 'merge',
     sha: merge.sha,
     at,
@@ -345,7 +345,29 @@ export async function performSync(
   )
   store.mutate('activity.add', { entry: { at, text: line, sessionId, severity: 'info' } }, at)
 
-  store.mutate('build.status', { status: 'passing' }, at)
+  // A gate that ran zero commands checked nothing (buildgate.ts): this hub was started
+  // with neither --build nor --test. The merge still lands — a repo with no build is a
+  // real configuration and refusing it would strand every task — but 'passing' would
+  // state a verdict no command produced, and the board reads this field as the live
+  // branch's build. 'unknown' and 'failing' are different facts: nothing checked versus
+  // a check that ran and said no. It also clears a stale 'failing' left by a Bash exit
+  // code, which described a tree the merge has now replaced.
+  const verified = gate.commandsRun > 0
+  store.mutate('build.status', { status: verified ? 'passing' : 'unknown' }, at)
+  if (!verified) {
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at,
+          text: `${gateLabel} landed on ${repo.liveBranch} ungated: this hub was started with no --build and no --test, so nothing verified the merged tree and the build status reads unknown.`,
+          sessionId,
+          severity: 'warn',
+        },
+      },
+      at,
+    )
+  }
   if (store.state.sessions[sessionId]?.health.state !== 'working') {
     store.mutate('session.health', { sessionId, state: 'working' }, at)
   }
