@@ -128,16 +128,33 @@ export type PromptDelivery = {
 
 /**
  * Take every pending prompt for this session and mark it delivered — exactly once,
- * WAL-logged. `hook: 'stop'` with `stopHookActive` unset/false routes via
- * stopBlockReason; everything else rides context.
+ * WAL-logged.
+ *
+ * ONLY the Stop hook delivers to a live session, and that is deliberate. Stop is the
+ * one hook whose `decision: block` makes the operator's words the agent's next
+ * instruction; every other hook can merely mention them as context, which the agent is
+ * free to read and carry on past. Draining on any hook looked harmless and was not: a
+ * turn fires many tool hooks and only one Stop, so the weak path won the race almost
+ * every time and "type a prompt and the agent does it" quietly degraded into "type a
+ * prompt and the agent might notice". Measured: a real steered session took the words
+ * as context 2.3s after queueing and ignored them.
+ *
+ * The one context case left is a Stop that was already blocked once
+ * (`stopHookActive`), where blocking again is not available and the platform's
+ * consecutive-block cap is the reason.
+ *
+ * The cost is honest: an agent in a long turn does not see the prompt until that turn
+ * ends. That is the same boundary §8 gives for cancelling — a turn in flight is not
+ * interrupted.
  */
 export function deliverPrompts(
   store: Store,
   args: { sessionId: string; hook: 'stop' | 'other'; stopHookActive?: boolean; at: number },
 ): PromptDelivery {
+  if (args.hook !== 'stop') return { contextLines: [] }
   const pending = pendingPrompts(store.state, args.sessionId)
   if (pending.length === 0) return { contextLines: [] }
-  const viaStopBlock = args.hook === 'stop' && args.stopHookActive !== true
+  const viaStopBlock = args.stopHookActive !== true
   const lines = pending.map((p) => operatorPromptRelay({ operator: p.operator, text: p.text }))
   store.mutate(
     'prompt.delivered',
