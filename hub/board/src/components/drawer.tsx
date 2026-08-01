@@ -322,21 +322,24 @@ function Conversation({
 function Composer({
   humanName,
   composeSeq,
+  armed,
   onSend,
 }: {
   humanName: string
   /** Bumped when the caret was asked for from outside — the command palette's ⌘⏎. */
   composeSeq: number
+  /** True only while that request names THIS session. */
+  armed: boolean
   onSend: (text: string) => void
 }) {
   const [draft, setDraft] = useState('')
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
 
-  // Only ever on a bump, never on mount: the drawer opens over a graph a person may be
+  // Only on a bump that names this session: the drawer opens over a graph a person may be
   // reading, and a panel that steals the caret on sight steals their next keystroke too.
   useEffect(() => {
-    if (composeSeq > 0) boxRef.current?.focus()
-  }, [composeSeq])
+    if (armed) boxRef.current?.focus()
+  }, [composeSeq, armed])
 
   const send = (): void => {
     const text = draft.trim()
@@ -433,6 +436,7 @@ export function SessionDrawer({
   clockOffset,
   tier,
   composeSeq = 0,
+  composeFor = null,
   onClose,
 }: {
   snapshot: BoardSnapshot
@@ -442,6 +446,8 @@ export function SessionDrawer({
   tier: OperatorTier
   /** Bumped when the command palette asked for the caret in this session's composer. */
   composeSeq?: number
+  /** Session id the compose request named, so a draft and the caret stay with one agent. */
+  composeFor?: string | null
   onClose: () => void
 }) {
   const nowSrv = useServerNow(clockOffset)
@@ -566,7 +572,7 @@ export function SessionDrawer({
                 This session has ended. {s.machine} runs a switchboard serve daemon, so a
                 prompt sent here wakes it with <code className="mono">claude --resume</code>.
               </div>
-              <Composer humanName={s.humanName} composeSeq={composeSeq} onSend={send} />
+              <Composer key={s.id} humanName={s.humanName} composeSeq={composeSeq} armed={composeFor === s.id} onSend={send} />
             </>
           ) : ended || s === undefined ? (
             <div className="drawer-ended">
@@ -580,7 +586,7 @@ export function SessionDrawer({
               )}
             </div>
           ) : (
-            <Composer humanName={s.humanName} composeSeq={composeSeq} onSend={send} />
+            <Composer key={s.id} humanName={s.humanName} composeSeq={composeSeq} armed={composeFor === s.id} onSend={send} />
           )}
         </>
       )}
