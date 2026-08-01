@@ -35,7 +35,9 @@ happens automatically inside the SessionStart hook.
 
 Every `/v1/hooks/*` request carries a **clone token** — one checkout on one
 machine (`docs/AUTH.md`). `join` exchanges the hub's shared join key
-(`switchboard-hub join-key` prints it, on the hub machine) for a token unique to
+(`switchboard-hub join-key` prints it, on the hub machine — that binary exists
+only after the one-time hub build in README, and the running hub prints the
+`npx tsx` equivalent for itself at startup) for a token unique to
 this checkout and stores it in `.switchboard/local.json`, mode 0600, gitignored.
 
 ```sh

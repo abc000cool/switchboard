@@ -33,6 +33,13 @@ export type HubHealth = {
   rev: number
   /** Rolling hub-side fast-path decision latency — the spec's sub-50ms claim, measured. */
   fastPath: FastPathLatency
+  /**
+   * Whether this hub verifies anything before merging. `configured: false` means it was
+   * started with neither --build nor --test, so syncs land ungated and the live branch
+   * carries no build claim — a reader of /healthz has no other way to tell that apart
+   * from a hub whose gate simply has not failed yet.
+   */
+  buildGate: { configured: boolean; commands: number }
 }
 
 export type OpsResponse = { ok: true; detail: string } | { ok: false; error: string }

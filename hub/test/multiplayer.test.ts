@@ -289,6 +289,7 @@ async function bootHttp(): Promise<HttpHarness> {
       sessions: 0,
       rev: store.state.rev,
       fastPath: hooks.latency(),
+      buildGate: { configured: false, commands: 0 },
     }),
     boardHandle,
     control: {
