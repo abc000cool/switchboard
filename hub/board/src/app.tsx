@@ -316,8 +316,14 @@ function App() {
     // nextModelChangeAt would return null past that point and never schedule another wake.
     // The wall would show a false map and stay there. `due` is derived from hub-stamped
     // data and is exactly the moment being waited for, so it cannot run away.
-    const delay = Math.min(Math.max(0, due - modelAt + DEADLINE_SLACK_MS), MAX_SLEEP_MS)
-    const t = window.setTimeout(() => setAgedAt(due + DEADLINE_SLACK_MS), delay)
+    // The advance and the sleep are the SAME number, deliberately. Clamping only the sleep
+    // and still advancing to `due` would hand back the latch this whole block exists to
+    // remove: a deadline 30 days out would sleep the 12-hour cap and then jump the model
+    // 30 days past the hub anyway, which is the false map again on the same precondition.
+    // Capped, the model creeps forward one hop at a time and each hop re-derives the next.
+    const target = Math.min(due + DEADLINE_SLACK_MS, modelAt + MAX_SLEEP_MS)
+    const delay = Math.max(0, target - modelAt)
+    const t = window.setTimeout(() => setAgedAt(target), delay)
     return () => window.clearTimeout(t)
   }, [snapshot, modelAt])
 
