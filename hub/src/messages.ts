@@ -356,9 +356,16 @@ export function resumeHandedOff(args: {
   session: Session
   operator: string
   prompts: number
+  /** Prompts for that session the size ceiling left behind for the next poll (§7). */
+  pending?: number
 }): string {
   const { session, operator, prompts } = args
-  return `The resident switchboard serve daemon on ${session.machine} was handed ${prompts} prompt${prompts === 1 ? '' : 's'} from operator ${operator} for ${session.humanName}'s ended session, and resumes it with them.`
+  const pending = args.pending ?? 0
+  const remainder =
+    pending > 0
+      ? ` ${pending} further prompt${pending === 1 ? '' : 's'} for that session stayed pending; the hand-off carries at most 32 KB of text, and the rest ride the next poll.`
+      : ''
+  return `The resident switchboard serve daemon on ${session.machine} was handed ${prompts} prompt${prompts === 1 ? '' : 's'} from operator ${operator} for ${session.humanName}'s ended session, and resumes it with them.${remainder}`
 }
 
 /** What the daemon reported about that run, attributed to the operator whose words ran. */

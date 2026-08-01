@@ -9,10 +9,12 @@ import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './boar
 import { runJoin } from './enroll.ts'
 import { readConfig, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
+import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
 import { runReset } from './reset.ts'
 import { runServe } from './serve.ts'
+import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 
 const USAGE = `switchboard — multi-machine agent coordination for one repo
 
@@ -49,8 +51,9 @@ usage:
       here whenever a prompt is sent from the board to a session in this clone that
       has ended (docs/MULTIPLAYER.md §3). One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
-      when the clone has uncommitted changes to tracked files, and every refusal is
-      reported to the hub instead of leaving the prompt pending. An operator can
+      when the clone has uncommitted changes to tracked files, when it is mid-rebase
+      or mid-merge, and when its git state cannot be read at all, and every refusal
+      is reported to the hub instead of leaving the prompt pending. An operator can
       cancel a running resume from the board; the daemon stops the run and reports it.
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
@@ -137,7 +140,15 @@ async function cmdProfile(argv: string[]): Promise<number> {
     return 1
   }
   const humanName = gitUserName(root) ?? os.userInfo().username
-  const res = await hubPostRaw<{ ok?: boolean; detail?: string; error?: string }>(hubUrl, '/v1/profile', { humanName, raw }, 5000)
+  // /v1/profile is clone-gated (docs/AUTH.md): an unauthenticated POST used to be able
+  // to overwrite any human's profile, and `owns[]` is what routes hub_request_help.
+  const res = await hubPostRaw<{ ok?: boolean; detail?: string; error?: string }>(
+    hubUrl,
+    '/v1/profile',
+    { humanName, raw },
+    5000,
+    bearerToken(readLocal(root)),
+  )
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`)
     return 1
@@ -179,7 +190,13 @@ async function cmdTask(argv: string[]): Promise<number> {
     suggestedPaths: (flagValue(argv, 'paths') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
     dependsOn: (flagValue(argv, 'depends') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
   }
-  const res = await hubPostRaw<{ ok?: boolean; taskId?: string; detail?: string; error?: string }>(hubUrl, '/v1/tasks', body, 5000)
+  const res = await hubPostRaw<{ ok?: boolean; taskId?: string; detail?: string; error?: string }>(
+    hubUrl,
+    '/v1/tasks',
+    body,
+    5000,
+    bearerToken(readLocal(process.cwd())),
+  )
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the task was not created`)
     return 1
@@ -255,6 +272,21 @@ async function cmdStatus(argv: string[]): Promise<number> {
         ? 'clone:  not enrolled — local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)'
         : 'clone:  not enrolled — hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)',
   )
+  // What this clone discloses while a session runs. `transcripts` and
+  // `transcriptDetail` are repo-wide and committed, so a teammate inherits both by
+  // cloning and is told by nothing at the time it happens; this is where the state
+  // is nameable from inside the clone that is doing the sending.
+  const detail = readTranscriptDetail(config.transcriptDetail)
+  if (!transcriptsEnabled(config.transcripts)) {
+    console.log('turns:  off — no conversation turns leave this clone ("transcripts" in .switchboard/config.json)')
+  } else if (detail === 'verbose') {
+    console.log('turns:  on, VERBOSE — role, capped text, tool names and targets, PLUS a 400-character')
+    console.log('        excerpt of every tool result: command output and file contents leave this clone.')
+    console.log('        Set repo-wide in the committed .switchboard/config.json; there is no per-clone override.')
+  } else {
+    console.log('turns:  on, summary — role, capped text and tool names with targets leave this clone;')
+    console.log('        tool results, file contents and thinking blocks do not.')
+  }
   const health = await hubGet<Record<string, unknown>>(config.hubUrl, '/healthz', 3000)
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : 'health: unreachable')
   if (!argv.includes('--sessions')) return health !== null ? 0 : 1

@@ -7,7 +7,8 @@
 // action is attributed to the verified operator by name.
 //
 // The AGENT surface has its own credential, resolved by ./clone-gate.ts: every
-// /v1/hooks/* request presents a clone token (docs/AUTH.md), and the check runs here,
+// /v1/hooks/* request presents a clone token (docs/AUTH.md), as do the two other routes a
+// participating checkout writes state through (CLONE_GATED below). The check runs here,
 // before dispatch, so a refusal cannot leave a trace. The two credentials are separate
 // on purpose — an operator token drives agents, a clone token only acts as its own
 // clone's sessions, and neither is a substitute for the other.
@@ -15,7 +16,7 @@
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import type { FastPathLatency } from '../types.ts'
-import type { TranscriptStore, TranscriptWriteBody } from '../transcripts.ts'
+import type { TranscriptStore, TranscriptWriteBody, TranscriptWriter } from '../transcripts.ts'
 import type { PublicEnrolment } from '../clones.ts'
 import { resolveTiers, type ControlDeps } from './tiers.ts'
 import { bearerFrom, namedSessionId, type CloneAuth, type CloneGate } from './clone-gate.ts'
@@ -59,11 +60,16 @@ export type OpsDeps = {
   cancelResume: (args: { sessionId: string; operator: string }) => OpsResponse
 }
 
-/** Transcript surface (transcripts.ts): clone-token-gated write, control-tier reads. */
+/**
+ * Transcript surface (transcripts.ts): clone-token-gated write, control-tier reads. The
+ * write takes the whole verified writer, not just its fingerprint: the fingerprint answers
+ * "is this the session's clone" and the clone id answers "how much has this clone already
+ * cost", and the second question is the one an unbudgeted write path never asked.
+ */
 export type TranscriptDeps = {
   write: (
     body: TranscriptWriteBody,
-    tokenFp: string | null,
+    writer: TranscriptWriter | null,
   ) => { status: number; payload: Record<string, unknown> }
   ring: TranscriptStore['ring']
   stream: (sessionId: string, res: http.ServerResponse, after?: number) => void
@@ -228,6 +234,20 @@ const NO_CONTROL_ERROR =
 const SESSION_ROUTE = /^\/v1\/sessions\/([^/]+)\/(transcript|stream)$/
 
 /**
+ * POST routes outside the `/v1/hooks/` prefix that the clone gate also runs for. Both are
+ * things a participating CHECKOUT does — `switchboard task` and `switchboard profile` —
+ * and both are writers to HubState, which is the whole reason the gate exists: /v1/tasks
+ * creates a task and an activity entry, and /v1/profile upserts a TeamMemberProfile whose
+ * `owns[]` decides where hub_request_help routes. They were unauthenticated because they
+ * predate docs/AUTH.md, not because either is a read.
+ *
+ * The clone token is the right credential rather than the operator token: neither action
+ * reaches into anyone's machine, and requiring a per-human operator token to file a task
+ * would put the room's own board behind the credential that drives agents.
+ */
+const CLONE_GATED = new Set(['/v1/tasks', '/v1/profile'])
+
+/**
  * The board-actions triage (docs/MULTIPLAYER.md §5): resync and note stay view-tier
  * and pass through to board.ts untouched; REVERT rewrites the live branch, so it is
  * control-gated HERE and handled with the operator's name attached. The body has to
@@ -342,14 +362,17 @@ export function createServer(deps: ServerDeps): http.Server {
       }
       const body = parseBody(await readRaw(req)) as never
 
-      // The hook-surface gate (docs/AUTH.md). It runs BEFORE dispatch so a refusal is
-      // side-effect-free by construction: no handler runs, so no session is registered,
-      // no lease is taken and no activity line is written for a request that could not
-      // prove which clone it is. A refusal is 401/403 with a factual body, and the CLI
-      // treats it exactly like a network error — spec §21 fail-open is not negotiable,
-      // so an unenrolled clone is ungated and invisible, never blocked.
+      // The agent-surface gate (docs/AUTH.md): /v1/hooks/* plus the two CLONE_GATED
+      // checkout routes above. It runs BEFORE dispatch so a refusal is side-effect-free by
+      // construction: no handler runs, so no session is registered, no lease is taken, no
+      // task is created and no activity line is written for a request that could not prove
+      // which clone it is. A refusal is 401/403 with a factual body, and the CLI treats it
+      // on the hook surface exactly like a network error — spec §21 fail-open is not
+      // negotiable, so an unenrolled clone is ungated and invisible, never blocked. On
+      // /v1/tasks and /v1/profile there is nothing to fail open FROM (no edit is in the
+      // request's path); `switchboard task` and `switchboard profile` print the refusal.
       let cloneAuth: CloneAuth | null = null
-      if (url.pathname.startsWith('/v1/hooks/')) {
+      if (url.pathname.startsWith('/v1/hooks/') || CLONE_GATED.has(url.pathname)) {
         const gated = deps.cloneGate({
           bearer: bearerFrom(req.headers),
           sessionId: namedSessionId(body),
@@ -388,7 +411,7 @@ export function createServer(deps: ServerDeps): http.Server {
           // The gate above already proved this clone owns the named session; the handler
           // re-checks the same binding through the same one comparison (transcripts.ts).
           if (!deps.transcripts) return json(res, 404, { error: 'not_found' })
-          const { status, payload } = deps.transcripts.write(body, cloneAuth?.tokenFp ?? null)
+          const { status, payload } = deps.transcripts.write(body, cloneAuth)
           return json(res, status, payload)
         }
         case '/v1/enroll': {

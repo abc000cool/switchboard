@@ -60,6 +60,7 @@ import {
   tailTranscriptFile,
   TRANSCRIPT_BATCH_MAX,
   TRANSCRIPT_PENDING_MAX,
+  transcriptsEnabled,
 } from './transcript.ts'
 import type { TailState } from './transcript.ts'
 import type {
@@ -568,7 +569,7 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   // Detached first pump: the session's opening turns reach the board within a
   // second of the start instead of one heartbeat interval later. Fire-and-forget
   // — no blocking hook ever waits on a pump.
-  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ['transcript-pump'])
 
   // The hub's seed names the hub_* tools as the pull channel. On the project-scope
   // path that is already true in this session, so nothing is added. It is only the
@@ -722,7 +723,7 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   // transcript pump rides the same pattern so the turn that used this tool is
   // on the board before the next one starts.
   spawnDetachedHook(root, ['bg-sync'])
-  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ['transcript-pump'])
 
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: res.context } })
@@ -821,7 +822,7 @@ async function modeStop(input: HookStdin): Promise<void> {
 
   // The turn just ended is the moment the board wants it; detached, so a slow
   // or dead hub can never hold the stop hook.
-  if (config.transcripts !== false) spawnDetachedHook(root, ['transcript-pump'])
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ['transcript-pump'])
 
   // Prompt delivery at the turn boundary (docs/MULTIPLAYER.md §3): the hub
   // relays an operator's words as the block reason and the session continues
@@ -934,7 +935,7 @@ function persistTranscriptTail(root: string, sessionId: string, tail: TailState)
 async function runTranscriptPump(root: string, config: SwitchboardConfig): Promise<void> {
   // `"transcripts": false` in .switchboard/config.json switches the whole
   // projection path off (docs/MULTIPLAYER.md §2 opt-out).
-  if (config.transcripts === false) return
+  if (!transcriptsEnabled(config.transcripts)) return
   const local = readLocal(root)
   if (local === null) return
   const sessionId = local.lastSessionId

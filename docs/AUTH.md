@@ -49,6 +49,18 @@ must never be able to brick a team. So:
 
 - **Every `/v1/hooks/*` request must present a valid clone token.** No token, or an
   unknown one, is `401` — the hub records nothing and creates nothing.
+- **So must `POST /v1/tasks` and `POST /v1/profile`.** Both predate this document and
+  were left open by it, which contradicted the thesis above: an unauthenticated POST
+  created a task *and* an activity entry, and an unauthenticated `/v1/profile` upserted a
+  `TeamMemberProfile` keyed by the body's `humanName` — overwriting any human's `owns[]`,
+  which is what `areaOwnerHumanId` reads to route `hub_request_help`. They are things a
+  participating checkout does, so they take the checkout's credential. They are not in
+  the write path of an edit, so there is nothing to fail open *from*: `switchboard task`
+  and `switchboard profile` print the refusal and exit non-zero.
+  What the clone token establishes here is that the caller is an enrolled checkout, not
+  that it is the named human — any enrolled clone can still write any name. Binding the
+  name would break the case the command is used in most, a fresh checkout that has not
+  yet started a session for the hub to know a name from.
 - **A 401 never blocks an edit.** The hook fails open exactly as a network error
   does today. An unenrolled clone is simply *ungated and invisible*: its agent
   works normally, takes no leases, and appears nowhere on the board.
@@ -86,6 +98,10 @@ POST /v1/enroll            { joinKey, machine, cloneHint? }
 
 every /v1/hooks/*          Authorization: Bearer <cloneToken>
      → 401 { ok:false, error } when absent/unknown; the CLI treats it as fail-open
+
+POST /v1/tasks             Authorization: Bearer <cloneToken>
+POST /v1/profile           Authorization: Bearer <cloneToken>
+     → 401 { ok:false, error } when absent/unknown; `switchboard task|profile` print it
 
 GET  /v1/enrolments        control tier — list clones, last seen, revoke
 POST /v1/enrolments/revoke control tier — { cloneId }

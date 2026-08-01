@@ -140,7 +140,9 @@ test('1. session-start registers A and B; the seed context carries board state; 
 
 test('2. first edit silently grants a lease; a cross-session overlap is denied with the §16 facts', async () => {
   // An open unassigned task exists so the denial can offer it (§3 Tier 1 facts).
-  const created = await H.post(hub.baseUrl, '/v1/tasks', { title: 'Checkout flow polish', area: 'frontend' })
+  // The clone token: /v1/tasks is a HubState writer and now takes the same credential
+  // every other thing a checkout does takes (docs/AUTH.md).
+  const created = await H.post(hub.baseUrl, '/v1/tasks', { title: 'Checkout flow polish', area: 'frontend' }, agentA.token)
   assert.equal(created.status, 200)
   assert.equal(created.json.taskId, 'T-01')
 
@@ -181,18 +183,19 @@ test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a re
   assert.equal(release.structured.released, true)
   assert.deepEqual(release.structured.freedPaths, ['api/routes.ts'])
 
-  const t2 = await H.post(hub.baseUrl, '/v1/tasks', {
-    title: 'Cart API route',
-    area: 'backend',
-    suggestedPaths: ['api/routes.ts'],
-  })
+  const t2 = await H.post(
+    hub.baseUrl,
+    '/v1/tasks',
+    { title: 'Cart API route', area: 'backend', suggestedPaths: ['api/routes.ts'] },
+    agentA.token,
+  )
   assert.equal(t2.json.taskId, 'T-02')
-  const t3 = await H.post(hub.baseUrl, '/v1/tasks', {
-    title: 'Cart UI wiring',
-    area: 'frontend',
-    suggestedPaths: ['ui/consumer.ts'],
-    dependsOn: ['T-02'],
-  })
+  const t3 = await H.post(
+    hub.baseUrl,
+    '/v1/tasks',
+    { title: 'Cart UI wiring', area: 'frontend', suggestedPaths: ['ui/consumer.ts'], dependsOn: ['T-02'] },
+    agentA.token,
+  )
   assert.equal(t3.json.taskId, 'T-03')
 
   // A claims T-02: suggested paths are pre-leased and the lease carries the task.

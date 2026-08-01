@@ -189,7 +189,7 @@ export async function runReset(args: {
   // spawnSync rather than git(), which trims: a porcelain entry's status field is
   // two columns wide and the first is a space for an unstaged edit, so trimming
   // the stream shifts the very first path by a character (serve.ts's
-  // dirtyTrackedPaths takes the same route for the same reason).
+  // worktreeState takes the same route for the same reason).
   //
   // --untracked-files=all: a wholly untracked directory is otherwise reported as
   // the directory (`?? .claude/`), which cannot be classified — `.claude/` holds

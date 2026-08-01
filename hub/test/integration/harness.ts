@@ -42,7 +42,12 @@ import { resolveProvider } from '../../src/model/provider.ts'
 import { toRoom, toSession } from '../../src/routing.ts'
 import { cancelTask, forceReleaseSession } from '../../src/ops.ts'
 import { queuePrompt, requestResumeCancel } from '../../src/prompts.ts'
-import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from '../../src/transcripts.ts'
+import {
+  createTranscriptBudget,
+  createTranscriptStore,
+  handleTranscriptWrite,
+  streamTranscript,
+} from '../../src/transcripts.ts'
 import { requestResync, windDownSession } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 import {
@@ -537,6 +542,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
   })
 
   const transcripts = createTranscriptStore()
+  const transcriptBudget = createTranscriptBudget()
   const server = createServer({
     hooks,
     // Mirrors index.ts: readiness is established at boot and cached, never re-derived
@@ -600,8 +606,17 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       },
     },
     transcripts: {
-      write: (body, tokenFp) =>
-        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
+      write: (body, writer) =>
+        handleTranscriptWrite(
+          {
+            transcripts,
+            sessions: () => store.state.sessions,
+            budget: transcriptBudget,
+            now: () => Date.now(),
+          },
+          body,
+          writer,
+        ),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },

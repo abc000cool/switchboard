@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { HubState } from '../types.ts'
+import type { HubState, Session } from '../types.ts'
 import type { Store } from '../state.ts'
 import { capabilityKeyMatches } from './capability.ts'
 
@@ -44,12 +44,25 @@ const MAX_ACTION_BODY = 64 * 1024
 export type BoardRepo = Pick<HubState['repo'], 'name' | 'baseBranch' | 'liveBranch'>
 
 /**
+ * A session as the board sees it: everything except its key binding. `keyBinding.tokenFp`
+ * is not on its own a credential — deriving a session key from it also needs the hub's
+ * `session.key` secret, which never leaves the process — but it is a stable per-clone
+ * value, so shipping it to every holder of a projector link hands out the map of which
+ * sessions share a checkout. Nothing in the board renders it, and the epoch beside it is
+ * only meaningful together with it, so the whole binding stays behind.
+ */
+export type BoardSession = Omit<Session, 'keyBinding'>
+
+/**
  * What the board is allowed to see: HubState minus credentials and model caches. This is
  * also the board's entire data supply — the node graph, every panel and every hover card
  * derive from these fields alone, so a field the graph needs is added to HubState rather
  * than computed here.
  */
-export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches' | 'repo'> & { repo: BoardRepo }
+export type BoardSnapshot = Omit<HubState, 'machineTokens' | 'caches' | 'repo' | 'sessions'> & {
+  repo: BoardRepo
+  sessions: Record<string, BoardSession>
+}
 
 /** One SSE `snapshot` frame: `at` is the hub clock the client animates TTLs against. */
 export type SnapshotFrame = { at: number; snapshot: BoardSnapshot }
@@ -63,13 +76,22 @@ export function sanitizeRepo(repo: HubState['repo']): BoardRepo {
   return { name: repo.name, baseBranch: repo.baseBranch, liveBranch: repo.liveBranch }
 }
 
+/** The one redaction of a session, by rest-destructure so a renamed field cannot slip past. */
+export function sanitizeSession(session: Session): BoardSession {
+  const { keyBinding: _keyBinding, ...visible } = session
+  return visible
+}
+
 // Omission is by rest-destructure, not an allow-list, so a new HubState field reaches the
-// board automatically; board.test.ts asserts the resulting key set both ways. `repo` is
-// the one field re-narrowed rather than passed through, because one of its members is a
-// credential rather than state (see BoardRepo).
+// board automatically; board.test.ts asserts the resulting key set both ways. `repo` and
+// `sessions` are the two fields re-narrowed rather than passed through, because each
+// carries one member that is a secret-adjacent value rather than state (see BoardRepo and
+// BoardSession).
 export function sanitizeForBoard(state: HubState): BoardSnapshot {
-  const { machineTokens: _machineTokens, caches: _caches, repo, ...visible } = state
-  return { ...visible, repo: sanitizeRepo(repo) }
+  const { machineTokens: _machineTokens, caches: _caches, repo, sessions, ...visible } = state
+  const boardSessions: Record<string, BoardSession> = {}
+  for (const [id, session] of Object.entries(sessions)) boardSessions[id] = sanitizeSession(session)
+  return { ...visible, repo: sanitizeRepo(repo), sessions: boardSessions }
 }
 
 export type BoardActionBody = {
