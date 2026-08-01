@@ -23,6 +23,11 @@ switchboard-hub operator add ansh     # prints the token once
 switchboard-hub operator list|revoke <name>
 ```
 
+That binary exists only after the one-time hub build in README (`hub/dist/` is
+gitignored). Until then the same subcommands run as `cd <switchboard>/hub && npx
+tsx src/index.ts operator add ansh`; the hub prints the form that works for it,
+data dir included, in its startup summary.
+
 Stored hashed (sha256) in the hub data dir, never in HubState, never in a
 snapshot. Every control action appends an audit entry naming the operator, and
 the affected session is told — factually — what a human did to it.

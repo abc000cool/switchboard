@@ -97,6 +97,7 @@ async function boot(opts: { legacyUpgrade?: boolean } = {}): Promise<Harness> {
       sessions: 0,
       rev: store.state.rev,
       fastPath: hooks.latency(),
+      buildGate: { configured: false, commands: 0 },
     }),
     control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? OPERATOR : null) },
     cloneGate: clones.gate,

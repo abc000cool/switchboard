@@ -29,6 +29,12 @@ hub machine:   switchboard-hub join-key            # prints the shared enrolment
 teammate:      switchboard join --hub <url> --key <join-key>
 ```
 
+`switchboard-hub` is a command only after the one-time `cd hub && npm install &&
+npm run build && npm link` in README — `hub/dist/` is gitignored, so a fresh clone
+does not have it. Without that step the same subcommand is `cd <switchboard>/hub &&
+npx tsx src/index.ts join-key`, which is what the running hub prints for itself at
+startup, with its own data dir already filled in.
+
 `join` exchanges the join key for a **clone token** unique to that checkout,
 written to `.switchboard/local.json` (gitignored, mode 0600). The join key is a
 one-time-use-per-clone shared secret; the clone token is the durable credential.

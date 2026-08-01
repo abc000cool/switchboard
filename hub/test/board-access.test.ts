@@ -69,6 +69,7 @@ async function boot(boardKey: string): Promise<Harness> {
       sessions: 0,
       rev: store.state.rev,
       fastPath: { count: 0, total: 0, p50: 0, p95: 0, max: 0 },
+      buildGate: { configured: false, commands: 0 },
     }),
     boardHandle: (req, res, url) => board.handle(req, res, url),
     // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).

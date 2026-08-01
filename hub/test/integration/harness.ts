@@ -554,6 +554,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
       rev: store.state.rev,
       fastPath: hooks.latency(),
+      buildGate: { configured: false, commands: 0 },
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
