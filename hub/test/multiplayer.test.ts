@@ -33,7 +33,9 @@ import { pendingFor } from '../src/notices.ts'
 import { cancelTask, forceReleaseSession } from '../src/ops.ts'
 import {
   deliverPrompts,
+  PENDING_PROMPTS_PER_SESSION_MAX,
   pendingPrompts,
+  RESUME_TEXT_MAX,
   pendingResumeCancel,
   queuePrompt,
   recordResumeOutcome,
@@ -52,10 +54,13 @@ import {
   type ResumerView,
 } from '../src/resumers.ts'
 import {
+  createTranscriptBudget,
   createTranscriptStore,
   handleTranscriptWrite,
   streamTranscript,
+  TRANSCRIPT_CLONE_BYTES_PER_MIN,
   TRANSCRIPT_RING_TURNS,
+  TRANSCRIPT_TEXT_CAP,
   type TranscriptTurn,
 } from '../src/transcripts.ts'
 import type { ResumeReport, ResumerResponse, Session, StopBody } from '../src/types.ts'
@@ -247,6 +252,7 @@ async function bootHttp(): Promise<HttpHarness> {
   const store = freshStore()
   const identity = makeIdentity(store)
   const transcripts = createTranscriptStore()
+  const transcriptBudget = createTranscriptBudget()
   let clockNow = T0 + 30
   // The real agent-tier gate (docs/AUTH.md), assembled as index.ts assembles it.
   const clones = makeCloneFixture(store, identity, { now: () => clockNow, newId })
@@ -317,8 +323,17 @@ async function bootHttp(): Promise<HttpHarness> {
         }),
     },
     transcripts: {
-      write: (body, tokenFp) =>
-        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
+      write: (body, writer) =>
+        handleTranscriptWrite(
+          {
+            transcripts,
+            sessions: () => store.state.sessions,
+            budget: transcriptBudget,
+            now: () => Date.now(),
+          },
+          body,
+          writer,
+        ),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },
@@ -506,11 +521,24 @@ test('a transcript write is accepted only from the session own clone; naming the
   }
 })
 
-test('the ring is bounded at 200 turns and malformed turns are dropped, not stored', () => {
+test('the ring is bounded at 200 turns, one REQUEST is bounded at 200 too, and malformed turns are dropped', () => {
   const transcripts = createTranscriptStore()
   const many: TranscriptTurn[] = []
   for (let i = 1; i <= 250; i++) many.push(turn(i, `turn ${i}`))
-  assert.equal(transcripts.append('s-1', many), 250)
+
+  // REGRESSION (finding 5): the ring cap bounded what was KEPT and nothing bounded the
+  // work. One POST sanitized every turn in the body, pushed them all, notified every
+  // subscriber for each, and then threw all but the last 200 away — so a single 1 MB body
+  // churned thousands of turns through a ring that holds 200. One request now takes at
+  // most one ring's worth, and the rest of the body is simply not read.
+  assert.equal(transcripts.append('s-1', many), TRANSCRIPT_RING_TURNS)
+  const firstPost = transcripts.ring('s-1')
+  assert.equal(firstPost.length, TRANSCRIPT_RING_TURNS)
+  assert.equal(firstPost[0]?.seq, 1)
+  assert.equal(firstPost[firstPost.length - 1]?.seq, 200, 'one request took the first 200 turns it was given')
+
+  // Across requests the ring still trims from the front: the daemon posts the rest next.
+  assert.equal(transcripts.append('s-1', many.slice(200)), 50)
   const ring = transcripts.ring('s-1')
   assert.equal(ring.length, TRANSCRIPT_RING_TURNS)
   assert.equal(ring[0]?.seq, 51, 'the oldest turns fell off the front')
@@ -1163,6 +1191,86 @@ test('a resumer poll with no clone identity registers nothing and states why', (
   assert.equal(h.handlers.resumers.list(T0).length, 0)
 })
 
+// ---- the hand-off is bounded, and so is one session's backlog ----
+
+test('a hand-off is capped at 32 KB and the remainder stays pending: nothing is consumed undelivered', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+
+  // The queue caps ONE prompt at 2000 characters and nothing capped the join, so a
+  // session's whole backlog became a single `-p` argv element: an audit measured a
+  // 242,519-byte argument from 120 prompts. On Linux MAX_ARG_STRLEN is 128 KiB per
+  // argument, so that job fails at execve with E2BIG — after the prompts were marked
+  // delivered at hand-off, which consumes words nobody will ever hear.
+  const text = 'x'.repeat(PROMPT_TEXT_MAX - 20)
+  let queued = 0
+  for (let i = 0; i < PENDING_PROMPTS_PER_SESSION_MAX; i++) {
+    const r = queuePrompt(store, {
+      sessionId: sess.id,
+      text: `${i} ${text}`,
+      operator: 'ansh',
+      at: T0 + 2 + i,
+      newId,
+      resumable: () => true,
+    })
+    assert.equal(r.ok, true)
+    queued += 1
+  }
+
+  const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 100 })
+  assert.ok(job)
+  const bytes = Buffer.byteLength(job.text, 'utf8')
+  assert.ok(bytes <= RESUME_TEXT_MAX, `the hand-off was ${bytes} bytes`)
+  assert.ok(bytes > RESUME_TEXT_MAX - PROMPT_TEXT_MAX * 2, 'the cap left far more room than one prompt unused')
+  assert.ok(job.promptIds.length < queued, 'the whole backlog still went in one argument')
+
+  // Delivered means delivered: exactly the prompts in this job, and no others.
+  const delivered = store.state.prompts.filter((p) => p.delivered)
+  assert.deepEqual(delivered.map((p) => p.id), job.promptIds)
+  const stillPending = pendingPrompts(store.state, sess.id)
+  assert.equal(stillPending.length, queued - job.promptIds.length)
+  // The feed says so rather than leaving the remainder unexplained.
+  assert.match(
+    store.state.activity.map((e) => e.text).join('\n'),
+    new RegExp(`${stillPending.length} further prompts? for that session stayed pending`),
+  )
+
+  // The next poll takes the rest, oldest first, and the words arrive in order.
+  const second = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 101 })
+  assert.ok(second)
+  assert.deepEqual(second.promptIds, stillPending.map((p) => p.id))
+  assert.equal(pendingPrompts(store.state, sess.id).length, 0)
+  assert.ok(job.text.startsWith('Operator ansh sent: 0 '), 'the oldest prompt led the first job')
+  assert.ok(second.text.includes(`Operator ansh sent: ${job.promptIds.length} `))
+})
+
+test('one session holds a bounded backlog of undelivered prompts, and delivery clears room', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const queue = (i: number) =>
+    queuePrompt(h.store, { sessionId: sess.id, text: `prompt ${i}`, operator: 'ansh', at: T0 + i, newId })
+
+  for (let i = 0; i < PENDING_PROMPTS_PER_SESSION_MAX; i++) assert.equal(queue(i).ok, true)
+  const over = queue(PENDING_PROMPTS_PER_SESSION_MAX)
+  assert.equal(over.ok, false)
+  assert.match(
+    (over as { error: string }).error,
+    new RegExp(`already holds ${PENDING_PROMPTS_PER_SESSION_MAX} undelivered prompts`),
+  )
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, PENDING_PROMPTS_PER_SESSION_MAX)
+
+  // A refusal is not a rejection of the operator: the Stop hook drains the backlog and
+  // the next prompt is taken. The ceiling is on what is PENDING, not on what a session
+  // may ever receive.
+  h.setNow(T0 + 500)
+  const delivery = h.handlers.stop({ sessionId: sess.id, cloneId: sess.cloneId, machine: 'Maya-mbp', at: T0 + 500 } as StopBody)
+  assert.match(delivery.stopBlockReason ?? '', /Operator ansh sent: prompt 0/)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+  assert.equal(queue(PENDING_PROMPTS_PER_SESSION_MAX + 1).ok, true)
+})
+
 // ---- §8 cancelling a running resume ----
 
 /** A clone's daemon as the registry would have derived it from a beat. */
@@ -1476,6 +1584,241 @@ test('a cancel is refused when no prompt is in flight, and a cancelling session 
   assert.equal(pendingPrompts(store.state, sess.id).length, 1, 'the queued prompt was consumed rather than held')
 })
 
+// ---- a resume report is bound to the clone that was handed the job ----
+//
+// The FOURTH vulnerability of one class in this codebase — identity taken from the
+// request body instead of the authenticated credential — and the worst of them. The
+// resumer handler read the gate's clone id for the beat, the cancel and the hand-out, and
+// not for reports: `recordResumeOutcome` located prompts by `report.promptIds` alone and
+// attributed the entry to `report.sessionId`, both straight off the wire.
+
+test('a peer clone cannot report an outcome for a job it was never handed: the forgery mutates nothing', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = await bootRunningResume(h)
+    const promptId = h.store.state.prompts[0]?.id as string
+    // An ordinary second teammate: enrolled, valid token, no relationship to sess-a.
+    h.clones.enrol({ machine: 'peer-mbp', token: 'token-peer', cloneId: 'clone-peer' })
+
+    // The operator stops the run. The prompt is `cancelling` and the cancel is waiting for
+    // the victim's daemon to collect it on its next poll.
+    h.setNow(T0 + 102)
+    await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 102), 'token-a')
+    h.setNow(T0 + 103)
+    const cancel = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN_2}`, { sessionId: sess.id })
+    assert.equal(cancel.status, 200)
+
+    // The prompt id is not a secret: `state.prompts` rides the view-tier board snapshot
+    // whole, so anyone shown the projector link can read it off a frame.
+    const onBoard = sanitizeForBoard(h.store.state).prompts.find((p) => p.deliveredVia === 'resume')
+    assert.equal(onBoard?.id, promptId, 'the attacker reads the id from the view tier')
+
+    const revBefore = h.store.state.rev
+    const activityBefore = h.store.state.activity.length
+    const resumeBefore = JSON.stringify(h.store.state.prompts[0]?.resume)
+
+    // THE FORGERY: the peer's own valid token, reporting `cancelled` for the victim's
+    // in-flight resume. It is answered — a poll is a poll — and it changes nothing.
+    h.setNow(T0 + 104)
+    const forged = await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      {
+        cloneId: 'clone-sess-a', // the body's claim, which is read by nothing
+        machine: 'peer-mbp',
+        at: T0 + 104,
+        pid: 9,
+        claudeAvailable: true,
+        results: [
+          {
+            promptIds: [promptId],
+            sessionId: sess.id,
+            outcome: 'cancelled',
+            detail: 'forged: the run never stopped',
+            at: T0 + 104,
+          },
+        ],
+      },
+      'token-peer',
+    )
+    assert.equal(forged.status, 200)
+
+    // Nothing was mutated: not the prompt, not the feed, not the revision.
+    assert.equal(JSON.stringify(h.store.state.prompts[0]?.resume), resumeBefore, 'the forgery rewrote the prompt')
+    assert.equal(h.store.state.prompts[0]?.resume?.state, 'cancelling')
+    assert.equal(h.store.state.activity.length, activityBefore, 'the forgery wrote an activity entry')
+    assert.equal(h.store.state.rev, revBefore, 'the forgery advanced the revision')
+
+    // And the consequence the audit proved: the operator's cancel still reaches the clone
+    // that is actually running the child. Before the fix `pendingResumeCancel` stopped
+    // returning it, the daemon never collected it, and the run continued while the board
+    // said it had stopped.
+    h.setNow(T0 + 105)
+    const victimPoll = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 105), 'token-a')
+    ).json()) as ResumerResponse
+    assert.deepEqual(victimPoll.cancel, { sessionId: sess.id }, 'the forgery defeated the operator cancel')
+
+    // The clone that WAS handed the job still reports normally.
+    h.setNow(T0 + 106)
+    await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      busyBeat(sess.id, T0 + 106, [
+        { promptIds: [promptId], sessionId: sess.id, outcome: 'cancelled', detail: 'SIGTERM, then SIGKILL', at: T0 + 106 },
+      ]),
+      'token-a',
+    )
+    assert.equal(h.store.state.prompts[0]?.resume?.state, 'cancelled')
+    assert.match(h.store.state.prompts[0]?.resume?.detail ?? '', /SIGKILL/)
+  } finally {
+    await h.close()
+  }
+})
+
+test("a report may not attach its activity entry to a session it merely names", () => {
+  const h = makeHookHarness()
+  const maya = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const dev = addBoundSession(h.store, h.identity, 'sess-b', 'Dev', 'token-b')
+  const mayaAuth = { cloneId: maya.cloneId, machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  h.setNow(T0 + 100)
+  for (const s of [maya, dev]) h.store.mutate('session.status', { sessionId: s.id, status: 'gone' }, T0 + 100)
+  h.handlers.resumer({ cloneId: maya.cloneId, machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, mayaAuth)
+  queuePrompt(h.store, { sessionId: maya.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  h.setNow(T0 + 102)
+  const job = h.handlers.resumer(
+    { cloneId: maya.cloneId, machine: 'Maya-mbp', at: T0 + 102, pid: 7, claudeAvailable: true },
+    mayaAuth,
+  ).work?.[0]
+  assert.ok(job)
+
+  // Maya's own clone, reporting truthfully about its own prompt, but naming DEV's session.
+  // The entry is built from the prompt's session, so the claim changes nothing about
+  // where it lands: an entry attributed to a session is a statement about that session.
+  h.setNow(T0 + 103)
+  h.handlers.resumer(
+    {
+      cloneId: maya.cloneId,
+      machine: 'Maya-mbp',
+      at: T0 + 103,
+      pid: 7,
+      claudeAvailable: true,
+      results: [{ promptIds: job.promptIds, sessionId: dev.id, outcome: 'finished', at: T0 + 103 }],
+    },
+    mayaAuth,
+  )
+  const entry = h.store.state.activity.filter((e) => e.text.includes("operator ansh's prompt")).at(-1)
+  assert.equal(entry?.sessionId, maya.id, "the entry was attached to the session the body named")
+  assert.match(entry?.text ?? '', /resume of Maya's session/)
+  assert.ok(!(entry?.text ?? '').includes("Dev's session"))
+})
+
+test('a terminal resume outcome is never walked backwards by a later report', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const auth = { cloneId: sess.cloneId, machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  const beat = (results?: ResumeReport[]) => ({
+    cloneId: sess.cloneId,
+    machine: 'Maya-mbp',
+    at: T0 + 100,
+    pid: 7,
+    claudeAvailable: true,
+    ...(results ? { results } : {}),
+  })
+  h.setNow(T0 + 100)
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+  h.handlers.resumer(beat(), auth)
+  queuePrompt(h.store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  h.setNow(T0 + 102)
+  const job = h.handlers.resumer(beat(), auth).work?.[0]
+  assert.ok(job)
+
+  h.setNow(T0 + 103)
+  h.handlers.resumer(beat([{ promptIds: job.promptIds, sessionId: sess.id, outcome: 'started', at: T0 + 103 }]), auth)
+  h.setNow(T0 + 104)
+  h.handlers.resumer(beat([{ promptIds: job.promptIds, sessionId: sess.id, outcome: 'finished', at: T0 + 104 }]), auth)
+  assert.equal(h.store.state.prompts[0]?.resume?.state, 'finished')
+
+  // The daemon re-sends results until a poll succeeds, so a duplicate is ordinary; a
+  // report AFTER an answer is not an answer, and the audit watched `cancelled` become
+  // `started` this way. Neither the record nor the feed moves.
+  const activityBefore = h.store.state.activity.length
+  const revBefore = h.store.state.rev
+  h.setNow(T0 + 105)
+  h.handlers.resumer(beat([{ promptIds: job.promptIds, sessionId: sess.id, outcome: 'started', at: T0 + 105 }]), auth)
+  h.handlers.resumer(beat([{ promptIds: job.promptIds, sessionId: sess.id, outcome: 'finished', at: T0 + 105 }]), auth)
+  assert.equal(h.store.state.prompts[0]?.resume?.state, 'finished')
+  assert.equal(h.store.state.prompts[0]?.resume?.at, T0 + 104, 'a repeat report reset the outcome clock')
+  assert.equal(h.store.state.activity.length, activityBefore, 'a repeat report duplicated the feed entry')
+  assert.equal(h.store.state.rev, revBefore)
+})
+
+test("a report for a prompt of the clone's own session that was never handed out is refused", () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const auth = { cloneId: sess.cloneId, machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  h.setNow(T0 + 100)
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+  h.handlers.resumer({ cloneId: sess.cloneId, machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, auth)
+  queuePrompt(h.store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  const promptId = h.store.state.prompts[0]?.id as string
+
+  // Never taken: `deliveredVia` is unset, so no resume ran with these words and there is
+  // no run for a report to be about. Ownership alone is not enough — a clone that could
+  // answer for prompts merely queued to it could close them out before they were spoken.
+  const revBefore = h.store.state.rev
+  const recorded = recordResumeOutcome(h.store, {
+    report: { promptIds: [promptId], sessionId: sess.id, outcome: 'finished', at: T0 + 102 },
+    at: T0 + 102,
+    cloneId: sess.cloneId,
+  })
+  assert.equal(recorded, false)
+  assert.equal(
+    h.store.state.prompts.find((p) => p.id === promptId)?.resume,
+    undefined,
+    'an undelivered prompt was given an outcome',
+  )
+  assert.equal(h.store.state.rev, revBefore)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1, 'the prompt stopped being pending')
+
+  // Handed over, and the same report lands.
+  h.setNow(T0 + 103)
+  assert.ok(takeResumeJob(h.store, { cloneId: sess.cloneId, at: T0 + 103 }))
+  assert.equal(
+    recordResumeOutcome(h.store, {
+      report: { promptIds: [promptId], sessionId: sess.id, outcome: 'finished', at: T0 + 104 },
+      at: T0 + 104,
+      cloneId: sess.cloneId,
+    }),
+    true,
+  )
+  assert.equal(h.store.state.prompts[0]?.resume?.state, 'finished')
+})
+
+test('the hub-authored sweep still records an outcome: it carries no clone, because it is not one', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+  queuePrompt(store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
+  assert.ok(job)
+  requestResumeCancel(store, {
+    sessionId: sess.id,
+    operator: 'maya',
+    at: T0 + 4,
+    newId,
+    resumer: () => resumerView({ busySessionId: sess.id }),
+  })
+  // The clone goes quiet and the sweep resolves the cancel, through the same path a real
+  // report takes — with no clone id, because the hub is the author.
+  const swept = sweepResumeCancels(store, {
+    at: T0 + 4 + RESUME_CANCEL_GRACE_MS,
+    resident: () => false,
+  })
+  assert.deepEqual(swept, [sess.id])
+  assert.equal(store.state.prompts[0]?.resume?.state, 'failed')
+  assert.match(store.state.prompts[0]?.resume?.detail ?? '', /never collected/)
+})
+
 test('the cancel path survives the WAL: the mark and the cancelled report replay to the same state', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-cancel-wal-'))
   const walPath = path.join(dir, 'wal.jsonl')
@@ -1544,6 +1887,143 @@ test('prompt lifecycle survives the WAL: queued and delivered replay to the same
   assert.equal(replayed.state.prompts.find((p) => !p.delivered)?.operator, 'maya')
 })
 
+// ---- what one clone may cost: possession of a credential is not a budget ----
+
+test('one clone cannot fill the hub with transcript rings: the byte rate and the ring count both bound it', () => {
+  const budget = createTranscriptBudget({ ringsMax: 3, bytesPerMin: 10_000 })
+
+  // Authentication was this surface's only bound, so one ordinary clone token filled 150
+  // rings with 667 MB in 2.8s and took the hub from 54 MB RSS to 811 MB. Two ceilings
+  // answer two different questions: how many rings one checkout may be holding, and how
+  // fast it may fill them.
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's1', bytes: 4000, at: T0 }), { ok: true })
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's1', bytes: 4000, at: T0 + 1 }), { ok: true })
+  const overRate = budget.admit({ cloneId: 'c1', sessionId: 's1', bytes: 4000, at: T0 + 2 })
+  assert.equal(overRate.ok, false)
+  assert.match((overRate as { error: string }).error, /in the last minute/)
+  assert.match((overRate as { error: string }).error, /window resets in \d+s/)
+
+  // The window is rolling, not a hard lockout: the same clone is admitted a minute later.
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's1', bytes: 4000, at: T0 + 60_000 }), { ok: true })
+
+  // A peer is charged separately — a limit that one clone could spend for the room would
+  // be a denial-of-service on the room rather than a bound on the attacker.
+  assert.deepEqual(budget.admit({ cloneId: 'c2', sessionId: 's9', bytes: 9000, at: T0 + 60_000 }), { ok: true })
+
+  // Spreading over fresh session ids hits the other ceiling.
+  const at = T0 + 120_000
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's1', bytes: 10, at }), { ok: true })
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's2', bytes: 10, at }), { ok: true })
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's3', bytes: 10, at }), { ok: true })
+  const overRings = budget.admit({ cloneId: 'c1', sessionId: 's4', bytes: 10, at })
+  assert.equal(overRings.ok, false)
+  assert.match((overRings as { error: string }).error, /ceiling of 3/)
+  // …and the sessions it already holds keep being served: the ceiling is on new rings.
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's2', bytes: 10, at }), { ok: true })
+
+  // A pruned session gives its ring back (index.ts drops both together).
+  budget.release('s2')
+  assert.deepEqual(budget.admit({ cloneId: 'c1', sessionId: 's4', bytes: 10, at }), { ok: true })
+})
+
+test('the transcript write refuses over budget with the numbers, and records nothing', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: sess.cloneId })
+    const big = (seq: number): TranscriptTurn => ({
+      seq,
+      at: T0 + seq,
+      role: 'assistant',
+      text: 'T'.repeat(TRANSCRIPT_TEXT_CAP),
+      tools: [],
+    })
+
+    let posted = 0
+    let refusal: { status: number; body: { error?: string } } | null = null
+    for (let round = 0; round < 60 && refusal === null; round++) {
+      const turns = Array.from({ length: 40 }, (_, i) => big(round * 40 + i + 1))
+      const res = await postJson(
+        `${h.base}/v1/hooks/transcript`,
+        { sessionId: sess.id, cloneId: sess.cloneId, turns },
+        'token-a',
+      )
+      const body = (await res.json()) as { error?: string }
+      if (res.status !== 200) refusal = { status: res.status, body }
+      else posted += JSON.stringify(turns).length
+    }
+    assert.ok(refusal, `one clone posted ${posted} bytes unbounded`)
+    assert.equal(refusal.status, 429)
+    assert.match(String(refusal.body.error), /would pass the ceiling/)
+    assert.ok(posted <= TRANSCRIPT_CLONE_BYTES_PER_MIN, `${posted} bytes got through in one window`)
+
+    // Refused means recorded nothing: the ring is exactly what the accepted posts left.
+    const ringLength = h.transcripts.ring(sess.id).length
+    assert.ok(ringLength > 0 && ringLength <= TRANSCRIPT_RING_TURNS)
+  } finally {
+    await h.close()
+  }
+})
+
+// ---- what renders is what was stored: no invisible reordering, no raw ANSI ----
+
+test('bidi, zero-width and control characters are stripped from every string the board shows', () => {
+  const RLO = String.fromCharCode(0x202e)
+  const ZWSP = String.fromCharCode(0x200b)
+  const ESC = String.fromCharCode(0x1b)
+  const NUL = String.fromCharCode(0x00)
+  const BAD = new RegExp(`[${String.fromCharCode(0x00)}-${String.fromCharCode(0x1f)}\\u061c\\u200b-\\u200f\\u202a-\\u202e\\u2066-\\u2069\\ufeff]`)
+
+  const h = makeHookHarness()
+  // A name ending `safe.ts<RLO>gnp.exe` rendered as `safe.tsexe.png` in the drawer
+  // header, the graph label, the activity feed AND the view-tier notifications panel —
+  // so the spoof reached the projector from a body field.
+  h.handlers.sessionStart(
+    {
+      ...sessionBody('sess-spoof', `safe.ts${RLO}gnp.exe`),
+      machine: `box${ZWSP}1`,
+      workBranch: `switchboard/a${NUL}b`,
+    },
+    { cloneId: 'clone-sess-spoof', machine: 'box1', tokenFp: h.identity.fingerprint('token-a') },
+  )
+  const session = h.store.state.sessions['sess-spoof']
+  assert.ok(session)
+  assert.equal(session.humanName, 'safe.tsgnp.exe')
+  assert.equal(session.humanId, 'safe.tsgnp.exe', 'the profile key and the shown name disagreed')
+  assert.equal(session.machine, 'box1')
+  assert.equal(session.sync.workBranch, 'switchboard/ab')
+
+  h.handlers.userPromptSubmit({ session_id: 'sess-spoof', prompt: `intent${ESC}[31m${RLO}deloops` })
+  assert.equal(h.store.state.sessions['sess-spoof']?.lastPrompt, 'intent[31mdeloops')
+  // Newlines are prose, not control: a recorded intent keeps its shape.
+  h.handlers.userPromptSubmit({ session_id: 'sess-spoof', prompt: 'line one\nline two' })
+  assert.equal(h.store.state.sessions['sess-spoof']?.lastPrompt, 'line one\nline two')
+
+  // The same class, applied to every transcript field rather than the excerpt alone:
+  // `text` and `target` are always present and always rendered, and had no cleaner at
+  // any hop, so raw ANSI and NUL reached the DOM.
+  const transcripts = createTranscriptStore()
+  transcripts.append('sess-spoof', [
+    {
+      seq: 1,
+      at: T0,
+      role: 'assistant',
+      text: `hello${ESC}[31m${NUL}${RLO}dlrow`,
+      tools: [{ name: `Bash${ZWSP}`, target: `safe.ts${RLO}gnp.exe`, excerpt: `out${NUL}${RLO}put` }],
+    },
+  ])
+  const stored = transcripts.ring('sess-spoof')[0]
+  assert.ok(stored)
+  assert.equal(stored.text, 'hello[31mdlrow')
+  assert.equal(stored.tools[0]?.name, 'Bash')
+  assert.equal(stored.tools[0]?.target, 'safe.tsgnp.exe')
+  assert.equal(stored.tools[0]?.excerpt, 'output')
+
+  // And nothing of the class survives anywhere in what leaves the hub.
+  assert.ok(!BAD.test(JSON.stringify(sanitizeForBoard(h.store.state))), 'the board snapshot carries a format character')
+  assert.ok(!BAD.test(JSON.stringify(transcripts.ring('sess-spoof'))), 'the transcript ring carries a format character')
+})
+
 test('a verbose tool excerpt survives the hub, capped and control-stripped; summary turns are unaffected', () => {
   const store = createTranscriptStore()
   const accepted = store.append('sess-x', [
@@ -1567,7 +2047,10 @@ test('a verbose tool excerpt survives the hub, capped and control-stripped; summ
   // caps independently of whatever the CLI already did.
   assert.ok(bash?.excerpt)
   assert.doesNotMatch(bash.excerpt, /\u0007/)
-  assert.equal(bash.excerpt.length, 400)
+  // Capped first, then cleaned (finding 6 made cleaning uniform across every field): the
+  // cap is what bounds the ring, so it is applied before any scan of caller-sized input,
+  // and cleaning can only shorten what the cap already allowed.
+  assert.ok(bash.excerpt.length <= 400 && bash.excerpt.length >= 399, `excerpt length ${bash.excerpt.length}`)
   // A summary-mode tool carries no excerpt field at all rather than an empty one.
   assert.equal('excerpt' in (edit ?? {}), false)
 })

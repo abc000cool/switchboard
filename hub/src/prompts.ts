@@ -21,6 +21,7 @@ import type { Store } from './state.ts'
 import type { ResumerView } from './resumers.ts'
 import { RESUMER_MISSED_POLLS, RESUMER_POLL_MS } from './resumers.ts'
 import { toSession } from './routing.ts'
+import { cleanText } from './sanitize.ts'
 import {
   operatorPromptRecord,
   operatorPromptRelay,
@@ -41,6 +42,45 @@ import {
 
 /** Ceiling on one prompt's text; the queue cap is state.ts's PROMPT_CAP. */
 export const PROMPT_TEXT_MAX = 2000
+
+/**
+ * Ceiling on how many prompts one session may hold UNDELIVERED. PROMPT_CAP bounds the
+ * whole queue; this bounds one session's share of it, which is the number that decides
+ * how much text a single hand-off has to carry (takeResumeJob) and how much of one
+ * operator's backlog a single Stop hook relays.
+ *
+ * 20 is above any observed use — an operator types prompts one at a time and each is
+ * answered — and far below the 120 an audit queued for one session before a hand-off was
+ * built from them. It is a ceiling on the PENDING count, not on how many a session may
+ * ever receive: every delivery clears room.
+ */
+export const PENDING_PROMPTS_PER_SESSION_MAX = 20
+
+/**
+ * Ceiling in BYTES on the joined text of ONE hand-off (takeResumeJob). The text becomes a
+ * single `-p` argv element in the clone (`claude --resume <id> -p "<text>"`), and Linux
+ * caps one argument at MAX_ARG_STRLEN = 128 KiB: past that the spawn fails at execve with
+ * E2BIG, after the prompts were already marked delivered, so the operator's words would be
+ * consumed and never spoken. 32 KiB leaves the platform's own limit a wide margin and is
+ * still ~16 maximum-length prompts in one wake-up. The remainder stays pending and rides
+ * the next poll, so nothing is consumed that is not delivered.
+ */
+export const RESUME_TEXT_MAX = 32 * 1024
+
+/** Ceiling on a daemon's own `detail` about a run; the CLI caps at the same number. */
+export const RESUME_DETAIL_MAX = 400
+
+/**
+ * Resume states that are answers rather than intentions. A cancel has nothing to add to
+ * one (§8), and neither has a later report: an outcome is the end of a run, and a report
+ * that arrives after it — a retry the daemon re-sent, or a forgery — must not walk the
+ * record backwards.
+ */
+const TERMINAL_RESUME_STATES = new Set<ResumeState>(['finished', 'failed', 'cancelled'])
+
+function isTerminal(prompt: OperatorPrompt): boolean {
+  return prompt.resume !== undefined && TERMINAL_RESUME_STATES.has(prompt.resume.state)
+}
 
 export type QueuePromptResult = { ok: true; prompt: OperatorPrompt } | { ok: false; error: string }
 
@@ -73,12 +113,26 @@ export function queuePrompt(
   if (session.status === 'gone' && !viaResumer) {
     return { ok: false, error: promptToEndedSessionRefused({ session }) }
   }
-  const text = args.text.trim()
+  // The operator is a named human with a token, not an anonymous caller — but this text
+  // is relayed into an agent's context, joined into a `-p` argv element on someone's
+  // laptop, and quoted into a view-tier activity entry, so it is cleaned like every other
+  // string that travels (sanitize.ts). A NUL in an argv element is not a rendering
+  // question.
+  const text = cleanText(args.text).trim()
   if (text.length === 0) {
     return { ok: false, error: 'A prompt carries non-empty text.' }
   }
   if (text.length > PROMPT_TEXT_MAX) {
     return { ok: false, error: `A prompt is at most ${PROMPT_TEXT_MAX} characters; this one is ${text.length}.` }
+  }
+  // One prompt was capped and the pile was not, so a session could accumulate an
+  // unbounded backlog that every delivery path then had to carry at once.
+  const pending = pendingPrompts(store.state, sessionId).length
+  if (pending >= PENDING_PROMPTS_PER_SESSION_MAX) {
+    return {
+      ok: false,
+      error: `That session already holds ${pending} undelivered prompts, which is the ceiling of ${PENDING_PROMPTS_PER_SESSION_MAX}; each delivery clears room for another.`,
+    }
   }
 
   const prompt: OperatorPrompt = { id: newId(), sessionId, at, operator, text, delivered: false }
@@ -182,6 +236,11 @@ export function deliverPrompts(
  * The prompts are marked delivered HERE, at hand-off. That is what stops the resumed
  * run's own SessionStart from delivering the same words a second time as context: the
  * resumed process is an ordinary Claude Code run and fires the ordinary hooks.
+ *
+ * That is also why the joined text is capped at RESUME_TEXT_MAX and the remainder is left
+ * pending: the text becomes one argv element on the clone, an over-long one fails the
+ * spawn outright, and prompts marked delivered for a run that never started are words an
+ * operator typed and nobody will ever hear. Delivery and consumption stay the same act.
  */
 export function takeResumeJob(
   store: Store,
@@ -205,8 +264,23 @@ export function takeResumeJob(
 
   const session = state.sessions[oldest.sessionId]
   const forSession = eligible.filter((p) => p.sessionId === oldest.sessionId)
-  const text = forSession.map((p) => operatorPromptRelay({ operator: p.operator, text: p.text })).join('\n')
-  const promptIds = forSession.map((p) => p.id)
+
+  // Fill up to RESUME_TEXT_MAX bytes, oldest first, and stop at the prompt that would
+  // cross it. The first prompt always goes, whatever its size: refusing it would leave a
+  // job that can never be handed out at all, and PROMPT_TEXT_MAX already bounds one.
+  const lines: string[] = []
+  const promptIds: string[] = []
+  let bytes = 0
+  for (const p of forSession) {
+    const line = operatorPromptRelay({ operator: p.operator, text: p.text })
+    const cost = Buffer.byteLength(line, 'utf8') + (lines.length > 0 ? 1 : 0) // +1: the join newline
+    if (lines.length > 0 && bytes + cost > RESUME_TEXT_MAX) break
+    lines.push(line)
+    promptIds.push(p.id)
+    bytes += cost
+  }
+  const text = lines.join('\n')
+  const pending = forSession.length - promptIds.length
 
   store.mutate('prompt.delivered', { ids: promptIds, deliveredAt: at, via: 'resume' }, at)
   if (session) {
@@ -215,7 +289,7 @@ export function takeResumeJob(
       {
         entry: {
           at,
-          text: resumeHandedOff({ session, operator: oldest.operator, prompts: promptIds.length }),
+          text: resumeHandedOff({ session, operator: oldest.operator, prompts: promptIds.length, pending }),
           sessionId: session.id,
           severity: 'info',
         },
@@ -227,18 +301,64 @@ export function takeResumeJob(
 }
 
 /**
+ * Whether a prompt is one this clone may report on: it names a session THIS clone
+ * registered, and it was actually handed to a resumer. Both halves matter — the first is
+ * the ownership check every other credentialed surface makes (http/clone-gate.ts), and
+ * the second is what stops a clone reporting an outcome for one of its OWN sessions'
+ * prompts that no resume ever ran with.
+ */
+function reportableBy(state: HubState, prompt: OperatorPrompt, cloneId: string): boolean {
+  if (prompt.deliveredVia !== 'resume') return false
+  const session = state.sessions[prompt.sessionId]
+  return session !== undefined && session.cloneId === cloneId
+}
+
+/**
  * What the daemon reported about a job it was handed (§7 "Nothing sits pending"): every
  * path out of a resume reports, including the ones that never spawn anything, and each
  * report lands on the prompts it names plus one activity entry attributing the run to
  * the operator whose words ran (§4 — everything a human does from the board stays
  * visible). A report naming prompts this hub does not know records nothing: there is no
  * prompt to annotate and no operator to attribute it to.
+ *
+ * NOTHING in the report body is identity. `report.promptIds` and `report.sessionId` are
+ * claims off the wire, and locating prompts by them alone let any enrolled clone write
+ * the resume state of any prompt on the hub — the fourth vulnerability of one class in
+ * this codebase, and the worst: a forged `cancelled` took a prompt out of `cancelling`,
+ * so `pendingResumeCancel` stopped offering the operator's cancel, the owning daemon
+ * never collected it, and the run kept going on a laptop the board said had stopped.
+ * `sweepResumeCancels` did not fire either, because the state it sweeps was gone.
+ *
+ * So: `cloneId` is the id the clone gate resolved from the request's token, and a report
+ * from a clone touches only prompts `reportableBy` that clone. The activity entry is
+ * built from the PROMPT's own session — `report.sessionId` is read by nothing, since a
+ * report that could name any session could attach its entry to any session. And a
+ * terminal state is never overwritten: an outcome is an answer, and a later report
+ * (a daemon's re-send, or a forgery) does not undo one.
+ *
+ * `cloneId` is absent for the hub's own sweep (sweepResumeCancels), which authors its
+ * report rather than receiving it; there is no clone to check it against.
  */
-export function recordResumeOutcome(store: Store, args: { report: ResumeReport; at: number }): boolean {
-  const { report, at } = args
-  const known = store.state.prompts.filter((p) => report.promptIds.includes(p.id))
-  const first = known[0]
+export function recordResumeOutcome(
+  store: Store,
+  args: { report: ResumeReport; at: number; cloneId?: string },
+): boolean {
+  const { report, at, cloneId } = args
+  // The daemon's own words about the run. The CLI caps and cleans first; this is the
+  // boundary that holds, because the detail lands on the prompt record, rides the board
+  // snapshot and is quoted into the activity feed.
+  const detail =
+    typeof report.detail === 'string' ? cleanText(report.detail.slice(0, RESUME_DETAIL_MAX)) : undefined
+  const named = store.state.prompts.filter((p) => report.promptIds.includes(p.id))
+  const eligible = named.filter(
+    (p) => !isTerminal(p) && (cloneId === undefined || reportableBy(store.state, p, cloneId)),
+  )
+  // One report answers one job, and a job is one session's prompts (takeResumeJob), so
+  // the session is the first accepted prompt's — not the body's, and not a mixture.
+  const first = eligible[0]
   if (!first) return false
+  const known = eligible.filter((p) => p.sessionId === first.sessionId)
+  const sessionId = first.sessionId
 
   // Read before the mutation rewrites `resume`: a 'cancelled' report answers a cancel some
   // operator asked for, and the entry names them as well as the operator whose words ran.
@@ -249,12 +369,12 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
     {
       promptIds: known.map((p) => p.id),
       state: report.outcome,
-      ...(report.detail !== undefined && report.detail.length > 0 ? { detail: report.detail } : {}),
+      ...(detail !== undefined && detail.length > 0 ? { detail } : {}),
       at,
     },
     at,
   )
-  const session = store.state.sessions[report.sessionId] ?? null
+  const session = store.state.sessions[sessionId] ?? null
   store.mutate(
     'activity.add',
     {
@@ -262,15 +382,17 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
         at,
         text: resumeOutcomeLine({
           session,
-          sessionId: report.sessionId,
+          sessionId,
           operator: first.operator,
           outcome: report.outcome,
-          ...(report.detail !== undefined ? { detail: report.detail } : {}),
+          ...(detail !== undefined ? { detail } : {}),
           ...(report.exitCode !== undefined ? { exitCode: report.exitCode } : {}),
-          ...(report.resumedSessionId !== undefined ? { resumedSessionId: report.resumedSessionId } : {}),
+          ...(typeof report.resumedSessionId === 'string'
+            ? { resumedSessionId: cleanText(report.resumedSessionId).slice(0, 100) }
+            : {}),
           ...(cancelledBy !== undefined ? { cancelledBy } : {}),
         }),
-        sessionId: report.sessionId,
+        sessionId,
         severity: report.outcome === 'failed' ? 'warn' : 'info',
       },
     },
@@ -288,9 +410,6 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
 // endpoint on the clone, no inbound connection to a laptop, no second channel to keep
 // alive — and a hub that cannot reach a clone was never able to reach it anyway.
 
-/** Resume states that are answers rather than intentions; a cancel has nothing to add. */
-const TERMINAL_RESUME_STATES = new Set<ResumeState>(['finished', 'failed', 'cancelled'])
-
 /**
  * How long a prompt may sit `cancelling` with its clone silent before the sweep resolves
  * it. One liveness window (§7's 3 missed polls) — the same window that decides a resumer
@@ -305,10 +424,7 @@ export type ResumeCancelResult = { ok: true; detail: string } | { ok: false; err
 /** The prompts a cancel would act on: handed to a resumer, and still without an answer. */
 function inFlightResumePrompts(state: HubState, sessionId: string): OperatorPrompt[] {
   return state.prompts.filter(
-    (p) =>
-      p.sessionId === sessionId &&
-      p.deliveredVia === 'resume' &&
-      !(p.resume !== undefined && TERMINAL_RESUME_STATES.has(p.resume.state)),
+    (p) => p.sessionId === sessionId && p.deliveredVia === 'resume' && !isTerminal(p),
   )
 }
 

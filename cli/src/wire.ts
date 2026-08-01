@@ -142,6 +142,14 @@ export type ResumerBody = {
   /** The daemon's own pid on that machine, so the clone's resident process is nameable. */
   pid: number
   /**
+   * The checkout this daemon is resident in. `machine` + `pid` name the process;
+   * this names the working tree, and the two together are what let the hub tell one
+   * clone's resumer from a second checkout holding a copy of the same clone token
+   * (docs/MULTIPLAYER.md §7 "One resume per clone"). No new disclosure: SessionStart
+   * already sends this clone's `cwd`.
+   */
+  root: string
+  /**
    * False when no `claude` executable resolves on the daemon's PATH: the clone is
    * registered and reachable, and still cannot be woken. The distinction is the
    * whole point of registering — a board that says "resumable" has to mean it.
@@ -211,6 +219,16 @@ export type ResumerResponse = {
    * is a no-op, because a daemon that is not running that job has nothing to stop.
    */
   cancel?: { sessionId: string }
+  /**
+   * The process the hub currently regards as this clone's resumer
+   * (docs/MULTIPLAYER.md §7, hub-side requirement 6). The hub echoes its own record
+   * on every poll; a daemon that reads a record naming a process other than itself
+   * knows what its own pidfile cannot — that a second checkout holds the same clone
+   * token — and stops rather than competing for the same clone's jobs. Absent from a
+   * hub that has not shipped the record, in which case the daemon carries on exactly
+   * as before.
+   */
+  resumer?: { pid: number; machine: string; root?: string }
   error?: string
 }
 

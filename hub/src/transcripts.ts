@@ -8,10 +8,16 @@
 // Writes are authenticated by the clone token through the SAME binding a SessionStart
 // registration proves (identity.ts + sessions.ts): a session's transcript can only be
 // written by the clone that registered it. There is no second auth path.
+//
+// Authentication was the only bound this surface had, and possession of a credential is
+// not a budget: one ordinary clone token filled 150 rings with 667 MB in 2.8 seconds and
+// took the hub's RSS from 54 MB to 811 MB, because the ring was capped per SESSION and
+// nothing was capped per REQUEST or per CLONE. Both of those bounds now exist below.
 
 import type { ServerResponse } from 'node:http'
 import type { Session } from './types.ts'
 import { tokenFpMatchesSession } from './sessions.ts'
+import { cleanLabel, cleanText } from './sanitize.ts'
 
 /** Wire shape, hub ⇄ cli and hub ⇄ board (docs/MULTIPLAYER.md §2). */
 export type TranscriptTurn = {
@@ -32,9 +38,31 @@ const TOOLS_CAP = 24
 const TOOL_NAME_CAP = 64
 const TOOL_TARGET_CAP = 256
 /** A tool_result excerpt, present only when the repo opted into verbose detail
- *  (MULTIPLAYER §2). The CLI caps first; this is the boundary that holds, and it
- *  strips control characters because the excerpt is raw program output. */
+ *  (MULTIPLAYER §2). The CLI caps first; this is the boundary that holds. */
 const TOOL_EXCERPT_CAP = 400
+
+/**
+ * Distinct sessions one clone may hold rings for at once. A ring is freed when its
+ * session is pruned (index.ts), which is minutes after the session ends, so a clone that
+ * runs many short `claude -p` sessions legitimately accumulates several — hence a bound
+ * comfortably above that rather than at it. It is a backstop on the map itself; the rate
+ * below is what actually bounds retained memory.
+ */
+export const TRANSCRIPT_CLONE_RINGS_MAX = 32
+
+/**
+ * Bytes of turn payload one clone may post per minute. Worst-case retained memory is this
+ * times the retention window (a session goes quiet, is pruned, its ring is dropped), which
+ * is what turns "any enrolled teammate can OOM the hub in seconds" into a bounded, slow
+ * ramp an operator can watch and revoke.
+ *
+ * The ceiling is roughly sixty times the rate a real session's projected turns arrive at —
+ * a turn is a few hundred bytes to a few KB and a human-paced agent produces a handful a
+ * minute — so it bounds the pathological case and not the ordinary one.
+ */
+export const TRANSCRIPT_CLONE_BYTES_PER_MIN = 4 * 1024 * 1024
+
+const BUDGET_WINDOW_MS = 60_000
 
 export type TranscriptStore = {
   /** Append sanitized turns with seq above the session's high-water mark; returns how many landed. */
@@ -46,7 +74,17 @@ export type TranscriptStore = {
   drop(sessionId: string): void
 }
 
-/** Turns arrive off the network; anything that is not exactly the wire shape is dropped. */
+/**
+ * Turns arrive off the network; anything that is not exactly the wire shape is dropped,
+ * and every string that survives is cleaned (sanitize.ts).
+ *
+ * EVERY string, not only the excerpt. `excerpt` was cleaned because it is raw program
+ * output, and `text`, `name` and `target` were not — but all four arrive in the same body
+ * from the same untrusted place, and the ones that are always present are the ones the
+ * drawer always renders. An audit walked raw ANSI and NUL bytes into the DOM through
+ * `text` and a bidi override through a label; the class now also covers the invisible
+ * characters that reorder or hide what follows them.
+ */
 function sanitizeTurn(raw: unknown): TranscriptTurn | null {
   if (typeof raw !== 'object' || raw === null) return null
   const t = raw as Record<string, unknown>
@@ -54,20 +92,24 @@ function sanitizeTurn(raw: unknown): TranscriptTurn | null {
   if (typeof t.at !== 'number' || !Number.isFinite(t.at)) return null
   if (t.role !== 'user' && t.role !== 'assistant') return null
   if (typeof t.text !== 'string') return null
+  // Cap first, then clean: the cap is what bounds the ring, and cleaning only shortens.
   const overCap = t.text.length > TRANSCRIPT_TEXT_CAP
+  const text = cleanText(overCap ? t.text.slice(0, TRANSCRIPT_TEXT_CAP - 1) + '…' : t.text)
   const tools: { name: string; target?: string; excerpt?: string }[] = []
   if (Array.isArray(t.tools)) {
     for (const tool of t.tools.slice(0, TOOLS_CAP)) {
       if (typeof tool !== 'object' || tool === null) continue
       const { name, target, excerpt } = tool as Record<string, unknown>
       if (typeof name !== 'string' || name.length === 0) continue
+      const cleanName = cleanLabel(name.slice(0, TOOL_NAME_CAP))
+      if (cleanName.length === 0) continue
+      const cleanTarget =
+        typeof target === 'string' && target.length > 0 ? cleanLabel(target.slice(0, TOOL_TARGET_CAP)) : ''
       const cleanExcerpt =
-        typeof excerpt === 'string' && excerpt.length > 0
-          ? excerpt.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, TOOL_EXCERPT_CAP)
-          : ''
+        typeof excerpt === 'string' && excerpt.length > 0 ? cleanText(excerpt.slice(0, TOOL_EXCERPT_CAP)) : ''
       tools.push({
-        name: name.slice(0, TOOL_NAME_CAP),
-        ...(typeof target === 'string' && target.length > 0 ? { target: target.slice(0, TOOL_TARGET_CAP) } : {}),
+        name: cleanName,
+        ...(cleanTarget.length > 0 ? { target: cleanTarget } : {}),
         ...(cleanExcerpt.length > 0 ? { excerpt: cleanExcerpt } : {}),
       })
     }
@@ -76,7 +118,7 @@ function sanitizeTurn(raw: unknown): TranscriptTurn | null {
     seq: t.seq,
     at: t.at,
     role: t.role,
-    text: overCap ? t.text.slice(0, TRANSCRIPT_TEXT_CAP - 1) + '…' : t.text,
+    text,
     tools,
     ...(t.truncated === true || overCap ? { truncated: true } : {}),
   }
@@ -90,7 +132,15 @@ export function createTranscriptStore(): TranscriptStore {
   return {
     append(sessionId, turns) {
       if (!Array.isArray(turns)) return 0
+      // One POST can never churn more than one ring's worth. Without this the ring cap
+      // bounded what was KEPT and nothing bounded the work: a single 1 MB body sanitized
+      // thousands of turns, pushed them all, notified every subscriber for each, and then
+      // threw all but the last 200 away. The turns are sorted after the slice on purpose —
+      // taking the first 200 of what arrived is the same rule the wire already follows
+      // (the daemon posts in seq order), and sorting first would let a body pick which of
+      // its own turns survive by seq, which is not a decision the sender gets to make.
       const clean = turns
+        .slice(0, TRANSCRIPT_RING_TURNS)
         .map(sanitizeTurn)
         .filter((t): t is TranscriptTurn => t !== null)
         .sort((a, b) => a.seq - b.seq)
@@ -138,6 +188,82 @@ export function createTranscriptStore(): TranscriptStore {
   }
 }
 
+// ---- per-clone admission ----
+
+export type TranscriptAdmission = { ok: true } | { ok: false; error: string }
+
+/**
+ * What one clone is allowed to cost this hub. It lives beside the store rather than in it
+ * for the same reason the store lives outside HubState: it is liveness accounting, rebuilt
+ * from nothing after a restart, and there is nothing in it anyone can act on later.
+ *
+ * Two bounds, because they answer different questions. The RING count bounds how many
+ * sessions' worth of memory one checkout can be holding at once; the BYTE rate bounds how
+ * fast it can fill them. Neither alone is enough — the count says nothing about a single
+ * ring being refilled forever, and the rate says nothing about a slow spread across
+ * thousands of session ids.
+ *
+ * Charging is by what the request asked the hub to take, not by what the ring kept: the
+ * parse and the scan are work the caller caused either way, and a re-send that is
+ * accepted zero times still cost them.
+ */
+export type TranscriptBudget = {
+  admit(args: { cloneId: string; sessionId: string; bytes: number; at: number }): TranscriptAdmission
+  /** A ring was dropped (its session pruned); the clone stops being charged for it. */
+  release(sessionId: string): void
+}
+
+export function createTranscriptBudget(
+  opts: { ringsMax?: number; bytesPerMin?: number } = {},
+): TranscriptBudget {
+  const ringsMax = opts.ringsMax ?? TRANSCRIPT_CLONE_RINGS_MAX
+  const bytesPerMin = opts.bytesPerMin ?? TRANSCRIPT_CLONE_BYTES_PER_MIN
+  const clones = new Map<string, { rings: Set<string>; windowStart: number; bytes: number }>()
+  /** sessionId → the clone charged for it, so release() finds the right account. */
+  const owner = new Map<string, string>()
+
+  return {
+    admit({ cloneId, sessionId, bytes, at }) {
+      const entry = clones.get(cloneId) ?? { rings: new Set<string>(), windowStart: at, bytes: 0 }
+      if (at - entry.windowStart >= BUDGET_WINDOW_MS) {
+        entry.windowStart = at
+        entry.bytes = 0
+      }
+      const fresh = !entry.rings.has(sessionId)
+      if (fresh && entry.rings.size >= ringsMax) {
+        clones.set(cloneId, entry)
+        return {
+          ok: false,
+          error: `This clone already holds transcript rings for ${entry.rings.size} sessions, which is the ceiling of ${ringsMax}. A ring is released when its session is pruned; turns for the sessions already held are still accepted.`,
+        }
+      }
+      if (entry.bytes + bytes > bytesPerMin) {
+        clones.set(cloneId, entry)
+        const seconds = Math.max(1, Math.ceil((BUDGET_WINDOW_MS - (at - entry.windowStart)) / 1000))
+        return {
+          ok: false,
+          error: `This clone has posted ${entry.bytes} bytes of transcript in the last minute, and this request of ${bytes} bytes would pass the ceiling of ${bytesPerMin}. The window resets in ${seconds}s; nothing was recorded for this request.`,
+        }
+      }
+      entry.bytes += bytes
+      entry.rings.add(sessionId)
+      clones.set(cloneId, entry)
+      owner.set(sessionId, cloneId)
+      return { ok: true }
+    },
+
+    release(sessionId) {
+      const cloneId = owner.get(sessionId)
+      if (cloneId === undefined) return
+      owner.delete(sessionId)
+      const entry = clones.get(cloneId)
+      if (!entry) return
+      entry.rings.delete(sessionId)
+      if (entry.rings.size === 0 && entry.bytes === 0) clones.delete(cloneId)
+    },
+  }
+}
+
 // ---- POST /v1/hooks/transcript ----
 
 export type TranscriptWriteBody = {
@@ -146,9 +272,15 @@ export type TranscriptWriteBody = {
   turns?: unknown
 }
 
+/** What the clone gate proved about the writer; a subset of CloneAuth by construction. */
+export type TranscriptWriter = { cloneId: string; tokenFp: string }
+
 export type TranscriptWriteDeps = {
   transcripts: TranscriptStore
   sessions: () => Record<string, Session>
+  /** Per-clone admission. Required: an unbudgeted write path is what finding 5 was. */
+  budget: TranscriptBudget
+  now: () => number
 }
 
 /**
@@ -162,11 +294,16 @@ export type TranscriptWriteDeps = {
  * The gate ahead of this already refuses a foreign clone with a 403. This check is the
  * second lock on the same door: it is one function call, and the class of bug it covers
  * is a future endpoint wired past the gate.
+ *
+ * Then the budget, which is a separate question from the credential: a valid token says
+ * who is writing, not how much of this hub's memory they may have. A refusal is 429 with
+ * the numbers in it, and the CLI's pump treats a non-2xx as an un-acked tail — it retries
+ * rather than dropping the turns, which is exactly right for a limit that lifts.
  */
 export function handleTranscriptWrite(
   deps: TranscriptWriteDeps,
   body: TranscriptWriteBody,
-  tokenFp: string | null,
+  writer: TranscriptWriter | null,
 ): { status: number; payload: Record<string, unknown> } {
   const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
   const session = deps.sessions()[sessionId]
@@ -174,7 +311,7 @@ export function handleTranscriptWrite(
     // Same contract as the other hook endpoints: the daemon re-registers on this flag.
     return { status: 200, payload: { ok: false, unknownSession: true } }
   }
-  if (!tokenFpMatchesSession(session, tokenFp)) {
+  if (!tokenFpMatchesSession(session, writer?.tokenFp ?? null)) {
     return {
       status: 403,
       payload: {
@@ -182,6 +319,11 @@ export function handleTranscriptWrite(
         error: 'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
       },
     }
+  }
+  if (writer) {
+    const bytes = Array.isArray(body.turns) ? JSON.stringify(body.turns).length : 0
+    const admitted = deps.budget.admit({ cloneId: writer.cloneId, sessionId, bytes, at: deps.now() })
+    if (!admitted.ok) return { status: 429, payload: { ok: false, error: admitted.error } }
   }
   const accepted = deps.transcripts.append(sessionId, body.turns)
   return { status: 200, payload: { ok: true, accepted, seq: deps.transcripts.lastSeq(sessionId) } }

@@ -10,6 +10,22 @@ import { emitExpiredDeferredNotices, isHeld } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
 import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
+import { cleanLabel, cleanText } from './sanitize.ts'
+
+/**
+ * Caps on the identity strings a registration supplies. They are rendered on the graph,
+ * in the drawer header, in the activity feed and in the view-tier notifications panel, so
+ * they are bounded and cleaned HERE, where they enter state, rather than at each of the
+ * places that shows them (sanitize.ts). A bidi override in a human name reordered a
+ * filename on the projector; a 10 KB one would have made a node label the size of the
+ * board.
+ */
+const SESSION_LABEL_CAP = 80
+const BRANCH_CAP = 200
+
+function label(value: unknown, cap: number): string {
+  return typeof value === 'string' ? cleanLabel(value).slice(0, cap) : ''
+}
 
 export const IDLE_AFTER_MS = 45_000
 export const STALE_AFTER_MS = 90_000
@@ -140,11 +156,15 @@ export function registerSession(
   }
 
   const twin = sessionForClone(store.state, cloneId)
+  // Every rendered string off the body, cleaned and capped once, here. humanId derives
+  // from the CLEANED name so the profile key and the displayed name cannot disagree —
+  // two names differing only by a zero-width character used to be two humans.
+  const humanName = label(body.humanName, SESSION_LABEL_CAP)
   const session: Session = {
     id: body.sessionId,
-    humanId: body.humanName.toLowerCase(),
-    humanName: body.humanName,
-    machine: body.machine,
+    humanId: humanName.toLowerCase(),
+    humanName,
+    machine: label(body.machine, SESSION_LABEL_CAP),
     cloneId,
     agentKind: body.agentKind,
     ...(tokenFp ? { keyBinding: { epoch: FIRST_KEY_EPOCH, tokenFp } } : {}),
@@ -152,10 +172,10 @@ export function registerSession(
     lastSeen: now,
     lastPrompt: '',
     currentTaskId: null,
-    color: colorFor(body.humanName.toLowerCase()),
+    color: colorFor(humanName.toLowerCase()),
     sync: {
-      workBranch: body.workBranch,
-      baseSha: body.baseSha,
+      workBranch: label(body.workBranch, BRANCH_CAP),
+      baseSha: label(body.baseSha, SESSION_LABEL_CAP),
       behindLive: 0,
       lastPullAt: now,
       lastPullOk: true,
@@ -243,7 +263,10 @@ function inheritCloneLeases(store: Store, session: Session, now: number): void {
 }
 
 export function capturePrompt(store: Store, sessionId: string, prompt: string, now: number): void {
-  const trimmed = prompt.length > 500 ? prompt.slice(0, 500) : prompt
+  // The recorded intent is rendered on the graph's hover card, quoted into every denial
+  // reason and read by peers, so it is cleaned like the other body-supplied strings —
+  // as text, because a prompt is prose and its line breaks are part of it (sanitize.ts).
+  const trimmed = cleanText(prompt.length > 500 ? prompt.slice(0, 500) : prompt)
   store.mutate('session.prompt', { sessionId, prompt: trimmed }, now)
 }
 

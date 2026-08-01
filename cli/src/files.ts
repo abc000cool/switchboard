@@ -15,7 +15,11 @@ export type SwitchboardConfig = {
   liveBranch: string
   buildCmd: string
   testCmd: string
-  /** `false` disables transcript projection entirely (docs/MULTIPLAYER.md §2 opt-out). */
+  /**
+   * `false` disables transcript projection entirely (docs/MULTIPLAYER.md §2 opt-out).
+   * Read through transcriptsEnabled — this file is hand-edited JSON, so `"false"`,
+   * `0` and `null` all reach this field, and only `true` or absence keeps it on.
+   */
   transcripts?: boolean
   /**
    * How much of a tool use reaches the board (docs/MULTIPLAYER.md §2 addendum).

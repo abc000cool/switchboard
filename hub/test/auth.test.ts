@@ -25,7 +25,7 @@ import { sanitizeForBoard } from '../src/http/board.ts'
 import { createSessionIdentity, deriveSessionKey, fingerprintToken, FIRST_KEY_EPOCH } from '../src/identity.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
 import { createServer } from '../src/http/server.ts'
-import { createTranscriptStore, handleTranscriptWrite } from '../src/transcripts.ts'
+import { createTranscriptBudget, createTranscriptStore, handleTranscriptWrite } from '../src/transcripts.ts'
 import { registerSession } from '../src/sessions.ts'
 import { ensureLease } from '../src/leases.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
@@ -102,8 +102,12 @@ async function boot(opts: { legacyUpgrade?: boolean } = {}): Promise<Harness> {
     cloneGate: clones.gate,
     enrolments: clones.enrolments,
     transcripts: {
-      write: (body, tokenFp) =>
-        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
+      write: (body, writer) =>
+        handleTranscriptWrite(
+          { transcripts, sessions: () => store.state.sessions, budget: createTranscriptBudget(), now: () => Date.now() },
+          body,
+          writer,
+        ),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: () => {},
     },
@@ -582,6 +586,95 @@ test('the legacy exchange is offered at session-start only, and --no-legacy-upgr
     assert.ok(closed.store.state.machineTokens['legacy-machine-token'], 'a refused exchange consumed the legacy token')
   } finally {
     await closed.close()
+  }
+})
+
+// ---- the two checkout routes that predated this contract ----
+
+test('/v1/tasks and /v1/profile take the clone token too: an unauthenticated writer creates nothing', async () => {
+  const h = await boot()
+  try {
+    h.clones.enrol({ machine: 'maya-mbp', token: 'clone-token-tasks', cloneId: 'clone-maya' })
+    // A profile exists, written by its own human, so the hijack below has something real
+    // to overwrite: `owns[]` is what routing.ts reads to answer hub_request_help.
+    h.store.mutate(
+      'profile.upsert',
+      {
+        profile: { humanId: 'maya', name: 'Maya', owns: ['api/'], strengths: [], role: 'backend', raw: 'backend' },
+      },
+      T0,
+    )
+
+    // These two are writers to HubState — a task plus an activity entry, and a profile
+    // upsert keyed by the BODY's humanName — and they were outside the gate because they
+    // predate docs/AUTH.md, not because either is a read.
+    const revBefore = h.store.state.rev
+    const anonTask = await post(`${h.base}/v1/tasks`, { title: 'a task from nobody', area: 'backend' })
+    assert.equal(anonTask.status, 401)
+    assert.match(String(anonTask.json.error), /clone token/)
+    const anonProfile = await post(`${h.base}/v1/profile`, { humanName: 'Maya', raw: 'owns nothing now' })
+    assert.equal(anonProfile.status, 401)
+
+    assert.equal(h.store.state.rev, revBefore, 'an unauthenticated write reached the store')
+    assert.equal(Object.keys(h.store.state.tasks).length, 0, 'an unauthenticated caller created a task')
+    assert.deepEqual(h.store.state.profiles['maya']?.owns, ['api/'], "an unauthenticated caller rewrote a human's profile")
+    assert.equal(h.store.state.activity.length, 0, 'an unauthenticated caller wrote an activity entry')
+
+    // An unknown token is refused the same way; only a real enrolment is let through.
+    const stranger = await post(`${h.base}/v1/tasks`, { title: 'a task from a stranger', area: 'backend' }, 'not-enrolled')
+    assert.equal(stranger.status, 401)
+    assert.equal(Object.keys(h.store.state.tasks).length, 0)
+
+    // `switchboard task` and `switchboard profile` keep working: the CLI already holds a
+    // clone token, and this is the same bearer every hook call presents.
+    const task = await post(
+      `${h.base}/v1/tasks`,
+      { title: 'Add variantId to the cart API', area: 'backend' },
+      'clone-token-tasks',
+    )
+    assert.equal(task.status, 200)
+    assert.equal(task.json.ok, true)
+    assert.equal(h.store.state.tasks['T-01']?.title, 'Add variantId to the cart API')
+    const profile = await post(
+      `${h.base}/v1/profile`,
+      { humanName: 'Maya', raw: 'backend, owns the API layer' },
+      'clone-token-tasks',
+    )
+    assert.equal(profile.status, 200)
+  } finally {
+    await h.close()
+  }
+})
+
+test("a session's key binding never rides the board snapshot", async () => {
+  const h = await boot()
+  try {
+    h.clones.enrol({ machine: 'maya-mbp', token: 'clone-token-fp', cloneId: 'clone-maya' })
+    const started = await post(`${h.base}/v1/hooks/session-start`, startBody('sess-fp'), 'clone-token-fp')
+    assert.equal(started.status, 200)
+    const binding = h.store.state.sessions['sess-fp']?.keyBinding
+    assert.ok(binding, 'the session bound to its clone token, which is what makes this a leak to close')
+
+    // The fingerprint is not on its own a credential — a session key also needs the hub's
+    // session secret, which never leaves the process — but it is stable per clone, so a
+    // snapshot carrying it tells every holder of a projector link which sessions share a
+    // checkout. Nothing in the board renders it.
+    const snapshot = sanitizeForBoard(h.store.state)
+    const session = snapshot.sessions['sess-fp']
+    assert.ok(session)
+    assert.ok(!('keyBinding' in session), 'the key binding is still on the board snapshot')
+    assert.ok(!JSON.stringify(snapshot).includes(binding.tokenFp), 'the token fingerprint rode the board snapshot')
+    assert.ok(!JSON.stringify(snapshot).includes('tokenFp'))
+    const noBinding: 'keyBinding' extends keyof typeof session ? false : true = true
+    assert.equal(noBinding, true)
+
+    // Everything the board actually renders survives.
+    assert.equal(session.humanName, 'Maya')
+    assert.equal(session.machine, 'Maya-mbp')
+    assert.equal(session.status, 'active')
+    assert.ok(session.color)
+  } finally {
+    await h.close()
   }
 })
 

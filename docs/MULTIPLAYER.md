@@ -46,7 +46,26 @@ JSONL. The CLI already gets it and currently discards it.
 - The hub keeps a bounded ring per session (200 turns), outside the board
   snapshot. It is served only to the control tier, on demand, over its own SSE
   topic while a session panel is open.
-- Opt-out per repo: `"transcripts": false` in `.switchboard/config.json`.
+- Opt-out per repo: `"transcripts": false` in `.switchboard/config.json`. Read
+  through `transcriptsEnabled` (cli/src/transcript.ts): **only `true` or absence
+  keeps it on**, and every other value — `"false"`, `0`, `"no"`, `null` — is off.
+  The earlier `!== false` test read all four as consent, so a repo that believed it
+  had opted out kept shipping full projections; the knob now fails in the same
+  direction as `transcriptDetail`, towards disclosing less than the author may have
+  meant rather than more.
+- A `target` is scrubbed the same way whichever branch produced it: a `file_path`
+  and every absolute path **inside a command** become repo-relative, or their
+  basename when they are outside the clone, so the machine's directory layout stays
+  on the machine. URLs are left whole (a path after `:` or `/` is a scheme or an
+  authority, not a filesystem path). What remains of a command is still sent as
+  written — see §2b.
+- Invisible directional and formatting controls (U+202A–U+202E, U+2066–U+2069,
+  U+200B–U+200F, U+2060–U+2064, U+061C, U+FEFF) are removed from `text`, `target`
+  and `excerpt` alike. They change what a reader sees without changing what a
+  comparison sees — `safe.ts<U+202E>gnp.exe` renders as `safe.tsexe.png` — and the
+  board shows these strings to a human deciding whether to let an agent continue,
+  at view tier possibly on a projector. The hub and board hold their own copies of
+  this rule; agreeing is checked on each side, not assumed.
 
 Wire shape (hub ⇄ cli and hub ⇄ board):
 
@@ -64,6 +83,26 @@ type TranscriptTurn = {
 `POST /v1/hooks/transcript` — body `{ sessionId, cloneId, machineToken, turns }`.
 Authenticated by the clone's machine token, the same credential SessionStart
 proves; a session's transcript can only be written by its own clone.
+
+## 2b. What `verbose` actually costs, measured
+
+`transcriptDetail: "verbose"` is repo-wide, lives in the committed
+`.switchboard/config.json`, has no per-clone override, and nothing discloses it at
+runtime — a teammate who clones a repo where it is already on is never told.
+
+A census over 439 real transcripts (20,051 excerpts) found what it ships:
+Bash 44.5%, **Read 24.6% — raw file contents**, Edit 18.5%, Write 4.7%, with 43
+credential-shaped excerpts in the sample, including a real secret printed by
+`vercel env pull`.
+
+Two consequences worth stating plainly rather than discovering later:
+
+- Turning it on is a decision about **everyone's** machine in the repo, not just
+  the person who edits the config. Say so when you turn it on.
+- Even in the default `summary` mode a Bash tool's `target` is the command line
+  itself, so an `export TOKEN=…` or a `curl -H "Authorization: …"` is visible to an
+  operator. That is the intended audience, but it is not "nothing leaves the
+  machine", and the code used to claim otherwise.
 
 ## 3. Driving an agent
 
@@ -196,17 +235,63 @@ once the hub has taken the turns.
 
 ### Safety
 
+- **What becomes argv is checked, not trusted.** The daemon turns two hub-supplied
+  strings into `claude`'s argv, and `claude` declares `-r, --resume [value]` with an
+  **optional** value and the prompt as a positional — so either string beginning
+  with `-` is parsed as a separate *option of the run*, not as the id or the words.
+  `--dangerously-skip-permissions` and `--settings <json>` (whose hooks are
+  arbitrary commands) are both reachable that way, which makes this arbitrary
+  execution as the clone's user rather than "claude misbehaves". Nothing
+  authenticates the hub to the daemon — the clone token is what the CLI presents,
+  not something the hub presents back, and the documented deployment is plaintext
+  HTTP — so the daemon validates before anything becomes argv: a `sessionId` must
+  match `/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/` (the same shape keeps it inside its
+  own transcript directory, since it is joined onto a path) and a `text` beginning
+  with `-` is refused. Both refusals are reported through the ordinary path, so a
+  refused prompt is stated rather than left pending. Under an honest hub the text is
+  the attributed relay and *always* begins with `Operator <name> sent: ` — that
+  prefix was the only thing standing between an operator's leading `-` and this
+  same parse, which made it a security control living in the hub's phrasing. It is
+  now a rule in the daemon as well. **No shell is involved in the spawn** (`spawn`
+  without `shell: true`), so `$(…)`, backticks, `;`, quotes and newlines arrive as
+  one inert argv element; that is a property of the spawn path and must not regress.
 - **One resume per clone at a time.** The pidfile makes one daemon; the daemon
   runs one job and queues the rest (8 deep). A job that arrives while another runs
   is never started in parallel and never dropped — past the queue depth it is
-  refused out loud.
-- **Never over uncommitted work.** A resume does not start while the clone has
-  uncommitted changes to **tracked** files. A resumed session micro-commits every
-  edit and rebases at its safe points, so a human's uncommitted hand-edit would be
-  absorbed into a commit attributed to that session, or replayed over. Untracked
-  files are deliberately *not* a blocker: that is the same boundary the Stop hook's
-  pull already uses when it chooses between a hard reset and a rebase, and a rule
-  that tripped on any stray build artifact would refuse every resume forever.
+  refused out loud. The pidfile is per **checkout**, though, and two checkouts can
+  hold one clone token: `local.json` is gitignored but a `cp -R`, a restored backup
+  or a container image copies it, and the hub then hands one clone's jobs to
+  whichever polls. Neither pidfile can see the other, so the hub's own record is
+  what closes it: the beat carries `pid`, `machine` and `root`, the hub echoes the
+  process it regards as this clone's resumer (`resumer` below), and a daemon that
+  reads a record naming another live process states that and stops rather than
+  competing. A record naming a dead pid on this machine is stale — its own crashed
+  predecessor — and is not stood down for.
+- **Never over uncommitted work, and never when the answer is unknown.** A resume
+  does not start while the clone has uncommitted changes to **tracked** files. A
+  resumed session micro-commits every edit and rebases at its safe points, so a
+  human's uncommitted hand-edit would be absorbed into a commit attributed to that
+  session, or replayed over. Untracked files are deliberately *not* a blocker: that
+  is the same boundary the Stop hook's pull already uses when it chooses between a
+  hard reset and a rebase, and a rule that tripped on any stray build artifact would
+  refuse every resume forever.
+
+  The guard answers `clean | dirty | midway | unknown`, and **only `clean`
+  proceeds**. It used to answer the empty list for both "the tree is clean" and
+  "`git status` failed", so every way of making git fail turned the rule off — a
+  corrupt or truncated index, an unreadable `.git`, no `git` on PATH, the 15s
+  timeout on a large repo, a `safe.directory` dubious-ownership refusal. That is now
+  `unknown`, and refused, the same fail-closed posture `locateSessionTranscript`
+  takes for a `missing` transcript. `midway` is the other clean-looking hazard: a
+  stopped rebase, an unfinished merge, a cherry-pick, a revert or a bisect
+  (`.git/rebase-merge`, `.git/rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+  `REVERT_HEAD`, `BISECT_LOG`) can each sit over a perfectly clean worktree, and a
+  resumed session's micro-commits would land inside the operation — on a detached
+  HEAD, mid-rebase. `git status` is also run with an explicit
+  `--ignore-submodules=untracked`, so a repo-level `diff.ignoreSubmodules=all`
+  cannot hide a submodule whose *tracked* content is modified. Stated limit: a file
+  marked `--assume-unchanged` is invisible to `git status` by design and is not
+  detected here; the guard sees what git reports.
 - **Environment hygiene.** The resumed process gets the daemon's environment plus
   `CLAUDE_PROJECT_DIR` (the hook bundle's spawn idiom), minus `CLAUDECODE`,
   `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SSE_PORT` — `switchboard serve` is
@@ -234,6 +319,7 @@ type ResumerBody = {
   machine: string
   at: number
   pid: number
+  root: string             // the CHECKOUT; pid+machine+root is what tells two copies apart
   claudeAvailable: boolean // false ⇒ registered and still not wakeable
   busySessionId?: string   // set while a resume runs; the beat continues throughout
   queued?: number
@@ -252,6 +338,8 @@ type ResumerResponse = {
   ok?: boolean
   work?: ResumeJob[]       // at most one job per session; the daemon queues extras
   pollMs?: number          // clamped by the daemon to [200, 60000]
+  cancel?: { sessionId: string }              // §8
+  resumer?: { pid: number; machine: string; root?: string }  // who the hub records as this clone's resumer
 }
 type ResumeJob = {
   promptIds: string[]
@@ -262,7 +350,7 @@ type ResumeJob = {
 }
 ```
 
-**The hub half, precisely.** Five changes, none of which the CLI can make:
+**The hub half, precisely.** Six changes, none of which the CLI can make:
 
 1. **Route.** `case '/v1/hooks/resumer'` in `hub/src/http/server.ts`, inside the
    existing `/v1/hooks/` prefix so the clone gate already runs before dispatch:
@@ -307,6 +395,33 @@ type ResumeJob = {
    leaves a prompt delivered-via-resume with no outcome; the panel should say that
    plainly. Re-offering it would be worse: nobody can tell, hub-side, whether the
    agent already did the work.
+
+6. **Echo the resumer record, and keep the incumbent while it is live.** *(Required
+   by the CLI half already shipped; the daemon reads it and stands down.)* The
+   resumer registry (3) holds one record per clone. A poll from a `pid`/`machine`
+   pair that does not match the live record is a **second checkout holding the same
+   clone token** — a `cp -R`, a restored backup, a container image — and not a
+   restart, because the pidfile already prevents a second daemon per checkout. The
+   hub therefore:
+
+   - keeps the incumbent's record while it is live (`now - lastSeen < 3 × pollMs`)
+     instead of silently overwriting it with the newcomer's, and states the change
+     when it does happen (an activity entry naming both `root`s is enough — this is
+     a fact about someone's disk, not an error);
+   - returns `resumer: { pid, machine, root? }` — **its own record, on every
+     successful resumer poll**, to every caller including the incumbent. The daemon
+     compares it to its own `pid` + `os.hostname()`: equal means carry on, different
+     means stand down. Omitting the field entirely is the pre-change behaviour and
+     the daemon carries on, so an older hub is a stated degradation, not a break;
+   - must not hand `work` to a clone whose record it is about to contradict: the
+     newcomer stands down on the same response, and a job in that response would be
+     queued by a daemon that is exiting.
+
+   The daemon takes one liberty with the record, which the hub does not need to
+   model: a record naming a pid on the *same machine* that is no longer running is
+   treated as stale (its own crashed predecessor) and not stood down for. Without
+   that, a clone whose daemon crashed would refuse to resume for a whole liveness
+   window.
 
 ### What is still unsupported
 

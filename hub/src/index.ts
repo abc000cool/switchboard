@@ -17,7 +17,12 @@ import { queueNotice } from './notices.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
 import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
 import { queuePrompt, requestResumeCancel, sweepResumeCancels } from './prompts.ts'
-import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from './transcripts.ts'
+import {
+  createTranscriptBudget,
+  createTranscriptStore,
+  handleTranscriptWrite,
+  streamTranscript,
+} from './transcripts.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
 import { runGate } from './sync/buildgate.ts'
@@ -130,6 +135,10 @@ async function start(): Promise<void> {
   // alone, so ring contents can never enter a snapshot, an SSE snapshot frame, a WAL
   // line or a hub_get_board result. They are served only on the control-tier routes.
   const transcripts = createTranscriptStore()
+  // What one clone may cost the hub in ring memory (transcripts.ts). Outside HubState for
+  // the same reason the rings are: it is accounting for live memory, and after a restart
+  // there is no memory to account for.
+  const transcriptBudget = createTranscriptBudget()
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
@@ -433,8 +442,12 @@ async function start(): Promise<void> {
       return session !== undefined && hooks.resumers.resumable(session.cloneId, now())
     },
     transcripts: {
-      write: (body, tokenFp) =>
-        handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
+      write: (body, writer) =>
+        handleTranscriptWrite(
+          { transcripts, sessions: () => store.state.sessions, budget: transcriptBudget, now },
+          body,
+          writer,
+        ),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
     },
@@ -490,7 +503,10 @@ async function start(): Promise<void> {
       // forever. Tasks are kept on purpose — they are the board's memory.
       // A pruned session takes its transcript ring with it: the ring is keyed by a
       // session the hub no longer knows, so nothing else would ever free it.
-      for (const sessionId of pruneSessions(store, at)) transcripts.drop(sessionId)
+      for (const sessionId of pruneSessions(store, at)) {
+        transcripts.drop(sessionId)
+        transcriptBudget.release(sessionId)
+      }
       pruneLeases(store, at)
     }, 5_000),
     setInterval(() => settleSweep(store, now(), newId), 1_000),

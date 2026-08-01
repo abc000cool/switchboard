@@ -249,6 +249,23 @@ function resumeDirtyTree(args) {
   const plural = args.paths.length === 1 ? "file" : "files";
   return `The clone holds uncommitted changes to ${args.paths.length} tracked ${plural} (${shown}${more}). A resumed session micro-commits each edit and rebases at its safe points, which would absorb or replay over them, so the resume of session ${args.sessionId} did not start and the uncommitted work is untouched.`;
 }
+function resumeMidGitOperation(args) {
+  return `This clone is in the middle of ${args.operation}: the operation's own state is on disk and HEAD is where it left it. A resumed session micro-commits each edit and rebases at its safe points, which would land its commits inside that operation, so the resume of session ${args.sessionId} did not start and the clone is untouched.`;
+}
+function resumeTreeStateUnknown(args) {
+  return `The switchboard serve daemon could not read this clone's git state (${args.detail}), so whether a resume would run over uncommitted work is unknown; the resume of session ${args.sessionId} did not start and the clone is untouched.`;
+}
+function resumeRejectedSessionId(args) {
+  const shown = args.sessionId.length > 60 ? `${args.sessionId.slice(0, 60)}\u2026` : args.sessionId;
+  return `The switchboard serve daemon was handed "${shown}" as the session to resume in this clone. A session id becomes an argument of \`claude --resume\` and a filename under the transcript directory, and this one is not of that shape (letters and digits, then letters, digits, dots, underscores or hyphens, up to 128 characters), so nothing was started and the clone is untouched.`;
+}
+function resumeRejectedPromptText(args) {
+  return `The text handed to the switchboard serve daemon for session ${args.sessionId} begins with "-", which \`claude\` reads as an option of the run rather than as the prompt after \`-p\`, so the resume did not start and the clone is untouched.`;
+}
+function resumerNotSole(args) {
+  const where = args.holder.root === void 0 ? "" : ` in ${args.holder.root}`;
+  return `The hub records pid ${args.holder.pid} on ${args.holder.machine}${where} as the resumer for this clone, and this process is pid ${args.self.pid} on ${args.self.machine} in ${args.self.root}: two checkouts hold the same clone token, so the hub distributes this clone's resume jobs between them and two \`claude --resume\` runs could edit in parallel. This daemon stopped; the resumer the hub records is unaffected.`;
+}
 function resumeQueueFull(args) {
   return `The switchboard serve daemon in this clone is resuming one session and already holds ${args.depth} more, so the resume of session ${args.sessionId} did not start.`;
 }
@@ -375,6 +392,19 @@ function pidAlive(pid) {
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
+function otherLiveResumer(record, self, alive = pidAlive) {
+  if (typeof record !== "object" || record === null) return null;
+  const r = record;
+  if (typeof r.pid !== "number" || !Number.isInteger(r.pid) || r.pid <= 0) return null;
+  if (typeof r.machine !== "string" || r.machine.length === 0) return null;
+  if (r.pid === self.pid && r.machine === self.machine) return null;
+  if (r.machine === self.machine && !alive(r.pid)) return null;
+  return {
+    pid: r.pid,
+    machine: r.machine,
+    ...typeof r.root === "string" && r.root.length > 0 ? { root: r.root } : {}
+  };
+}
 function stopChild(child, graceMs) {
   const gone = () => child.exitCode !== null || child.signalCode !== null;
   if (gone()) return;
@@ -416,13 +446,58 @@ function resolveExecutable(name, env) {
   }
   return null;
 }
-function dirtyTrackedPaths(root) {
-  const r = spawnSync2("git", ["status", "--porcelain", "--untracked-files=no", "-z"], {
+var GIT_STATUS_TIMEOUT_MS = 15e3;
+function gitDirOf(root) {
+  const dot = path4.join(root, ".git");
+  try {
+    const st = statSync(dot);
+    if (st.isDirectory()) return dot;
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dot, "utf8"));
+      const target = m?.[1]?.trim();
+      if (target !== void 0 && target.length > 0) return path4.resolve(root, target);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function gitOperationInProgress(gitDir) {
+  const markers = [
+    ["rebase-merge", "a rebase"],
+    ["rebase-apply", "a rebase"],
+    ["MERGE_HEAD", "a merge"],
+    ["CHERRY_PICK_HEAD", "a cherry-pick"],
+    ["REVERT_HEAD", "a revert"],
+    ["BISECT_LOG", "a bisect"]
+  ];
+  for (const [name, operation] of markers) {
+    if (existsSync(path4.join(gitDir, name))) return operation;
+  }
+  return null;
+}
+function worktreeState(root) {
+  const r = spawnSync2("git", ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked", "-z"], {
     cwd: root,
     encoding: "utf8",
-    timeout: 15e3
+    timeout: GIT_STATUS_TIMEOUT_MS
   });
-  if (r.error || r.status !== 0 || !r.stdout) return [];
+  const why = (detail) => ({ state: "unknown", detail: excerpt(detail, 200) });
+  if (r.error !== void 0 && r.error !== null) {
+    return why(`\`git status\` did not run: ${String(r.error.message ?? r.error)}`);
+  }
+  if (r.signal !== null && r.signal !== void 0) {
+    return why(`\`git status\` was stopped by ${r.signal} after ${Math.round(GIT_STATUS_TIMEOUT_MS / 1e3)}s`);
+  }
+  if (r.status !== 0) {
+    const said = excerpt(typeof r.stderr === "string" ? r.stderr : "", 120);
+    return why(`\`git status\` exited ${r.status}${said.length > 0 ? `: ${said}` : ""}`);
+  }
+  if (typeof r.stdout !== "string") return why("`git status` produced no output to read");
+  const gitDir = gitDirOf(root);
+  if (gitDir === null) return why(`no git directory is readable at ${path4.join(root, ".git")}`);
+  const operation = gitOperationInProgress(gitDir);
+  if (operation !== null) return { state: "midway", operation };
   const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
   const paths = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -431,7 +506,7 @@ function dirtyTrackedPaths(root) {
     paths.push(entry.slice(3));
     if (entry[0] === "R" || entry[0] === "C") i++;
   }
-  return paths;
+  return paths.length > 0 ? { state: "dirty", paths } : { state: "clean" };
 }
 function transcriptSearchDirs(args) {
   const dirs = [];
@@ -549,10 +624,22 @@ function cloneCredential(root) {
 function jobKey(job) {
   return `${job.sessionId}:${[...job.promptIds].sort().join(",")}`;
 }
-function validJob(value) {
-  if (typeof value !== "object" || value === null) return false;
+var RESUME_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+function checkJob(value) {
+  if (typeof value !== "object" || value === null) return { state: "malformed" };
   const j = value;
-  return typeof j.sessionId === "string" && j.sessionId.length > 0 && typeof j.text === "string" && j.text.trim().length > 0 && Array.isArray(j.promptIds) && j.promptIds.every((id) => typeof id === "string");
+  if (!Array.isArray(j.promptIds) || !j.promptIds.every((id) => typeof id === "string")) return { state: "malformed" };
+  if (typeof j.sessionId !== "string" || j.sessionId.length === 0) return { state: "malformed" };
+  const promptIds = j.promptIds;
+  const sessionId = j.sessionId;
+  if (!RESUME_SESSION_ID_RE.test(sessionId)) {
+    return { state: "refused", promptIds, sessionId, detail: resumeRejectedSessionId({ sessionId }) };
+  }
+  if (typeof j.text !== "string" || j.text.trim().length === 0) return { state: "malformed" };
+  if (j.text.startsWith("-")) {
+    return { state: "refused", promptIds, sessionId, detail: resumeRejectedPromptText({ sessionId }) };
+  }
+  return { state: "ok", job: value };
 }
 async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
   const base = { promptIds: job.promptIds, sessionId: job.sessionId };
@@ -566,8 +653,12 @@ async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
   };
   const bin = resolveExecutable("claude", ctx.env);
   if (bin === null) return fail(resumeNoClaudeBinary());
-  const dirty = dirtyTrackedPaths(ctx.root);
-  if (dirty.length > 0) return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: dirty }));
+  const tree = worktreeState(ctx.root);
+  if (tree.state === "dirty") return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: tree.paths }));
+  if (tree.state === "midway") {
+    return fail(resumeMidGitOperation({ sessionId: job.sessionId, operation: tree.operation }));
+  }
+  if (tree.state === "unknown") return fail(resumeTreeStateUnknown({ sessionId: job.sessionId, detail: tree.detail }));
   const located = locateSessionTranscript({
     root: ctx.root,
     sessionId: job.sessionId,
@@ -579,7 +670,7 @@ async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
     return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }));
   }
   if (cancelled()) return cancel(resumeCancelled({ sessionId: job.sessionId, started: false }));
-  ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`);
+  ctx.log(`resuming ${job.sessionId} for operator ${excerpt(String(job.operator ?? ""), 80)}`);
   report({ ...base, outcome: "started", at: Date.now() });
   const run = await runClaude({
     bin,
@@ -637,6 +728,7 @@ async function serveLoop(ctx) {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  const machine = os.hostname();
   let pollMs = SERVE_POLL_MS;
   let pending = [];
   const queue = [];
@@ -670,9 +762,12 @@ async function serveLoop(ctx) {
     pending = [];
     const body = {
       cloneId: credential.cloneId,
-      machine: os.hostname(),
+      machine,
       at: Date.now(),
       pid: process.pid,
+      // The checkout, not just the process: two checkouts holding one copied clone
+      // token are one clone to the hub, and this is what tells them apart.
+      root: ctx.root,
       claudeAvailable: resolveExecutable("claude", ctx.env) !== null,
       ...busy !== null ? { busySessionId: busy } : {},
       ...queue.length > 0 ? { queued: queue.length } : {},
@@ -706,6 +801,16 @@ async function serveLoop(ctx) {
     } else {
       state("ok", `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`);
       pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS);
+      const other = otherLiveResumer(reply.body?.resumer, { pid: process.pid, machine });
+      if (other !== null) {
+        ctx.log(resumerNotSole({ holder: other, self: { pid: process.pid, machine, root: ctx.root } }));
+        if (child !== null) {
+          ctx.log(`the resume of ${busy ?? "this clone"} was stopped with it`);
+          stopChild(child, RESUME_KILL_GRACE_MS);
+        }
+        if (readPid(ctx.pidFile) === process.pid) rmSync(ctx.pidFile, { force: true });
+        return 0;
+      }
       const cancel = reply.body?.cancel;
       if (typeof cancel === "object" && cancel !== null && typeof cancel.sessionId === "string") {
         if (busy !== null && cancel.sessionId === busy && !cancelling) {
@@ -716,21 +821,37 @@ async function serveLoop(ctx) {
       }
       const work = Array.isArray(reply.body?.work) ? reply.body.work : [];
       for (const candidate of work) {
-        if (!validJob(candidate)) continue;
-        const key = jobKey(candidate);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (queue.length >= RESUME_QUEUE_MAX) {
+        const checked = checkJob(candidate);
+        if (checked.state === "malformed") continue;
+        if (checked.state === "refused") {
+          const refusedKey = jobKey(checked);
+          if (seen.has(refusedKey)) continue;
+          seen.add(refusedKey);
+          ctx.log(`a resume job was refused before anything ran: ${checked.detail}`);
           pending.push({
-            promptIds: candidate.promptIds,
-            sessionId: candidate.sessionId,
+            promptIds: checked.promptIds,
+            sessionId: checked.sessionId,
             outcome: "failed",
-            detail: excerpt(resumeQueueFull({ sessionId: candidate.sessionId, depth: queue.length })),
+            detail: excerpt(checked.detail),
             at: Date.now()
           });
           continue;
         }
-        queue.push(candidate);
+        const job = checked.job;
+        const key = jobKey(job);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (queue.length >= RESUME_QUEUE_MAX) {
+          pending.push({
+            promptIds: job.promptIds,
+            sessionId: job.sessionId,
+            outcome: "failed",
+            detail: excerpt(resumeQueueFull({ sessionId: job.sessionId, depth: queue.length })),
+            at: Date.now()
+          });
+          continue;
+        }
+        queue.push(job);
       }
     }
     if (busy === null && queue.length > 0) {
@@ -863,6 +984,9 @@ import path5 from "node:path";
 function readTranscriptDetail(value) {
   return value === "verbose" ? "verbose" : "summary";
 }
+function transcriptsEnabled(value) {
+  return value === void 0 || value === true;
+}
 var TRANSCRIPT_TEXT_CAP = 1200;
 var TRANSCRIPT_TARGET_CAP = 120;
 var TRANSCRIPT_EXCERPT_CAP = 400;
@@ -877,8 +1001,14 @@ function elideMiddle(text, cap = TRANSCRIPT_EXCERPT_CAP) {
   const head = Math.ceil(room / 2);
   return text.slice(0, head) + ELISION + (room - head > 0 ? text.slice(text.length - (room - head)) : "");
 }
+var FORMAT_CONTROLS = new RegExp("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]", "g");
+function stripFormatControls(s) {
+  return s.replace(FORMAT_CONTROLS, "");
+}
+var ANSI_RUNS = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b[@-Z\\-_]/g;
+var C0_C1_CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 function excerptText(raw) {
-  const cleaned = raw.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "").replace(/\u001b[@-Z\\-_]/g, "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+  const cleaned = stripFormatControls(raw).replace(ANSI_RUNS, "").replace(/\r\n?/g, "\n").replace(C0_C1_CONTROLS, "");
   return elideMiddle(cleaned);
 }
 function toolResultText(content) {
@@ -893,7 +1023,16 @@ function toolResultText(content) {
   return parts.join("\n");
 }
 function capTarget(s) {
-  return s.length > TRANSCRIPT_TARGET_CAP ? s.slice(0, TRANSCRIPT_TARGET_CAP) + "\u2026" : s;
+  const flat = stripFormatControls(s).replace(ANSI_RUNS, "").replace(/\s+/g, " ").replace(C0_C1_CONTROLS, "").trim();
+  return flat.length > TRANSCRIPT_TARGET_CAP ? flat.slice(0, TRANSCRIPT_TARGET_CAP) + "\u2026" : flat;
+}
+function scrubCommandPaths(command, root) {
+  return command.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
+    const rel = repoRelative(root, match);
+    if (rel !== null) return rel;
+    const base = path5.basename(match);
+    return base.length > 0 ? base : match;
+  });
 }
 function toolTarget(input, root) {
   if (typeof input !== "object" || input === null) return void 0;
@@ -902,7 +1041,7 @@ function toolTarget(input, root) {
   if (typeof fp === "string" && fp.length > 0) {
     return capTarget(repoRelative(root, fp) ?? path5.basename(fp));
   }
-  if (typeof i.command === "string" && i.command.length > 0) return capTarget(i.command);
+  if (typeof i.command === "string" && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root));
   return void 0;
 }
 var EMPTY_RECORD = { turn: null, toolUseIds: [], results: [] };
@@ -949,7 +1088,7 @@ function projectRecord(r, root, fallbackAt, detail) {
       }
     }
   }
-  let text = textParts.join("\n").trim();
+  let text = stripFormatControls(textParts.join("\n")).trim();
   let truncated = false;
   if (text.length > TRANSCRIPT_TEXT_CAP) {
     text = text.slice(0, TRANSCRIPT_TEXT_CAP) + "\u2026";
@@ -1336,7 +1475,7 @@ async function modeSessionStart(input) {
   const res = reply !== null && reply.status >= 200 && reply.status < 300 ? reply.body : null;
   const unenrolled = reply?.status === 401;
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
-  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
   const mcpNote = mcp === "registered" ? mcpToolsFromNextSession() : mcp === "failed" ? mcpRegistrationIncomplete() : null;
   const context = [res?.context, mcpNote, unenrolled ? cloneNotEnrolled(config.hubUrl) : null].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
   if (context.length > 0) {
@@ -1443,7 +1582,7 @@ async function modePostToolUse(input) {
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
-  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
   if (res?.context) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: res.context } });
     return;
@@ -1515,7 +1654,7 @@ async function modeStop(input) {
       }
     }
   }
-  if (config.transcripts !== false) spawnDetachedHook(root, ["transcript-pump"]);
+  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
   if (typeof res?.stopBlockReason === "string" && res.stopBlockReason.length > 0) {
     emitAndExit({ decision: "block", reason: res.stopBlockReason });
     return;
@@ -1584,7 +1723,7 @@ function persistTranscriptTail(root, sessionId, tail2) {
   writeLocal(root, fresh);
 }
 async function runTranscriptPump(root, config) {
-  if (config.transcripts === false) return;
+  if (!transcriptsEnabled(config.transcripts)) return;
   const local = readLocal(root);
   if (local === null) return;
   const sessionId = local.lastSessionId;

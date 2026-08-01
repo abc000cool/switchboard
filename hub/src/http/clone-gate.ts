@@ -1,7 +1,15 @@
-// The hook-surface credential check (docs/AUTH.md). One resolver, called by
+// The agent-surface credential check (docs/AUTH.md). One resolver, called by
 // http/server.ts before any hook handler runs, so a refusal is side-effect-free by
 // construction: nothing downstream can register a session, take a lease or write an
 // activity line for a request that never reached a handler.
+//
+// It covers /v1/hooks/* and the two other endpoints a participating checkout writes
+// state through — /v1/tasks and /v1/profile (http/server.ts CLONE_GATED). Those two
+// predate the AUTH.md contract and were left unauthenticated by it, which contradicted
+// its own thesis: an unauthenticated writer to state is the whole ball game. A task and
+// an activity entry could be created by anyone who could reach the port, and a profile
+// upsert keyed by the body's humanName could overwrite any human's `owns[]` — which is
+// what `areaOwnerHumanId` reads to route hub_request_help.
 //
 // What a clone token proves, and what it does not:
 //  - possession of a credential minted by THIS hub through /v1/enroll (or carried over
@@ -62,7 +70,7 @@ export type CloneGateDeps = {
 }
 
 export const NO_CLONE_TOKEN =
-  'The request carries no clone token. Every /v1/hooks/* endpoint takes one as an Authorization bearer header, minted by `switchboard join --hub <url> --key <join-key>`. Nothing was recorded for this request.'
+  'The request carries no clone token. Every /v1/hooks/* endpoint takes one as an Authorization bearer header, as do /v1/tasks and /v1/profile, minted by `switchboard join --hub <url> --key <join-key>`. Nothing was recorded for this request.'
 export const UNKNOWN_CLONE_TOKEN =
   'The presented clone token matches no enrolment on this hub. Nothing was recorded for this request.'
 export const REVOKED_CLONE_TOKEN =

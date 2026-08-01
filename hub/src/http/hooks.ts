@@ -230,7 +230,13 @@ export function createHookHandlers(deps: HookDeps) {
       // job leaves the board consistent in that order, never the other way round. It also
       // means a `cancelled` report in THIS body clears the cancelling state before the
       // cancel below is computed, so a taken cancel is never handed back a second time.
-      for (const report of results) recordResumeOutcome(store, { report, at })
+      //
+      // `auth.cloneId` rides every report for the same reason it is the only identity read
+      // above: a report is a WRITE to a prompt's resume state, and the prompt ids in the
+      // body are a claim. Reports were the one thing here still taken at their word, and
+      // that is what made a forged `cancelled` from any enrolled clone able to defeat an
+      // operator's cancel of a run on someone else's laptop (prompts.ts).
+      for (const report of results) recordResumeOutcome(store, { report, at, cloneId: auth.cloneId })
       // The cancel outranks new work (docs/MULTIPLAYER.md §8): takeResumeJob already
       // skips a session with a cancel in flight, so the two can ride one response without
       // the daemon being told to start and stop the same session at once.
@@ -563,6 +569,19 @@ export function createHookHandlers(deps: HookDeps) {
       return {}
     },
 
+    /**
+     * `switchboard profile` — the freeform text a context pack is built from. Behind the
+     * clone gate (http/server.ts CLONE_GATED), because the pack it produces sets that
+     * human's `owns[]`, and `owns[]` is what routing.ts reads to decide where
+     * hub_request_help goes. Unauthenticated, an upsert keyed by the body's humanName
+     * could redirect a stranger's help requests by overwriting the profile of anyone.
+     *
+     * What the credential does NOT establish is that the caller IS the named human: any
+     * enrolled clone can still write any name. Binding the name to the clone's own
+     * sessions was considered and left out — `switchboard profile` is run on a fresh
+     * checkout before that checkout has ever started a session, so the hub has no name to
+     * compare against at the moment it is used most.
+     */
     profile(body: { humanName: string; raw: string }): HookResponse {
       deps.enqueue({
         kind: 'context_pack',
@@ -572,7 +591,10 @@ export function createHookHandlers(deps: HookDeps) {
     },
 
     /** Task creation (spec §25 assumes tasks exist but names no creator; the CLI and
-     *  operators use this). Not an agent surface — agents claim, they don't create. */
+     *  operators use this). Not an agent surface — agents claim, they don't create.
+     *  Behind the clone gate (http/server.ts CLONE_GATED): it writes a task and an
+     *  activity entry, and an unauthenticated writer to state is the thing
+     *  docs/AUTH.md exists to end. */
     taskCreate(body: {
       title?: string
       area?: string

@@ -556,12 +556,19 @@ function runInit(args) {
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`);
   console.log("  transcripts: while a session runs, projected conversation turns (role, capped text,");
   console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
-  console.log("              blocks, tool outputs and file contents never leave the machine.");
-  console.log('              `"transcripts": false` in .switchboard/config.json disables this.');
+  console.log("              blocks, tool results and file contents never leave the machine.");
+  console.log("              A target is a file path \u2014 repo-relative, or its basename when it is");
+  console.log("              outside the repo \u2014 or a COMMAND LINE, whose absolute paths are reduced");
+  console.log("              the same way and whose remaining arguments are sent as written.");
+  console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;');
+  console.log("              only `false` and no other value means off.");
   console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided');
-  console.log("              excerpt of each tool result to those turns \u2014 command output leaves the");
-  console.log('              machine capped. The default, `"summary"`, sends none. Thinking blocks are');
-  console.log("              dropped at both levels.");
+  console.log("              excerpt of each tool RESULT to those turns \u2014 command output and file");
+  console.log('              contents then leave the machine, capped. The default, `"summary"`, sends');
+  console.log("              none. Thinking blocks are dropped at both levels. Both settings live in");
+  console.log("              the committed config, so they apply to every clone of this repo and");
+  console.log("              there is no per-clone override; `switchboard status` states the current");
+  console.log("              one from inside any clone.");
   console.log("  resume:     a session start brings up this clone's resident resumer, which runs");
   console.log("              `claude --resume` here for prompts the board sends to a session that has");
   console.log("              ended. One per clone, outliving its sessions; `switchboard serve --stop`");
@@ -741,6 +748,14 @@ async function runJoin(args) {
     console.log("Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.");
   }
   return { code: 0, enrolled: true };
+}
+
+// src/auth.ts
+function bearerToken(local) {
+  for (const candidate of [local?.cloneToken, local?.machineToken]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return void 0;
 }
 
 // src/reset.ts
@@ -963,6 +978,23 @@ function resumeDirtyTree(args) {
   const plural = args.paths.length === 1 ? "file" : "files";
   return `The clone holds uncommitted changes to ${args.paths.length} tracked ${plural} (${shown}${more}). A resumed session micro-commits each edit and rebases at its safe points, which would absorb or replay over them, so the resume of session ${args.sessionId} did not start and the uncommitted work is untouched.`;
 }
+function resumeMidGitOperation(args) {
+  return `This clone is in the middle of ${args.operation}: the operation's own state is on disk and HEAD is where it left it. A resumed session micro-commits each edit and rebases at its safe points, which would land its commits inside that operation, so the resume of session ${args.sessionId} did not start and the clone is untouched.`;
+}
+function resumeTreeStateUnknown(args) {
+  return `The switchboard serve daemon could not read this clone's git state (${args.detail}), so whether a resume would run over uncommitted work is unknown; the resume of session ${args.sessionId} did not start and the clone is untouched.`;
+}
+function resumeRejectedSessionId(args) {
+  const shown = args.sessionId.length > 60 ? `${args.sessionId.slice(0, 60)}\u2026` : args.sessionId;
+  return `The switchboard serve daemon was handed "${shown}" as the session to resume in this clone. A session id becomes an argument of \`claude --resume\` and a filename under the transcript directory, and this one is not of that shape (letters and digits, then letters, digits, dots, underscores or hyphens, up to 128 characters), so nothing was started and the clone is untouched.`;
+}
+function resumeRejectedPromptText(args) {
+  return `The text handed to the switchboard serve daemon for session ${args.sessionId} begins with "-", which \`claude\` reads as an option of the run rather than as the prompt after \`-p\`, so the resume did not start and the clone is untouched.`;
+}
+function resumerNotSole(args) {
+  const where = args.holder.root === void 0 ? "" : ` in ${args.holder.root}`;
+  return `The hub records pid ${args.holder.pid} on ${args.holder.machine}${where} as the resumer for this clone, and this process is pid ${args.self.pid} on ${args.self.machine} in ${args.self.root}: two checkouts hold the same clone token, so the hub distributes this clone's resume jobs between them and two \`claude --resume\` runs could edit in parallel. This daemon stopped; the resumer the hub records is unaffected.`;
+}
 function resumeQueueFull(args) {
   return `The switchboard serve daemon in this clone is resuming one session and already holds ${args.depth} more, so the resume of session ${args.sessionId} did not start.`;
 }
@@ -1026,6 +1058,19 @@ function pidAlive(pid) {
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
+function otherLiveResumer(record, self, alive = pidAlive) {
+  if (typeof record !== "object" || record === null) return null;
+  const r = record;
+  if (typeof r.pid !== "number" || !Number.isInteger(r.pid) || r.pid <= 0) return null;
+  if (typeof r.machine !== "string" || r.machine.length === 0) return null;
+  if (r.pid === self.pid && r.machine === self.machine) return null;
+  if (r.machine === self.machine && !alive(r.pid)) return null;
+  return {
+    pid: r.pid,
+    machine: r.machine,
+    ...typeof r.root === "string" && r.root.length > 0 ? { root: r.root } : {}
+  };
+}
 function stopChild(child, graceMs) {
   const gone = () => child.exitCode !== null || child.signalCode !== null;
   if (gone()) return;
@@ -1067,13 +1112,58 @@ function resolveExecutable(name, env) {
   }
   return null;
 }
-function dirtyTrackedPaths(root) {
-  const r = spawnSync3("git", ["status", "--porcelain", "--untracked-files=no", "-z"], {
+var GIT_STATUS_TIMEOUT_MS = 15e3;
+function gitDirOf(root) {
+  const dot = path9.join(root, ".git");
+  try {
+    const st = statSync(dot);
+    if (st.isDirectory()) return dot;
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync6(dot, "utf8"));
+      const target = m?.[1]?.trim();
+      if (target !== void 0 && target.length > 0) return path9.resolve(root, target);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function gitOperationInProgress(gitDir) {
+  const markers = [
+    ["rebase-merge", "a rebase"],
+    ["rebase-apply", "a rebase"],
+    ["MERGE_HEAD", "a merge"],
+    ["CHERRY_PICK_HEAD", "a cherry-pick"],
+    ["REVERT_HEAD", "a revert"],
+    ["BISECT_LOG", "a bisect"]
+  ];
+  for (const [name, operation] of markers) {
+    if (existsSync5(path9.join(gitDir, name))) return operation;
+  }
+  return null;
+}
+function worktreeState(root) {
+  const r = spawnSync3("git", ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked", "-z"], {
     cwd: root,
     encoding: "utf8",
-    timeout: 15e3
+    timeout: GIT_STATUS_TIMEOUT_MS
   });
-  if (r.error || r.status !== 0 || !r.stdout) return [];
+  const why = (detail) => ({ state: "unknown", detail: excerpt(detail, 200) });
+  if (r.error !== void 0 && r.error !== null) {
+    return why(`\`git status\` did not run: ${String(r.error.message ?? r.error)}`);
+  }
+  if (r.signal !== null && r.signal !== void 0) {
+    return why(`\`git status\` was stopped by ${r.signal} after ${Math.round(GIT_STATUS_TIMEOUT_MS / 1e3)}s`);
+  }
+  if (r.status !== 0) {
+    const said = excerpt(typeof r.stderr === "string" ? r.stderr : "", 120);
+    return why(`\`git status\` exited ${r.status}${said.length > 0 ? `: ${said}` : ""}`);
+  }
+  if (typeof r.stdout !== "string") return why("`git status` produced no output to read");
+  const gitDir = gitDirOf(root);
+  if (gitDir === null) return why(`no git directory is readable at ${path9.join(root, ".git")}`);
+  const operation = gitOperationInProgress(gitDir);
+  if (operation !== null) return { state: "midway", operation };
   const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
   const paths = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -1082,7 +1172,7 @@ function dirtyTrackedPaths(root) {
     paths.push(entry.slice(3));
     if (entry[0] === "R" || entry[0] === "C") i++;
   }
-  return paths;
+  return paths.length > 0 ? { state: "dirty", paths } : { state: "clean" };
 }
 function transcriptSearchDirs(args) {
   const dirs = [];
@@ -1200,10 +1290,22 @@ function cloneCredential(root) {
 function jobKey(job) {
   return `${job.sessionId}:${[...job.promptIds].sort().join(",")}`;
 }
-function validJob(value) {
-  if (typeof value !== "object" || value === null) return false;
+var RESUME_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+function checkJob(value) {
+  if (typeof value !== "object" || value === null) return { state: "malformed" };
   const j = value;
-  return typeof j.sessionId === "string" && j.sessionId.length > 0 && typeof j.text === "string" && j.text.trim().length > 0 && Array.isArray(j.promptIds) && j.promptIds.every((id) => typeof id === "string");
+  if (!Array.isArray(j.promptIds) || !j.promptIds.every((id) => typeof id === "string")) return { state: "malformed" };
+  if (typeof j.sessionId !== "string" || j.sessionId.length === 0) return { state: "malformed" };
+  const promptIds = j.promptIds;
+  const sessionId = j.sessionId;
+  if (!RESUME_SESSION_ID_RE.test(sessionId)) {
+    return { state: "refused", promptIds, sessionId, detail: resumeRejectedSessionId({ sessionId }) };
+  }
+  if (typeof j.text !== "string" || j.text.trim().length === 0) return { state: "malformed" };
+  if (j.text.startsWith("-")) {
+    return { state: "refused", promptIds, sessionId, detail: resumeRejectedPromptText({ sessionId }) };
+  }
+  return { state: "ok", job: value };
 }
 async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
   const base = { promptIds: job.promptIds, sessionId: job.sessionId };
@@ -1217,8 +1319,12 @@ async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
   };
   const bin = resolveExecutable("claude", ctx.env);
   if (bin === null) return fail(resumeNoClaudeBinary());
-  const dirty = dirtyTrackedPaths(ctx.root);
-  if (dirty.length > 0) return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: dirty }));
+  const tree = worktreeState(ctx.root);
+  if (tree.state === "dirty") return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: tree.paths }));
+  if (tree.state === "midway") {
+    return fail(resumeMidGitOperation({ sessionId: job.sessionId, operation: tree.operation }));
+  }
+  if (tree.state === "unknown") return fail(resumeTreeStateUnknown({ sessionId: job.sessionId, detail: tree.detail }));
   const located = locateSessionTranscript({
     root: ctx.root,
     sessionId: job.sessionId,
@@ -1230,7 +1336,7 @@ async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
     return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }));
   }
   if (cancelled()) return cancel(resumeCancelled({ sessionId: job.sessionId, started: false }));
-  ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`);
+  ctx.log(`resuming ${job.sessionId} for operator ${excerpt(String(job.operator ?? ""), 80)}`);
   report({ ...base, outcome: "started", at: Date.now() });
   const run = await runClaude({
     bin,
@@ -1288,6 +1394,7 @@ async function serveLoop(ctx) {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  const machine = os2.hostname();
   let pollMs = SERVE_POLL_MS;
   let pending = [];
   const queue = [];
@@ -1321,9 +1428,12 @@ async function serveLoop(ctx) {
     pending = [];
     const body = {
       cloneId: credential.cloneId,
-      machine: os2.hostname(),
+      machine,
       at: Date.now(),
       pid: process.pid,
+      // The checkout, not just the process: two checkouts holding one copied clone
+      // token are one clone to the hub, and this is what tells them apart.
+      root: ctx.root,
       claudeAvailable: resolveExecutable("claude", ctx.env) !== null,
       ...busy !== null ? { busySessionId: busy } : {},
       ...queue.length > 0 ? { queued: queue.length } : {},
@@ -1357,6 +1467,16 @@ async function serveLoop(ctx) {
     } else {
       state("ok", `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`);
       pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS);
+      const other = otherLiveResumer(reply.body?.resumer, { pid: process.pid, machine });
+      if (other !== null) {
+        ctx.log(resumerNotSole({ holder: other, self: { pid: process.pid, machine, root: ctx.root } }));
+        if (child !== null) {
+          ctx.log(`the resume of ${busy ?? "this clone"} was stopped with it`);
+          stopChild(child, RESUME_KILL_GRACE_MS);
+        }
+        if (readPid(ctx.pidFile) === process.pid) rmSync3(ctx.pidFile, { force: true });
+        return 0;
+      }
       const cancel = reply.body?.cancel;
       if (typeof cancel === "object" && cancel !== null && typeof cancel.sessionId === "string") {
         if (busy !== null && cancel.sessionId === busy && !cancelling) {
@@ -1367,21 +1487,37 @@ async function serveLoop(ctx) {
       }
       const work = Array.isArray(reply.body?.work) ? reply.body.work : [];
       for (const candidate of work) {
-        if (!validJob(candidate)) continue;
-        const key = jobKey(candidate);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        if (queue.length >= RESUME_QUEUE_MAX) {
+        const checked = checkJob(candidate);
+        if (checked.state === "malformed") continue;
+        if (checked.state === "refused") {
+          const refusedKey = jobKey(checked);
+          if (seen.has(refusedKey)) continue;
+          seen.add(refusedKey);
+          ctx.log(`a resume job was refused before anything ran: ${checked.detail}`);
           pending.push({
-            promptIds: candidate.promptIds,
-            sessionId: candidate.sessionId,
+            promptIds: checked.promptIds,
+            sessionId: checked.sessionId,
             outcome: "failed",
-            detail: excerpt(resumeQueueFull({ sessionId: candidate.sessionId, depth: queue.length })),
+            detail: excerpt(checked.detail),
             at: Date.now()
           });
           continue;
         }
-        queue.push(candidate);
+        const job = checked.job;
+        const key = jobKey(job);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (queue.length >= RESUME_QUEUE_MAX) {
+          pending.push({
+            promptIds: job.promptIds,
+            sessionId: job.sessionId,
+            outcome: "failed",
+            detail: excerpt(resumeQueueFull({ sessionId: job.sessionId, depth: queue.length })),
+            at: Date.now()
+          });
+          continue;
+        }
+        queue.push(job);
       }
     }
     if (busy === null && queue.length > 0) {
@@ -1508,6 +1644,16 @@ async function runServe(args) {
   });
 }
 
+// src/transcript.ts
+function readTranscriptDetail(value) {
+  return value === "verbose" ? "verbose" : "summary";
+}
+function transcriptsEnabled(value) {
+  return value === void 0 || value === true;
+}
+var TAIL_READ_MAX = 1024 * 1024;
+var FORMAT_CONTROLS = new RegExp("[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]", "g");
+
 // src/index.ts
 var USAGE = `switchboard \u2014 multi-machine agent coordination for one repo
 
@@ -1544,8 +1690,9 @@ usage:
       here whenever a prompt is sent from the board to a session in this clone that
       has ended (docs/MULTIPLAYER.md \xA73). One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
-      when the clone has uncommitted changes to tracked files, and every refusal is
-      reported to the hub instead of leaving the prompt pending. An operator can
+      when the clone has uncommitted changes to tracked files, when it is mid-rebase
+      or mid-merge, and when its git state cannot be read at all, and every refusal
+      is reported to the hub instead of leaving the prompt pending. An operator can
       cancel a running resume from the board; the daemon stops the run and reports it.
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
@@ -1618,7 +1765,13 @@ async function cmdProfile(argv) {
     return 1;
   }
   const humanName = gitUserName(root) ?? os3.userInfo().username;
-  const res = await hubPostRaw(hubUrl, "/v1/profile", { humanName, raw }, 5e3);
+  const res = await hubPostRaw(
+    hubUrl,
+    "/v1/profile",
+    { humanName, raw },
+    5e3,
+    bearerToken(readLocal(root))
+  );
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the profile was not stored`);
     return 1;
@@ -1656,7 +1809,13 @@ async function cmdTask(argv) {
     suggestedPaths: (flagValue2(argv, "paths") ?? "").split(",").map((p) => p.trim()).filter(Boolean),
     dependsOn: (flagValue2(argv, "depends") ?? "").split(",").map((p) => p.trim()).filter(Boolean)
   };
-  const res = await hubPostRaw(hubUrl, "/v1/tasks", body, 5e3);
+  const res = await hubPostRaw(
+    hubUrl,
+    "/v1/tasks",
+    body,
+    5e3,
+    bearerToken(readLocal(process.cwd()))
+  );
   if (res === null) {
     console.error(`the hub at ${hubUrl} is unreachable; the task was not created`);
     return 1;
@@ -1713,6 +1872,17 @@ async function cmdStatus(argv) {
   console.log(
     local?.cloneToken ? `clone:  enrolled as ${local.cloneId}` : local?.machineToken ? "clone:  not enrolled \u2014 local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)" : "clone:  not enrolled \u2014 hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)"
   );
+  const detail = readTranscriptDetail(config.transcriptDetail);
+  if (!transcriptsEnabled(config.transcripts)) {
+    console.log('turns:  off \u2014 no conversation turns leave this clone ("transcripts" in .switchboard/config.json)');
+  } else if (detail === "verbose") {
+    console.log("turns:  on, VERBOSE \u2014 role, capped text, tool names and targets, PLUS a 400-character");
+    console.log("        excerpt of every tool result: command output and file contents leave this clone.");
+    console.log("        Set repo-wide in the committed .switchboard/config.json; there is no per-clone override.");
+  } else {
+    console.log("turns:  on, summary \u2014 role, capped text and tool names with targets leave this clone;");
+    console.log("        tool results, file contents and thinking blocks do not.");
+  }
   const health = await hubGet(config.hubUrl, "/healthz", 3e3);
   console.log(health !== null ? `health: reachable ${JSON.stringify(health)}` : "health: unreachable");
   if (!argv.includes("--sessions")) return health !== null ? 0 : 1;

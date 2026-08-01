@@ -2225,3 +2225,17 @@ input[type='text']:focus {
     display: none;
   }
 }
+
+/* An unbroken string — a path, a token-shaped word, a bidi-laden name — used to draw
+   past its panel border and get clipped by the frame. These four panes all render text
+   that arrives from a session, so they wrap anywhere rather than overflow. Measured
+   before: .drawer-head 586>458, .turn 525>429, .notice-msg 435>351, .feed-row 879>415. */
+.drawer-head,
+.turn,
+.notice-msg,
+.feed-row,
+.feed-row .txt,
+.turn-text {
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
+}

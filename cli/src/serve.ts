@@ -36,11 +36,16 @@ import {
   resumeDirtyTree,
   resumeFailed,
   resumeFinished,
+  resumeMidGitOperation,
   resumeNoClaudeBinary,
   resumeQueueFull,
+  resumeRejectedPromptText,
+  resumeRejectedSessionId,
   resumeSpawnFailed,
   resumeTimedOut,
+  resumeTreeStateUnknown,
   resumeUnknownSession,
+  resumerNotSole,
 } from './strings.ts'
 import type { ResumeJob, ResumeReport, ResumerBody, ResumerResponse } from './wire.ts'
 
@@ -104,6 +109,41 @@ function pidAlive(pid: number): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * The other process the hub regards as this clone's resumer, or null when there is
+ * none to stand down for (docs/MULTIPLAYER.md §7 "One resume per clone").
+ *
+ * "One resumer per clone" is enforced by a pidfile in the checkout, and a pidfile
+ * cannot see a SECOND checkout: `local.json` is gitignored but a `cp -R`, a
+ * restored backup or a container image copies it, and two checkouts holding one
+ * clone token are one clone as far as the hub is concerned. The hub's own record of
+ * which process is resuming for this clone is the only place the second one is
+ * visible, so the daemon reads it back on every poll.
+ *
+ * A record naming a pid on THIS machine that is no longer running is a stale record
+ * — a daemon that was stopped or crashed and whose replacement is this process — and
+ * is not stood down for; the alternative is a clone that can never be resumed again
+ * until the hub's record expires. A record naming another machine is taken at face
+ * value: liveness there is the hub's to judge, and it has a window for it.
+ */
+export function otherLiveResumer(
+  record: unknown,
+  self: { pid: number; machine: string },
+  alive: (pid: number) => boolean = pidAlive,
+): { pid: number; machine: string; root?: string | undefined } | null {
+  if (typeof record !== 'object' || record === null) return null
+  const r = record as Record<string, unknown>
+  if (typeof r.pid !== 'number' || !Number.isInteger(r.pid) || r.pid <= 0) return null
+  if (typeof r.machine !== 'string' || r.machine.length === 0) return null
+  if (r.pid === self.pid && r.machine === self.machine) return null
+  if (r.machine === self.machine && !alive(r.pid)) return null
+  return {
+    pid: r.pid,
+    machine: r.machine,
+    ...(typeof r.root === 'string' && r.root.length > 0 ? { root: r.root } : {}),
+  }
 }
 
 /**
@@ -175,22 +215,106 @@ export function resolveExecutable(name: string, env: NodeJS.ProcessEnv): string 
 }
 
 /**
- * Paths with uncommitted changes to TRACKED files. Untracked files are excluded on
- * purpose: the boundary here is the same one the Stop hook's pull uses to choose
- * between a hard reset and a rebase (hookmain.ts), and it is the tracked tree that
- * a rebase replays over and a micro-commit absorbs.
+ * What this clone's git state is, as far as a resume is concerned. Four answers,
+ * because "the tree is clean" and "whether the tree is clean could not be
+ * established" are different facts and only one of them is safe to resume over. The
+ * guard used to answer both with the empty list, so a corrupt index, a `git` that
+ * is not on PATH, a dubious-ownership refusal or the 15s timeout on a large repo
+ * all read as "nothing to protect" and a resume ran over a human's uncommitted
+ * work. Same fail-closed posture `locateSessionTranscript` takes for `missing`.
  */
-export function dirtyTrackedPaths(root: string): string[] {
+export type WorktreeState =
+  | { state: 'clean' }
+  | { state: 'dirty'; paths: string[] }
+  /** Between the steps of a rebase, merge, cherry-pick, revert or bisect. */
+  | { state: 'midway'; operation: string }
+  | { state: 'unknown'; detail: string }
+
+/** How long `git status` may take before the answer counts as unobtainable. */
+const GIT_STATUS_TIMEOUT_MS = 15_000
+
+/**
+ * This clone's git directory: `.git` is a directory in an ordinary checkout and a
+ * file holding `gitdir: <path>` in a linked worktree or a submodule. Null when
+ * neither is readable — which is itself a fact the caller must not paper over,
+ * since the in-progress markers live inside it.
+ */
+function gitDirOf(root: string): string | null {
+  const dot = path.join(root, '.git')
+  try {
+    const st = statSync(dot)
+    if (st.isDirectory()) return dot
+    if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dot, 'utf8'))
+      const target = m?.[1]?.trim()
+      if (target !== undefined && target.length > 0) return path.resolve(root, target)
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * The operation a human stopped in the middle of, named for the report, or null.
+ * Every one of these can sit over a perfectly clean worktree, which is exactly why
+ * the uncommitted-work rule does not see them: a resumed session's micro-commits
+ * would land on a detached HEAD mid-rebase, or turn an unfinished merge into a
+ * commit nobody wrote.
+ */
+export function gitOperationInProgress(gitDir: string): string | null {
+  const markers: [string, string][] = [
+    ['rebase-merge', 'a rebase'],
+    ['rebase-apply', 'a rebase'],
+    ['MERGE_HEAD', 'a merge'],
+    ['CHERRY_PICK_HEAD', 'a cherry-pick'],
+    ['REVERT_HEAD', 'a revert'],
+    ['BISECT_LOG', 'a bisect'],
+  ]
+  for (const [name, operation] of markers) {
+    if (existsSync(path.join(gitDir, name))) return operation
+  }
+  return null
+}
+
+/**
+ * Uncommitted changes to TRACKED files, an unfinished git operation, or the fact
+ * that neither could be established. Untracked files are deliberately not a
+ * blocker: that is the same boundary the Stop hook's pull uses when it chooses
+ * between a hard reset and a rebase (hookmain.ts), and it is the tracked tree that
+ * a rebase replays over and a micro-commit absorbs. `--ignore-submodules=untracked`
+ * is passed explicitly so the repo-level `diff.ignoreSubmodules=all` cannot hide a
+ * submodule whose tracked content is modified, while keeping untracked content
+ * ignorable at every level.
+ */
+export function worktreeState(root: string): WorktreeState {
   // spawnSync rather than git(), which trims: a porcelain entry's status field is
   // two columns wide and the first one is a space for an unstaged edit, so trimming
   // the stream shifts the very first path by a character (git.ts stagedRenames
   // takes the same route for the same reason).
-  const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=no', '-z'], {
+  const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=no', '--ignore-submodules=untracked', '-z'], {
     cwd: root,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: GIT_STATUS_TIMEOUT_MS,
   })
-  if (r.error || r.status !== 0 || !r.stdout) return []
+  const why = (detail: string): WorktreeState => ({ state: 'unknown', detail: excerpt(detail, 200) })
+  if (r.error !== undefined && r.error !== null) {
+    return why(`\`git status\` did not run: ${String((r.error as Error).message ?? r.error)}`)
+  }
+  if (r.signal !== null && r.signal !== undefined) {
+    return why(`\`git status\` was stopped by ${r.signal} after ${Math.round(GIT_STATUS_TIMEOUT_MS / 1000)}s`)
+  }
+  if (r.status !== 0) {
+    const said = excerpt(typeof r.stderr === 'string' ? r.stderr : '', 120)
+    return why(`\`git status\` exited ${r.status}${said.length > 0 ? `: ${said}` : ''}`)
+  }
+  if (typeof r.stdout !== 'string') return why('`git status` produced no output to read')
+
+  const gitDir = gitDirOf(root)
+  if (gitDir === null) return why(`no git directory is readable at ${path.join(root, '.git')}`)
+  const operation = gitOperationInProgress(gitDir)
+  if (operation !== null) return { state: 'midway', operation }
+
   const tokens = r.stdout.split('\0').filter((t) => t.length > 0)
   const paths: string[] = []
   for (let i = 0; i < tokens.length; i++) {
@@ -200,7 +324,7 @@ export function dirtyTrackedPaths(root: string): string[] {
     // `-z` puts a rename's source in the NEXT token; it is not its own entry.
     if (entry[0] === 'R' || entry[0] === 'C') i++
   }
-  return paths
+  return paths.length > 0 ? { state: 'dirty', paths } : { state: 'clean' }
 }
 
 /**
@@ -389,21 +513,60 @@ function cloneCredential(root: string): { cloneId: string; token: string } | nul
   return { cloneId: local.cloneId, token: local.cloneToken }
 }
 
-function jobKey(job: ResumeJob): string {
+function jobKey(job: { sessionId: string; promptIds: string[] }): string {
   return `${job.sessionId}:${[...job.promptIds].sort().join(',')}`
 }
 
-function validJob(value: unknown): value is ResumeJob {
-  if (typeof value !== 'object' || value === null) return false
+/**
+ * The shape a session id must have before this daemon will put it in `claude`'s
+ * argv. The installed binary declares `-r, --resume [value]` with an OPTIONAL value
+ * and the prompt as a positional, so an id beginning with `-` is not parsed as the
+ * id at all — it becomes a separate option OF the run, and `claude` accepts options
+ * that change what the run is allowed to do (`--dangerously-skip-permissions`,
+ * `--settings <json>`, which can define hooks). The same id is also joined onto a
+ * path when the transcript is looked for, so the shape keeps it inside its own
+ * directory. Nothing about either is established by trusting the sender: the hub
+ * URL is plaintext HTTP in the documented deployment and nothing authenticates the
+ * hub to this daemon (docs/AUTH.md names the clone token the CLI presents, not one
+ * the hub presents back), so the last boundary before execution is here.
+ */
+export const RESUME_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+/**
+ * What arrived in the hub's `work` array, and what can be done about it.
+ * `malformed` carries no promptIds to answer for and is the one outcome that
+ * cannot be reported; `refused` is reported through the ordinary path, exactly
+ * like the other outcomes that never spawn anything, so nothing sits pending.
+ */
+export type JobCheck =
+  | { state: 'ok'; job: ResumeJob }
+  | { state: 'refused'; promptIds: string[]; sessionId: string; detail: string }
+  | { state: 'malformed' }
+
+export function checkJob(value: unknown): JobCheck {
+  if (typeof value !== 'object' || value === null) return { state: 'malformed' }
   const j = value as Record<string, unknown>
-  return (
-    typeof j.sessionId === 'string' &&
-    j.sessionId.length > 0 &&
-    typeof j.text === 'string' &&
-    j.text.trim().length > 0 &&
-    Array.isArray(j.promptIds) &&
-    j.promptIds.every((id) => typeof id === 'string')
-  )
+  if (!Array.isArray(j.promptIds) || !j.promptIds.every((id) => typeof id === 'string')) return { state: 'malformed' }
+  if (typeof j.sessionId !== 'string' || j.sessionId.length === 0) return { state: 'malformed' }
+  const promptIds = j.promptIds as string[]
+  const sessionId = j.sessionId
+  if (!RESUME_SESSION_ID_RE.test(sessionId)) {
+    return { state: 'refused', promptIds, sessionId, detail: resumeRejectedSessionId({ sessionId }) }
+  }
+  if (typeof j.text !== 'string' || j.text.trim().length === 0) return { state: 'malformed' }
+  // Under an honest hub the text is the attributed relay and always begins with
+  // `Operator <name> sent: `. That prefix is the only reason a leading `-` in an
+  // operator's own words has never been an injection primitive, which makes it a
+  // security control living in the hub's phrasing. It is stated as a rule here too.
+  if (j.text.startsWith('-')) {
+    return { state: 'refused', promptIds, sessionId, detail: resumeRejectedPromptText({ sessionId }) }
+  }
+  return { state: 'ok', job: value as ResumeJob }
+}
+
+/** The predicate form of the same rule: true only for a job this daemon will run. */
+export function validJob(value: unknown): value is ResumeJob {
+  return checkJob(value).state === 'ok'
 }
 
 /**
@@ -435,8 +598,13 @@ async function runJob(
   // The safety rule (docs/MULTIPLAYER.md §3): a resumed session micro-commits every
   // edit and rebases at its safe points, so uncommitted tracked work in this clone
   // would be absorbed into a commit attributed to that session, or replayed over.
-  const dirty = dirtyTrackedPaths(ctx.root)
-  if (dirty.length > 0) return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: dirty }))
+  // Only `clean` proceeds — a state that could not be read is not a clean one.
+  const tree = worktreeState(ctx.root)
+  if (tree.state === 'dirty') return fail(resumeDirtyTree({ sessionId: job.sessionId, paths: tree.paths }))
+  if (tree.state === 'midway') {
+    return fail(resumeMidGitOperation({ sessionId: job.sessionId, operation: tree.operation }))
+  }
+  if (tree.state === 'unknown') return fail(resumeTreeStateUnknown({ sessionId: job.sessionId, detail: tree.detail }))
 
   const located = locateSessionTranscript({
     root: ctx.root,
@@ -453,7 +621,9 @@ async function runJob(
   // spawning anyway would start the run an operator has already stopped.
   if (cancelled()) return cancel(resumeCancelled({ sessionId: job.sessionId, started: false }))
 
-  ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`)
+  // The operator name is the hub's string and reaches a terminal: excerpted like
+  // every other borrowed string, so a control-character run cannot rewrite the log.
+  ctx.log(`resuming ${job.sessionId} for operator ${excerpt(String(job.operator ?? ''), 80)}`)
   report({ ...base, outcome: 'started', at: Date.now() })
   const run = await runClaude({
     bin,
@@ -528,6 +698,7 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
 
+  const machine = os.hostname()
   let pollMs = SERVE_POLL_MS
   let pending: ResumeReport[] = []
   const queue: ResumeJob[] = []
@@ -567,9 +738,12 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
     pending = []
     const body: ResumerBody = {
       cloneId: credential.cloneId,
-      machine: os.hostname(),
+      machine,
       at: Date.now(),
       pid: process.pid,
+      // The checkout, not just the process: two checkouts holding one copied clone
+      // token are one clone to the hub, and this is what tells them apart.
+      root: ctx.root,
       claudeAvailable: resolveExecutable('claude', ctx.env) !== null,
       ...(busy !== null ? { busySessionId: busy } : {}),
       ...(queue.length > 0 ? { queued: queue.length } : {}),
@@ -605,6 +779,25 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
       state('ok', `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`)
       pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS)
 
+      // The hub's record of this clone's resumer names somebody else, so this
+      // checkout is not the only one holding this clone token and the hub is
+      // distributing the clone's jobs between them. Two `--permission-mode
+      // acceptEdits` runs in two working trees is what "one resume per clone at a
+      // time" exists to prevent, and neither pidfile can see the other, so the
+      // daemon that is not the record stands down rather than racing it.
+      const other = otherLiveResumer(reply.body?.resumer, { pid: process.pid, machine })
+      if (other !== null) {
+        ctx.log(resumerNotSole({ holder: other, self: { pid: process.pid, machine, root: ctx.root } }))
+        if (child !== null) {
+          // The same reasoning as the shutdown path: a run left behind by the
+          // supervisor that started it is an orphaned agent editing the clone.
+          ctx.log(`the resume of ${busy ?? 'this clone'} was stopped with it`)
+          stopChild(child, RESUME_KILL_GRACE_MS)
+        }
+        if (readPid(ctx.pidFile) === process.pid) rmSync(ctx.pidFile, { force: true })
+        return 0
+      }
+
       // An operator stopped a running resume from the board (docs/MULTIPLAYER.md
       // §8). The hub can only ask on the poll this daemon was already making, and
       // a cancel that names anything other than the job running here is a no-op:
@@ -626,8 +819,27 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
 
       const work = Array.isArray(reply.body?.work) ? reply.body.work : []
       for (const candidate of work) {
-        if (!validJob(candidate)) continue
-        const key = jobKey(candidate)
+        const checked = checkJob(candidate)
+        // Nothing in it names a prompt to answer for, so there is nothing to report
+        // and nothing to run: an entry this far from the wire shape came from a hub
+        // that is not speaking it.
+        if (checked.state === 'malformed') continue
+        if (checked.state === 'refused') {
+          const refusedKey = jobKey(checked)
+          if (seen.has(refusedKey)) continue
+          seen.add(refusedKey)
+          ctx.log(`a resume job was refused before anything ran: ${checked.detail}`)
+          pending.push({
+            promptIds: checked.promptIds,
+            sessionId: checked.sessionId,
+            outcome: 'failed',
+            detail: excerpt(checked.detail),
+            at: Date.now(),
+          })
+          continue
+        }
+        const job = checked.job
+        const key = jobKey(job)
         if (seen.has(key)) continue
         seen.add(key)
         // Never dropped, never run in parallel: a job that arrives while one is
@@ -635,15 +847,15 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
         // refused out loud so the board can say so.
         if (queue.length >= RESUME_QUEUE_MAX) {
           pending.push({
-            promptIds: candidate.promptIds,
-            sessionId: candidate.sessionId,
+            promptIds: job.promptIds,
+            sessionId: job.sessionId,
             outcome: 'failed',
-            detail: excerpt(resumeQueueFull({ sessionId: candidate.sessionId, depth: queue.length })),
+            detail: excerpt(resumeQueueFull({ sessionId: job.sessionId, depth: queue.length })),
             at: Date.now(),
           })
           continue
         }
-        queue.push(candidate)
+        queue.push(job)
       }
     }
 

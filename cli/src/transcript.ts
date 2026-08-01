@@ -2,12 +2,23 @@
 // (hookmain.ts) tail the session's own JSONL from its last byte offset and
 // project each complete line into a TranscriptTurn. Projection is the privacy
 // boundary — the raw transcript carries file contents, command output and
-// whatever secrets passed through the session, and NONE of that leaves the
-// machine:
+// whatever secrets passed through the session:
 //
 //   kept:    role, message text (capped), tool uses as name + target
 //   dropped: thinking blocks (whole), tool_result contents (whole), attachment /
 //            queue-operation / last-prompt records, everything unrecognized
+//
+// What "kept" costs, stated rather than implied. A tool's `target` is a file path
+// or a COMMAND LINE, and a command line is written by an agent that had no reason
+// to keep secrets out of it: measured over 439 real transcripts, 71% of Bash
+// targets carried an absolute `/Users/<name>/…` path and a few carried
+// credential-shaped strings. Absolute paths are now scrubbed here the same way the
+// file_path branch has always scrubbed them (repo-relative, else basename), so the
+// machine's directory layout stays on the machine. The REST of a command is
+// shipped verbatim and always was: `curl -H "Authorization: Bearer …"` typed by an
+// agent reaches the operator tier, and no projection can tell that from an
+// ordinary argument. It is a disclosure to the control tier (docs/MULTIPLAYER.md
+// §1), not to the projector link, and `"transcripts": false` is what turns it off.
 //
 // `"transcriptDetail": "verbose"` in .switchboard/config.json (§2 addendum) adds
 // exactly one thing to that list: a capped, middle-elided excerpt of each tool
@@ -34,6 +45,19 @@ export type TranscriptDetail = 'summary' | 'verbose'
  */
 export function readTranscriptDetail(value: unknown): TranscriptDetail {
   return value === 'verbose' ? 'verbose' : 'summary'
+}
+
+/**
+ * The §2 opt-out, read with the same discipline as `readTranscriptDetail`: absent
+ * is on, and the ONLY other value that keeps it on is `true`. `"false"`, `0`,
+ * `"no"` and `null` all turn projection off, because `.switchboard/config.json` is
+ * hand-edited committed JSON and the earlier `!== false` test read every one of
+ * those as consent — a repo that believed it had opted out kept shipping full
+ * projections. Both knobs now fail the same way: a value nobody recognises
+ * discloses less than the author might have meant, never more.
+ */
+export function transcriptsEnabled(value: unknown): boolean {
+  return value === undefined || value === true
 }
 
 export const TRANSCRIPT_TEXT_CAP = 1200
@@ -85,19 +109,40 @@ export function elideMiddle(text: string, cap: number = TRANSCRIPT_EXCERPT_CAP):
 }
 
 /**
+ * Invisible directional and formatting controls: the bidi embeddings, overrides
+ * and isolates (U+202A–U+202E, U+2066–U+2069), the marks (U+200E, U+200F, U+061C),
+ * the zero-width joiners and spaces (U+200B–U+200D, U+2060–U+2064) and the BOM.
+ *
+ * None of them is text anyone typed on purpose in this data, and every one changes
+ * what a reader sees without changing what a comparison sees: a name ending
+ * `safe.ts<U+202E>gnp.exe` renders as `safe.tsexe.png`. The board shows these
+ * strings to a human deciding whether to let an agent keep going, and at view tier
+ * that human may be reading a projector. Removed everywhere a borrowed string is
+ * projected — text, target and excerpt alike — rather than only where a cleaner
+ * already happened to exist.
+ */
+const FORMAT_CONTROLS = new RegExp('[\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]', 'g')
+
+export function stripFormatControls(s: string): string {
+  return s.replace(FORMAT_CONTROLS, '')
+}
+
+/** ANSI/VT escape runs: markup a terminal would have eaten, in output and in commands alike. */
+const ANSI_RUNS = /\u001b\[[0-9;?]*[ -\/]*[@-~]|\u001b[@-Z\\-_]/g
+/** Everything else in C0/C1 except tab and newline; a NUL or a bell is not text. */
+const C0_C1_CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
+
+/**
  * A tool result is raw program output, so it arrives with whatever bytes the
  * command emitted. Strip the control characters a terminal would have consumed
  * (ANSI colour runs, carriage returns, NULs) before capping, so the panel shows
  * text rather than mojibake and the cap counts characters that will be displayed.
  */
 export function excerptText(raw: string): string {
-  const cleaned = raw
-    // ANSI/VT escape runs first: they are markup a terminal would have eaten.
-    .replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, '')
-    .replace(/\u001b[@-Z\\-_]/g, '')
+  const cleaned = stripFormatControls(raw)
+    .replace(ANSI_RUNS, '')
     .replace(/\r\n?/g, '\n')
-    // Everything else in C0/C1 except tab and newline; a NUL or a bell is not text.
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+    .replace(C0_C1_CONTROLS, '')
   return elideMiddle(cleaned)
 }
 
@@ -132,8 +177,42 @@ function toolResultText(content: unknown): string {
   return parts.join('\n')
 }
 
+/**
+ * A target is one line of label on a board, so the controls a terminal would have
+ * eaten are removed and a newline becomes a space: a command spanning several lines
+ * must not be able to draw several lines in the panel, and the invisible
+ * direction-changing controls must not be able to reorder the one it draws.
+ */
 function capTarget(s: string): string {
-  return s.length > TRANSCRIPT_TARGET_CAP ? s.slice(0, TRANSCRIPT_TARGET_CAP) + '…' : s
+  const flat = stripFormatControls(s)
+    .replace(ANSI_RUNS, '')
+    // A label is one line: every whitespace run, newline included, becomes one space.
+    .replace(/\s+/g, ' ')
+    .replace(C0_C1_CONTROLS, '')
+    .trim()
+  return flat.length > TRANSCRIPT_TARGET_CAP ? flat.slice(0, TRANSCRIPT_TARGET_CAP) + '…' : flat
+}
+
+/**
+ * Absolute paths inside a COMMAND, reduced exactly as a `file_path` is: repo-
+ * relative when the path is in this clone, its basename when it is not. The file
+ * branch has always done this and the command branch never did, which made the
+ * stated boundary false — 71% of Bash targets in a 439-transcript sample carried a
+ * `/Users/<name>/…` path, so the machine's directory layout was leaving the machine
+ * on the majority of them.
+ *
+ * A URL is left whole: a path preceded by `:` or `/` is part of an authority or a
+ * scheme, never a filesystem path, and mangling `https://host/a/b` would make the
+ * command unreadable without protecting anything. `~/…` is left whole too — it
+ * names no directory layout — and a bare `/` is not a path to scrub.
+ */
+export function scrubCommandPaths(command: string, root: string): string {
+  return command.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
+    const rel = repoRelative(root, match)
+    if (rel !== null) return rel
+    const base = path.basename(match)
+    return base.length > 0 ? base : match
+  })
 }
 
 function toolTarget(input: unknown, root: string): string | undefined {
@@ -145,7 +224,10 @@ function toolTarget(input: unknown, root: string): string | undefined {
     // machine's directory layout stays on the machine.
     return capTarget(repoRelative(root, fp) ?? path.basename(fp))
   }
-  if (typeof i.command === 'string' && i.command.length > 0) return capTarget(i.command)
+  // The same rule, applied to the paths inside a command line. What is left of the
+  // command still ships verbatim (see the header): an argument that is a secret is
+  // not distinguishable here from one that is not.
+  if (typeof i.command === 'string' && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root))
   return undefined
 }
 
@@ -237,7 +319,9 @@ function projectRecord(
     }
   }
 
-  let text = textParts.join('\n').trim()
+  // Stripped before the cap, so the cap counts characters that will be displayed
+  // and an invisible run cannot spend the budget of a turn's visible text.
+  let text = stripFormatControls(textParts.join('\n')).trim()
   let truncated = false
   if (text.length > TRANSCRIPT_TEXT_CAP) {
     text = text.slice(0, TRANSCRIPT_TEXT_CAP) + '…'

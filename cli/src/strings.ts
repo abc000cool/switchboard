@@ -103,6 +103,92 @@ export function resumeDirtyTree(args: { sessionId: string; paths: string[] }): s
   )
 }
 
+/**
+ * The clone is between the steps of a git operation — a stopped rebase, an
+ * unfinished merge, a cherry-pick, a revert, a bisect. The worktree can be clean in
+ * every one of them, so the uncommitted-work rule above does not see them at all,
+ * and a resumed session's micro-commits would land on whatever HEAD the operation
+ * left behind (a detached one, mid-rebase) rather than on the branch a human is
+ * halfway through moving.
+ */
+export function resumeMidGitOperation(args: { sessionId: string; operation: string }): string {
+  return (
+    `This clone is in the middle of ${args.operation}: the operation's own state is on disk and HEAD is where it left it. ` +
+    `A resumed session micro-commits each edit and rebases at its safe points, which would land its commits inside that operation, ` +
+    `so the resume of session ${args.sessionId} did not start and the clone is untouched.`
+  )
+}
+
+/**
+ * The dirty-tree rule could not be evaluated. Stated as its own outcome rather than
+ * folded into either answer, because "the clone is clean" and "whether the clone is
+ * clean is unknown" are different facts and only one of them is safe to resume over.
+ * The same fail-closed posture `locateSessionTranscript` takes for a `missing`
+ * transcript: what cannot be established is not assumed in the resume's favour.
+ */
+export function resumeTreeStateUnknown(args: { sessionId: string; detail: string }): string {
+  return (
+    `The switchboard serve daemon could not read this clone's git state (${args.detail}), ` +
+    `so whether a resume would run over uncommitted work is unknown; ` +
+    `the resume of session ${args.sessionId} did not start and the clone is untouched.`
+  )
+}
+
+/**
+ * A session id arrived that this daemon will not put in `claude`'s argv
+ * (docs/MULTIPLAYER.md §7, "What becomes argv is checked"). `claude` declares
+ * `-r, --resume [value]` with an OPTIONAL value, so an id beginning with `-` is
+ * parsed as a separate option of the run rather than as the conversation to resume.
+ * The id is also joined onto a filesystem path when the transcript is looked for.
+ * Neither is a thing to establish by trusting the sender.
+ */
+export function resumeRejectedSessionId(args: { sessionId: string }): string {
+  const shown = args.sessionId.length > 60 ? `${args.sessionId.slice(0, 60)}…` : args.sessionId
+  return (
+    `The switchboard serve daemon was handed "${shown}" as the session to resume in this clone. ` +
+    'A session id becomes an argument of `claude --resume` and a filename under the transcript directory, ' +
+    'and this one is not of that shape (letters and digits, then letters, digits, dots, underscores or hyphens, up to 128 characters), ' +
+    'so nothing was started and the clone is untouched.'
+  )
+}
+
+/**
+ * The prompt text arrived beginning with `-`. `claude` takes the prompt as the
+ * positional after `-p`, so a leading `-` makes the text an option instead of the
+ * words — `--append-system-prompt=…`, `--settings <json>` and everything else the
+ * binary accepts. Under an honest hub the text always begins with the attributed
+ * relay ("Operator <name> sent: "), which is what has kept this shape unreachable;
+ * a hub that is not authenticated to this daemon is not something to depend on for it.
+ */
+export function resumeRejectedPromptText(args: { sessionId: string }): string {
+  return (
+    `The text handed to the switchboard serve daemon for session ${args.sessionId} begins with "-", ` +
+    'which `claude` reads as an option of the run rather than as the prompt after `-p`, ' +
+    'so the resume did not start and the clone is untouched.'
+  )
+}
+
+/**
+ * Two checkouts hold the same clone token — a `cp -R`, a restored backup, a
+ * container image built from a joined clone — so the hub regards them as one clone
+ * and hands resume jobs to whichever polls. The pidfile is per checkout and cannot
+ * see the other one; the hub's own record of this clone's resumer can, and this is
+ * what the daemon that is not it says before stopping. Stated as the two facts that
+ * differ, because which checkout is the unexpected one is not knowable from here.
+ */
+export function resumerNotSole(args: {
+  holder: { pid: number; machine: string; root?: string | undefined }
+  self: { pid: number; machine: string; root: string }
+}): string {
+  const where = args.holder.root === undefined ? '' : ` in ${args.holder.root}`
+  return (
+    `The hub records pid ${args.holder.pid} on ${args.holder.machine}${where} as the resumer for this clone, ` +
+    `and this process is pid ${args.self.pid} on ${args.self.machine} in ${args.self.root}: ` +
+    'two checkouts hold the same clone token, so the hub distributes this clone\'s resume jobs between them and two ' +
+    '`claude --resume` runs could edit in parallel. This daemon stopped; the resumer the hub records is unaffected.'
+  )
+}
+
 /** The queue behind the one running resume is full; this job was refused rather than dropped silently. */
 export function resumeQueueFull(args: { sessionId: string; depth: number }): string {
   return (
