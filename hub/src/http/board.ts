@@ -9,6 +9,8 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { HubState, Session } from '../types.ts'
@@ -29,7 +31,8 @@ const DIST_DIR = firstExistingDir([
   path.resolve(HERE, '../../board/dist'), // source layout
   path.resolve(HERE, 'board'), // bundle layout
 ])
-const SNAPSHOT_THROTTLE_MS = 250
+/** Exported so board.test.ts asserts the rate ceiling against the window, not a copy of it. */
+export const SNAPSHOT_THROTTLE_MS = 250
 const HEARTBEAT_MS = 15_000
 const MAX_ACTION_BODY = 64 * 1024
 
@@ -164,16 +167,60 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
 export function createBoardRoutes(deps: BoardDeps): {
   handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean
 } {
-  const serveStatic = (res: ServerResponse, entry: { file: string; type: string }): void => {
-    let content: Buffer
+  // Compressing the bundle per request would cost ~20ms of CPU on every projector reload,
+  // so each file is gzipped once and held. The cache key is the hash of the bytes just
+  // read, never mtime or size: `npm run build:board` rewrites app.js in place, and a
+  // long-running hub that trusted a timestamp would serve the previous bundle from here.
+  // Re-reading and re-hashing on each request is what makes that impossible; it is
+  // sub-millisecond on a 210KB file, and the compression it guards is not.
+  type StaticAsset = { raw: Buffer; gzip: Buffer; etag: string; gzipEtag: string }
+  const assets = new Map<string, StaticAsset>()
+  const loadStatic = (file: string): StaticAsset | null => {
+    let raw: Buffer
     try {
-      content = fs.readFileSync(path.join(DIST_DIR, entry.file))
+      raw = fs.readFileSync(path.join(DIST_DIR, file))
     } catch {
+      return null
+    }
+    const etag = `"${createHash('sha256').update(raw).digest('base64url')}"`
+    const cached = assets.get(file)
+    if (cached && cached.etag === etag) return cached
+    // Separate tags per encoding (RFC 9110 §8.8.1: an ETag names a representation, and
+    // the gzip and identity bodies are two). Vary alone would leave a shared cache free
+    // to answer an identity request with the gzip entity it validated under one tag.
+    const asset: StaticAsset = { raw, gzip: gzipSync(raw, { level: 9 }), etag, gzipEtag: `"${etag.slice(1, -1)}-gzip"` }
+    assets.set(file, asset)
+    return asset
+  }
+
+  const serveStatic = (req: IncomingMessage, res: ServerResponse, entry: { file: string; type: string }): void => {
+    const asset = loadStatic(entry.file)
+    if (!asset) {
       sendPlain(res, 503, 'The board bundle is not built. scripts/build-board.mjs produces board/dist.')
       return
     }
-    res.writeHead(200, { 'content-type': entry.type, 'cache-control': 'no-cache' })
-    res.end(content)
+    const gzipped = /(^|,)\s*gzip\s*(;|,|$)/i.test(req.headers['accept-encoding'] ?? '')
+    const etag = gzipped ? asset.gzipEtag : asset.etag
+    // `no-cache` is revalidate-before-use, not don't-store: the browser keeps the body and
+    // asks, so a rebuilt bundle is picked up on the next load and the unchanged one costs
+    // a 304 instead of 210KB. A freshness lifetime (`max-age`, `immutable`) is what could
+    // not be used here — these are fixed filenames, not content-hashed ones, so a cache
+    // permitted to skip the ask would strand a projector on a dead bundle past a hub
+    // restart with no way to tell it otherwise.
+    const headers: Record<string, string> = { etag, 'cache-control': 'no-cache', vary: 'accept-encoding' }
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers)
+      res.end()
+      return
+    }
+    const body = gzipped ? asset.gzip : asset.raw
+    res.writeHead(200, {
+      ...headers,
+      'content-type': entry.type,
+      ...(gzipped ? { 'content-encoding': 'gzip' } : {}),
+      'content-length': String(body.length),
+    })
+    res.end(body)
   }
 
   const handleStream = (res: ServerResponse): void => {
@@ -183,22 +230,36 @@ export function createBoardRoutes(deps: BoardDeps): {
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
     })
+    let lastSentAt = 0
     const send = (): void => {
       if (res.writableEnded) return
+      lastSentAt = Date.now()
       const frame: SnapshotFrame = { at: Date.now(), snapshot: sanitizeForBoard(deps.store.state) }
       res.write(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`)
     }
     send()
 
-    // 250ms trailing throttle: the first rev change schedules one send; further
-    // changes inside the window coalesce into that same frame.
+    // 250ms leading-and-trailing throttle. The rate ceiling is the point of it — a burst
+    // of hook traffic must not melt a projector — so the wait is measured from the last
+    // send rather than from the change that asked for one, which is what keeps two frames
+    // a full window apart no matter when a change lands inside it. A change on a
+    // connection that has been quiet longer than that pays nothing. Every frame reads
+    // state at write time, so a coalesced window collapses to the newest snapshot and
+    // never replays an older one. The clamp is against a wall clock stepping backwards:
+    // Date.now() is not monotonic, and without it a backwards step would stall the
+    // stream for the size of the step.
     let pending: NodeJS.Timeout | null = null
     const unsubscribe = deps.store.subscribe(() => {
       if (pending) return
+      const wait = Math.min(SNAPSHOT_THROTTLE_MS, SNAPSHOT_THROTTLE_MS - (Date.now() - lastSentAt))
+      if (wait <= 0) {
+        send()
+        return
+      }
       pending = setTimeout(() => {
         pending = null
         send()
-      }, SNAPSHOT_THROTTLE_MS)
+      }, wait)
     })
     const heartbeat = setInterval(() => {
       if (!res.writableEnded) res.write(`: hb\n\n`)
@@ -296,7 +357,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 405, 'This path serves the board bundle over GET.')
           return true
         }
-        serveStatic(res, staticEntry)
+        serveStatic(req, res, staticEntry)
         return true
       }
 

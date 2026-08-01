@@ -12,9 +12,10 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 import { Store, emptyState } from '../src/state.ts'
-import { createBoardRoutes, sanitizeForBoard } from '../src/http/board.ts'
-import type { BoardDeps, BoardSnapshot } from '../src/http/board.ts'
+import { SNAPSHOT_THROTTLE_MS, createBoardRoutes, sanitizeForBoard } from '../src/http/board.ts'
+import type { BoardDeps, BoardSnapshot, SnapshotFrame } from '../src/http/board.ts'
 import type { Contract, DenialRecord, HubState, Notice, ScopeLease, Session, Task } from '../src/types.ts'
 import {
   CONFLICT_WINDOW_MS,
@@ -443,6 +444,284 @@ test('build-board.mjs emits board/dist/app.js and the hub serves it', async () =
     const css = await fetch(`${h.base}/board/board.css`)
     assert.equal(css.status, 200)
   } finally {
+    await h.close()
+  }
+})
+
+// ---- how the board reaches a projector: frame timing, and the bytes on the wire ----
+//
+// Both halves used to fail the same way — correct, and slow enough to be felt in a room.
+// The throttle was trailing-only, so a hub that had been quiet took the full window to
+// show its first change; and the bundle went out raw and unvalidatable, so every reload
+// pulled the whole thing again. `fetch` is no use for the second half: undici sets its own
+// accept-encoding and decodes transparently, so these read the socket instead.
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+type RawResponse = { status: number; headers: http.IncomingHttpHeaders; bytes: number; body: Buffer }
+
+/** One request with EXACTLY the headers given — no accept-encoding unless asked for. */
+function rawGet(base: string, at: string, headers: Record<string, string> = {}): Promise<RawResponse> {
+  const url = new URL(at, base)
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: url.hostname, port: url.port, path: url.pathname, headers }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => {
+        const body = Buffer.concat(chunks)
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, bytes: body.length, body })
+      })
+    })
+    req.on('error', reject)
+  })
+}
+
+type StreamTap = {
+  /** Every snapshot frame, stamped on arrival — the only clock that can time the throttle. */
+  frames: { rev: number; receivedAt: number }[]
+  waitFor: (pred: () => boolean, timeoutMs: number, what: string) => Promise<void>
+  close: () => void
+}
+
+async function openStream(base: string): Promise<StreamTap> {
+  const req = http.get(`${base}/v1/board/stream?k=${BOARD_KEY}`)
+  const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    req.on('response', resolve)
+    req.on('error', reject)
+  })
+  const frames: StreamTap['frames'] = []
+  const waiters: (() => void)[] = []
+  let raw = ''
+  res.on('data', (chunk: Buffer) => {
+    raw += chunk.toString('utf8')
+    let sep = raw.indexOf('\n\n')
+    while (sep !== -1) {
+      const block = raw.slice(0, sep)
+      raw = raw.slice(sep + 2)
+      const data = block.split('\n').find((l) => l.startsWith('data: '))
+      if (block.includes('event: snapshot') && data) {
+        const frame = JSON.parse(data.slice('data: '.length)) as SnapshotFrame
+        frames.push({ rev: frame.snapshot.rev, receivedAt: performance.now() })
+      }
+      sep = raw.indexOf('\n\n')
+    }
+    for (const wake of waiters.splice(0)) wake()
+  })
+  return {
+    frames,
+    waitFor: (pred, timeoutMs, what) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), timeoutMs)
+        const check = (): void => {
+          if (!pred()) {
+            waiters.push(check)
+            return
+          }
+          clearTimeout(timer)
+          resolve()
+        }
+        check()
+      }),
+    close: () => req.destroy(),
+  }
+}
+
+test('SSE: a change on a stream that has been quiet goes out at once, not a window later', async () => {
+  const h = await startHarness()
+  const tap = await openStream(h.base)
+  try {
+    await tap.waitFor(() => tap.frames.length >= 1, 2000, 'the on-connect frame')
+    // The on-connect frame is itself a send, so the leading edge is only earned after a
+    // full window of quiet past it.
+    await sleep(SNAPSHOT_THROTTLE_MS + 100)
+
+    const before = tap.frames.length
+    const mutatedAt = performance.now()
+    h.store.mutate('activity.add', { entry: { at: 6000, text: 'QUIET-THEN-CHANGE', severity: 'info' } }, 6000)
+    await tap.waitFor(() => tap.frames.length > before, 2000, 'the frame carrying the change')
+
+    const latency = tap.frames[before]!.receivedAt - mutatedAt
+    assert.ok(
+      latency < SNAPSHOT_THROTTLE_MS / 2,
+      `an idle board took ${latency.toFixed(0)}ms to show one change — the throttle has no leading edge`,
+    )
+  } finally {
+    tap.close()
+    await h.close()
+  }
+})
+
+test('SSE: a flood never sends faster than one frame per window, and the last change still lands', async () => {
+  const h = await startHarness()
+  const tap = await openStream(h.base)
+  try {
+    await tap.waitFor(() => tap.frames.length >= 1, 2000, 'the on-connect frame')
+    await sleep(SNAPSHOT_THROTTLE_MS + 100)
+
+    const windows = 4
+    const first = tap.frames.length
+    const flood = setInterval(() => {
+      h.store.mutate('activity.add', { entry: { at: 7000, text: 'flood', severity: 'info' } }, 7000)
+    }, 5)
+    await sleep(SNAPSHOT_THROTTLE_MS * windows)
+    clearInterval(flood)
+
+    // The ceiling as the invariant the code actually holds: the wait runs from the last
+    // send, so no two frames can land closer than a window however the changes fall inside
+    // it. A frame count alone would have to leave room for the leading edge, and would
+    // pass a throttle that fired twice in a row and then went quiet.
+    const flooded = tap.frames.slice(first)
+    assert.ok(flooded.length >= 2, 'a continuous flood produced almost no frames')
+    for (let i = 1; i < flooded.length; i += 1) {
+      const gap = flooded[i]!.receivedAt - flooded[i - 1]!.receivedAt
+      assert.ok(
+        gap > SNAPSHOT_THROTTLE_MS * 0.9,
+        `two frames arrived ${gap.toFixed(0)}ms apart, inside the ${SNAPSHOT_THROTTLE_MS}ms window`,
+      )
+    }
+    assert.ok(flooded.length <= windows + 2, `${flooded.length} frames for ${windows} windows of flooding`)
+
+    // Coalescing is not dropping: the changes that shared a window still arrive, in the
+    // trailing frame that follows it, and that frame carries the newest state rather than
+    // the one that scheduled it.
+    await tap.waitFor(
+      () => tap.frames[tap.frames.length - 1]!.rev === h.store.state.rev,
+      SNAPSHOT_THROTTLE_MS * 6,
+      'the trailing frame carrying the final mutation',
+    )
+    for (let i = 1; i < tap.frames.length; i += 1) {
+      assert.ok(tap.frames[i]!.rev > tap.frames[i - 1]!.rev, 'the client was sent a stale or repeated snapshot')
+    }
+  } finally {
+    tap.close()
+    await h.close()
+  }
+})
+
+test('a disconnected stream lets go of the store, pending trailing send and all', async () => {
+  const h = await startHarness()
+  // Live subscriptions counted from outside: createBoardRoutes is handed the Store, so
+  // wrapping subscribe is the one seam that can see whether a closed stream released it.
+  // A leak here is unbounded — a projector reloading all day would stack a listener a load.
+  let live = 0
+  const realSubscribe = h.store.subscribe.bind(h.store)
+  h.store.subscribe = (fn: (rev: number) => void): (() => void) => {
+    live += 1
+    const off = realSubscribe(fn)
+    return () => {
+      live -= 1
+      off()
+    }
+  }
+  const tap = await openStream(h.base)
+  try {
+    await tap.waitFor(() => tap.frames.length >= 1, 2000, 'the on-connect frame')
+    assert.equal(live, 1)
+
+    // Leave a trailing send pending, then drop the connection out from under it.
+    h.store.mutate('activity.add', { entry: { at: 8000, text: 'mid-window', severity: 'info' } }, 8000)
+    tap.close()
+    await sleep(SNAPSHOT_THROTTLE_MS + 150)
+    assert.equal(live, 0, 'a closed stream is still subscribed to the store')
+
+    // And the timer that fired into a dead response took nothing down with it.
+    h.store.mutate('activity.add', { entry: { at: 9000, text: 'after-close', severity: 'info' } }, 9000)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the board bundle ships gzipped with a content-hash ETag, and 304s an unchanged reload', async () => {
+  const h = await startHarness()
+  try {
+    // A client that promised nothing gets bytes it can read, which is the whole floor here.
+    const plain = await rawGet(h.base, '/board/app.js')
+    assert.equal(plain.status, 200)
+    assert.equal(plain.headers['content-encoding'], undefined, 'a client that sent no accept-encoding got gzip')
+    assert.ok(plain.body.includes('/v1/board/stream'), 'the uncompressed body is not the bundle')
+
+    const gz = await rawGet(h.base, '/board/app.js', { 'accept-encoding': 'gzip, deflate, br' })
+    assert.equal(gz.status, 200)
+    assert.equal(gz.headers['content-encoding'], 'gzip')
+    assert.equal(gz.headers['vary'], 'accept-encoding')
+    assert.deepEqual(gunzipSync(gz.body), plain.body, 'the compressed body does not decode back to the bundle')
+    assert.ok(gz.bytes * 2 < plain.bytes, `compression saved almost nothing: ${gz.bytes}B of ${plain.bytes}B`)
+    assert.equal(gz.headers['content-length'], String(gz.bytes))
+
+    // The reload a projector actually performs: same bytes, so none of them are resent.
+    const etag = gz.headers['etag'] as string
+    assert.ok(etag !== undefined && etag.length > 2)
+    const reload = await rawGet(h.base, '/board/app.js', { 'accept-encoding': 'gzip', 'if-none-match': etag })
+    assert.equal(reload.status, 304)
+    assert.equal(reload.bytes, 0)
+
+    // An ETag names a representation, and the two encodings are two of them: validating an
+    // identity request against the gzip tag would 304 a client into decoding gzip as text.
+    assert.notEqual(plain.headers['etag'], etag)
+    const crossed = await rawGet(h.base, '/board/app.js', { 'if-none-match': etag })
+    assert.equal(crossed.status, 200, 'an identity request was 304d against the gzip tag')
+
+    // Revalidate-always, never a freshness lifetime — see serveStatic on why the board
+    // cannot spend one.
+    for (const res of [plain, gz]) assert.equal(res.headers['cache-control'], 'no-cache')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a rebuilt bundle is served, not the compressed copy of the one before it', async () => {
+  const entry = path.join(HUB_ROOT, 'board', 'dist', 'index.html')
+  const original = fs.readFileSync(entry)
+  const h = await startHarness()
+  try {
+    const first = await rawGet(h.base, '/board', { 'accept-encoding': 'gzip' })
+    assert.equal(first.status, 200)
+
+    // What build-board.mjs does to a running hub: same path, new bytes, and on a fast
+    // machine the same mtime second — the case a timestamp-keyed cache gets wrong.
+    fs.writeFileSync(entry, Buffer.concat([original, Buffer.from('<!-- rebuilt -->')]))
+    const second = await rawGet(h.base, '/board', { 'accept-encoding': 'gzip' })
+    assert.equal(second.status, 200)
+    assert.notEqual(second.headers['etag'], first.headers['etag'], 'a rebuilt bundle kept the old ETag')
+    assert.ok(gunzipSync(second.body).includes('<!-- rebuilt -->'), 'the hub served the pre-rebuild bundle')
+
+    // And the viewer holding the old validator is handed the new bytes rather than a 304,
+    // which is the failure the entry point had to be safe from.
+    const stale = await rawGet(h.base, '/board', {
+      'accept-encoding': 'gzip',
+      'if-none-match': first.headers['etag'] as string,
+    })
+    assert.equal(stale.status, 200, 'a projector was stranded on the bundle from before the rebuild')
+    assert.ok(gunzipSync(stale.body).includes('<!-- rebuilt -->'))
+  } finally {
+    fs.writeFileSync(entry, original)
+    await h.close()
+  }
+})
+
+test('the SSE stream is never compressed, tagged or revalidated, whatever the client offers', async () => {
+  const h = await startHarness()
+  const url = new URL(h.base)
+  const req = http.get({
+    host: url.hostname,
+    port: url.port,
+    path: `/v1/board/stream?k=${BOARD_KEY}`,
+    headers: { 'accept-encoding': 'gzip, deflate, br', 'if-none-match': '"whatever-a-proxy-remembered"' },
+  })
+  try {
+    const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      req.on('response', resolve)
+      req.on('error', reject)
+    })
+    // Compressing a stream buffers it, and a 304 would leave the board with no stream at
+    // all — so the static path's headers must not have reached this one.
+    assert.equal(res.statusCode, 200, 'the stream answered a conditional request with a 304')
+    assert.equal(res.headers['content-encoding'], undefined)
+    assert.equal(res.headers['etag'], undefined)
+    assert.match(res.headers['cache-control'] ?? '', /no-cache/)
+    assert.match(res.headers['cache-control'] ?? '', /no-transform/)
+  } finally {
+    req.destroy()
     await h.close()
   }
 })
