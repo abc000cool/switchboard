@@ -523,21 +523,27 @@ async function main() {
   // No suggestedPaths on the task A works: claiming then pre-leases nothing
   // (hub/src/tasks.ts claimTask), so the lease A ends up holding can only have come
   // from the fast path granting it on A's first edit. That is the proof point.
-  const taskRes = await (
-    await fetch(`${hubUrl}/v1/tasks`, {
+  // /v1/tasks is clone-gated (docs/AUTH.md) — an unauthenticated POST used to be able to
+  // write the board. The harness authenticates the way `switchboard task` does: with the
+  // clone token clone A enrolled with.
+  const cloneAToken = (() => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(cloneA, '.switchboard', 'local.json'), 'utf8')).cloneToken ?? ''
+    } catch {
+      return ''
+    }
+  })()
+  const postTask = (body) =>
+    fetch(`${hubUrl}/v1/tasks`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title: 'Extend util with double()', area: 'backend', suggestedPaths: [] }),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cloneAToken}` },
+      body: JSON.stringify(body),
     })
-  ).json()
+  const taskRes = await (await postTask({ title: 'Extend util with double()', area: 'backend', suggestedPaths: [] })).json()
   const taskId = taskRes.taskId
   ok('a task is on the board', taskRes.ok === true, taskId, 'POST /v1/tasks in hub/src/http/hooks.ts')
   // A second task nobody claims, so B's refusal has open work to point at (§3 Tier 1).
-  await fetch(`${hubUrl}/v1/tasks`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: 'Flag other.js as deprecated', area: 'backend', suggestedPaths: ['src/other.js'] }),
-  })
+  await postTask({ title: 'Flag other.js as deprecated', area: 'backend', suggestedPaths: ['src/other.js'] })
 
   /* -------------------------------------------------------------------- trust */
   phase('workspace trust for the scratch clones')

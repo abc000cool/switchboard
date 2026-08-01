@@ -153,12 +153,27 @@ const tasks = [
   { title: 'Add a loading state to the button', area: 'frontend', suggestedPaths: ['src/ui/Button.js'] },
   { title: 'Record placedAt on checkout', area: 'backend', suggestedPaths: ['src/api/checkout.js'] },
 ]
+// /v1/tasks is clone-gated (docs/AUTH.md), so the seed tasks are posted with the first
+// clone's token — the same credential `switchboard task` uses.
+const firstToken = (() => {
+  try {
+    const f = path.join(madeClones[0]?.dir ?? '', '.switchboard', 'local.json')
+    return JSON.parse(fs.readFileSync(f, 'utf8')).cloneToken ?? ''
+  } catch {
+    return ''
+  }
+})()
+let tasksCreated = 0
 for (const t of tasks) {
-  await fetch(`${hubUrl}/v1/tasks`, {
+  const res = await fetch(`${hubUrl}/v1/tasks`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${firstToken}` },
     body: JSON.stringify(t),
-  }).catch(() => {})
+  }).catch(() => null)
+  if (res?.ok) tasksCreated += 1
+}
+if (tasksCreated !== tasks.length) {
+  console.error(`  ! only ${tasksCreated}/${tasks.length} seed tasks were created`)
 }
 
 fs.writeFileSync(statePath, JSON.stringify({ hubPid: hub.pid, hubUrl, key, dir }, null, 2))
@@ -167,7 +182,7 @@ fs.writeFileSync(statePath, JSON.stringify({ hubPid: hub.pid, hubUrl, key, dir }
 const line = '─'.repeat(72)
 console.log(`\n${line}\n  SWITCHBOARD DEMO READY\n${line}`)
 console.log(`\n  Board (open on the projector):\n    ${hubUrl}/board#k=${key}\n`)
-console.log(`  ${tasks.length} tasks are on the board. Start an agent in each clone:\n`)
+console.log(`  ${tasksCreated} tasks are on the board. Start an agent in each clone:\n`)
 for (const c of madeClones) console.log(`    cd ${c.dir} && claude`)
 console.log(`\n  Accept the workspace-trust dialog on first run in each clone.`)
 console.log(`  Then ask two of them to edit the SAME file to show a denial, e.g.:`)
