@@ -182,6 +182,28 @@ export async function postResumeCancel(sessionId: string): Promise<ResumeCancelR
   }
 }
 
+/**
+ * Whether a keystroke belongs to something someone is typing into. The board binds one
+ * unmodified key globally (Escape, app.tsx), and it stands down whenever this is true:
+ * the prompt composer, the note line and every reason box are a person mid-sentence, and
+ * a key pressed there is theirs. `contentEditable` is included because a browser's own
+ * widgets use it even where this board does not.
+ */
+export function isTextEntry(el: Element | null): boolean {
+  if (el === null) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el as HTMLElement).isContentEditable === true
+}
+
+/**
+ * The modifier this machine's shortcuts are written with. The binding takes either key
+ * everywhere (app.tsx); only the printed hint has to pick one, and printing ⌘ to someone
+ * on ctrl is a hint that names a key they do not have.
+ */
+export function metaKeyLabel(): string {
+  return /Mac|iPhone|iPad/.test(window.navigator.userAgent) ? '⌘' : 'ctrl+'
+}
+
 export function fmtClock(at: number): string {
   const d = new Date(at)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
@@ -208,6 +230,10 @@ export function truncate(text: string, max: number): string {
  * Wall clock at one-second resolution. Everything it feeds (TTL countdowns, ago-counters)
  * reads in whole seconds, so a timer costs the projector laptop nothing — the graph's own
  * frame loop is the only thing allowed near requestAnimationFrame, and it sleeps.
+ *
+ * It belongs to the components that print an ageing number, and to nothing above them.
+ * Held at the root it would re-render the whole board — graph rebuild, label solve and
+ * all — once a second on a hub where nothing had happened for hours.
  */
 export function useNow(): number {
   const [now, setNow] = useState(() => Date.now())
@@ -218,9 +244,19 @@ export function useNow(): number {
   return now
 }
 
-/** Hub-clock estimate: frame timestamp plus client time elapsed since receipt. */
-export function serverNow(frame: SnapshotFrame, receivedAt: number, clientNow: number): number {
-  return frame.at + (clientNow - receivedAt)
+/**
+ * What separates this projector's clock from the hub's, per the newest frame. Passed down
+ * in place of a hub timestamp: a component can then read the hub clock whenever it has a
+ * reason to, instead of the root holding a ticking one and handing everybody a new number
+ * every second whether they age or not.
+ */
+export function hubClockOffset(frame: SnapshotFrame, receivedAt: number): number {
+  return frame.at - receivedAt
+}
+
+/** Hub-clock estimate at one-second resolution, for the countdowns and ago-counters. */
+export function useServerNow(offset: number): number {
+  return useNow() + offset
 }
 
 export function laneColor(snapshot: BoardSnapshot, sessionId: string | undefined): string {

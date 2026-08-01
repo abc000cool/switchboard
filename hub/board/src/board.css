@@ -937,7 +937,8 @@ button {
    and a list that fits lands its fade on its own bottom padding where nobody sees it. */
 .contract-rows,
 .feed-rows,
-.notice-rows {
+.notice-rows,
+.catchup-rows {
   padding-bottom: 10px;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
@@ -976,10 +977,21 @@ button {
   width: 360px;
 }
 
+/* The catch-up holds the top-left slot the contracts roster otherwise has (app.tsx stands
+   that one down while this is up), and is capped short enough to clear the activity feed
+   below it at a 720p projector height. */
+.catchup {
+  top: 62px;
+  left: 12px;
+  width: 400px;
+  max-height: 40vh;
+}
+
 /* The unreachable banner takes a strip of the rail's own space, so the two panels that
    dock against the rail stand down by its height rather than losing their titles under
    it. The graph's top inset moves with them (app.tsx BANNER_INSET). */
 .board.banner-up .contracts,
+.board.banner-up .catchup,
 .board.banner-up .notices {
   top: 100px;
 }
@@ -1312,6 +1324,196 @@ input[type='text']:focus {
   background: transparent;
   color: var(--ink-2);
   padding: 3px 10px;
+}
+
+/* ---- the catch-up ---- */
+
+/* A reading of the same logs the other panels stream, taken against one mark in time. The
+   mark and its provenance sit at the top because every number under them is only as good
+   as the span they name. */
+
+.catchup .panel-title .card-x {
+  margin-left: auto;
+}
+
+.catchup-since {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
+.catchup-mark {
+  color: var(--ink-2);
+  font-size: 16px;
+}
+
+.catchup-windows {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* The counts, loud enough to be the thing read first — they are the whole answer for
+   anyone who does not want the rows. */
+.catchup-counts {
+  padding: 10px 13px;
+  color: var(--ink);
+  font-size: 16px;
+  border-bottom: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
+.catchup-rows {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.catchup-more {
+  padding: 8px 13px;
+  color: var(--ink-3);
+  font-size: 16px;
+}
+
+/* What this panel cannot see. Warm, not alarm: an incomplete record is a limit of the
+   hub's capped logs, not a fault in the room. */
+.catchup-gap {
+  flex: 0 0 auto;
+  padding: 8px 13px;
+  border-top: 1px solid var(--border);
+  background: rgba(251, 191, 36, 0.1);
+  color: #ffeec2;
+  font-size: 16px;
+}
+
+/* ---- the command palette ---- */
+
+/* One line over a dimmed board. It is not a `.panel`: panels take a strip of the viewport
+   and the graph fits itself around them (app.tsx measureInsets), and a palette that
+   reshaped the map on the way to a node would defeat the point of jumping to it. */
+
+.palette-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 12vh;
+  background: rgba(8, 8, 12, 0.58);
+  backdrop-filter: blur(2px);
+}
+
+.palette {
+  width: min(680px, 92vw);
+  max-height: 66vh;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 14px;
+  border: 1px solid var(--border-lit);
+  background: var(--panel-solid);
+  box-shadow: 0 30px 70px rgba(0, 0, 0, 0.62);
+  overflow: hidden;
+}
+
+.palette-input {
+  font: inherit;
+  font-size: 21px;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  padding: 14px 16px;
+  flex: 0 0 auto;
+}
+
+.palette-input:focus {
+  outline: none;
+  border-bottom-color: var(--border-lit);
+}
+
+.palette-input::placeholder {
+  color: var(--ink-3);
+}
+
+.palette-rows {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding: 6px 0;
+}
+
+.palette-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 16px;
+  border: none;
+  border-left: 3px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 16px;
+}
+
+/* The highlighted row is the one enter takes, so it is marked by an edge and a wash
+   rather than by colour alone — the same rule every state on this board follows. */
+.palette-row.on {
+  border-left-color: var(--accent);
+  background: rgba(167, 139, 250, 0.14);
+}
+
+.palette-kind {
+  flex: 0 0 74px;
+  font-size: 16px;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+}
+
+.palette-label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.palette-badge {
+  color: var(--ink-3);
+  font-size: 16px;
+  white-space: nowrap;
+}
+
+.palette-sub {
+  color: var(--ink-3);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+  padding: 9px 16px;
+  border-top: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 16px;
+}
+
+.palette-foot-op {
+  color: var(--accent);
+}
+
+.palette-foot-tier,
+.palette-more {
+  margin-left: auto;
 }
 
 /* ---- legend ---- */
@@ -1877,6 +2079,43 @@ input[type='text']:focus {
 
 .prompt-row.pending .prompt-status {
   color: var(--accent);
+}
+
+/* A row this browser is still holding: sent, and not yet carried back by a snapshot frame.
+   It sits in the queue's own shape so that when the frame lands and the hub's row replaces
+   it, nothing moves — a dashed edge is the only difference, and it says "this side of the
+   wire only". */
+.prompt-row.local {
+  border-left-style: dashed;
+}
+
+/* A send that did not land. It keeps the words, states the hub's reason, and offers them
+   again: the one thing this row may never do is look like it worked. */
+.prompt-row.local.failed {
+  border-left-color: var(--alarm);
+  border-left-style: solid;
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.prompt-row.local.failed .prompt-status {
+  color: #ffd7d7;
+}
+
+.prompt-again {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* ---- the palette's rail affordance ---- */
+
+/* The shortcut is the fast way in; this button is how anybody finds out there is one. */
+.toggle.jump kbd {
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 16px;
+  color: var(--ink-3);
+  margin-left: 6px;
 }
 
 /* What the resumer daemon reported about the run (MULTIPLAYER §7): its sentence, wrapped

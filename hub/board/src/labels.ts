@@ -115,14 +115,84 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v
 }
 
+/** Two label boxes this close read as one block of text, so they count as overlapping. */
+const LABEL_GAP_PX = 3
+
 export function rectsOverlap(a: Rect, b: Rect): boolean {
-  return a.x < b.x + b.w + 3 && b.x < a.x + a.w + 3 && a.y < b.y + b.h + 3 && b.y < a.y + a.h + 3
+  return (
+    a.x < b.x + b.w + LABEL_GAP_PX &&
+    b.x < a.x + a.w + LABEL_GAP_PX &&
+    a.y < b.y + b.h + LABEL_GAP_PX &&
+    b.y < a.y + a.h + LABEL_GAP_PX
+  )
 }
 
 export function rectHitsDisc(r: Rect, d: Disc): boolean {
   const cx = clamp(d.x, r.x, r.x + r.w)
   const cy = clamp(d.y, r.y, r.y + r.h)
   return Math.hypot(d.x - cx, d.y - cy) < d.r
+}
+
+/** Cell side of the broad phase below, in screen pixels — wider than a label box, so an
+ *  ordinary query touches four cells. */
+const GRID_CELL = 160
+/** Cell coordinates fold into this range, so a node parked far off-screen by a pan costs
+ *  one crowded edge cell rather than a walk across everything between here and there. */
+const GRID_SPAN = 2048
+
+function cellIndex(v: number): number {
+  return clamp(Math.floor(v / GRID_CELL), -GRID_SPAN, GRID_SPAN - 1)
+}
+
+function cellKey(cx: number, cy: number): number {
+  return (cx + GRID_SPAN) * (GRID_SPAN * 2) + (cy + GRID_SPAN)
+}
+
+/**
+ * Broad phase over screen space, for the search below.
+ *
+ * A candidate box is the size of a label and sits within a couple of node radii of its own
+ * node, so on a sixty-session board all but a handful of the glyphs and already-placed
+ * labels are far too distant to touch it. Asking the exact tests about every one of them,
+ * for every one of the sixty candidates a boxed-in node tries, is what made this module
+ * the most expensive thing in a frame. The grid answers "which ones are even close"; the
+ * exact tests are unchanged and still decide.
+ */
+function spatialIndex<T>() {
+  const cells = new Map<number, T[]>()
+  /** Every cell the rectangle touches, until `visit` says it has seen enough. */
+  const walk = (x0: number, y0: number, x1: number, y1: number, visit: (key: number) => boolean): void => {
+    const cxEnd = cellIndex(x1)
+    const cyEnd = cellIndex(y1)
+    for (let cx = cellIndex(x0); cx <= cxEnd; cx += 1) {
+      for (let cy = cellIndex(y0); cy <= cyEnd; cy += 1) if (visit(cellKey(cx, cy))) return
+    }
+  }
+  return {
+    add(x0: number, y0: number, x1: number, y1: number, item: T): void {
+      walk(x0, y0, x1, y1, (key) => {
+        const bucket = cells.get(key)
+        if (bucket === undefined) cells.set(key, [item])
+        else bucket.push(item)
+        return false
+      })
+    },
+    /** True as soon as one item near this rectangle satisfies `hit`. */
+    any(x0: number, y0: number, x1: number, y1: number, hit: (item: T) => boolean): boolean {
+      let found = false
+      walk(x0, y0, x1, y1, (key) => {
+        const bucket = cells.get(key)
+        if (bucket === undefined) return false
+        for (const item of bucket) {
+          if (!hit(item)) continue
+          found = true
+          return true
+        }
+        return false
+      })
+      return found
+    },
+  }
 }
 
 /** Gap between a node's edge and the card beside it. */
@@ -206,7 +276,9 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
     .slice()
     .sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const placed: PlacedLabel[] = []
-  const boxes: Rect[] = []
+  const discIndex = spatialIndex<Disc>()
+  for (const d of discs) discIndex.add(d.x - d.r, d.y - d.r, d.x + d.r, d.y + d.r, d)
+  const boxIndex = spatialIndex<Rect>()
   const room = Math.sqrt((area.w * area.h) / Math.max(1, nodes.length))
   const roomForBadges = room >= BADGE_ROOM_PX
   const roomForPaths = room >= PATH_ROOM_PX
@@ -243,8 +315,24 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
         const anchor: PlacedLabel['anchor'] = dir.dx > 0.3 ? 'start' : dir.dx < -0.3 ? 'end' : 'middle'
         let score = i + gi * 20
         if (!rectInside(box, area)) score += OUTSIDE_PENALTY
-        for (const other of boxes) if (rectsOverlap(box, other)) score += LABEL_PENALTY
-        for (const d of discs) if (d.id !== node.id && rectHitsDisc(box, d)) score += DISC_PENALTY
+        // One of these is already fatal — a candidate carrying any of them scores past
+        // HARD_PENALTY and is never drawn — so the search stops at the first rather than
+        // totting up how badly a candidate lost. The query is the box plus the gap two
+        // boxes are allowed to read across, so the broad phase can only ever hand back
+        // more than the exact tests need, never less.
+        const qx0 = box.x - LABEL_GAP_PX
+        const qy0 = box.y - LABEL_GAP_PX
+        const qx1 = box.x + w + LABEL_GAP_PX
+        const qy1 = box.y + h + LABEL_GAP_PX
+        if (score < HARD_PENALTY && boxIndex.any(qx0, qy0, qx1, qy1, (other) => rectsOverlap(box, other))) {
+          score += LABEL_PENALTY
+        }
+        if (
+          score < HARD_PENALTY &&
+          discIndex.any(qx0, qy0, qx1, qy1, (d) => d.id !== node.id && rectHitsDisc(box, d))
+        ) {
+          score += DISC_PENALTY
+        }
         if (best === null || score < best.score) {
           const tx = anchor === 'start' ? box.x + LABEL_PAD_X : anchor === 'end' ? box.x + w - LABEL_PAD_X : box.x + w / 2
           best = { box, anchor, tx, score }
@@ -258,7 +346,7 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
     // say everything, and the labels that remain stay readable.
     if (best === null || best.score >= HARD_PENALTY) continue
     placed.push({ node, text, badge, box: best.box, tx: best.tx, anchor: best.anchor })
-    boxes.push(best.box)
+    boxIndex.add(best.box.x, best.box.y, best.box.x + best.box.w, best.box.y + best.box.h, best.box)
   }
   return placed
 }

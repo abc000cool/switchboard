@@ -11,9 +11,18 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Notice, NoticeSeverity } from '../../src/types.ts'
-import { boardKey, fetchWhoami, fmtClock, opToken, serverNow, useNow, type SnapshotFrame } from './model.ts'
-import { buildGraph, sessionNodeId } from './graph.ts'
-import { GraphSurface, type Insets } from './components/graph.tsx'
+import {
+  boardKey,
+  fetchWhoami,
+  fmtClock,
+  hubClockOffset,
+  isTextEntry,
+  opToken,
+  type BoardSnapshot,
+  type SnapshotFrame,
+} from './model.ts'
+import { buildGraph, nextGraphChangeAt, sessionNodeId, type Graph } from './graph.ts'
+import { GraphSurface, type Insets, type Reveal } from './components/graph.tsx'
 import { TopBar, type PanelKey } from './components/topbar.tsx'
 import { Legend } from './components/legend.tsx'
 import { ContractPanel } from './components/contracts.tsx'
@@ -22,7 +31,10 @@ import { NotificationsPanel } from './components/notifications.tsx'
 import { FlashZone } from './components/flash.tsx'
 import { RoomLine } from './components/roomline.tsx'
 import { SessionDrawer } from './components/drawer.tsx'
-import { latestActivity, roomSummary } from './readouts.ts'
+import { CatchUpPanel, DEFAULT_SINCE, type CatchUpSince } from './components/catchup.tsx'
+import { CommandPalette } from './components/palette.tsx'
+import { nextRoomChangeAt, roomSummary } from './readouts.ts'
+import { paletteRows } from './palette.ts'
 import type { OperatorTier } from './session.ts'
 
 const FLASH_KINDS = new Set<Notice['kind']>(['overlap_denied', 'semantic_conflict', 'contract_proposed'])
@@ -45,8 +57,30 @@ const BANNER_INSET = 38
  * board waits out one reconnect cycle before saying anything.
  */
 const BANNER_GRACE_MS = 3500
+/**
+ * Slack added to every deadline the board sleeps on, so it wakes just *past* the moment it
+ * is waiting for rather than a millisecond short of it and straight back to sleep. A
+ * quarter second late is invisible on a wall; a loop of near-misses would not be.
+ */
+const DEADLINE_SLACK_MS = 250
+/**
+ * How long this tab has to have been in the background before the catch-up opens itself on
+ * the way back. A flick to another window and back is not being away, and a panel that
+ * covered the map every time somebody alt-tabbed would be closed on reflex.
+ */
+const AWAY_MIN_MS = 60_000
 
 const BARE_INSETS: Insets = { left: 0, right: 0, top: TOP_INSET, bottom: BOTTOM_INSET }
+const EMPTY_GRAPH: Graph = { nodes: [], edges: [] }
+
+/** The soonest moment either derived model changes without a new snapshot arriving. */
+function nextModelChangeAt(snapshot: BoardSnapshot, at: number): number | null {
+  const graphAt = nextGraphChangeAt(snapshot, at)
+  const roomAt = nextRoomChangeAt(snapshot, at)
+  if (graphAt === null) return roomAt
+  if (roomAt === null) return graphAt
+  return Math.min(graphAt, roomAt)
+}
 
 /**
  * How much of each edge the open panels cover, measured off the rendered panels rather
@@ -82,9 +116,22 @@ function App() {
   // happening — and mutes with one click when the room needs the event stream alone.
   const [showProgress, setShowProgress] = useState(true)
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null)
+  // The node something OTHER than a click on the map named, and therefore the one the
+  // camera has to go and find; a click already landed on a glyph somebody could see.
+  const [reveal, setReveal] = useState<Reveal | null>(null)
+  const [palette, setPalette] = useState(false)
+  // Bumped when a palette pick asked for the caret in that session's composer; the drawer
+  // reads the bump, never the value.
+  const [composeSeq, setComposeSeq] = useState(0)
   const [panels, setPanels] = useState<ReadonlySet<PanelKey>>(
     () => new Set(window.innerWidth >= WIDE_PANELS_PX ? DEFAULT_PANELS : []),
   )
+  // When this tab last went to the background, on this browser's clock — the only span a
+  // page can honestly claim to have missed. Null until it has been backgrounded once.
+  const [awayAt, setAwayAt] = useState<number | null>(null)
+  const awayAtRef = useRef<number | null>(null)
+  awayAtRef.current = awayAt
+  const [catchSince, setCatchSince] = useState<CatchUpSince>(DEFAULT_SINCE)
   const [insets, setInsets] = useState<Insets>(BARE_INSETS)
   const [winW, setWinW] = useState(() => window.innerWidth)
   // MULTIPLAYER §1: the op token in the hash decides the tier. `checking` until the hub
@@ -109,10 +156,65 @@ function App() {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  const now = useNow()
-  // The banner is only raised once the drop has outlasted a reconnect cycle; `frame` is
-  // in the deps because a stream that reopens re-lays the panels under it.
-  const bannerUp = unreachableSince !== null && now - unreachableSince >= BANNER_GRACE_MS
+  // The board's whole global keymap, deliberately two keys long.
+  //
+  // ⌘K / ctrl-K carries a modifier, so it is safe to take from anywhere including a
+  // half-typed prompt. Escape does not, so it stands down the moment a text field has the
+  // caret — the composer, the note line and every reason box are somebody mid-sentence,
+  // and their Escape is theirs. Nothing else on this board is bound globally: the
+  // palette's arrows and enter live on the palette's own input for exactly that reason.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPalette((cur) => !cur)
+        return
+      }
+      if (e.key !== 'Escape') return
+      if (palette) {
+        setPalette(false)
+        return
+      }
+      if (isTextEntry(document.activeElement)) return
+      setFocusNodeId(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [palette])
+
+  // Being away is a thing the browser can actually report, so the catch-up is anchored to
+  // it rather than to a guess about attention. Long absences only: see AWAY_MIN_MS.
+  useEffect(() => {
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') {
+        setAwayAt(Date.now())
+        return
+      }
+      const left = awayAtRef.current
+      if (left === null || Date.now() - left < AWAY_MIN_MS) return
+      setCatchSince({ kind: 'away', at: left })
+      setPanels((cur) => (cur.has('catchup') ? cur : new Set(cur).add('catchup')))
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+
+  // The banner is only raised once the drop has outlasted a reconnect cycle. One timer,
+  // not a clock the whole tree watches: the grace window ends once, at a time already
+  // known the moment the drop is noticed.
+  const [bannerUp, setBannerUp] = useState(false)
+  useEffect(() => {
+    if (unreachableSince === null) {
+      setBannerUp(false)
+      return
+    }
+    const t = window.setTimeout(
+      () => setBannerUp(true),
+      Math.max(0, unreachableSince + BANNER_GRACE_MS - Date.now()),
+    )
+    return () => window.clearTimeout(t)
+  }, [unreachableSince])
+
   // The room line only exists when there is a room: a hub nobody has joined states that
   // in the middle of the empty map instead, and the graph keeps the strip's height.
   const roomUp = frame !== null && Object.values(frame.snapshot.sessions).some((s) => s.status !== 'gone')
@@ -164,10 +266,29 @@ function App() {
     return () => window.clearTimeout(t)
   }, [currentFlashId])
 
-  const nowSrv = frame ? serverNow(frame, receivedAt, now) : now
+  const clockOffset = frame ? hubClockOffset(frame, receivedAt) : 0
   const snapshot = frame?.snapshot ?? null
-  const graph = useMemo(() => (snapshot ? buildGraph(snapshot, nowSrv) : { nodes: [], edges: [] }), [snapshot, nowSrv])
-  const room = useMemo(() => (snapshot ? roomSummary(snapshot, nowSrv) : null), [snapshot, nowSrv])
+
+  // The two derived models read the clock only to cross thresholds — a lease expiring, a
+  // conflict edge ageing out, a denial leaving the last minute — and every one of those
+  // moments is known in advance. So they are derived at the frame's own hub timestamp and
+  // re-derived at each threshold, rather than against a clock that ticks whether or not
+  // anything is due. A board nobody is touching rebuilds nothing between two of them.
+  const [agedAt, setAgedAt] = useState(0)
+  const modelAt = frame === null ? 0 : Math.max(frame.at, agedAt)
+  const graph = useMemo(() => (snapshot ? buildGraph(snapshot, modelAt) : EMPTY_GRAPH), [snapshot, modelAt])
+  const room = useMemo(() => (snapshot ? roomSummary(snapshot, modelAt) : null), [snapshot, modelAt])
+
+  useEffect(() => {
+    if (snapshot === null) return
+    const due = nextModelChangeAt(snapshot, modelAt)
+    if (due === null) return
+    const t = window.setTimeout(
+      () => setAgedAt(Date.now() + clockOffset),
+      due - modelAt + DEADLINE_SLACK_MS,
+    )
+    return () => window.clearTimeout(t)
+  }, [snapshot, modelAt, clockOffset])
 
   if (!frame || !snapshot) {
     return (
@@ -187,6 +308,16 @@ function App() {
       return next
     })
 
+  /**
+   * Focus a node named from somewhere other than the map: a palette pick, a row in the
+   * feed, a name on the room line. Same dimming and same drawer a click gives — plus the
+   * one thing a click never needs, which is the camera going to find the glyph.
+   */
+  const revealNode = (nodeId: string): void => {
+    setFocusNodeId(nodeId)
+    setReveal((cur) => ({ nodeId, seq: (cur?.seq ?? 0) + 1 }))
+  }
+
   // Focusing a session opens the session drawer (MULTIPLAYER §§1–3); it takes over the
   // right edge, so the right-docked panels stand down while it is up — their toggle
   // state survives and they return the moment the drawer closes.
@@ -199,8 +330,9 @@ function App() {
       <GraphSurface
         graph={graph}
         snapshot={snapshot}
-        nowSrv={nowSrv}
+        clockOffset={clockOffset}
         focusId={focusNodeId}
+        reveal={reveal}
         insets={insets}
         tier={tier}
         showLatest={!panels.has('feed')}
@@ -215,6 +347,7 @@ function App() {
         tier={tier}
         onToggle={togglePanel}
         onAllOff={() => setPanels(new Set())}
+        onOpenPalette={() => setPalette(true)}
       />
 
       {bannerUp && unreachableSince !== null && (
@@ -228,12 +361,27 @@ function App() {
           left={insets.left + 12}
           right={insets.right + 12}
           top={TOP_INSET - 8 + (bannerUp ? BANNER_INSET : 0)}
-          onFocusSession={setFocusNodeId}
+          onFocusSession={revealNode}
         />
       )}
 
-      {panels.has('contracts') && <ContractPanel snapshot={snapshot} onFocusContract={setFocusNodeId} />}
-      {panels.has('feed') && <ActivityFeed snapshot={snapshot} onFocusSession={setFocusNodeId} />}
+      {/* The catch-up takes the top-left slot, so the contracts roster stands down while
+          it is up — the same trade the notifications column makes for the drawer. */}
+      {panels.has('catchup') && (
+        <CatchUpPanel
+          snapshot={snapshot}
+          clockOffset={clockOffset}
+          since={catchSince}
+          awayAt={awayAt}
+          onSetSince={setCatchSince}
+          onFocusSession={revealNode}
+          onClose={() => togglePanel('catchup')}
+        />
+      )}
+      {panels.has('contracts') && !panels.has('catchup') && (
+        <ContractPanel snapshot={snapshot} onFocusContract={revealNode} />
+      )}
+      {panels.has('feed') && <ActivityFeed snapshot={snapshot} onFocusSession={revealNode} />}
       {panels.has('notices') && !drawerUp && (
         <NotificationsPanel
           snapshot={snapshot}
@@ -258,9 +406,23 @@ function App() {
         <SessionDrawer
           snapshot={snapshot}
           sessionId={drawerSessionId}
-          nowSrv={nowSrv}
+          clockOffset={clockOffset}
           tier={tier}
+          composeSeq={composeSeq}
           onClose={() => setFocusNodeId(null)}
+        />
+      )}
+
+      {palette && (
+        <CommandPalette
+          rows={paletteRows(graph, snapshot)}
+          tier={tier}
+          onPick={(row, compose) => {
+            setPalette(false)
+            revealNode(row.nodeId)
+            if (compose) setComposeSeq((n) => n + 1)
+          }}
+          onClose={() => setPalette(false)}
         />
       )}
 

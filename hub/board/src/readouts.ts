@@ -147,6 +147,163 @@ export function latestActivity(snapshot: BoardSnapshot): ActivityEntry | null {
   return latest
 }
 
+// ---- the catch-up ----
+//
+// Somebody looks away from the wall for ten minutes and looks back. Everything they
+// missed is already in the snapshot — the hub's activity log, its denial log, the sync
+// log, the notice stream, the prompt queue — but as five streams in four panels, ordered
+// by when rather than by what. This reads them once against a mark in time and states
+// what moved.
+//
+// It claims nothing the snapshot does not carry. Task status changes have no timestamp in
+// HubState, so nothing here says a task moved except where the hub's own activity log
+// says so in the hub's own words. And every one of those logs is capped hub-side
+// (state.ts), so when the oldest record the snapshot still holds is NEWER than the mark,
+// the window asked for is longer than the record that survives: `coversFrom` says so, and
+// the panel states it, rather than reporting a quiet ten minutes that nobody can vouch
+// for.
+
+/** Rows the panel carries; the counts above them account for the rest. */
+export const CATCHUP_ENTRIES = 8
+
+export type CatchUp = {
+  since: number
+  /** Earliest moment from which EVERY log read here is whole, or null when they are all empty. */
+  coversFrom: number | null
+  /** False when a log read here starts after `since` — the record is shorter than the window. */
+  complete: boolean
+  denials: number
+  /** Of those, the ones the adjudicator later judged co-located: refusals that cost nothing but time. */
+  coLocatedDenials: number
+  /** Green syncs that landed on the live branch. */
+  merged: number
+  reverted: number
+  /** Syncs the build gate held. */
+  heldByBuild: number
+  /** Operator prompts queued from any board, this one included. */
+  prompts: number
+  blocks: number
+  warns: number
+  /** Names of sessions that were in contact at the mark and are not now. */
+  droppedOut: string[]
+  /** The hub's own account of what happened, most alarming first, then newest. */
+  entries: ActivityEntry[]
+  /** Activity entries after the mark that `entries` did not have room for. */
+  moreEntries: number
+  /** True when nothing at all is recorded after the mark. */
+  quiet: boolean
+}
+
+const SEVERITY_RANK: Record<NoticeSeverity, number> = { block: 0, warn: 1, info: 2 }
+
+/**
+ * The oldest moment a newest-last log still holds, or null when it holds nothing — an
+ * empty log has dropped nothing, so it constrains no window.
+ */
+function oldestAt(log: readonly { at: number }[]): number | null {
+  return log.length === 0 ? null : (log[0] as { at: number }).at
+}
+
+export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
+  const entries = snapshot.activity.filter((a) => a.at > since)
+  // Most alarming first, then newest: a person who reads two rows and walks off has read
+  // the two that mattered, and the clock on each row is what puts them back in order.
+  const ranked = [...entries].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || b.at - a.at)
+
+  let denials = 0
+  let coLocatedDenials = 0
+  for (const d of snapshot.denials) {
+    if (d.at <= since) continue
+    denials += 1
+    if (d.adjudicationVerdict === 'co_located') coLocatedDenials += 1
+  }
+
+  let merged = 0
+  let reverted = 0
+  let heldByBuild = 0
+  for (const s of snapshot.syncLog) {
+    if (s.at <= since) continue
+    if (s.buildResult !== 'green') heldByBuild += 1
+    else if (s.kind === 'revert') reverted += 1
+    else merged += 1
+  }
+
+  let blocks = 0
+  let warns = 0
+  for (const n of snapshot.notices) {
+    if (n.at <= since || isAmbient(n)) continue
+    if (n.severity === 'block') blocks += 1
+    else if (n.severity === 'warn') warns += 1
+  }
+
+  const droppedOut: string[] = []
+  for (const id of Object.keys(snapshot.sessions).sort()) {
+    const s = snapshot.sessions[id]
+    // Heard from after the mark and out of contact now: in contact when they looked away,
+    // not in contact when they looked back.
+    if (s !== undefined && (s.status === 'stale' || s.status === 'gone') && s.lastSeen >= since) {
+      droppedOut.push(s.humanName)
+    }
+  }
+
+  const prompts = snapshot.prompts.filter((p) => p.at > since).length
+
+  const floors = [
+    oldestAt(snapshot.activity),
+    oldestAt(snapshot.denials),
+    oldestAt(snapshot.syncLog),
+    oldestAt(snapshot.notices),
+    oldestAt(snapshot.prompts),
+  ].filter((f): f is number => f !== null)
+  const coversFrom = floors.length === 0 ? null : Math.max(...floors)
+
+  return {
+    since,
+    coversFrom,
+    complete: coversFrom === null || coversFrom <= since,
+    denials,
+    coLocatedDenials,
+    merged,
+    reverted,
+    heldByBuild,
+    prompts,
+    blocks,
+    warns,
+    droppedOut,
+    entries: ranked.slice(0, CATCHUP_ENTRIES),
+    moreEntries: Math.max(0, ranked.length - CATCHUP_ENTRIES),
+    quiet:
+      entries.length === 0 &&
+      denials === 0 &&
+      merged + reverted + heldByBuild === 0 &&
+      blocks + warns === 0 &&
+      prompts === 0 &&
+      droppedOut.length === 0,
+  }
+}
+
+/**
+ * The counts, as the phrases the panel prints. Only the non-zero ones: a row of zeroes is
+ * a wall of nothing to read past, and "nothing happened" is a sentence the panel already
+ * has for that case.
+ */
+export function catchUpPhrases(c: CatchUp): string[] {
+  const out: string[] = []
+  if (c.denials > 0) {
+    out.push(
+      `${plural(c.denials, 'refusal', 'refusals')}${c.coLocatedDenials > 0 ? ` (${c.coLocatedDenials} later judged co-located)` : ''}`,
+    )
+  }
+  if (c.blocks > 0) out.push(`${plural(c.blocks, 'blocking notice', 'blocking notices')}`)
+  if (c.warns > 0) out.push(`${plural(c.warns, 'warning', 'warnings')}`)
+  if (c.merged > 0) out.push(`${plural(c.merged, 'merge', 'merges')} to live`)
+  if (c.reverted > 0) out.push(`${plural(c.reverted, 'revert', 'reverts')}`)
+  if (c.heldByBuild > 0) out.push(`${plural(c.heldByBuild, 'sync', 'syncs')} the build gate held`)
+  if (c.droppedOut.length > 0) out.push(`${c.droppedOut.join(', ')} out of contact`)
+  if (c.prompts > 0) out.push(`${plural(c.prompts, 'operator prompt', 'operator prompts')} queued`)
+  return out
+}
+
 // ---- the room line ----
 //
 // A graph answers "what is coupled to what" better than anything else on this board, and
@@ -159,6 +316,21 @@ export function latestActivity(snapshot: BoardSnapshot): ActivityEntry | null {
 
 /** A denial older than this is history the rail's tally already carries, not news. */
 export const RECENT_DENIAL_MS = 60_000
+
+/**
+ * The next moment the room line changes on the clock alone — the oldest denial still
+ * inside the recent window leaving it — or null when none is inside it. The graph's
+ * counterpart is `nextGraphChangeAt`; between the two of them the board knows every time
+ * it has a reason to re-derive anything, and can sleep the rest.
+ */
+export function nextRoomChangeAt(snapshot: BoardSnapshot, nowSrv: number): number | null {
+  let soonest: number | null = null
+  for (const d of snapshot.denials) {
+    const leaves = d.at + RECENT_DENIAL_MS
+    if (leaves > nowSrv && (soonest === null || leaves < soonest)) soonest = leaves
+  }
+  return soonest
+}
 
 /** The line never runs longer than this many trouble phrases; the panels hold the rest. */
 export const MAX_TROUBLES = 3

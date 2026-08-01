@@ -10,12 +10,12 @@
 // supported width — the sub-50ms hub decision is the product's headline claim, so the
 // number that either proves or disproves it outranks every count beside it.
 
-import type { BoardSnapshot } from '../model.ts'
+import { metaKeyLabel, type BoardSnapshot } from '../model.ts'
 import type { Graph } from '../graph.ts'
 import type { OperatorTier } from '../session.ts'
 import { denialTally, fastPathReadout } from '../readouts.ts'
 
-export type PanelKey = 'feed' | 'notices' | 'contracts' | 'legend'
+export type PanelKey = 'feed' | 'notices' | 'contracts' | 'catchup' | 'legend'
 
 /**
  * Which credential this page is running on (MULTIPLAYER §1), always stated: a control
@@ -57,6 +57,7 @@ const PANEL_LABELS: Record<PanelKey, string> = {
   feed: 'activity',
   notices: 'notices',
   contracts: 'contracts',
+  catchup: 'catch-up',
   legend: 'key',
 }
 
@@ -67,6 +68,7 @@ export function TopBar({
   tier,
   onToggle,
   onAllOff,
+  onOpenPalette,
 }: {
   snapshot: BoardSnapshot
   graph: Graph
@@ -74,6 +76,8 @@ export function TopBar({
   tier: OperatorTier
   onToggle: (key: PanelKey) => void
   onAllOff: () => void
+  /** The palette's shortcut is the fast way in; this is the way anyone finds out it exists. */
+  onOpenPalette: () => void
 }) {
   const counts = { session: 0, task: 0, contract: 0, path: 0 }
   for (const n of graph.nodes) counts[n.kind] += 1
@@ -126,6 +130,13 @@ export function TopBar({
       </div>
       <div className="topbar-right">
         {tier.kind !== 'checking' && <TierChip tier={tier} />}
+        <button
+          className="toggle jump prio-2"
+          onClick={onOpenPalette}
+          title="Jump to any person, task, contract or leased file by typing its name."
+        >
+          jump <kbd>{metaKeyLabel()}K</kbd>
+        </button>
         {(Object.keys(PANEL_LABELS) as PanelKey[]).map((key) => (
           <button
             key={key}

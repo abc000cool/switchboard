@@ -195,6 +195,88 @@ export function resumeControlState(prompts: readonly OperatorPrompt[]): ResumeCo
   return { kind: 'none' }
 }
 
+// ---- a prompt this browser has sent and the snapshot has not carried back yet ----
+//
+// The board stream is throttled hub-side (http/board.ts, 250ms trailing), so between the
+// click that sends a prompt and the frame that proves the queue took it there is a gap an
+// operator can see. Across that gap the panel holds the operator's own line rather than
+// clearing the composer into silence.
+//
+// Nothing here is ever shown as delivered. `sending` is a request in flight, `queued` is
+// the hub's own 200 for it and nothing more, and `failed` is a send that did not land —
+// which stays on screen carrying the words and the hub's reason, because a prompt that
+// vanished is indistinguishable from one that was accepted.
+
+export type PendingPhase = 'sending' | 'queued' | 'failed'
+
+export type PendingPrompt = {
+  /** This browser's key for the row; the hub's own id lands in `promptId` if it answers with one. */
+  key: string
+  sessionId: string
+  operator: string
+  text: string
+  /** Hub-clock estimate at send, so it compares with the `at` the queue comes back with. */
+  at: number
+  phase: PendingPhase
+  promptId?: string
+  error?: string
+}
+
+/**
+ * How long a queued row waits for its frame before the row says so. Four throttle windows:
+ * short enough that a stream which has stopped is named quickly, long enough that an
+ * ordinary 250ms coalesce never gets accused.
+ */
+export const PENDING_SETTLE_MS = 4_000
+
+/** Slack between this board's hub-clock estimate and the `at` the hub stamped. */
+const MATCH_SLOP_MS = 5_000
+
+/**
+ * Drop the locally-held rows the snapshot has caught up with: the hub's queue carries the
+ * id it answered with, or — on a hub that answered without one — a prompt with the same
+ * words for the same session, stamped no earlier than the send. A failed row is never
+ * reconciled away: nothing in the queue corresponds to it, and it is the only record the
+ * operator has of what they typed.
+ *
+ * Returns the array it was given when nothing dropped, so a reconcile that changes
+ * nothing cannot re-render the panel.
+ */
+export function reconcilePending(
+  pending: PendingPrompt[],
+  prompts: readonly OperatorPrompt[],
+): PendingPrompt[] {
+  const kept = pending.filter((p) => {
+    if (p.phase === 'failed') return true
+    if (p.promptId !== undefined) return !prompts.some((q) => q.id === p.promptId)
+    return !prompts.some((q) => q.sessionId === p.sessionId && q.text === p.text && q.at >= p.at - MATCH_SLOP_MS)
+  })
+  return kept.length === pending.length ? pending : kept
+}
+
+/** The mark beside a locally-held row, in the same vocabulary the queue's rows use. */
+export function pendingMark(p: PendingPrompt): string {
+  return p.phase === 'failed' ? '✕' : '◌'
+}
+
+/**
+ * What the row states. `queued` says what an `ok` from the hub actually means — the hub
+ * holds the words — and, once the wait outlasts several throttle windows, says that the
+ * frame proving it has not arrived rather than continuing to imply one is due.
+ */
+export function pendingStatusText(p: PendingPrompt, waitedMs: number): string {
+  switch (p.phase) {
+    case 'sending':
+      return 'sending — the hub has not answered yet'
+    case 'queued':
+      return waitedMs >= PENDING_SETTLE_MS
+        ? 'the hub took it; no board frame has carried it back yet'
+        : 'the hub took it — waiting for the next board frame'
+    case 'failed':
+      return 'not sent'
+  }
+}
+
 /**
  * A tool use as a compact chip: the tool's name plus just enough of its target to say
  * what it touched. Paths keep their tail (the informative end); commands truncate.
