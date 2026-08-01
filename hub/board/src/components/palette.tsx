@@ -77,7 +77,10 @@ export function CommandPalette({
               setActive(stepIndex(index, e.key === 'ArrowDown' ? 1 : -1, hits.length))
               return
             }
-            if (e.key === 'Enter') {
+            // An IME fires Enter to COMMIT a candidate, and the browser marks that keydown
+            // as composing. Taking it as a pick threw the camera at whatever row happened
+            // to be highlighted while somebody was still choosing their characters.
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault()
               take(chosen, e.metaKey || e.ctrlKey)
             }
@@ -115,7 +118,9 @@ export function CommandPalette({
               {metaKeyLabel()}⏎ opens {chosen.label}'s panel with the caret in the composer
             </span>
           )}
-          {!control && <span className="palette-foot-tier">view-only link: opening a node shows its facts, not its conversation</span>}
+          {tier.kind === 'view' && (
+          <span className="palette-foot-tier">view-only link: opening a node shows its facts, not its conversation</span>
+        )}
           {/* A palette that holds more than it shows has to say so, or the twelfth row
               reads as the last thing on the board. */}
           {hits.length === PALETTE_ROWS && <span className="palette-more">first {PALETTE_ROWS} — type to narrow</span>}
