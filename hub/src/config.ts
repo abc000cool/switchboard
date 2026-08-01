@@ -57,6 +57,8 @@ export type HubConfig = {
   repoKey: string
   dataDir: string
   walPath: string
+  /** Path to the enrolment secret, created at startup so init can find it. */
+  joinKeyFile: string
   clonePath: string
   boardKey: string
   /** HMAC secret behind per-session MCP keys (identity.ts). Never leaves the process. */
@@ -93,6 +95,17 @@ export function repoKeyFrom(remote: string): string {
  * call site that compares against it. Regenerating costs a stale projector URL;
  * keeping the blank costs the gate.
  */
+/**
+ * Create the join key if it is absent and return its path. The VALUE is not held in
+ * config: clones.ts re-reads the file on every enrolment so `join-key --rotate` lands
+ * on a running hub. Creating it here is what lets `switchboard init` on the hub
+ * machine enrol the first clone without anyone typing a key.
+ */
+export function ensureJoinKeyFile(dataDir: string): string {
+  loadOrCreateSecret(dataDir, 'join.key')
+  return path.join(dataDir, 'join.key')
+}
+
 export function loadOrCreateSecret(dataDir: string, file: string): string {
   const keyPath = path.join(dataDir, file)
   if (fs.existsSync(keyPath)) {
@@ -161,9 +174,12 @@ export function loadConfig(argv: string[]): HubConfig {
     clonePath: path.join(dataDir, 'repo'),
     boardKey: loadOrCreateSecret(dataDir, 'board.key'),
     sessionSecret: loadOrCreateSecret(dataDir, 'session.key'),
-    // The join key itself is deliberately NOT read here: clones.ts reads it from disk on
-    // every enrolment attempt, so `switchboard-hub join-key --rotate` lands on a running
-    // hub the way `operator add` does.
+    joinKeyFile: ensureJoinKeyFile(dataDir),
+    // The join key's VALUE is deliberately not read here — clones.ts re-reads it from
+    // disk on every enrolment so `join-key --rotate` lands on a running hub. But the
+    // file is created now, because `switchboard init` on the hub machine looks for it
+    // to enrol the first clone without anyone typing a key, and a hub that never wrote
+    // one turned that documented path into a confusing refusal.
     legacyCloneUpgrade: !argv.includes('--no-legacy-upgrade') && process.env.SWITCHBOARD_NO_LEGACY_UPGRADE !== '1',
   }
 }
