@@ -5,6 +5,8 @@
 // (docs/AUTH.md). A 401 is not special here: it comes back as a status like any
 // other, and the caller treats it exactly as it treats an unreachable hub.
 
+import http from 'node:http'
+
 import { PROTOCOL_VERSION } from './wire.ts'
 
 export const HUB_TIMEOUT_MS = 2500
@@ -38,11 +40,78 @@ function headers(token?: string): Record<string, string> {
   }
 }
 
-function upgradeHeaders(res: Response): { cloneToken?: string; cloneId?: string } {
-  const token = res.headers.get(CLONE_TOKEN_HEADER)
-  if (typeof token !== 'string' || token.length === 0) return {}
-  const id = res.headers.get(CLONE_ID_HEADER)
-  return { cloneToken: token, ...(typeof id === 'string' && id.length > 0 ? { cloneId: id } : {}) }
+/** Node lowercases incoming header names; a repeated header arrives as an array. */
+function headerValue(headers: http.IncomingHttpHeaders, name: string): string | null {
+  const raw = headers[name.toLowerCase()]
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function upgradeHeaders(headers: http.IncomingHttpHeaders): { cloneToken?: string; cloneId?: string } {
+  const token = headerValue(headers, CLONE_TOKEN_HEADER)
+  if (token === null) return {}
+  const id = headerValue(headers, CLONE_ID_HEADER)
+  return { cloneToken: token, ...(id !== null ? { cloneId: id } : {}) }
+}
+
+type RawReply = { status: number; headers: http.IncomingHttpHeaders; text: string }
+
+/**
+ * One POST over `node:http`, resolving null for every transport failure.
+ *
+ * Deliberately not `fetch`: a hook is a cold process that makes exactly one request
+ * and exits, and the first `fetch` in a fresh Node bootstraps undici before any bytes
+ * move — measured at ~14ms here against ~2ms for this path, while the hub's own
+ * decision costs well under a millisecond. Every hook an agent triggers paid that
+ * bootstrap, twice per gated edit, to talk to a server on loopback.
+ *
+ * `https` is loaded only when a hub is actually addressed over it, so the common
+ * LAN case does not pay for TLS module init either.
+ */
+async function postOnce(
+  url: URL,
+  payload: string,
+  headerBag: Record<string, string>,
+  timeoutMs: number,
+): Promise<RawReply | null> {
+  const isTls = url.protocol === 'https:'
+  const agent = isTls ? ((await import('node:https')).default as unknown as typeof http) : http
+  return await new Promise<RawReply | null>((resolve) => {
+    let settled = false
+    const done = (value: RawReply | null): void => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const req = agent.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port === '' ? (isTls ? 443 : 80) : Number(url.port),
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers: { ...headerBag, 'Content-Length': String(Buffer.byteLength(payload)) },
+      },
+      (res) => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => (text += chunk))
+        res.on('end', () => done({ status: res.statusCode ?? 0, headers: res.headers, text }))
+        res.on('error', () => done(null))
+      },
+    )
+    // A hub that accepts the connection and then goes quiet must not hold the hook open
+    // past its platform timeout, so the deadline covers the whole exchange rather than
+    // only the connect. `destroy()` is not guaranteed to raise 'error', so the timeout
+    // settles the promise itself: the worst failure this file can have is not slowness
+    // but a hook that never returns, and every tool call would pay it.
+    req.setTimeout(timeoutMs, () => {
+      req.destroy()
+      done(null)
+    })
+    req.on('error', () => done(null))
+    req.end(payload)
+  })
 }
 
 /**
@@ -61,19 +130,16 @@ export async function hubPostRaw<T>(
   token?: string,
 ): Promise<HubHttpReply<T> | null> {
   try {
-    const res = await fetch(`${hubUrl.replace(/\/$/, '')}${pathName}`, {
-      method: 'POST',
-      headers: headers(token),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+    const url = new URL(`${hubUrl.replace(/\/$/, '')}${pathName}`)
+    const reply = await postOnce(url, JSON.stringify(body), headers(token), timeoutMs)
+    if (reply === null) return null
     let parsed: T | null = null
     try {
-      parsed = (await res.json()) as T
+      parsed = JSON.parse(reply.text) as T
     } catch {
       parsed = null
     }
-    return { status: res.status, body: parsed, ...upgradeHeaders(res) }
+    return { status: reply.status, body: parsed, ...upgradeHeaders(reply.headers) }
   } catch {
     return null
   }

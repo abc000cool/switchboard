@@ -121,11 +121,14 @@ function headSha(root) {
   const r = git(root, "rev-parse", "HEAD");
   return r.ok ? r.out : null;
 }
-function remoteLiveExists(root, liveBranch) {
-  return git(root, "rev-parse", "--verify", "--quiet", `origin/${liveBranch}`).ok;
+function headShaAndBranch(root) {
+  const r = git(root, "rev-parse", "HEAD", "--abbrev-ref", "HEAD");
+  if (!r.ok) return null;
+  const [sha, branch] = r.out.split("\n");
+  if (!sha || !branch) return null;
+  return { sha, branch };
 }
 function mergeBaseWithLive(root, liveBranch) {
-  if (!remoteLiveExists(root, liveBranch)) return null;
   const r = git(root, "merge-base", "HEAD", `origin/${liveBranch}`);
   return r.ok ? r.out : null;
 }
@@ -151,28 +154,34 @@ function stagedFiles(root) {
   if (!r.ok || r.out === "") return [];
   return r.out.split("\0").filter((s) => s.length > 0);
 }
-function hasStagedChanges(root) {
-  const r = spawnSync("git", ["diff", "--cached", "--quiet"], { cwd: root, timeout: 15e3 });
-  return r.status === 1;
-}
-function stagedRenames(root) {
-  const r = spawnSync("git", ["status", "--porcelain", "-z"], { cwd: root, encoding: "utf8", timeout: 15e3 });
-  if (r.error || r.status !== 0 || !r.stdout) return [];
-  const tokens = r.stdout.split("\0");
+function stagedSummary(root) {
+  const empty = { files: [], renames: [] };
+  const r = git(root, "diff", "--cached", "--name-status", "-z", "--find-renames");
+  if (!r.ok || r.out === "") return empty;
+  const tokens = r.out.split("\0").filter((s) => s.length > 0);
+  const files = [];
   const renames = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const x = entry[0];
-    const to = entry.slice(3);
-    if (x === "R" || x === "C") {
-      const from = tokens[i + 1];
-      i++;
-      if (from) renames.push({ from, to });
+  for (let i = 0; i < tokens.length; i += 1) {
+    const status = tokens[i];
+    const isPair = status.startsWith("R") || status.startsWith("C");
+    const from = tokens[i + 1];
+    if (from === void 0) break;
+    if (isPair) {
+      const to = tokens[i + 2];
+      if (to === void 0) break;
+      renames.push({ from, to });
+      files.push(to);
+      i += 2;
+    } else {
+      files.push(from);
+      i += 1;
     }
   }
-  return renames;
+  return { files, renames };
 }
+
+// src/hub.ts
+import http from "node:http";
 
 // src/wire.ts
 var PROTOCOL_VERSION = 2;
@@ -188,27 +197,64 @@ function headers(token) {
     ...token !== void 0 && token.length > 0 ? { Authorization: `Bearer ${token}` } : {}
   };
 }
-function upgradeHeaders(res) {
-  const token = res.headers.get(CLONE_TOKEN_HEADER);
-  if (typeof token !== "string" || token.length === 0) return {};
-  const id = res.headers.get(CLONE_ID_HEADER);
-  return { cloneToken: token, ...typeof id === "string" && id.length > 0 ? { cloneId: id } : {} };
+function headerValue(headers2, name) {
+  const raw = headers2[name.toLowerCase()];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+function upgradeHeaders(headers2) {
+  const token = headerValue(headers2, CLONE_TOKEN_HEADER);
+  if (token === null) return {};
+  const id = headerValue(headers2, CLONE_ID_HEADER);
+  return { cloneToken: token, ...id !== null ? { cloneId: id } : {} };
+}
+async function postOnce(url, payload, headerBag, timeoutMs) {
+  const isTls = url.protocol === "https:";
+  const agent = isTls ? (await import("node:https")).default : http;
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = agent.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port === "" ? isTls ? 443 : 80 : Number(url.port),
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: { ...headerBag, "Content-Length": String(Buffer.byteLength(payload)) }
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => text += chunk);
+        res.on("end", () => done({ status: res.statusCode ?? 0, headers: res.headers, text }));
+        res.on("error", () => done(null));
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done(null);
+    });
+    req.on("error", () => done(null));
+    req.end(payload);
+  });
 }
 async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS, token) {
   try {
-    const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
-      method: "POST",
-      headers: headers(token),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    const url = new URL(`${hubUrl.replace(/\/$/, "")}${pathName}`);
+    const reply = await postOnce(url, JSON.stringify(body), headers(token), timeoutMs);
+    if (reply === null) return null;
     let parsed = null;
     try {
-      parsed = await res.json();
+      parsed = JSON.parse(reply.text);
     } catch {
       parsed = null;
     }
-    return { status: res.status, body: parsed, ...upgradeHeaders(res) };
+    return { status: reply.status, body: parsed, ...upgradeHeaders(reply.headers) };
   } catch {
     return null;
   }
@@ -1510,16 +1556,14 @@ function bashExitCode(toolResponse) {
 }
 function microCommit(root, sessionId, toolName, relPath) {
   if (!git(root, "add", "--", relPath).ok) return {};
-  if (!hasStagedChanges(root)) return {};
-  const renames = stagedRenames(root);
-  const files = stagedFiles(root);
+  const { files, renames } = stagedSummary(root);
+  if (files.length === 0) return {};
   const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`;
   if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
-  const sha = headSha(root);
-  const branch = currentBranch(root);
-  if (sha === null || branch === null) return {};
+  const head = headShaAndBranch(root);
+  if (head === null) return {};
   return {
-    commit: { sha, files, branch },
+    commit: { sha: head.sha, files, branch: head.branch },
     ...renames.length > 0 ? { renames } : {}
   };
 }
@@ -1534,16 +1578,14 @@ function microCommitSweep(root, sessionId) {
   const status = git(root, "status", "--porcelain", "-z");
   if (!status.ok || status.out === "") return {};
   if (!git(root, "add", "-A").ok) return {};
-  if (!hasStagedChanges(root)) return {};
-  const renames = stagedRenames(root);
-  const files = stagedFiles(root);
+  const { files, renames } = stagedSummary(root);
+  if (files.length === 0) return {};
   const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`;
   if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
-  const sha = headSha(root);
-  const branch = currentBranch(root);
-  if (sha === null || branch === null) return {};
+  const head = headShaAndBranch(root);
+  if (head === null) return {};
   return {
-    commit: { sha, files, branch },
+    commit: { sha: head.sha, files, branch: head.branch },
     ...renames.length > 0 ? { renames } : {}
   };
 }
