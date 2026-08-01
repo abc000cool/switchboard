@@ -1879,6 +1879,17 @@ input[type='text']:focus {
   color: var(--accent);
 }
 
+/* What the resumer daemon reported about the run (MULTIPLAYER §7): its sentence, wrapped
+   as it was written, sitting under the status it explains. */
+.prompt-detail {
+  font-size: 16px;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-left: 2px solid var(--border);
+  padding-left: 8px;
+}
+
 .jump-newest {
   position: absolute;
   right: 14px;
@@ -1963,6 +1974,45 @@ input[type='text']:focus {
   text-transform: uppercase;
   color: var(--ink-3);
   margin-bottom: 8px;
+}
+
+/* a resume in flight, and the control that stops it (MULTIPLAYER §8) */
+
+/* Warm, not alarm: a running resume is work happening, not a fault. The alarm colour is
+   inside, on the confirm — that is the destructive half. */
+.drawer-resume {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  border-left: 3px solid var(--warm);
+  background: rgba(251, 191, 36, 0.07);
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 16px;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+
+.drawer-resume.cancelling {
+  border-left-color: var(--accent);
+  background: rgba(167, 139, 250, 0.08);
+}
+
+.drawer-resume-head {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+}
+
+.resume-mark {
+  color: var(--warm);
+  font-size: 16px;
+  flex: 0 0 auto;
+}
+
+.drawer-resume.cancelling .resume-mark {
+  color: var(--accent);
 }
 
 /* an ended session: stated, with the resume command, never a dead composer */

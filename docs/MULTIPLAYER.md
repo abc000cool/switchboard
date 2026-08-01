@@ -329,9 +329,10 @@ type ResumeJob = {
   transcript tail advanced on the same file rather than starting a new one). If a
   version forks instead, the daemon reports `resumedSessionId` and the hub gets a
   second session row; nothing merges the two histories.
-- **No cancel.** Once a resume is running, the only way to stop it is
-  `switchboard serve --stop`, which stops the daemon and the run with it. There is
-  no board button for it, and `/v1/ops` `cancel` still means cancel-a-task.
+- **Cancel: §8 now covers the running resume.** `/v1/ops` `cancel` still means
+  cancel-a-task; stopping a resume is `POST /v1/ops/resume/cancel`, and it reaches the
+  daemon on the poll it was already making. `switchboard serve --stop` remains the way
+  to stop the daemon itself.
 - **One clone, one prompt at a time.** Two prompts for two ended sessions in the
   same clone run in sequence, not in parallel; the second waits behind the first.
 
@@ -453,3 +454,52 @@ Covered by `hub/test/board.test.ts` (elision, control-character stripping, the
 board-side cap, the rendered disclosure, and that a hostile excerpt is escaped)
 and by `hub/board/test/drawer-live.mjs`, which reports the end-to-end disclosure
 as a **stated skip** until the two halves above land.
+
+## 8. Cancelling a resume (contract)
+
+An operator who wakes a session must be able to stop it. Today only `switchboard
+serve --stop`, typed on that machine, ends a running resume — which is the one
+machine the operator may not be sitting at.
+
+- **`POST /v1/ops/resume/cancel { sessionId }`**, control tier. Refuses factually
+  when that clone is not running the named session.
+- The hub marks the prompt's resume state `cancelling` and returns
+  `cancel: { sessionId }` on that clone's **next resumer poll** — the daemon is
+  already polling, so no new channel and no inbound connection to a laptop.
+- The daemon kills its child (SIGTERM, then SIGKILL after a grace period), and
+  reports `state: 'cancelled'` through the ordinary report path.
+- The hub records the outcome and appends an activity entry naming the operator,
+  exactly as `finished` and `failed` do.
+
+Wire deltas: `ResumerResponse` gains `cancel?: { sessionId: string }`;
+`ResumeReport['state']` gains `'cancelled'`; `OperatorPrompt.resume.state` gains
+`'cancelling' | 'cancelled'`.
+
+Deliberately not built: cancelling a *live* session's turn. A prompt already
+delivered to a running agent is that agent's instruction, and yanking it midway
+is the kind of half-applied edit the lease model exists to avoid.
+
+### A clone that goes quiet (hub half, as built)
+
+The cancel has no way to reach a daemon that never polls again, and the hub cannot
+open one: there is no inbound path to that laptop, by design. So the state is bounded
+at both ends rather than hoped away.
+
+- **Before the mark.** The cancel is refused unless the session's own clone has beaten
+  inside the §7 liveness window (3 missed polls) *and* its beat says it is resuming that
+  session. A clone that is already quiet is refused with that fact and nothing is
+  written, so the common case never enters `cancelling` at all.
+- **After the mark.** `cancelling` rides every poll until the daemon's report clears it,
+  so a response lost on the wire costs one poll rather than the cancel. Meanwhile no new
+  resume job is handed out for a session with a cancel in flight — the daemon is never
+  told to start and stop the same session in one breath.
+- **If it goes quiet in between.** A sweep on the hub's existing 5s timer resolves any
+  prompt that has sat `cancelling` for a full liveness window while its clone stopped
+  beating. It records `failed`, not `cancelled`: what the hub observed is that the run
+  did not complete in its sight and the cancel was never collected, and the detail says
+  exactly that — whether the run stopped is not something this hub can know. The grace is
+  measured from the mark, so a hub restart (which empties the in-memory resumer registry)
+  gives the daemon a full window to beat again before its cancel is written off.
+
+The prompt therefore always leaves `cancelling`: by the daemon's `cancelled` report, or
+by the sweep. It never rests there.

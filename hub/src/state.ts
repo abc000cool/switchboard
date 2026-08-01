@@ -14,7 +14,7 @@ import type {
   MachineToken,
   Notice,
   OperatorPrompt,
-  ResumeOutcome,
+  ResumeState,
   ScopeLease,
   Session,
   SyncEvent,
@@ -275,28 +275,40 @@ const mutators = {
    * What the clone's resident resumer reported about a prompt it was handed
    * (docs/MULTIPLAYER.md §7). Separate from `prompt.delivered` because delivery and
    * outcome are separate facts here: the hand-off is what marks it delivered, and the
-   * run's result arrives one or more polls later — 'started' first, then 'finished' or
-   * 'failed'. The latest report wins; a prompt with no report is one whose daemon has
-   * not answered yet.
+   * run's result arrives one or more polls later — 'started' first, then 'finished',
+   * 'failed' or 'cancelled'. The latest report wins; a prompt with no report is one whose
+   * daemon has not answered yet.
+   *
+   * It also carries the one state the hub authors itself, `cancelling` (§8): the kind is
+   * unchanged rather than renamed because a rename would make every WAL line an older hub
+   * wrote replay into nothing.
+   *
+   * `cancelledBy` is sticky. It is set once, by the cancel request, and a later report
+   * that omits it keeps the existing value — so the outcome entry can still name who
+   * stopped the run. Reading the prior value is deterministic (it is state, not a clock),
+   * so replay lands on the same record.
    */
   'prompt.resumeOutcome': (
     s: HubState,
-    p: { promptIds: string[]; state: ResumeOutcome; detail?: string; at: number },
+    p: { promptIds: string[]; state: ResumeState; detail?: string; at: number; cancelledBy?: string },
   ) => {
     const ids = new Set(p.promptIds)
     for (const prompt of s.prompts) {
       if (!ids.has(prompt.id)) continue
-      prompt.resume = { state: p.state, at: p.at, ...(p.detail !== undefined ? { detail: p.detail } : {}) }
+      const cancelledBy = p.cancelledBy ?? prompt.resume?.cancelledBy
+      prompt.resume = {
+        state: p.state,
+        at: p.at,
+        ...(p.detail !== undefined ? { detail: p.detail } : {}),
+        ...(cancelledBy !== undefined ? { cancelledBy } : {}),
+      }
     }
   },
 
-  // LEGACY (docs/AUTH.md §Compatibility). Nothing in src writes this any more: clone
-  // tokens live hashed in the data dir (clones.ts), never in HubState and so never in a
-  // WAL line. The mutator stays because WAL replay of an older hub's log runs through
-  // it, and `machineToken.remove` is how the legacy exchange retires each raw value.
-  'machineToken.add': (s: HubState, p: { token: MachineToken }) => {
-    s.machineTokens[p.token.token] = p.token
-  },
+  // LEGACY (docs/AUTH.md §Compatibility). `machineToken.add` is NOT here — it is
+  // replay-only (see replayOnlyMutators below), because the record it writes is a RAW
+  // token. Removal stays a live mutation: it is how upgrade.ts retires each surviving
+  // value, and retiring one is the only thing left that should ever touch this map.
   'machineToken.remove': (s: HubState, p: { token: string }) => {
     delete s.machineTokens[p.token]
   },
@@ -330,8 +342,29 @@ const mutators = {
   },
 } satisfies Record<string, (s: HubState, p: any) => void>
 
+/**
+ * Mutators that exist for REPLAY ALONE: kinds that appear in WAL logs older hubs wrote,
+ * applied so those logs still rebuild the same state, and writable by nothing.
+ *
+ * They live outside `mutators` on purpose, because that is what enforces it: `MutationKind`
+ * is `keyof typeof mutators`, so `store.mutate('machineToken.add', …)` is a type error
+ * rather than a convention. The one member is the pre-auth machine-token record, which
+ * held a RAW secret in HubState and therefore in every WAL line (types.ts MachineToken
+ * carries the note on when the whole family can be deleted).
+ */
+const replayOnlyMutators = {
+  'machineToken.add': (s: HubState, p: { token: MachineToken }) => {
+    s.machineTokens[p.token.token] = p.token
+  },
+} satisfies Record<string, (s: HubState, p: any) => void>
+
 export type MutationKind = keyof typeof mutators
 export type MutationPayload<K extends MutationKind> = Parameters<(typeof mutators)[K]>[1]
+
+/** Every kind a live mutation may use. Exported so a test can assert what is NOT in it. */
+export const MUTATION_KINDS: readonly string[] = Object.keys(mutators)
+/** Kinds a WAL may still carry that nothing may write again. */
+export const REPLAY_ONLY_KINDS: readonly string[] = Object.keys(replayOnlyMutators)
 
 export class Store {
   state: HubState
@@ -353,9 +386,15 @@ export class Store {
     for (const sub of this.subscribers) sub(this.state.rev)
   }
 
-  /** Replay path: apply a WAL entry without re-appending or notifying. */
+  /**
+   * Replay path: apply a WAL entry without re-appending or notifying. Replay-only kinds
+   * are resolved here and nowhere else, which is what keeps a pre-auth log replaying to
+   * the state it built while leaving no way to write one of those lines again.
+   */
   applyReplay(entry: WalEntry): void {
-    const fn = (mutators as Record<string, Mutator>)[entry.kind]
+    const fn =
+      (mutators as Record<string, Mutator>)[entry.kind] ??
+      (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
     if (!fn) return // unknown kind from a future/older version: skip, state stays consistent
     ;(fn as (s: HubState, p: unknown) => void)(this.state, entry.payload)
     this.state.rev = entry.rev

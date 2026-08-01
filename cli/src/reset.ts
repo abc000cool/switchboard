@@ -23,6 +23,105 @@ import {
   writeLocal,
 } from './files.ts'
 import { currentBranch, git } from './git.ts'
+import { GITIGNORE_LINES } from './init.ts'
+
+/**
+ * The files `switchboard init` itself installs. A freshly-installed clone has all
+ * of them uncommitted, and reset clears per-clone state only — local.json,
+ * cache.json, the pidfiles, the local switchboard/* branches — so it never reads,
+ * writes or deletes any of these. The dirty-tree refusal exists to protect a
+ * human's uncommitted WORK from a command that moves the branch out from under
+ * it; counting the installer's own output as that work made the recovery command
+ * unusable at exactly the moment a fresh install might need it.
+ */
+const INSTALLED_FILES = ['.claude/settings.json', '.mcp.json', 'CLAUDE.md']
+
+export function isInstalledPath(p: string): boolean {
+  return p === '.switchboard' || p.startsWith('.switchboard/') || INSTALLED_FILES.includes(p)
+}
+
+const GITIGNORE = '.gitignore'
+
+function lineSet(text: string): Set<string> {
+  return new Set(
+    text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0),
+  )
+}
+
+/**
+ * `.gitignore` is the one install file `init` only APPENDS to — the rest of it is
+ * the repo's own, and a human's uncommitted edit to it has to keep stopping a
+ * reset. So it counts as switchboard's only when every line that differs from the
+ * committed version is one of the entries init adds. An unreadable file or a git
+ * that will not answer is treated as the human's, which is the refusing side.
+ */
+function gitignoreIsOnlyOurs(root: string): boolean {
+  let now: Set<string>
+  try {
+    now = lineSet(readFileSync(path.join(root, GITIGNORE), 'utf8'))
+  } catch {
+    return false
+  }
+  const committed = git(root, 'show', `HEAD:${GITIGNORE}`)
+  // No committed .gitignore (a fresh repo, or one where init created the file):
+  // every line in it has to be one of ours.
+  const head = committed.ok ? lineSet(committed.out) : new Set<string>()
+  for (const line of now) if (!head.has(line) && !GITIGNORE_LINES.includes(line)) return false
+  for (const line of head) if (!now.has(line)) return false
+  return true
+}
+
+export type StatusEntry = { status: string; path: string; from?: string }
+
+/**
+ * `git status --porcelain -z` into entries. NUL-delimited rather than line-based
+ * because a path with a space, a quote or a newline in it is a path git will
+ * quote in the line format and hand over verbatim here; a rename's source is the
+ * NEXT token, not part of the entry (the same shape serve.ts parses).
+ */
+export function parsePorcelainZ(out: string): StatusEntry[] {
+  const tokens = out.split('\0').filter((t) => t.length > 0)
+  const entries: StatusEntry[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]
+    if (entry === undefined || entry.length < 4) continue
+    const status = entry.slice(0, 2)
+    const to = entry.slice(3)
+    if (entry[0] === 'R' || entry[0] === 'C') {
+      const from = tokens[++i]
+      entries.push(from === undefined ? { status, path: to } : { status, path: to, from })
+    } else {
+      entries.push({ status, path: to })
+    }
+  }
+  return entries
+}
+
+/**
+ * Split a dirty tree into switchboard's own installed files and everything else.
+ * A rename counts as switchboard's only when BOTH ends are — moving CLAUDE.md
+ * somewhere else is a human's edit to a human's file, whoever wrote it first.
+ */
+export function splitStatusEntries(
+  entries: StatusEntry[],
+  gitignoreIsOurs: (path: string) => boolean = () => false,
+): { own: StatusEntry[]; foreign: StatusEntry[] } {
+  const own: StatusEntry[] = []
+  const foreign: StatusEntry[] = []
+  for (const e of entries) {
+    const installed = isInstalledPath(e.path) && (e.from === undefined || isInstalledPath(e.from))
+    const mine = installed || (e.path === GITIGNORE && e.from === undefined && gitignoreIsOurs(e.path))
+    ;(mine ? own : foreign).push(e)
+  }
+  return { own, foreign }
+}
+
+function describeEntry(e: StatusEntry): string {
+  return e.from === undefined ? `${e.status} ${e.path}` : `${e.status} ${e.from} -> ${e.path}`
+}
 
 const CONFIRM_PROMPT =
   'reset clears this clone\'s .switchboard/local.json (keeping its enrolment) and cache.json,\n' +
@@ -87,17 +186,36 @@ export async function runReset(args: {
     return 1
   }
 
-  const status = git(root, 'status', '--porcelain')
-  if (!status.ok) {
+  // spawnSync rather than git(), which trims: a porcelain entry's status field is
+  // two columns wide and the first is a space for an unstaged edit, so trimming
+  // the stream shifts the very first path by a character (serve.ts's
+  // dirtyTrackedPaths takes the same route for the same reason).
+  //
+  // --untracked-files=all: a wholly untracked directory is otherwise reported as
+  // the directory (`?? .claude/`), which cannot be classified — `.claude/` holds
+  // switchboard's settings.json and whatever else the human keeps there.
+  const status = spawnSync('git', ['status', '--porcelain', '-z', '--untracked-files=all'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  if (status.error || status.status !== 0) {
     console.error('git status failed here; reset needs a readable working tree and changed nothing')
     return 1
   }
-  if (status.out !== '') {
-    const lines = status.out.split('\n')
+  const { own, foreign } = splitStatusEntries(parsePorcelainZ(status.stdout ?? ''), () => gitignoreIsOnlyOurs(root))
+  if (foreign.length > 0) {
     console.error('the working tree has uncommitted changes, so reset stopped before touching anything:')
-    for (const l of lines.slice(0, 10)) console.error(`  ${l}`)
-    if (lines.length > 10) console.error(`  ...and ${lines.length - 10} more`)
+    for (const e of foreign.slice(0, 10)) console.error(`  ${describeEntry(e)}`)
+    if (foreign.length > 10) console.error(`  ...and ${foreign.length - 10} more`)
     console.error('commit or discard them, then run reset again')
+    if (own.length > 0) {
+      // Naming them separately matters: "commit or discard them" is the wrong
+      // advice for files reset does not touch and never blocked on.
+      console.error(
+        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(', ')}${own.length > 5 ? `, and ${own.length - 5} more` : ''}); reset leaves those alone and they are not what stopped it`,
+      )
+    }
     return 1
   }
 
@@ -108,6 +226,12 @@ export async function runReset(args: {
   }
 
   const problems: string[] = []
+
+  if (own.length > 0) {
+    const shown = own.map((e) => e.path).slice(0, 5).join(', ')
+    const more = own.length > 5 ? `, and ${own.length - 5} more` : ''
+    console.log(`uncommitted switchboard install files left alone (${shown}${more})`)
+  }
 
   const heartbeatPid = killPidFile(heartbeatPidPath(root))
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : 'no heartbeat pidfile')

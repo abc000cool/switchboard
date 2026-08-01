@@ -110,14 +110,89 @@ export function mergeTurns(existing: TranscriptTurn[], incoming: TranscriptTurn[
 }
 
 /** This session's slice of the hub's prompt queue, oldest first — the panel's order. */
-export function promptsFor(prompts: OperatorPrompt[], sessionId: string): OperatorPrompt[] {
+export function promptsFor(prompts: readonly OperatorPrompt[], sessionId: string): OperatorPrompt[] {
   return prompts.filter((p) => p.sessionId === sessionId).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
 }
 
 /** What the panel states beside a prompt row: queue position or the delivery that happened. */
 export function promptStatusText(p: OperatorPrompt): string {
   if (!p.delivered) return 'pending — delivers at the next hook'
-  return p.deliveredVia === 'stop_block' ? 'delivered at a turn boundary' : 'delivered as context'
+  if (p.deliveredVia === 'stop_block') return 'delivered at a turn boundary'
+  if (p.deliveredVia !== 'resume') return 'delivered as context'
+  // Delivered via the resident resumer (§7). It is marked delivered at HAND-OFF, so
+  // "delivered" here says the daemon has the words — not that the run has happened.
+  const resume = p.resume
+  if (resume === undefined) return 'handed to switchboard serve — no report yet'
+  switch (resume.state) {
+    case 'started':
+      return 'running under claude --resume'
+    case 'finished':
+      return 'the resumed run finished'
+    case 'failed':
+      return 'the resumed run failed'
+    case 'cancelling':
+      return 'cancelling — the daemon has not reported the kill yet'
+    case 'cancelled':
+      return 'the resumed run was cancelled'
+    default:
+      // Unreachable by the type, kept for the wire: `resume.state` arrives as JSON from a
+      // hub that may be newer than this bundle, and a blank status is worse than a plain one.
+      return `the daemon reported ${String(resume.state)}`
+  }
+}
+
+/**
+ * The mark beside a prompt row. State is never carried by color alone on this board
+ * (board.css), so each phase gets its own shape: queued, handed over/running, done,
+ * and stopped-or-failed.
+ */
+export function promptMark(p: OperatorPrompt): string {
+  if (!p.delivered) return '◌'
+  if (p.deliveredVia !== 'resume') return '✓'
+  const state = p.resume?.state
+  if (state === undefined || state === 'started' || state === 'cancelling') return '⟳'
+  return state === 'finished' ? '✓' : '✕'
+}
+
+/**
+ * The daemon's own account of a resumed run. Cleaned and re-capped like any other string
+ * that came off another machine — the panel is the last boundary before a browser.
+ */
+export function promptDetailText(p: OperatorPrompt): string | null {
+  const detail = p.resume?.detail
+  if (typeof detail !== 'string') return null
+  const cleaned = excerptText(detail)
+  return cleaned === '' ? null : cleaned
+}
+
+/**
+ * Whether the drawer offers to stop a resume, and whether one is already being stopped
+ * (MULTIPLAYER §8). `started` distinguishes a run the daemon has reported from one it has
+ * only been handed: §7 keeps those apart, and so does the panel.
+ *
+ * A prompt handed over and never reported on stays cancellable rather than aging out —
+ * a daemon that died mid-resume leaves exactly that, and nothing board-side can tell it
+ * from a slow run. The hub refuses factually when that clone is not running the session,
+ * which is the honest answer to the ambiguity rather than a guess dressed as one.
+ */
+export type ResumeControlState =
+  | { kind: 'none' }
+  | { kind: 'cancellable'; prompt: OperatorPrompt; started: boolean }
+  | { kind: 'cancelling'; prompt: OperatorPrompt }
+
+export function resumeControlState(prompts: readonly OperatorPrompt[]): ResumeControlState {
+  // Newest first: one clone runs one resume at a time (§7), so the newest prompt still in
+  // flight is the one a cancel would reach.
+  const newestFirst = [...prompts].sort((a, b) => b.at - a.at || b.id.localeCompare(a.id))
+  for (const p of newestFirst) {
+    if (!p.delivered || p.deliveredVia !== 'resume') continue
+    const state = p.resume?.state
+    if (state === 'cancelling') return { kind: 'cancelling', prompt: p }
+    if (state === undefined || state === 'started') {
+      return { kind: 'cancellable', prompt: p, started: state === 'started' }
+    }
+  }
+  return { kind: 'none' }
 }
 
 /**

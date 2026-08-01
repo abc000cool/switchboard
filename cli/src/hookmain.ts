@@ -25,6 +25,7 @@ import {
   readCache,
   readConfig,
   readLocal,
+  servePidPath,
   transcriptLockPath,
   writeCache,
   writeLocal,
@@ -47,13 +48,19 @@ import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
+import { runServe } from './serve.ts'
 import {
   cloneNotEnrolled,
   commitBlockedByLeases,
   mcpRegistrationIncomplete,
   mcpToolsFromNextSession,
 } from './strings.ts'
-import { tailTranscriptFile, TRANSCRIPT_BATCH_MAX, TRANSCRIPT_PENDING_MAX } from './transcript.ts'
+import {
+  readTranscriptDetail,
+  tailTranscriptFile,
+  TRANSCRIPT_BATCH_MAX,
+  TRANSCRIPT_PENDING_MAX,
+} from './transcript.ts'
 import type { TailState } from './transcript.ts'
 import type {
   HookResponse,
@@ -443,6 +450,36 @@ function startHeartbeat(root: string, sessionId: string): void {
 }
 
 /**
+ * The clone's resident resumer (`switchboard serve`, docs/MULTIPLAYER.md §7),
+ * brought up the way the heartbeat daemon is: one detached spawn that nothing
+ * waits on. Without it a clone goes dark the moment its session ends — the board
+ * can only offer to wake a session whose machine has a daemon resident, and until
+ * now nothing but a human typing the command ever started one.
+ *
+ * Unlike the heartbeat there is one per CLONE, not one per session, so a live
+ * daemon is left exactly as it is: its pidfile is the same guard `switchboard
+ * serve` itself uses, and the daemon that loses the pidfile stops itself.
+ *
+ * Two conditions skip it entirely, because in both the daemon has nothing it
+ * could do: an unenrolled clone (its only job is an authenticated poll, so it
+ * would spin collecting 401s) and `"resume": false` in the repo config.
+ */
+function startResumer(root: string, config: SwitchboardConfig, local: LocalState): void {
+  if (config.resume === false) return
+  if (typeof local.cloneToken !== 'string' || local.cloneToken.length === 0) return
+  const pidFile = servePidPath(root)
+  const running = readPid(pidFile)
+  if (running !== null && pidAlive(running)) return
+  // A pidfile whose process is gone belongs to a crashed daemon; `serve` takes it
+  // over on its own, and clearing it here keeps the guard above honest meanwhile.
+  rmSync(pidFile, { force: true })
+  // The daemon writes the pidfile itself once it is up (serve.ts): if two session
+  // starts race, both spawns reach the same check and the loser reports the
+  // winner's pid and exits, which leaves exactly one daemon and one pidfile.
+  spawnDetachedHook(root, ['serve'])
+}
+
+/**
  * MCP availability for THIS session.
  *
  * 'project' is the primary path: `switchboard init` commits a project-scope
@@ -499,6 +536,7 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
 
   installPreCommitGuard(root)
   startHeartbeat(root, sessionId)
+  startResumer(root, config, local)
   const mcp = ensureMcpRegistered(root, config, local)
 
   const now = Date.now()
@@ -922,7 +960,11 @@ async function runTranscriptPump(root: string, config: SwitchboardConfig): Promi
       tail.offset = seed.offset
       tail.seq = seed.seq
     }
-    const tailed = tailTranscriptFile(file, tail, root, Date.now())
+    // `"transcriptDetail": "verbose"` (docs/MULTIPLAYER.md §2 addendum) is the one
+    // thing that changes what a projected tool use carries. Anything else in that
+    // field — a typo, an old value, nothing at all — is `summary`.
+    const detail = readTranscriptDetail(config.transcriptDetail)
+    const tailed = tailTranscriptFile(file, tail, root, Date.now(), detail)
     let pending = tailed.turns
     if (pending.length > TRANSCRIPT_PENDING_MAX) pending = pending.slice(pending.length - TRANSCRIPT_PENDING_MAX)
     while (pending.length > 0) {
@@ -1009,6 +1051,20 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   }
 }
 
+/* --------------------------------- resumer -------------------------------- */
+
+/**
+ * `switchboard serve`, run from the hook bundle. The CLI bundle is not installed
+ * into a clone — only `.switchboard/hook.mjs` is — so the session start that
+ * brings the resumer up has this entry to spawn and no other. The daemon itself
+ * is one implementation (serve.ts) reached two ways; its pidfile, its refusal to
+ * run twice and `--stop` behave identically whichever entry started it.
+ */
+async function modeServe(argv: string[]): Promise<void> {
+  const root = resolveRoot({})
+  process.exit(await runServe({ root, argv: argv.slice(1) }))
+}
+
 /* ------------------------------- pre-commit ------------------------------- */
 
 async function modePreCommit(): Promise<void> {
@@ -1059,6 +1115,8 @@ async function main(): Promise<void> {
       return modeHeartbeat(argv)
     case 'transcript-pump':
       return modeTranscriptPump()
+    case 'serve':
+      return modeServe(argv)
     case 'bg-sync':
       return modeBgSync()
     case 'pre-commit':

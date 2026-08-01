@@ -19,7 +19,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { AddressInfo } from 'node:net'
-import { emptyState, Store } from '../src/state.ts'
+import { emptyState, Store, MUTATION_KINDS, REPLAY_ONLY_KINDS, type MutationKind } from '../src/state.ts'
+import { replayWal } from '../src/wal.ts'
+import { sanitizeForBoard } from '../src/http/board.ts'
 import { createSessionIdentity, deriveSessionKey, fingerprintToken, FIRST_KEY_EPOCH } from '../src/identity.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
 import { createServer } from '../src/http/server.ts'
@@ -50,6 +52,8 @@ const OP_TOKEN = 'auth-test-operator-token-4d5e6f'
 const OPERATOR = 'ansh'
 const SECRET = 'auth-test-session-secret-7g8h9i'
 const JOIN_KEY = 'auth-test-join-key-j1k2l3'
+/** A pre-auth machineToken value, distinctive enough to grep a whole response for. */
+const RAW_LEGACY_TOKEN = 'auth-test-RAW-LEGACY-SECRET-m4n5o6'
 
 let idCounter = 0
 const newId = () => `aid-${++idCounter}`
@@ -484,13 +488,20 @@ test('a session key derives from the clone token the request authenticated with'
 
 // ---- docs/AUTH.md §Compatibility ----
 
-/** A hub as it was before enrolment: a raw machineToken in HubState, a session bound to it. */
+/**
+ * A hub as it was before enrolment: a raw machineToken in HubState, a session bound to it.
+ *
+ * Seeded through `applyReplay`, because that is now the ONLY way such a record can enter
+ * state: `machineToken.add` is a replay-only mutator (state.ts), so `store.mutate` cannot
+ * name it and this fixture reaches the legacy shape exactly as a pre-auth WAL does.
+ */
 function seedLegacyClone(h: Harness, token = 'legacy-machine-token', cloneId = 'clone-legacy'): Session {
-  h.store.mutate(
-    'machineToken.add',
-    { token: { token, cloneId, machine: 'old-mbp', createdAt: T0 } },
-    T0,
-  )
+  h.store.applyReplay({
+    rev: h.store.state.rev + 1,
+    at: T0,
+    kind: 'machineToken.add',
+    payload: { token: { token, cloneId, machine: 'old-mbp', createdAt: T0 } },
+  })
   return registerSession(h.store, startBody('sess-legacy'), T0, {
     cloneId,
     tokenFp: fingerprintToken(SECRET, token),
@@ -575,6 +586,80 @@ test('the legacy exchange is offered at session-start only, and --no-legacy-upgr
 })
 
 // ---- management surface ----
+
+test('the legacy machineToken map is replay-only: an old WAL still rebuilds it, and nothing can write one', async () => {
+  // A pre-auth hub's log, byte for byte: `machineToken.add` held the RAW token, so every
+  // line of a log like this carries one. Replay has to keep working on it unchanged.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-legacy-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const record = { token: RAW_LEGACY_TOKEN, cloneId: 'clone-legacy', machine: 'old-mbp', createdAt: T0 }
+  fs.writeFileSync(
+    walPath,
+    [
+      JSON.stringify({ rev: 1, at: T0, kind: 'machineToken.add', payload: { token: record } }),
+      JSON.stringify({
+        rev: 2,
+        at: T0 + 1,
+        kind: 'machineToken.add',
+        payload: { token: { ...record, token: 'second-legacy-token', cloneId: 'clone-two' } },
+      }),
+      JSON.stringify({ rev: 3, at: T0 + 2, kind: 'machineToken.remove', payload: { token: 'second-legacy-token' } }),
+      '',
+    ].join('\n'),
+  )
+
+  const store = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => store.applyReplay(e))
+  assert.deepEqual(store.state.machineTokens, { [RAW_LEGACY_TOKEN]: record }, 'a pre-auth WAL no longer replays')
+  assert.equal(store.state.rev, 3)
+
+  // Nothing NEW can write one. `machineToken.add` is outside the live mutator table, so
+  // it is not a MutationKind and `store.mutate` cannot name it — checked at compile time
+  // here as well as at runtime, because the runtime check alone would pass if the kind
+  // came back as a live mutator with a different name.
+  const addIsReplayOnly: 'machineToken.add' extends MutationKind ? false : true = true
+  assert.equal(addIsReplayOnly, true)
+  assert.ok(!MUTATION_KINDS.includes('machineToken.add'), 'machineToken.add is a live mutation again')
+  assert.deepEqual(REPLAY_ONLY_KINDS, ['machineToken.add'])
+  // Retiring one stays a live mutation: that is upgrade.ts's exchange, and it only ever
+  // deletes — which is the single thing that should still touch this map.
+  assert.ok(MUTATION_KINDS.includes('machineToken.remove'))
+
+  // And it reaches nothing that leaves the hub. The board snapshot drops the field by
+  // name (a type-level omission, so a rename cannot quietly re-add it) …
+  const snapshot = sanitizeForBoard(store.state)
+  const noMachineTokens: 'machineTokens' extends keyof typeof snapshot ? false : true = true
+  assert.equal(noMachineTokens, true)
+  assert.ok(!Object.keys(snapshot).includes('machineTokens'))
+  assert.ok(!JSON.stringify(snapshot).includes(RAW_LEGACY_TOKEN), 'a raw legacy token rode the board snapshot')
+
+  // … and no API response carries it either: the surfaces that serve state are /healthz,
+  // the enrolment list and the hook responses, and a hub holding the record answers none
+  // of them with it.
+  const h = await boot()
+  try {
+    h.store.applyReplay({
+      rev: h.store.state.rev + 1,
+      at: T0,
+      kind: 'machineToken.add',
+      payload: { token: record },
+    })
+    h.clones.enrol({ machine: 'old-mbp', token: 'clone-token-live', cloneId: 'clone-legacy' })
+    const bodies: string[] = [
+      await (await fetch(`${h.base}/healthz`)).text(),
+      await (await fetch(`${h.base}/v1/enrolments?op=${OP_TOKEN}`)).text(),
+      JSON.stringify((await post(`${h.base}/v1/hooks/session-start`, startBody('sess-live'), 'clone-token-live')).json),
+      JSON.stringify((await post(`${h.base}/v1/hooks/heartbeat`, { sessionId: 'sess-live' }, 'clone-token-live')).json),
+      JSON.stringify((await post(`${h.base}/v1/hooks/stop`, { sessionId: 'sess-live', cloneId: 'clone-legacy', machine: 'old-mbp', at: T0 }, 'clone-token-live')).json),
+    ]
+    for (const body of bodies) {
+      assert.ok(!body.includes(RAW_LEGACY_TOKEN), `a raw legacy token rode an API response: ${body.slice(0, 200)}`)
+    }
+    assert.equal(h.store.state.machineTokens[RAW_LEGACY_TOKEN]?.cloneId, 'clone-legacy', 'the record was needed for this')
+  } finally {
+    await h.close()
+  }
+})
 
 test('GET /v1/enrolments is control tier and states no credential material', async () => {
   const h = await boot()

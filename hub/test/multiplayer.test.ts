@@ -34,10 +34,14 @@ import { cancelTask, forceReleaseSession } from '../src/ops.ts'
 import {
   deliverPrompts,
   pendingPrompts,
+  pendingResumeCancel,
   queuePrompt,
   recordResumeOutcome,
+  requestResumeCancel,
+  sweepResumeCancels,
   takeResumeJob,
   PROMPT_TEXT_MAX,
+  RESUME_CANCEL_GRACE_MS,
 } from '../src/prompts.ts'
 import {
   cleanDetail,
@@ -45,6 +49,7 @@ import {
   readResumerBeat,
   RESUMER_MISSED_POLLS,
   RESUMER_POLL_MS,
+  type ResumerView,
 } from '../src/resumers.ts'
 import {
   createTranscriptStore,
@@ -60,6 +65,8 @@ const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liv
 const T0 = 2_100_000_000_000
 const BOARD_KEY = 'mp-test-board-key-4d5e6f'
 const OP_TOKEN = 'mp-test-operator-token-7g8h9i'
+/** A SECOND operator, so §8 can tell whose words ran from who stopped the run. */
+const OP_TOKEN_2 = 'mp-test-operator-token-maya-1a2b'
 const SECRET = 'mp-test-session-secret'
 
 let idCounter = 0
@@ -278,7 +285,10 @@ async function bootHttp(): Promise<HttpHarness> {
       fastPath: hooks.latency(),
     }),
     boardHandle,
-    control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? 'ansh' : null) },
+    control: {
+      boardKey: BOARD_KEY,
+      verifyOperator: (t) => (t === OP_TOKEN ? 'ansh' : t === OP_TOKEN_2 ? 'maya' : null),
+    },
     cloneGate: clones.gate,
     enrolments: clones.enrolments,
     ops: {
@@ -297,6 +307,14 @@ async function bootHttp(): Promise<HttpHarness> {
         })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
       },
+      cancelResume: ({ sessionId, operator }) =>
+        requestResumeCancel(store, {
+          sessionId,
+          operator,
+          at: clockNow,
+          newId,
+          resumer: (cloneId) => hooks.resumers.view(cloneId, clockNow),
+        }),
     },
     transcripts: {
       write: (body, tokenFp) =>
@@ -1134,6 +1152,363 @@ test('a resumer poll with no clone identity registers nothing and states why', (
   assert.equal(h.handlers.resumers.list(T0).length, 0)
 })
 
+// ---- §8 cancelling a running resume ----
+
+/** A clone's daemon as the registry would have derived it from a beat. */
+function resumerView(over: Partial<ResumerView> = {}): ResumerView {
+  return {
+    cloneId: 'clone-sess-a',
+    machine: 'Maya-mbp',
+    pid: 777,
+    claudeAvailable: true,
+    queued: 0,
+    lastSeen: T0,
+    resident: true,
+    resumable: true,
+    ...over,
+  }
+}
+
+/** Drive one clone to the state §8 cancels from: ended session, resident daemon, job taken. */
+async function bootRunningResume(h: HttpHarness): Promise<Session> {
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: 'clone-sess-a' })
+  h.setNow(T0 + 100)
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+  await postJson(
+    `${h.base}/v1/hooks/resumer`,
+    { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 777, claudeAvailable: true },
+    'token-a',
+  )
+  const queued = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, {
+    sessionId: sess.id,
+    text: 'rebuild the fixtures',
+  })
+  assert.equal(queued.status, 200)
+  h.setNow(T0 + 101)
+  const handed = (await (
+    await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 101, pid: 777, claudeAvailable: true },
+      'token-a',
+    )
+  ).json()) as ResumerResponse
+  assert.ok(handed.work?.[0], 'the prompt was never handed to the resumer')
+  return sess
+}
+
+/** The daemon's beat once it is running that job: `busySessionId` is what a cancel checks. */
+function busyBeat(sessionId: string, at: number, results?: ResumeReport[]) {
+  return {
+    cloneId: 'clone-sess-a',
+    machine: 'Maya-mbp',
+    at,
+    pid: 777,
+    claudeAvailable: true,
+    busySessionId: sessionId,
+    ...(results ? { results } : {}),
+  }
+}
+
+test('a cancel is accepted at the control tier and rides that clone next resumer poll', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = await bootRunningResume(h)
+    const promptId = h.store.state.prompts[0]?.id as string
+
+    // The daemon states it is running the job.
+    h.setNow(T0 + 102)
+    const running = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 102), 'token-a')
+    ).json()) as ResumerResponse
+    assert.equal(running.cancel, undefined, 'a cancel was offered before one was asked for')
+
+    // Nothing rides the poll until an operator asks.
+    h.setNow(T0 + 103)
+    const cancel = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN_2}`, { sessionId: sess.id })
+    assert.equal(cancel.status, 200)
+    const accepted = (await cancel.json()) as { ok: boolean; detail: string }
+    assert.equal(accepted.ok, true)
+    assert.match(accepted.detail, /next poll/)
+
+    // The mark is on the prompt, WAL-logged, and carries who asked.
+    const marked = h.store.state.prompts[0]?.resume
+    assert.equal(marked?.state, 'cancelling')
+    assert.equal(marked?.cancelledBy, 'maya')
+    assert.equal(marked?.at, T0 + 103, 'the mark took a clock other than the hub is')
+
+    // §4: the session hears it, and the room's feed names the operator.
+    const told = pendingFor(h.store.state, sess.id).find((n) => n.message.includes('cancelled the resume'))
+    assert.match(told?.message ?? '', /Operator maya cancelled the resume of this session/)
+    assert.match(
+      h.store.state.activity.map((e) => e.text).join('\n'),
+      /Operator maya cancelled the running resume of Maya's session/,
+    )
+
+    // The NEXT poll carries it — no new channel, no inbound connection.
+    h.setNow(T0 + 104)
+    const answered = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 104), 'token-a')
+    ).json()) as ResumerResponse
+    assert.deepEqual(answered.cancel, { sessionId: sess.id })
+    assert.equal(answered.work, undefined, 'a fresh job was handed out for a session being cancelled')
+
+    // Repeated until the daemon answers: a lost response costs one poll, never the cancel.
+    h.setNow(T0 + 105)
+    const again = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 105), 'token-a')
+    ).json()) as ResumerResponse
+    assert.deepEqual(again.cancel, { sessionId: sess.id })
+
+    // Asking twice is accepted and writes nothing a second time.
+    const activityBefore = h.store.state.activity.length
+    h.setNow(T0 + 106)
+    const twice = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN_2}`, { sessionId: sess.id })
+    assert.equal(twice.status, 200)
+    assert.match(((await twice.json()) as { detail: string }).detail, /already marked cancelling/)
+    assert.equal(h.store.state.activity.length, activityBefore, 'a repeated cancel wrote a second feed entry')
+    assert.equal(h.store.state.prompts[0]?.resume?.at, T0 + 103, 'a repeated cancel reset the mark')
+
+    // The daemon kills its child and reports through the ordinary path (§8).
+    h.setNow(T0 + 107)
+    const reported = (await (
+      await postJson(
+        `${h.base}/v1/hooks/resumer`,
+        {
+          ...busyBeat(sess.id, T0 + 107, [
+            {
+              promptIds: [promptId],
+              sessionId: sess.id,
+              outcome: 'cancelled',
+              detail: 'the resume of sess-a was stopped: SIGTERM, then SIGKILL after 5s',
+              at: T0 + 106,
+            },
+          ]),
+          busySessionId: undefined,
+        },
+        'token-a',
+      )
+    ).json()) as ResumerResponse
+    // Reports are applied before the cancel is computed, so a taken cancel is not re-sent.
+    assert.equal(reported.cancel, undefined, 'the cancel was handed back after it was answered')
+
+    const resume = h.store.state.prompts[0]?.resume
+    assert.equal(resume?.state, 'cancelled')
+    assert.equal(resume?.cancelledBy, 'maya', "the daemon's report dropped who cancelled")
+    assert.match(resume?.detail ?? '', /SIGKILL/)
+
+    // The outcome entry names BOTH: whose words ran, and who stopped them.
+    const entry = h.store.state.activity.filter((e) => e.text.includes('stopped')).at(-1)
+    assert.match(entry?.text ?? '', /resume of Maya's session on Maya-mbp with operator ansh's prompt stopped/)
+    assert.match(entry?.text ?? '', /cancelled by operator maya/)
+    assert.equal(entry?.severity, 'info')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a cancel for a session that clone is not running is refused factually, and marks nothing', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = await bootRunningResume(h)
+
+    // Registered and busy with something else.
+    h.setNow(T0 + 102)
+    await postJson(`${h.base}/v1/hooks/resumer`, busyBeat('sess-somebody-else', T0 + 102), 'token-a')
+    const other = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: sess.id })
+    assert.equal(other.status, 409)
+    const otherError = ((await other.json()) as { error: string }).error
+    assert.match(otherError, /is not resuming Maya's session/)
+    assert.match(otherError, /it reports it is resuming session sess-som instead/)
+
+    // Registered and running nothing at all.
+    h.setNow(T0 + 103)
+    await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 103, pid: 777, claudeAvailable: true },
+      'token-a',
+    )
+    const idle = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: sess.id })
+    assert.equal(idle.status, 409)
+    assert.match(((await idle.json()) as { error: string }).error, /running no resume at all/)
+
+    // Gone quiet: three missed polls and the refusal is about the silence, not the run.
+    h.setNow(T0 + 103 + RESUMER_POLL_MS * RESUMER_MISSED_POLLS)
+    const quiet = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: sess.id })
+    assert.equal(quiet.status, 409)
+    assert.match(((await quiet.json()) as { error: string }).error, /no resident switchboard serve daemon beating/)
+
+    // A session this hub does not know, and a body with no session at all.
+    const unknown = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: 'nobody' })
+    assert.equal(unknown.status, 409)
+    assert.match(((await unknown.json()) as { error: string }).error, /No session nobody/)
+    const empty = await postJson(`${h.base}/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: '  ' })
+    assert.equal(empty.status, 400)
+
+    // Every refusal above left the prompt exactly as it was.
+    assert.equal(h.store.state.prompts[0]?.resume, undefined)
+    for (const message of h.store.state.activity.map((e) => e.text)) {
+      assert.doesNotMatch(message, /cancelled the running resume/)
+    }
+  } finally {
+    await h.close()
+  }
+})
+
+test('a cancel cannot be issued at view tier: the board key marks nothing and hands out nothing', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = await bootRunningResume(h)
+    h.setNow(T0 + 102)
+    await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 102), 'token-a')
+
+    for (const query of ['', `?k=${BOARD_KEY}`, '?op=not-a-real-token']) {
+      const refused = await postJson(`${h.base}/v1/ops/resume/cancel${query}`, { sessionId: sess.id })
+      assert.equal(refused.status, 401, `the cancel was served for "${query}"`)
+      assert.match(((await refused.json()) as { error: string }).error, /operator token/)
+    }
+    assert.equal(h.store.state.prompts[0]?.resume, undefined, 'a refused cancel marked the prompt anyway')
+
+    h.setNow(T0 + 103)
+    const poll = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, busyBeat(sess.id, T0 + 103), 'token-a')
+    ).json()) as ResumerResponse
+    assert.equal(poll.cancel, undefined, 'a view-tier caller reached the daemon')
+  } finally {
+    await h.close()
+  }
+})
+
+test('a cancel whose clone goes quiet is resolved rather than left cancelling, and says what was not observed', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+  queuePrompt(store, { sessionId: sess.id, text: 'finish the rebase', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
+  assert.ok(job)
+  const cancel = requestResumeCancel(store, {
+    sessionId: sess.id,
+    operator: 'maya',
+    at: T0 + 4,
+    newId,
+    resumer: () => resumerView({ busySessionId: sess.id }),
+  })
+  assert.equal(cancel.ok, true)
+
+  // While the clone still beats, the mark stands however long it takes.
+  const resident = () => true
+  assert.deepEqual(sweepResumeCancels(store, { at: T0 + 4 + RESUME_CANCEL_GRACE_MS * 10, resident }), [])
+  assert.equal(store.state.prompts[0]?.resume?.state, 'cancelling')
+
+  // Quiet, but inside the grace: a hub restart empties the registry, and the daemon is
+  // owed a full liveness window to beat again before its cancel is written off.
+  const gone = () => false
+  assert.deepEqual(sweepResumeCancels(store, { at: T0 + 4 + RESUME_CANCEL_GRACE_MS - 1, resident: gone }), [])
+  assert.equal(store.state.prompts[0]?.resume?.state, 'cancelling')
+
+  // Quiet past the window: resolved, and honest about the two different things.
+  assert.deepEqual(sweepResumeCancels(store, { at: T0 + 4 + RESUME_CANCEL_GRACE_MS, resident: gone }), [sess.id])
+  const resume = store.state.prompts[0]?.resume
+  assert.equal(resume?.state, 'failed', 'a cancel nobody collected was recorded as cancelled')
+  assert.equal(resume?.cancelledBy, 'maya')
+  assert.match(resume?.detail ?? '', /never collected/)
+  assert.match(resume?.detail ?? '', /stopped beating with this hub/)
+  assert.match(resume?.detail ?? '', /whether the run stopped is not something this hub observed/)
+  assert.match(
+    store.state.activity.map((e) => e.text).join('\n'),
+    /Operator maya's cancel of the resume of Maya's session was never collected/,
+  )
+
+  // And it is resolved once: a second sweep has nothing left to find.
+  assert.deepEqual(sweepResumeCancels(store, { at: T0 + 4 + RESUME_CANCEL_GRACE_MS * 2, resident: gone }), [])
+})
+
+test('a cancel is refused when no prompt is in flight, and a cancelling session collects no new job', () => {
+  const store = freshStore()
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+  const busy = () => resumerView({ busySessionId: sess.id })
+
+  // The clone says it is resuming the session and this hub handed it nothing.
+  const nothing = requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 2, newId, resumer: busy })
+  assert.equal(nothing.ok, false)
+  assert.match((nothing as { error: string }).error, /no prompt for Maya's session that is still in flight/)
+
+  queuePrompt(store, { sessionId: sess.id, text: 'first', operator: 'ansh', at: T0 + 3, newId, resumable: () => true })
+  assert.ok(takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 4 }))
+
+  // A prompt whose run already answered is not in flight either.
+  recordResumeOutcome(store, {
+    report: { promptIds: [store.state.prompts[0]?.id as string], sessionId: sess.id, outcome: 'finished', at: T0 + 5 },
+    at: T0 + 5,
+  })
+  const answered = requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 6, newId, resumer: busy })
+  assert.equal(answered.ok, false)
+  assert.match((answered as { error: string }).error, /already carries an outcome/)
+
+  // A second prompt, handed over and cancelled: the clone is told to stop, so the next
+  // poll for that session hands out no work behind the kill.
+  queuePrompt(store, { sessionId: sess.id, text: 'second', operator: 'ansh', at: T0 + 7, newId, resumable: () => true })
+  assert.ok(takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 8 }))
+  assert.equal(requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 9, newId, resumer: busy }).ok, true)
+  assert.deepEqual(pendingResumeCancel(store.state, sess.cloneId), { sessionId: sess.id })
+  assert.equal(pendingResumeCancel(store.state, 'clone-somebody-else'), null, "a peer clone collected another clone's cancel")
+
+  queuePrompt(store, { sessionId: sess.id, text: 'third', operator: 'ansh', at: T0 + 10, newId, resumable: () => true })
+  assert.equal(
+    takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 11 }),
+    null,
+    'a fresh job was handed out for a session whose resume is being cancelled',
+  )
+  assert.equal(pendingPrompts(store.state, sess.id).length, 1, 'the queued prompt was consumed rather than held')
+})
+
+test('the cancel path survives the WAL: the mark and the cancelled report replay to the same state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-cancel-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+  queuePrompt(store, { sessionId: sess.id, text: 'finish the rebase', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
+  assert.ok(job)
+  recordResumeOutcome(store, {
+    report: { promptIds: job.promptIds, sessionId: sess.id, outcome: 'started', at: T0 + 4 },
+    at: T0 + 4,
+  })
+  assert.equal(
+    requestResumeCancel(store, {
+      sessionId: sess.id,
+      operator: 'maya',
+      at: T0 + 5,
+      newId,
+      resumer: () => resumerView({ busySessionId: sess.id }),
+    }).ok,
+    true,
+  )
+  recordResumeOutcome(store, {
+    report: { promptIds: job.promptIds, sessionId: sess.id, outcome: 'cancelled', detail: 'stopped by SIGTERM', at: T0 + 6 },
+    at: T0 + 7,
+  })
+  wal.close()
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
+  assert.deepEqual(j(replayed.state.prompts), j(store.state.prompts))
+  assert.deepEqual(j(replayed.state.activity), j(store.state.activity))
+  assert.deepEqual(replayed.state.prompts[0]?.resume, {
+    state: 'cancelled',
+    at: T0 + 7,
+    detail: 'stopped by SIGTERM',
+    cancelledBy: 'maya',
+  })
+})
+
 test('prompt lifecycle survives the WAL: queued and delivered replay to the same state', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-prompt-wal-'))
   const walPath = path.join(dir, 'wal.jsonl')
@@ -1156,4 +1531,32 @@ test('prompt lifecycle survives the WAL: queued and delivered replay to the same
   assert.equal(replayed.state.prompts.filter((p) => p.delivered).length, 2)
   assert.equal(pendingPrompts(replayed.state, sess.id).length, 1)
   assert.equal(replayed.state.prompts.find((p) => !p.delivered)?.operator, 'maya')
+})
+
+test('a verbose tool excerpt survives the hub, capped and control-stripped; summary turns are unaffected', () => {
+  const store = createTranscriptStore()
+  const accepted = store.append('sess-x', [
+    {
+      seq: 1,
+      at: 1,
+      role: 'assistant',
+      text: 'ran the tests',
+      tools: [
+        { name: 'Bash', target: 'npm test', excerpt: `ok\u0007 ${'x'.repeat(600)}` },
+        { name: 'Edit', target: 'src/a.ts' },
+      ],
+    },
+  ])
+  assert.equal(accepted, 1)
+  const [turn] = store.ring('sess-x')
+  assert.ok(turn)
+  const bash = turn.tools[0]
+  const edit = turn.tools[1]
+  // The excerpt is raw program output: a control byte must not survive, and the hub
+  // caps independently of whatever the CLI already did.
+  assert.ok(bash?.excerpt)
+  assert.doesNotMatch(bash.excerpt, /\u0007/)
+  assert.equal(bash.excerpt.length, 400)
+  // A summary-mode tool carries no excerpt field at all rather than an empty one.
+  assert.equal('excerpt' in (edit ?? {}), false)
 })

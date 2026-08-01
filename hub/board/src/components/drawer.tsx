@@ -19,21 +19,25 @@ import {
   fmtClock,
   laneColor,
   postPrompt,
+  postResumeCancel,
   sessionStreamUrl,
   type BoardSnapshot,
 } from '../model.ts'
 import {
   controlGate,
   mergeTurns,
+  promptDetailText,
+  promptMark,
   promptStatusText,
   promptsFor,
   readTurns,
   resumeCommand,
+  resumeControlState,
   toolChip,
   type OperatorTier,
   type TranscriptTurn,
 } from '../session.ts'
-import { SessionBody } from './card.tsx'
+import { ConfirmAction, SessionBody } from './card.tsx'
 
 /** How close to the bottom (px) still counts as "following the conversation". */
 const STICK_SLOP_PX = 40
@@ -94,6 +98,7 @@ export function TurnRow({ turn, humanName, color }: { turn: TranscriptTurn; huma
 }
 
 function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
+  const detail = promptDetailText(prompt)
   return (
     <div className={`prompt-row ${prompt.delivered ? 'delivered' : 'pending'}`}>
       <div className="turn-head">
@@ -101,7 +106,10 @@ function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
         <span className="turn-at">{fmtClock(prompt.at)}</span>
       </div>
       <div className="turn-text">{prompt.text}</div>
-      <div className="prompt-status">{prompt.delivered ? '✓' : '◌'} {promptStatusText(prompt)}</div>
+      <div className="prompt-status">{promptMark(prompt)} {promptStatusText(prompt)}</div>
+      {/* The daemon's own account of the run (MULTIPLAYER §7: nothing sits pending) —
+          its words, not the board's, and escaped by React like any other machine text. */}
+      {detail !== null && <div className="prompt-detail">{detail}</div>}
     </div>
   )
 }
@@ -170,7 +178,11 @@ function Conversation({
   }, [sessionId])
 
   const last = turns[turns.length - 1]
-  const scrollKey = `${turns.length}:${last?.seq ?? -1}:${prompts.length}:${prompts.filter((p) => p.delivered).length}`
+  // A prompt row also GROWS in place: a resume report adds the state line and the daemon's
+  // own detail to a row already on screen (§7, §8), so the resume states count as new
+  // content — without them the pane stops following exactly when a run is being stopped.
+  const resumeKey = prompts.map((p) => p.resume?.state ?? '-').join('')
+  const scrollKey = `${turns.length}:${last?.seq ?? -1}:${prompts.length}:${prompts.filter((p) => p.delivered).length}:${resumeKey}`
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight
@@ -267,6 +279,63 @@ function Composer({ sessionId, humanName }: { sessionId: string; humanName: stri
   )
 }
 
+/**
+ * Stopping a resume (MULTIPLAYER §8). A resume is someone's agent working on someone
+ * else's laptop, so this takes the same two steps every destructive control on this board
+ * takes: the consequence stated in full, then a separate confirm. It asks for no typed
+ * reason because the §8 wire carries none — a box whose words the hub drops is a lie
+ * about what was recorded.
+ *
+ * `ok` from the hub means the hub holds the stop, not that the process is dead: the daemon
+ * takes it on its next poll and the run ends when the daemon reports it. Both sentences
+ * below say so rather than claiming the kill has happened.
+ */
+function ResumeCancelControl({
+  sessionId,
+  humanName,
+  machine,
+  state,
+}: {
+  sessionId: string
+  humanName: string
+  machine: string
+  state: 'started' | 'handed_off' | 'cancelling'
+}) {
+  if (state === 'cancelling') {
+    return (
+      <div className="drawer-resume cancelling">
+        <div className="drawer-resume-head">
+          <span className="resume-mark" aria-hidden="true">
+            ⟳
+          </span>
+          Cancelling: the hub is holding the stop for {machine}'s daemon, which takes it on its next poll. The run ends
+          when the daemon reports the kill.
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div className="drawer-resume">
+      <div className="drawer-resume-head">
+        <span className="resume-mark" aria-hidden="true">
+          ⟳
+        </span>
+        {state === 'started'
+          ? `${humanName}'s session is running under claude --resume on ${machine}.`
+          : `${machine}'s switchboard serve daemon has the words and has not reported the run yet.`}
+      </div>
+      <ConfirmAction
+        label="stop this resume"
+        warning={`Confirming asks ${machine}'s daemon to kill the claude --resume process it is running (SIGTERM, then SIGKILL). Edits that run already micro-committed stay on the session branch; whatever it is part-way through is lost, and ${humanName}'s agent is told that you stopped it.`}
+        confirmLabel="confirm stop"
+        successText="The hub has the stop; the daemon takes it on its next poll."
+        requireReason={false}
+        run={() => postResumeCancel(sessionId)}
+      />
+    </div>
+  )
+}
+
 export function SessionDrawer({
   snapshot,
   sessionId,
@@ -288,6 +357,11 @@ export function SessionDrawer({
   // Set from the control-tier transcript read: whether this clone runs a resident
   // daemon that can wake an ended session (MULTIPLAYER §3.3).
   const [resumable, setResumable] = useState(false)
+  // A resume the operator can still stop (MULTIPLAYER §8). Read off the ordinary snapshot,
+  // so `cancelling` and `cancelled` arrive by the same frame that moves everything else.
+  // Not gated on `ended`: a resumed run re-registers its session through SessionStart, so
+  // the session it is stopping is usually active again by the time this renders.
+  const resumeState = resumeControlState(prompts)
 
   return (
     <div className={`panel drawer${gate !== null ? ' gated' : ''}`} style={{ borderTopColor: color }}>
@@ -331,6 +405,16 @@ export function SessionDrawer({
               color={color}
               prompts={prompts}
               onResumable={setResumable}
+            />
+          )}
+          {s !== undefined && resumeState.kind !== 'none' && (
+            <ResumeCancelControl
+              sessionId={sessionId}
+              humanName={s.humanName}
+              machine={s.machine}
+              state={
+                resumeState.kind === 'cancelling' ? 'cancelling' : resumeState.started ? 'started' : 'handed_off'
+              }
             />
           )}
           {/* An ended session is not driven (MULTIPLAYER §3): the panel states the end

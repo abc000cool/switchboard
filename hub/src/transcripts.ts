@@ -21,7 +21,7 @@ export type TranscriptTurn = {
   role: 'user' | 'assistant'
   /** Capped; may end with '…'. */
   text: string
-  tools: { name: string; target?: string }[]
+  tools: { name: string; target?: string; excerpt?: string }[]
   truncated?: boolean
 }
 
@@ -31,6 +31,10 @@ export const TRANSCRIPT_TEXT_CAP = 4000
 const TOOLS_CAP = 24
 const TOOL_NAME_CAP = 64
 const TOOL_TARGET_CAP = 256
+/** A tool_result excerpt, present only when the repo opted into verbose detail
+ *  (MULTIPLAYER §2). The CLI caps first; this is the boundary that holds, and it
+ *  strips control characters because the excerpt is raw program output. */
+const TOOL_EXCERPT_CAP = 400
 
 export type TranscriptStore = {
   /** Append sanitized turns with seq above the session's high-water mark; returns how many landed. */
@@ -51,15 +55,20 @@ function sanitizeTurn(raw: unknown): TranscriptTurn | null {
   if (t.role !== 'user' && t.role !== 'assistant') return null
   if (typeof t.text !== 'string') return null
   const overCap = t.text.length > TRANSCRIPT_TEXT_CAP
-  const tools: { name: string; target?: string }[] = []
+  const tools: { name: string; target?: string; excerpt?: string }[] = []
   if (Array.isArray(t.tools)) {
     for (const tool of t.tools.slice(0, TOOLS_CAP)) {
       if (typeof tool !== 'object' || tool === null) continue
-      const { name, target } = tool as Record<string, unknown>
+      const { name, target, excerpt } = tool as Record<string, unknown>
       if (typeof name !== 'string' || name.length === 0) continue
+      const cleanExcerpt =
+        typeof excerpt === 'string' && excerpt.length > 0
+          ? excerpt.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, TOOL_EXCERPT_CAP)
+          : ''
       tools.push({
         name: name.slice(0, TOOL_NAME_CAP),
         ...(typeof target === 'string' && target.length > 0 ? { target: target.slice(0, TOOL_TARGET_CAP) } : {}),
+        ...(cleanExcerpt.length > 0 ? { excerpt: cleanExcerpt } : {}),
       })
     }
   }

@@ -370,8 +370,10 @@ export function resumeOutcomeLine(args: {
   detail?: string
   exitCode?: number
   resumedSessionId?: string
+  /** §8: the operator whose cancel this outcome answers, when it answers one. */
+  cancelledBy?: string
 }): string {
-  const { session, sessionId, operator, outcome, detail, exitCode, resumedSessionId } = args
+  const { session, sessionId, operator, outcome, detail, exitCode, resumedSessionId, cancelledBy } = args
   const whose = session ? `${session.humanName}'s session` : `session ${sessionId.slice(0, 8)}`
   const where = session ? ` on ${session.machine}` : ''
   const head =
@@ -379,7 +381,11 @@ export function resumeOutcomeLine(args: {
       ? `The resume of ${whose}${where} with operator ${operator}'s prompt started.`
       : outcome === 'finished'
         ? `The resume of ${whose}${where} with operator ${operator}'s prompt finished.`
-        : `The resume of ${whose}${where} with operator ${operator}'s prompt did not complete.`
+        : outcome === 'cancelled'
+          ? `The resume of ${whose}${where} with operator ${operator}'s prompt stopped${
+              cancelledBy ? `, cancelled by operator ${cancelledBy}` : ''
+            }.`
+          : `The resume of ${whose}${where} with operator ${operator}'s prompt did not complete.`
   const parts = [head]
   if (detail) parts.push(detail)
   if (typeof exitCode === 'number' && exitCode !== 0) parts.push(`Exit code ${exitCode}.`)
@@ -387,4 +393,76 @@ export function resumeOutcomeLine(args: {
     parts.push(`The resumed run reported session id ${resumedSessionId}; its history is a separate row on this board.`)
   }
   return parts.join(' ')
+}
+
+// ---- Cancelling a running resume (§8) ----
+//
+// Every refusal below states what the hub observed about that clone's daemon. None of
+// them tells anyone what to do about it: `switchboard serve --stop` on the machine is
+// the other way to end a run, and §16 makes naming it a statement of what exists rather
+// than an instruction.
+
+/** Refusal: nothing on that clone has beaten recently enough to be spoken to. */
+export function resumeCancelNoResumer(args: { session: Session }): string {
+  const { session } = args
+  return `The clone that runs ${session.humanName}'s session on ${session.machine} has no resident switchboard serve daemon beating with this hub, so there is no running resume here to stop: a cancel reaches a daemon on its own next poll, and this clone is not polling.`
+}
+
+/** Refusal: the daemon is there, and what it says it is running is not this session. */
+export function resumeCancelNotRunning(args: { session: Session; running: string | null }): string {
+  const { session, running } = args
+  const doing = running
+    ? `it reports it is resuming session ${running.slice(0, 8)} instead`
+    : 'it reports it is running no resume at all'
+  return `The resident switchboard serve daemon on ${session.machine} is not resuming ${session.humanName}'s session: ${doing}. A cancel names a resume that is running, and this one is not.`
+}
+
+/** Refusal: the clone is running it, and this hub handed it no prompt still in flight. */
+export function resumeCancelNothingInFlight(args: { session: Session }): string {
+  const { session } = args
+  return `This hub has no prompt for ${session.humanName}'s session that is still in flight with the resumer on ${session.machine}: every prompt it was handed already carries an outcome, so there is nothing here to mark cancelling.`
+}
+
+/** The prompt's own detail while the cancel is in flight — what the panel reads. */
+export function resumeCancelPending(args: { operator: string }): string {
+  return `Operator ${args.operator} cancelled this resume; the cancel rides the clone's next resumer poll.`
+}
+
+/** Accepted, and the same cancel was already marked: stated rather than counted twice. */
+export function resumeCancelAlreadyPending(args: { session: Session }): string {
+  return `The resume of ${args.session.humanName}'s session is already marked cancelling; the cancel rides the clone's next resumer poll on ${args.session.machine}.`
+}
+
+/** Accepted: the detail the operator's own request answers with. */
+export function resumeCancelAccepted(args: { session: Session; prompts: number }): string {
+  const { session, prompts } = args
+  return `Marked ${prompts} prompt${prompts === 1 ? '' : 's'} cancelling for ${session.humanName}'s session; the cancel reaches the resumer on ${session.machine} on its next poll, and the daemon reports what became of the run.`
+}
+
+/** §4: the session hears what a human did to it, operator named. */
+export function resumeCancelRequestedToSession(args: { operator: string; at: number }): string {
+  return `Operator ${args.operator} cancelled the resume of this session from the board at ${clock(args.at)}. The clone's resident switchboard serve daemon stops the run it started, and reports the outcome to this hub.`
+}
+
+/** The room's copy of the same act. */
+export function resumeCancelActivity(args: { session: Session; operator: string }): string {
+  const { session, operator } = args
+  return `Operator ${operator} cancelled the running resume of ${session.humanName}'s session; the resident switchboard serve daemon on ${session.machine} takes the cancel on its next poll.`
+}
+
+/**
+ * The way out of `cancelling` when the daemon that owed the answer stopped polling. It
+ * says exactly what this hub observed and exactly what it did not: the run's fate is
+ * unobserved, and claiming the cancel landed would be a claim about someone else's
+ * machine that nothing here can support.
+ */
+export function resumeCancelUnanswered(args: {
+  session: Session | null
+  machine: string
+  operator: string | null
+}): string {
+  const { session, machine, operator } = args
+  const whose = session ? `${session.humanName}'s session` : 'this session'
+  const who = operator ? `Operator ${operator}'s cancel` : 'The cancel'
+  return `${who} of the resume of ${whose} was never collected: the resident switchboard serve daemon on ${machine} stopped beating with this hub before its next poll took the cancel, so whether the run stopped is not something this hub observed.`
 }

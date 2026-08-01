@@ -146,6 +146,42 @@ export async function postPrompt(sessionId: string, text: string): Promise<Promp
   }
 }
 
+export type ResumeCancelResult = { ok: boolean; detail?: string; error?: string }
+
+/**
+ * Stop a running resume (MULTIPLAYER §8). The hub marks the prompt `cancelling` and hands
+ * the stop to the clone's daemon on its next poll, so an `ok` here means the hub took the
+ * request — never that the process is already dead. The panel says exactly that.
+ *
+ * 404 is called by its name: this endpoint lands after the board half, and "your hub is
+ * older than this board" is a different fact from "the hub refused", with a different
+ * thing to do about it.
+ */
+export async function postResumeCancel(sessionId: string): Promise<ResumeCancelResult> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/ops/resume/cancel?op=${encodeURIComponent(op)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+    })
+    if (res.status === 404) {
+      return {
+        ok: false,
+        error: 'This hub has no resume-cancel endpoint yet. On that machine, switchboard serve --stop ends the run.',
+      }
+    }
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; detail?: string; error?: string } | null
+    if (!res.ok || body === null || body.ok !== true) {
+      return { ok: false, error: body?.error ?? `The hub answered ${res.status} for the cancel.` }
+    }
+    return { ok: true, ...(typeof body.detail === 'string' ? { detail: body.detail } : {}) }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 export function fmtClock(at: number): string {
   const d = new Date(at)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`

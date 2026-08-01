@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url'
 import { readConfig, readLocal, servePidPath } from './files.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import {
+  resumeCancelled,
   resumeDirtyTree,
   resumeFailed,
   resumeFinished,
@@ -55,6 +56,13 @@ function envMs(name: string, fallback: number): number {
 export const SERVE_POLL_MS = envMs('SWITCHBOARD_SERVE_MS', 5_000)
 /** How long one resumed run may take before the daemon stops it and reports that. */
 export const RESUME_TIMEOUT_MS = envMs('SWITCHBOARD_RESUME_TIMEOUT_MS', 900_000)
+/**
+ * How long a cancelled resume gets between SIGTERM and SIGKILL
+ * (docs/MULTIPLAYER.md §8). Long enough for `claude` to finish the tool call it is
+ * inside and write its transcript, short enough that an operator who pressed cancel
+ * sees it happen.
+ */
+export const RESUME_KILL_GRACE_MS = envMs('SWITCHBOARD_RESUME_KILL_MS', 5_000)
 /** Jobs held behind the one that is running. Beyond this a job is refused, never dropped. */
 export const RESUME_QUEUE_MAX = 8
 
@@ -96,6 +104,33 @@ function pidAlive(pid: number): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * Stop a child: SIGTERM, then SIGKILL once the grace period is up
+ * (docs/MULTIPLAYER.md §8). The escalation matters — a `claude` run wedged in a
+ * tool call can outlive a SIGTERM, and a cancel that leaves the agent editing the
+ * clone is not a cancel. Safe to call more than once and after the child is gone.
+ */
+export function stopChild(child: ChildProcess, graceMs: number): void {
+  const gone = (): boolean => child.exitCode !== null || child.signalCode !== null
+  if (gone()) return
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    // already gone
+  }
+  const timer = setTimeout(() => {
+    if (gone()) return
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // already gone
+    }
+  }, graceMs)
+  // The daemon's own loop must never be held open by a grace timer.
+  timer.unref()
+  child.once('close', () => clearTimeout(timer))
 }
 
 /**
@@ -381,11 +416,17 @@ async function runJob(
   job: ResumeJob,
   report: (r: ResumeReport) => void,
   onSpawn: (child: ChildProcess | null) => void,
+  /** Whether an operator cancelled THIS job while it was in flight (§8). */
+  cancelled: () => boolean = () => false,
 ): Promise<void> {
   const base = { promptIds: job.promptIds, sessionId: job.sessionId }
   const fail = (detail: string, extra?: Partial<ResumeReport>): void => {
     ctx.log(`resume of ${job.sessionId} did not run: ${detail}`)
     report({ ...base, outcome: 'failed', detail: excerpt(detail), at: Date.now(), ...(extra ?? {}) })
+  }
+  const cancel = (detail: string, extra?: Partial<ResumeReport>): void => {
+    ctx.log(`resume of ${job.sessionId} was cancelled`)
+    report({ ...base, outcome: 'cancelled', detail: excerpt(detail), at: Date.now(), ...(extra ?? {}) })
   }
 
   const bin = resolveExecutable('claude', ctx.env)
@@ -408,6 +449,10 @@ async function runJob(
     return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }))
   }
 
+  // A cancel that landed while the checks above ran has nothing to kill, and
+  // spawning anyway would start the run an operator has already stopped.
+  if (cancelled()) return cancel(resumeCancelled({ sessionId: job.sessionId, started: false }))
+
   ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`)
   report({ ...base, outcome: 'started', at: Date.now() })
   const run = await runClaude({
@@ -420,6 +465,14 @@ async function runJob(
   })
   onSpawn(null)
 
+  // Before every other verdict: a killed child exits non-zero, and reporting a
+  // cancel as a failure would put a failure on the board for something an
+  // operator did on purpose.
+  if (cancelled()) {
+    return cancel(resumeCancelled({ sessionId: job.sessionId, started: true, ms: run.ms }), {
+      ...(run.exitCode !== null ? { exitCode: run.exitCode } : {}),
+    })
+  }
   if (run.spawnError !== null) {
     return fail(resumeSpawnFailed({ sessionId: job.sessionId, detail: excerpt(run.spawnError, 200) }))
   }
@@ -480,6 +533,9 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
   const queue: ResumeJob[] = []
   const seen = new Set<string>()
   let busy: string | null = null
+  // Set for the duration of ONE job, by a hub cancel naming it; read by runJob
+  // when the run ends so the outcome is `cancelled` rather than `failed`.
+  let cancelling = false
   let stated = ''
 
   /** Each distinct unavailability is stated once, on the transition into it. */
@@ -548,6 +604,26 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
     } else {
       state('ok', `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`)
       pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS)
+
+      // An operator stopped a running resume from the board (docs/MULTIPLAYER.md
+      // §8). The hub can only ask on the poll this daemon was already making, and
+      // a cancel that names anything other than the job running here is a no-op:
+      // a daemon with nothing of that session to stop has nothing to report and
+      // nothing to refuse.
+      const cancel = reply.body?.cancel
+      if (typeof cancel === 'object' && cancel !== null && typeof cancel.sessionId === 'string') {
+        // The hub repeats the cancel until it sees the report, so acting once per
+        // job is deliberate: re-arming the grace timer every poll would keep
+        // pushing the SIGKILL out of reach of a child that swallowed the SIGTERM.
+        if (busy !== null && cancel.sessionId === busy && !cancelling) {
+          cancelling = true
+          ctx.log(`the hub cancelled the running resume of ${busy}; stopping it`)
+          // Null while the job is between its pre-flight checks and its spawn:
+          // runJob sees the flag before it spawns and reports without starting.
+          if (child !== null) stopChild(child, RESUME_KILL_GRACE_MS)
+        }
+      }
+
       const work = Array.isArray(reply.body?.work) ? reply.body.work : []
       for (const candidate of work) {
         if (!validJob(candidate)) continue
@@ -574,6 +650,7 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
     if (busy === null && queue.length > 0) {
       const job = queue.shift() as ResumeJob
       busy = job.sessionId
+      cancelling = false
       void runJob(
         ctx,
         job,
@@ -581,6 +658,7 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
         (c) => {
           child = c
         },
+        () => cancelling,
       )
         .catch((err) => {
           pending.push({
@@ -593,6 +671,7 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
         })
         .finally(() => {
           busy = null
+          cancelling = false
         })
     }
 
