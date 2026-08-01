@@ -20,6 +20,9 @@ import {
   switchboardClaudeMdSection,
   upsertClaudeMdText,
 } from '../src/claudemd.ts'
+import { hasStagedChanges, headShaAndBranch, stagedFiles, stagedRenames, stagedSummary } from '../src/git.ts'
+import { CLONE_ID_HEADER, CLONE_TOKEN_HEADER, hubPostRaw } from '../src/hub.ts'
+import { PROTOCOL_VERSION } from '../src/wire.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
 import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
 import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
@@ -4572,5 +4575,198 @@ describe('the resumer is started by a session start (docs/MULTIPLAYER.md §7)', 
     const quiet = hub.requests.length
     await new Promise((res) => setTimeout(res, 600))
     assert.equal(polls(quiet).length, 0, 'nothing is polling for this clone any more')
+  })
+})
+
+describe('one-fork index and HEAD reads (post-tool-use latency)', () => {
+  // The post-tool-use hook runs after every edit an agent makes, so each git process it
+  // spawns is latency the agent pays. stagedSummary and headShaAndBranch replace four
+  // separate `git` invocations with two. These tests pin the collapsed readers to the
+  // answers the originals gave, on an index deliberately containing every shape that
+  // makes the `-z` stream ambiguous: a rename (two paths for one status), a delete, an
+  // add, a modify, and a path with a space in it.
+  let repo = ''
+
+  before(() => {
+    repo = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sb-staged-')))
+    const g = (...args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' })
+    g('init', '-q', '-b', 'main', '.')
+    g('config', 'user.email', 'test@switchboard.local')
+    g('config', 'user.name', 'Test')
+    mkdirSync(path.join(repo, 'src'), { recursive: true })
+    writeFileSync(path.join(repo, 'src/moved.ts'), 'export const a = 1\n')
+    writeFileSync(path.join(repo, 'src/kept.ts'), 'export const b = 2\n')
+    writeFileSync(path.join(repo, 'src/gone.ts'), 'export const c = 3\n')
+    writeFileSync(path.join(repo, 'src/has space.ts'), 'export const d = 4\n')
+    g('add', '-A')
+    g('commit', '-qm', 'seed')
+    // Now stage one of each shape.
+    g('mv', 'src/moved.ts', 'src/renamed.ts')
+    g('rm', '-q', 'src/gone.ts')
+    appendFileSync(path.join(repo, 'src/kept.ts'), 'export const e = 5\n')
+    appendFileSync(path.join(repo, 'src/has space.ts'), 'export const f = 6\n')
+    writeFileSync(path.join(repo, 'src/added.ts'), 'export const g = 7\n')
+    g('add', '-A')
+  })
+
+  after(() => rmSync(repo, { recursive: true, force: true }))
+
+  test('reports the same staged paths the separate --name-only read did', () => {
+    assert.deepEqual(stagedSummary(repo).files.sort(), stagedFiles(repo).sort())
+  })
+
+  test('reports the same renames the separate porcelain read did', () => {
+    assert.deepEqual(stagedSummary(repo).renames, stagedRenames(repo))
+    assert.deepEqual(stagedSummary(repo).renames, [{ from: 'src/moved.ts', to: 'src/renamed.ts' }])
+  })
+
+  test('a rename contributes only its post-image to files, so the commit record is unchanged', () => {
+    const { files } = stagedSummary(repo)
+    assert.ok(files.includes('src/renamed.ts'), 'the new name is in the commit')
+    assert.ok(!files.includes('src/moved.ts'), 'the old name is not double-counted as a file')
+  })
+
+  test('a path containing a space survives the NUL-delimited walk', () => {
+    assert.ok(stagedSummary(repo).files.includes('src/has space.ts'))
+  })
+
+  test('a non-empty summary means the same thing as the separate --quiet probe', () => {
+    assert.equal(stagedSummary(repo).files.length > 0, hasStagedChanges(repo))
+  })
+
+  test('an empty index reports nothing rather than a phantom entry', () => {
+    const clean = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sb-clean-')))
+    const g = (...args: string[]) => spawnSync('git', args, { cwd: clean, encoding: 'utf8' })
+    g('init', '-q', '-b', 'main', '.')
+    g('config', 'user.email', 'test@switchboard.local')
+    g('config', 'user.name', 'Test')
+    writeFileSync(path.join(clean, 'a.ts'), 'export const a = 1\n')
+    g('add', '-A')
+    g('commit', '-qm', 'seed')
+    assert.deepEqual(stagedSummary(clean), { files: [], renames: [] })
+    assert.equal(hasStagedChanges(clean), false)
+    rmSync(clean, { recursive: true, force: true })
+  })
+
+  test('HEAD sha and branch come back together and match the separate rev-parse calls', () => {
+    const pair = headShaAndBranch(repo)
+    assert.ok(pair !== null)
+    const sha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim()
+    const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim()
+    assert.equal(pair.sha, sha)
+    assert.equal(pair.branch, branch)
+  })
+
+  test('a directory that is not a repo reports null rather than a half-read pair', () => {
+    const notRepo = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'sb-norepo-')))
+    assert.equal(headShaAndBranch(notRepo), null)
+    rmSync(notRepo, { recursive: true, force: true })
+  })
+})
+
+describe('hub transport: fail-open contract on node:http', () => {
+  // The hook path posts over node:http rather than fetch, because a hook is a cold
+  // process making exactly one request and undici's bootstrap cost more than the hub's
+  // whole decision. These pin the contract the hooks depend on: null means "the hub did
+  // not answer, proceed ungated", and anything else — including a refusal — is an answer.
+  let server: http.Server
+  let base = ''
+  let behaviour: (req: http.IncomingMessage, res: http.ServerResponse) => void = (_q, r) => r.end('{}')
+
+  before(async () => {
+    server = http.createServer((q, r) => behaviour(q, r))
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    const addr = server.address() as { port: number }
+    base = `http://127.0.0.1:${addr.port}`
+  })
+
+  after(() => server.close())
+
+  test('a 2xx JSON answer comes back parsed, with its status', async () => {
+    behaviour = (_q, r) => {
+      r.writeHead(200, { 'content-type': 'application/json' })
+      r.end(JSON.stringify({ ok: true, leaseSnapshot: {} }))
+    }
+    const reply = await hubPostRaw<{ ok: boolean }>(base, '/v1/hooks/pre-tool-use', { a: 1 })
+    assert.equal(reply?.status, 200)
+    assert.equal(reply?.body?.ok, true)
+  })
+
+  test('a 401 is an answer, not an outage — status and body both survive', async () => {
+    behaviour = (_q, r) => {
+      r.writeHead(401, { 'content-type': 'application/json' })
+      r.end(JSON.stringify({ ok: false, error: 'this clone is not enrolled' }))
+    }
+    const reply = await hubPostRaw<{ error: string }>(base, '/v1/hooks/pre-tool-use', {})
+    assert.equal(reply?.status, 401)
+    assert.equal(reply?.body?.error, 'this clone is not enrolled')
+  })
+
+  test('the request carries the bearer token, content type and protocol version', async () => {
+    let seen: http.IncomingHttpHeaders = {}
+    let bodySeen = ''
+    behaviour = (q, r) => {
+      seen = q.headers
+      q.on('data', (c) => (bodySeen += c))
+      q.on('end', () => r.end('{}'))
+    }
+    await hubPostRaw(base, '/v1/hooks/post-tool-use', { paths: ['src/a.ts'] }, 2500, 'clone-token-xyz')
+    assert.equal(seen.authorization, 'Bearer clone-token-xyz')
+    assert.equal(seen['content-type'], 'application/json')
+    assert.equal(seen['x-switchboard-version'], String(PROTOCOL_VERSION))
+    assert.deepEqual(JSON.parse(bodySeen), { paths: ['src/a.ts'] })
+  })
+
+  test('no token means no Authorization header at all, rather than an empty one', async () => {
+    let seen: http.IncomingHttpHeaders = {}
+    behaviour = (q, r) => {
+      seen = q.headers
+      r.end('{}')
+    }
+    await hubPostRaw(base, '/v1/hooks/session-start', {})
+    assert.equal(seen.authorization, undefined)
+  })
+
+  test('a credential upgrade offered in response headers is read back', async () => {
+    behaviour = (_q, r) => {
+      r.writeHead(200, {
+        'content-type': 'application/json',
+        [CLONE_TOKEN_HEADER]: 'upgraded-token',
+        [CLONE_ID_HEADER]: 'clone-77',
+      })
+      r.end('{}')
+    }
+    const reply = await hubPostRaw(base, '/v1/hooks/session-start', {})
+    assert.equal(reply?.cloneToken, 'upgraded-token')
+    assert.equal(reply?.cloneId, 'clone-77')
+  })
+
+  test('a non-JSON body leaves the status readable and the body null', async () => {
+    behaviour = (_q, r) => {
+      r.writeHead(502, { 'content-type': 'text/html' })
+      r.end('<html>bad gateway</html>')
+    }
+    const reply = await hubPostRaw(base, '/v1/hooks/pre-tool-use', {})
+    assert.equal(reply?.status, 502)
+    assert.equal(reply?.body, null)
+  })
+
+  test('an unreachable hub is null — the hook proceeds ungated', async () => {
+    const reply = await hubPostRaw('http://127.0.0.1:1', '/v1/hooks/pre-tool-use', {}, 500)
+    assert.equal(reply, null)
+  })
+
+  test('a hub that accepts the connection and never answers is null by the deadline', async () => {
+    behaviour = () => {
+      /* accept, then hold the socket open and say nothing */
+    }
+    const started = Date.now()
+    const reply = await hubPostRaw(base, '/v1/hooks/pre-tool-use', {}, 400)
+    assert.equal(reply, null, 'a silent hub must not be mistaken for an answer')
+    assert.ok(Date.now() - started < 3000, 'the deadline is enforced, not merely configured')
+  })
+
+  test('a malformed hub URL is null rather than a thrown hook', async () => {
+    assert.equal(await hubPostRaw('not-a-url', '/v1/hooks/pre-tool-use', {}, 500), null)
   })
 })

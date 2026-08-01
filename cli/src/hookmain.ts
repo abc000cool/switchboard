@@ -36,13 +36,13 @@ import {
   git,
   gitTimed,
   gitUserName,
-  hasStagedChanges,
   headContainedIn,
   headSha,
+  headShaAndBranch,
   mergeBaseWithLive,
   repoRelative,
   stagedFiles,
-  stagedRenames,
+  stagedSummary,
 } from './git.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
@@ -627,18 +627,16 @@ function microCommit(
   relPath: string,
 ): { commit?: PostToolUseBody['commit']; renames?: PostToolUseBody['renames'] } {
   if (!git(root, 'add', '--', relPath).ok) return {}
-  if (!hasStagedChanges(root)) return {}
-  const renames = stagedRenames(root)
-  const files = stagedFiles(root)
+  const { files, renames } = stagedSummary(root)
+  if (files.length === 0) return {}
   const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`
   // --no-verify: the edit was already gated by L0/L1 before it landed; the L2
   // guard exists for human `git commit`, not for recording what already happened.
   if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
-  const sha = headSha(root)
-  const branch = currentBranch(root)
-  if (sha === null || branch === null) return {}
+  const head = headShaAndBranch(root)
+  if (head === null) return {}
   return {
-    commit: { sha, files, branch },
+    commit: { sha: head.sha, files, branch: head.branch },
     ...(renames.length > 0 ? { renames } : {}),
   }
 }
@@ -661,19 +659,21 @@ function sweptPaths(files: string[], renames: { from: string; to: string }[]): s
  * the fast exit: no further git work.
  */
 function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
+  // This probe looks redundant against the emptiness check below, and is not: most Bash
+  // calls an agent makes change no files, and that case exits here having forked git once.
+  // Reaching the same conclusion through `add -A` + stagedSummary costs two forks, so
+  // removing it would slow down the common path to tidy up the rare one.
   const status = git(root, 'status', '--porcelain', '-z')
   if (!status.ok || status.out === '') return {}
   if (!git(root, 'add', '-A').ok) return {}
-  if (!hasStagedChanges(root)) return {}
-  const renames = stagedRenames(root)
-  const files = stagedFiles(root)
+  const { files, renames } = stagedSummary(root)
+  if (files.length === 0) return {}
   const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`
   if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
-  const sha = headSha(root)
-  const branch = currentBranch(root)
-  if (sha === null || branch === null) return {}
+  const head = headShaAndBranch(root)
+  if (head === null) return {}
   return {
-    commit: { sha, files, branch },
+    commit: { sha: head.sha, files, branch: head.branch },
     ...(renames.length > 0 ? { renames } : {}),
   }
 }

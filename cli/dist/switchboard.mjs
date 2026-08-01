@@ -217,6 +217,7 @@ function gitUserName(root) {
 }
 
 // src/hub.ts
+import http from "node:http";
 var HUB_TIMEOUT_MS = 2500;
 var CLONE_TOKEN_HEADER = "X-Switchboard-Clone-Token";
 var CLONE_ID_HEADER = "X-Switchboard-Clone-Id";
@@ -227,27 +228,64 @@ function headers(token) {
     ...token !== void 0 && token.length > 0 ? { Authorization: `Bearer ${token}` } : {}
   };
 }
-function upgradeHeaders(res) {
-  const token = res.headers.get(CLONE_TOKEN_HEADER);
-  if (typeof token !== "string" || token.length === 0) return {};
-  const id = res.headers.get(CLONE_ID_HEADER);
-  return { cloneToken: token, ...typeof id === "string" && id.length > 0 ? { cloneId: id } : {} };
+function headerValue(headers2, name) {
+  const raw = headers2[name.toLowerCase()];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+function upgradeHeaders(headers2) {
+  const token = headerValue(headers2, CLONE_TOKEN_HEADER);
+  if (token === null) return {};
+  const id = headerValue(headers2, CLONE_ID_HEADER);
+  return { cloneToken: token, ...id !== null ? { cloneId: id } : {} };
+}
+async function postOnce(url, payload, headerBag, timeoutMs) {
+  const isTls = url.protocol === "https:";
+  const agent = isTls ? (await import("node:https")).default : http;
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = agent.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port === "" ? isTls ? 443 : 80 : Number(url.port),
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: { ...headerBag, "Content-Length": String(Buffer.byteLength(payload)) }
+      },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => text += chunk);
+        res.on("end", () => done({ status: res.statusCode ?? 0, headers: res.headers, text }));
+        res.on("error", () => done(null));
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done(null);
+    });
+    req.on("error", () => done(null));
+    req.end(payload);
+  });
 }
 async function hubPostRaw(hubUrl, pathName, body, timeoutMs = HUB_TIMEOUT_MS, token) {
   try {
-    const res = await fetch(`${hubUrl.replace(/\/$/, "")}${pathName}`, {
-      method: "POST",
-      headers: headers(token),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
-    });
+    const url = new URL(`${hubUrl.replace(/\/$/, "")}${pathName}`);
+    const reply = await postOnce(url, JSON.stringify(body), headers(token), timeoutMs);
+    if (reply === null) return null;
     let parsed = null;
     try {
-      parsed = await res.json();
+      parsed = JSON.parse(reply.text);
     } catch {
       parsed = null;
     }
-    return { status: res.status, body: parsed, ...upgradeHeaders(res) };
+    return { status: reply.status, body: parsed, ...upgradeHeaders(reply.headers) };
   } catch {
     return null;
   }
