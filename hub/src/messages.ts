@@ -2,7 +2,7 @@
 // factual statements of state — no commands, no policy language, no second person.
 // The tone-lint unit test scans this module; new agent-facing text belongs in it.
 
-import type { Contract, HubState, ScopeLease, Session, SyncEvent, Task } from './types.ts'
+import type { Contract, HubState, ResumeOutcome, ScopeLease, Session, SyncEvent, Task } from './types.ts'
 
 export function clock(at: number): string {
   const d = new Date(at)
@@ -332,4 +332,59 @@ export function operatorPromptRelay(args: { operator: string; text: string }): s
 /** The session's own record that a human steered it; the text itself arrives via the relay. */
 export function operatorPromptRecord(args: { operator: string; at: number }): string {
   return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)}. Its text is relayed in a hook response, attributed by name.`
+}
+
+// ---- The third delivery path: an ended session's resident resumer (§7) ----
+
+/**
+ * Why a prompt for an ended session has nowhere to go. It names `switchboard serve` as
+ * what is ABSENT from that machine — a statement of state — rather than instructing
+ * anyone to start it (§16).
+ */
+export function promptToEndedSessionRefused(args: { session: Session }): string {
+  const { session } = args
+  return `${session.humanName}'s session on ${session.machine} has ended and its clone has no resident switchboard serve daemon registered with this hub, so a prompt for it has no delivery path: an ended session fires no hooks, and nothing on that machine is resident to resume it.`
+}
+
+/** The session's own record that its clone was woken to hear a prompt. */
+export function promptQueuedForResume(args: { operator: string; at: number }): string {
+  return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)} after it had ended. Its clone runs a resident switchboard serve daemon, which resumes the session with the operator's words.`
+}
+
+/** The room's copy of a hand-off: which clone was given which operator's words. */
+export function resumeHandedOff(args: {
+  session: Session
+  operator: string
+  prompts: number
+}): string {
+  const { session, operator, prompts } = args
+  return `The resident switchboard serve daemon on ${session.machine} was handed ${prompts} prompt${prompts === 1 ? '' : 's'} from operator ${operator} for ${session.humanName}'s ended session, and resumes it with them.`
+}
+
+/** What the daemon reported about that run, attributed to the operator whose words ran. */
+export function resumeOutcomeLine(args: {
+  session: Session | null
+  sessionId: string
+  operator: string
+  outcome: ResumeOutcome
+  detail?: string
+  exitCode?: number
+  resumedSessionId?: string
+}): string {
+  const { session, sessionId, operator, outcome, detail, exitCode, resumedSessionId } = args
+  const whose = session ? `${session.humanName}'s session` : `session ${sessionId.slice(0, 8)}`
+  const where = session ? ` on ${session.machine}` : ''
+  const head =
+    outcome === 'started'
+      ? `The resume of ${whose}${where} with operator ${operator}'s prompt started.`
+      : outcome === 'finished'
+        ? `The resume of ${whose}${where} with operator ${operator}'s prompt finished.`
+        : `The resume of ${whose}${where} with operator ${operator}'s prompt did not complete.`
+  const parts = [head]
+  if (detail) parts.push(detail)
+  if (typeof exitCode === 'number' && exitCode !== 0) parts.push(`Exit code ${exitCode}.`)
+  if (resumedSessionId && resumedSessionId !== sessionId) {
+    parts.push(`The resumed run reported session id ${resumedSessionId}; its history is a separate row on this board.`)
+  }
+  return parts.join(' ')
 }

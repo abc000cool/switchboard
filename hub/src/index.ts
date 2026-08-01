@@ -396,10 +396,28 @@ async function start(): Promise<void> {
         forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
       cancelTask: ({ taskId, reason, operator }) =>
         cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      // A prompt for an ENDED session is accepted when that session's clone has a
+      // resident `switchboard serve` to resume it, and refused with the reason when it
+      // has none (docs/MULTIPLAYER.md §7). The registry is the hooks' own — one instance,
+      // fed by the same polls that hand the work back out.
       queuePrompt: ({ sessionId, text, operator }) => {
-        const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
+        const at = now()
+        const result = queuePrompt(store, {
+          sessionId,
+          text,
+          operator,
+          at,
+          newId,
+          resumable: (cloneId) => hooks.resumers.resumable(cloneId, at),
+        })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
       },
+    },
+    // The panel's control-tier read of a session learns whether that session's clone can
+    // be woken; the board snapshot stays HubState alone.
+    sessionResumable: (sessionId) => {
+      const session = store.state.sessions[sessionId]
+      return session !== undefined && hooks.resumers.resumable(session.cloneId, now())
     },
     transcripts: {
       write: (body, tokenFp) =>
