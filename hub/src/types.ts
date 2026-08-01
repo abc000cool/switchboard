@@ -158,7 +158,12 @@ export type SyncEvent = {
   taskId: string
   files: string[]
   contractsTouched: string[]
-  buildResult: 'green' | 'red' | 'timeout'
+  /**
+   * 'ungated' is not a softer 'green': it records that this hub ran no build and no test
+   * command, so nothing verified the tree this event landed. The sync log is the record
+   * of what was checked, and a merge nobody checked must not read as one that passed.
+   */
+  buildResult: 'green' | 'red' | 'timeout' | 'ungated'
   kind: 'merge' | 'revert'
   /** Resulting live-branch commit for this event (green merges and reverts). */
   sha?: string

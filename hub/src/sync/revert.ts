@@ -139,7 +139,7 @@ export async function performRevert(
     taskId: task.id,
     files: revert.files,
     contractsTouched: touchedContracts(store.state, revert.files),
-    buildResult: 'green',
+    buildResult: gate.commandsRun > 0 ? 'green' : 'ungated',
     kind: 'revert',
     sha: revert.sha,
     at,
@@ -188,7 +188,9 @@ export async function performRevert(
     at,
   )
 
-  store.mutate('build.status', { status: 'passing' }, at)
+  // Same rule as a merge (engine.ts): a gate that ran zero commands verified nothing, so
+  // the revert lands but the status says unknown rather than claiming a verdict.
+  store.mutate('build.status', { status: gate.commandsRun > 0 ? 'passing' : 'unknown' }, at)
   deps.enqueue({ kind: 'stale_context', payload: { syncEventId: event.id } })
 
   return { result: 'green', sha: revert.sha }

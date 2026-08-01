@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { loadConfig, loadEnvFile, loadOrCreateSecret } from './config.ts'
+import { gateCommands, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import { createHookHandlers } from './http/hooks.ts'
@@ -142,6 +142,18 @@ async function start(): Promise<void> {
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
+  // The resolved gate, computed once. With none configured every merge lands on the
+  // live branch with nothing having checked it, which is a legitimate configuration and
+  // a fact the banner, /healthz and the board's build status all have to carry — the
+  // README's "green by construction" is a claim about a hub that has a gate.
+  const gate = gateCommands(config)
+  // The banner's subcommand lines named the `switchboard-hub` bin, whose target
+  // hub/dist/ is gitignored — in a fresh clone that name is a dead end at the exact
+  // step that adds the second teammate. This spells out how THIS process can be
+  // re-entered, and pins the data dir: the subcommands otherwise re-derive it by
+  // scanning ~/.switchboard-hub, which lands on another hub's keys when a --data-dir
+  // was given or when more than one hub has run on this machine.
+  const hubCommand = (sub: string) => `${selfInvocation()} ${sub} --data-dir ${shellArg(config.dataDir)}`
 
   // A misconfigured --repo used to print a healthy banner over a hub that could
   // neither merge nor gate anything. Startup states the failure and stops.
@@ -343,6 +355,10 @@ async function start(): Promise<void> {
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
       rev: store.state.rev,
       fastPath: hooks.latency(),
+      // Only the count, never the command strings: /healthz is the one unauthenticated
+      // route, and an operator's --build/--test line is arbitrary shell that can carry a
+      // token. Whether the guarantee is on is the fact a reader needs.
+      buildGate: { configured: gate.length > 0, commands: gate.length },
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
@@ -524,17 +540,25 @@ async function start(): Promise<void> {
     for (const addr of lanAddresses()) {
       console.log(`[hub]   from another machine: http://${addr}:${config.port}/board#k=${config.boardKey}`)
     }
+    // Stated at every start, in both shapes: a hub with no gate merges exactly as
+    // readily as a gated one, and the only place that difference is visible before the
+    // first merge lands is here.
+    console.log(
+      gate.length > 0
+        ? `[hub] build gate: ${gate.join(' && ')} — run in the hub clone at every sync point; a merge that fails it is held with its author`
+        : `[hub] build gate: none — neither --build nor --test was given, so every merge lands on ${config.liveBranch} unverified and the build status reads unknown rather than passing`,
+    )
     const joinHost = lanAddresses()[0] ?? '<this-host>'
     console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
     // The join key is not printed with the board URL on purpose: the board key is meant
     // to be shown on a wall, and this one buys write access to the lease registry.
     console.log(
-      `[hub] enrolment: ${clones.list().filter((c) => c.revokedAt === undefined).length} clone(s) enrolled; \`switchboard-hub join-key\` prints the key a new checkout joins with${config.legacyCloneUpgrade ? '' : '; legacy machineToken upgrades are refused (--no-legacy-upgrade)'}`,
+      `[hub] enrolment: ${clones.list().filter((c) => c.revokedAt === undefined).length} clone(s) enrolled; \`${hubCommand('join-key')}\` prints the key a new checkout joins with${config.legacyCloneUpgrade ? '' : '; legacy machineToken upgrades are refused (--no-legacy-upgrade)'}`,
     )
     const operatorCount = operators.list().length
     console.log(
       operatorCount === 0
-        ? `[hub] operators: none registered — \`switchboard-hub operator add <name>\` mints a control token (drives sessions from the board)`
+        ? `[hub] operators: none registered — \`${hubCommand('operator add <name>')}\` mints a control token (drives sessions from the board)`
         : `[hub] operators: ${operators.list().map((o) => o.name).join(', ')} — control links add \`&op=<token>\` to the board URL`,
     )
     console.log(
@@ -560,6 +584,9 @@ async function start(): Promise<void> {
  * minted here, on the hub machine, never over HTTP (docs/MULTIPLAYER.md §1). The
  * registry re-reads its file on every verify, so these commands take effect on a
  * running hub without a restart.
+ *
+ * Every usage line below re-derives the invocation rather than naming the bin: whoever
+ * is reading it got here somehow, and that is the way that works on this machine.
  */
 function operatorCommand(argv: string[]): number {
   const resolved = resolveOperatorDataDir(argv.slice(1))
@@ -573,7 +600,7 @@ function operatorCommand(argv: string[]): number {
   switch (sub) {
     case 'add': {
       if (!name) {
-        console.error('[hub] Usage: switchboard-hub operator add <name> [--repo <url> | --data-dir <dir>]')
+        console.error(`[hub] Usage: ${selfInvocation()} operator add <name> [--repo <url> | --data-dir <dir>]`)
         return 1
       }
       const result = registry.add(name, { at: Date.now() })
@@ -589,7 +616,7 @@ function operatorCommand(argv: string[]): number {
     case 'list': {
       const all = registry.list()
       if (all.length === 0) {
-        console.log('[hub] no operators are registered. `switchboard-hub operator add <name>` mints a token.')
+        console.log(`[hub] no operators are registered. \`${selfInvocation()} operator add <name>\` mints a token.`)
         return 0
       }
       for (const op of all) console.log(`[hub] ${op.name}  (added ${new Date(op.createdAt).toISOString()})`)
@@ -597,7 +624,7 @@ function operatorCommand(argv: string[]): number {
     }
     case 'revoke': {
       if (!name) {
-        console.error('[hub] Usage: switchboard-hub operator revoke <name> [--repo <url> | --data-dir <dir>]')
+        console.error(`[hub] Usage: ${selfInvocation()} operator revoke <name> [--repo <url> | --data-dir <dir>]`)
         return 1
       }
       if (!registry.revoke(name)) {
@@ -608,7 +635,7 @@ function operatorCommand(argv: string[]): number {
       return 0
     }
     default:
-      console.error('[hub] Usage: switchboard-hub operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]')
+      console.error(`[hub] Usage: ${selfInvocation()} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
       return 1
   }
 }
@@ -655,8 +682,9 @@ if (cmd === 'start') {
 } else if (cmd === 'join-key') {
   process.exit(joinKeyCommand(process.argv.slice(3)))
 } else {
-  console.log('Usage: switchboard-hub start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>] [--no-legacy-upgrade]')
-  console.log('       switchboard-hub operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]')
-  console.log('       switchboard-hub join-key [--rotate] [--repo <url> | --data-dir <dir>]')
+  const self = selfInvocation()
+  console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>] [--no-legacy-upgrade]`)
+  console.log(`       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
+  console.log(`       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`)
   process.exit(cmd ? 1 : 0)
 }

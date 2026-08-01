@@ -1,5 +1,6 @@
 // Sync engine integration tests — real git, fully offline: a bare origin repo plus
-// a seeded work clone in a mkdtemp fixture drive HubRepo + performSync end to end.
+// a seeded work clone in a mkdtemp fixture drive HubRepo + performSync end to end,
+// plus the gate resolution the startup banner and /healthz publish.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { Store, emptyState } from '../src/state.ts'
+import { gateCommands, selfInvocation, shellArg } from '../src/config.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
@@ -245,6 +247,89 @@ test('red path: failing gate holds the merge, task stays in progress, lease reta
   assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), fx.mainSha)
   assert.equal(git(fx.repo.dir, 'rev-parse', 'HEAD'), fx.mainSha)
   assert.equal(git(fx.repo.dir, 'status', '--porcelain'), '')
+})
+
+// REGRESSION: a hub started with no --build and no --test filtered both commands away,
+// got {result:'green'} from a gate that had executed nothing, and wrote 'passing' — so
+// the projector claimed a verification for every merge on a hub that could not perform
+// one, and README's "green by construction" evaporated silently.
+test('ungated hub: the merge lands, the build status stays unknown, and the feed says why', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, undefined, jobs)
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+
+  // The merge is not refused: a repo with no build command must still be able to finish
+  // a task, and holding it would strand every task on such a hub forever.
+  assert.equal(out.result, 'green')
+  assert.equal(store.state.tasks['T-01']!.status, 'done')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), out.result === 'green' ? out.sha : '')
+
+  assert.equal(store.state.buildStatus, 'unknown', 'nothing ran, so nothing passed')
+  assert.notEqual(store.state.buildStatus, 'failing', 'not-verified is not a failed build')
+
+  const line = store.state.activity.find((e) => /ungated/.test(e.text))
+  assert.ok(line, 'the feed states that the merge was unverified')
+  assert.equal(line!.severity, 'warn')
+  assert.match(line!.text, /no --build and no --test/)
+
+  // Nothing else about the green path changes.
+  assert.equal(store.state.leases['lease-1']!.status, 'released')
+  assert.deepEqual(
+    jobs.map((j) => j.kind),
+    ['handoff', 'integration_check', 'stale_context'],
+  )
+})
+
+test('ungated hub: a revert is unverified too, and does not restore a passing status', async () => {
+  // The revert path runs the same gate as a merge and used to write 'passing' flatly, so
+  // an ungated hub could report a verified live branch by undoing work on it.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const deps = makeDeps(store, fx.repo, undefined, [])
+  assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })).result, 'green')
+  assert.equal(store.state.buildStatus, 'unknown')
+
+  const out = await performRevert(deps, { taskId: 'T-01', invoker: 'Maya (board)', reason: 'wrong data model' })
+  assert.equal(out.result, 'green', 'the revert still lands on a hub with no gate')
+  assert.equal(store.state.buildStatus, 'unknown', 'no command ran, so the revert verified nothing')
+  const event = store.state.syncLog.at(-1)
+  assert.equal(event?.kind, 'revert')
+  assert.equal(event?.buildResult, 'ungated', 'the sync log records what was checked, not a green nobody earned')
+})
+
+test('ungated hub: an unverified merge clears a stale failing status rather than keeping it', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  // A Bash exit code from the hook surface can leave 'failing' behind; it describes a
+  // tree this merge has just replaced.
+  store.mutate('build.status', { status: 'failing' }, T0)
+
+  const deps = makeDeps(store, fx.repo, undefined, [])
+  assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })).result, 'green')
+  assert.equal(store.state.buildStatus, 'unknown')
+})
+
+test('gated hub: a gate that actually ran is what earns passing', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })).result, 'green')
+  assert.equal(store.state.buildStatus, 'passing')
+  assert.equal(store.state.activity.some((e) => /ungated/.test(e.text)), false)
 })
 
 test('revert path: green revert lands, task returns to open, room hears a finding', async () => {
@@ -661,21 +746,43 @@ test('every git call carries the non-interactive guards, so a credential prompt 
   assert.ok(env.includes('GCM_INTERACTIVE=never'), 'the credential manager can still go interactive')
 })
 
-test('build gate: skipped commands count green', async () => {
+// REGRESSION: this test asserted `result === 'green'` alone for a gate with no
+// commands, which is what let the ungated hub publish "passing". A gate with nothing
+// to run still merges — a repo with no build is a real configuration — but it reports
+// that it ran nothing, and the verdict alone is no longer enough to claim a check.
+test('build gate: no configured command runs nothing and says so', async () => {
   const r = await runGate({ cwd: os.tmpdir(), timeoutMs: 5000 })
-  assert.equal(r.result, 'green')
+  assert.equal(r.result, 'green', 'a hub with no build command still merges')
+  assert.equal(r.commandsRun, 0, 'nothing ran, so nothing was verified')
+  assert.equal(r.output, '')
+
+  const blank = await runGate({ cwd: os.tmpdir(), buildCmd: '   ', testCmd: '', timeoutMs: 5000 })
+  assert.equal(blank.commandsRun, 0, 'whitespace-only commands are not commands')
 })
 
 test('build gate: failing command is red with the output tail', async () => {
   const r = await runGate({ cwd: os.tmpdir(), testCmd: 'echo boom && exit 1', timeoutMs: 5000 })
   assert.equal(r.result, 'red')
+  assert.equal(r.commandsRun, 1)
   assert.match(r.output, /boom/)
+})
+
+test('build gate: commandsRun counts what executed, not what was configured', async () => {
+  const both = await runGate({ cwd: os.tmpdir(), buildCmd: 'exit 0', testCmd: 'exit 0', timeoutMs: 5000 })
+  assert.equal(both.result, 'green')
+  assert.equal(both.commandsRun, 2)
+
+  // The build fails, so the test command never gets its turn.
+  const short = await runGate({ cwd: os.tmpdir(), buildCmd: 'exit 1', testCmd: 'exit 0', timeoutMs: 5000 })
+  assert.equal(short.result, 'red')
+  assert.equal(short.commandsRun, 1)
 })
 
 test('build gate: timeout retries once, then reports timeout', async () => {
   const started = Date.now()
   const r = await runGate({ cwd: os.tmpdir(), testCmd: 'sleep 30', timeoutMs: 250 })
   assert.equal(r.result, 'timeout')
+  assert.equal(r.commandsRun, 1)
   assert.ok(Date.now() - started >= 450, 'both attempts must have run')
   assert.match(r.output, /retry/)
 })
@@ -817,4 +924,50 @@ test('freshness guard: a reported sha absent from origin retries briefly, states
   assert.ok(activityLine, 'the skipped sync is stated in the activity feed')
   const retry = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
   assert.equal(retry.result, 'green')
+})
+
+// ---- resolved gate + hub self-invocation (what the banner and /healthz publish) ----
+
+test('gateCommands reports the resolved gate, and blank flags are no gate at all', () => {
+  assert.deepEqual(gateCommands({ buildCmd: 'npm run build', testCmd: 'npm test' }), ['npm run build', 'npm test'])
+  assert.deepEqual(gateCommands({ buildCmd: undefined, testCmd: 'npm test' }), ['npm test'])
+  assert.deepEqual(gateCommands({ buildCmd: undefined, testCmd: undefined }), [])
+  assert.deepEqual(gateCommands({ buildCmd: '  ', testCmd: '' }), [], 'a blank flag configures nothing')
+})
+
+// REGRESSION: the banner named the `switchboard-hub` bin for join-key and operator add,
+// but the bin's target hub/dist/ is gitignored — in a fresh clone the name resolves to
+// nothing, and it does so at the step that adds the second teammate.
+test('selfInvocation derives a command that exists in the situation the hub is in', () => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-bin-'))
+  const hub = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-hub-'))
+  const entry = path.join(hub, 'src', 'index.ts')
+  const loader = `file://${hub}/node_modules/tsx/dist/loader.mjs`
+
+  // Launched by `npx tsx src/index.ts`, nothing linked: the cd is what makes that npx
+  // resolve the tsx already installed there instead of reaching for the registry.
+  assert.equal(
+    selfInvocation(['/usr/local/bin/node', entry], ['--import', loader], bin),
+    `cd ${hub} && npx tsx src/index.ts`,
+  )
+
+  // Built bundle run by path, nothing linked: node plus the script that is running.
+  const bundle = path.join(hub, 'dist', 'switchboard-hub.mjs')
+  assert.equal(selfInvocation(['/usr/local/bin/node', bundle], [], bin), `/usr/local/bin/node ${bundle}`)
+
+  // Built AND linked: the bin is real, so the documented name is the right answer.
+  fs.writeFileSync(path.join(bin, 'switchboard-hub'), '#!/bin/sh\n', { mode: 0o755 })
+  assert.equal(selfInvocation(['/usr/local/bin/node', entry], ['--import', loader], bin), 'switchboard-hub')
+  assert.equal(selfInvocation(['/usr/local/bin/node', bundle], [], bin), 'switchboard-hub')
+
+  // A non-executable file of that name is not a command.
+  const dud = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-dud-'))
+  fs.writeFileSync(path.join(dud, 'switchboard-hub'), 'not executable\n', { mode: 0o644 })
+  assert.notEqual(selfInvocation(['/usr/local/bin/node', bundle], [], dud), 'switchboard-hub')
+})
+
+test('shellArg quotes what a shell would otherwise split or interpret', () => {
+  assert.equal(shellArg('/home/ansh/.switchboard-hub/repo-1a2b'), '/home/ansh/.switchboard-hub/repo-1a2b')
+  assert.equal(shellArg('/Users/a b/data'), `'/Users/a b/data'`)
+  assert.equal(shellArg("/tmp/it's"), `'/tmp/it'\\''s'`)
 })

@@ -1,8 +1,9 @@
 // Sync-point build gate (spec §6). Runs the repo's build and test commands via a
 // shell in the hub clone; a red exit OR a timeout gets ONE automatic retry (the
 // §6 flaky rule), then the second result is the verdict. Output keeps only the
-// tail — the part with the error. Empty/undefined commands are skipped and count
-// green (a repo with no build).
+// tail — the part with the error. Empty/undefined commands are not run, and
+// `commandsRun` reports how many did: a gate with nothing to run is not a gate
+// that passed.
 
 import { spawn } from 'node:child_process'
 
@@ -15,7 +16,17 @@ export type GateArgs = {
   timeoutMs: number
 }
 
-export type GateResult = { result: 'green' | 'red' | 'timeout'; output: string }
+export type GateResult = {
+  result: 'green' | 'red' | 'timeout'
+  output: string
+  /**
+   * How many of buildCmd/testCmd actually executed. Zero is the hub started with
+   * neither flag: nothing failed, and nothing was checked either. The verdict stays
+   * 'green' so a repo with no build still merges and reverts — callers that go on to
+   * publish a verification claim read this instead of the verdict.
+   */
+  commandsRun: number
+}
 
 function tail(text: string): string {
   return text.length > OUTPUT_TAIL ? text.slice(-OUTPUT_TAIL) : text
@@ -62,7 +73,9 @@ function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<{ status: 
 export async function runGate(args: GateArgs): Promise<GateResult> {
   const commands = [args.buildCmd, args.testCmd].filter((c): c is string => !!c && c.trim().length > 0)
   const segments: string[] = []
+  let commandsRun = 0
   for (const cmd of commands) {
+    commandsRun += 1
     let run = await runOne(cmd, args.cwd, args.timeoutMs)
     if (run.status !== 'ok') {
       // §6: "flaky/timeout → one automatic retry, then treat as red" — a flaky test
@@ -75,9 +88,9 @@ export async function runGate(args: GateArgs): Promise<GateResult> {
     segments.push(`$ ${cmd}\n${run.output}`.trim())
     if (run.status === 'timeout') {
       segments.push(`${cmd} exceeded ${args.timeoutMs}ms on the final attempt (one automatic retry included).`)
-      return { result: 'timeout', output: tail(segments.join('\n')) }
+      return { result: 'timeout', output: tail(segments.join('\n')), commandsRun }
     }
-    if (run.status === 'fail') return { result: 'red', output: tail(segments.join('\n')) }
+    if (run.status === 'fail') return { result: 'red', output: tail(segments.join('\n')), commandsRun }
   }
-  return { result: 'green', output: tail(segments.join('\n')) }
+  return { result: 'green', output: tail(segments.join('\n')), commandsRun }
 }
