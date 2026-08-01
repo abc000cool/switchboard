@@ -2380,6 +2380,15 @@ input[type='text']:focus {
   text-wrap: balance;
 }
 
+/* Readable from the back of the room like everything else on the flash, but plainly
+   subordinate to the event itself — it is a count of what is not on screen. */
+.flash-more {
+  margin-top: 14px;
+  font-size: 20px;
+  color: var(--ink-3);
+  letter-spacing: 0.01em;
+}
+
 @keyframes flashlife {
   0% {
     opacity: 0;
