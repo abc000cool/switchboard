@@ -35,11 +35,20 @@ import { CatchUpPanel, DEFAULT_SINCE, type CatchUpSince } from './components/cat
 import { CommandPalette } from './components/palette.tsx'
 import { nextRoomChangeAt, roomSummary } from './readouts.ts'
 import { paletteRows } from './palette.ts'
+import { admitFlashes, EMPTY_FLASH_QUEUE, retireFlash, type FlashQueue } from './flashqueue.ts'
 import type { OperatorTier } from './session.ts'
 
 const FLASH_KINDS = new Set<Notice['kind']>(['overlap_denied', 'semantic_conflict', 'contract_proposed'])
 /** Total life of one flash, entrance and exit animations included (see .flash in board.css). */
 const FLASH_MS = 3000
+/**
+ * How many flashes a single burst may take the projector down for. Each one dims the whole
+ * map behind it for FLASH_MS, and the queue used to be unbounded — so six agents colliding
+ * on one file, which is exactly the moment the room needs to read the map, blacked it out
+ * for eighteen seconds. The ones past the cap are counted rather than dropped: the flash
+ * says how many more there were, and every one of them is still in the notices panel.
+ */
+const FLASH_QUEUE_MAX = 3
 const DEFAULT_PANELS: PanelKey[] = ['feed', 'notices', 'contracts']
 /** Narrower than this and the panels would leave the graph a column, so they start closed. */
 const WIDE_PANELS_PX = 1400
@@ -109,7 +118,7 @@ function App() {
   const [frame, setFrame] = useState<SnapshotFrame | null>(null)
   const [receivedAt, setReceivedAt] = useState(0)
   const [unreachableSince, setUnreachableSince] = useState<number | null>(null)
-  const [flashes, setFlashes] = useState<Notice[]>([])
+  const [flashes, setFlashes] = useState<FlashQueue>(EMPTY_FLASH_QUEUE)
   const seenFlashIds = useRef<Set<string> | null>(null)
   const [sevFilter, setSevFilter] = useState<ReadonlySet<NoticeSeverity>>(new Set(['block', 'warn', 'info']))
   // The ambient `progress` lane starts visible — it is the hum that proves work is
@@ -252,17 +261,18 @@ function App() {
         const seen = seenFlashIds.current
         const fresh = flashable.filter((n) => !seen.has(n.id))
         for (const n of fresh) seen.add(n.id)
-        if (fresh.length > 0) setFlashes((q) => [...q, ...fresh])
+        if (fresh.length > 0) setFlashes((cur) => admitFlashes(cur, fresh, FLASH_QUEUE_MAX))
       }
     })
     es.onerror = () => setUnreachableSince((cur) => cur ?? Date.now())
     return () => es.close()
   }, [])
 
-  const currentFlashId = flashes[0]?.id
+  const currentFlashId = flashes.queue[0]?.id
   useEffect(() => {
     if (currentFlashId === undefined) return
-    const t = window.setTimeout(() => setFlashes((q) => q.slice(1)), FLASH_MS)
+    // Draining the last one ends the burst, and with it the count of what it stood for.
+    const t = window.setTimeout(() => setFlashes(retireFlash), FLASH_MS)
     return () => window.clearTimeout(t)
   }, [currentFlashId])
 
@@ -426,7 +436,7 @@ function App() {
         />
       )}
 
-      <FlashZone notice={flashes[0] ?? null} />
+      <FlashZone notice={flashes.queue[0] ?? null} alsoWaiting={flashes.overflow} />
     </div>
   )
 }
