@@ -73,6 +73,14 @@ const BANNER_GRACE_MS = 3500
  */
 const DEADLINE_SLACK_MS = 250
 /**
+ * Longest the board will sleep in one hop. setTimeout takes a 32-bit delay, and anything
+ * past 2^31-1 ms silently fires IMMEDIATELY — which would turn one far-future deadline into
+ * a wake loop pegging the projector's main thread. A lease that far out needs only a hub
+ * whose clock was wrong when it granted one; capping the hop costs a spare wake a day and
+ * removes the failure entirely.
+ */
+const MAX_SLEEP_MS = 12 * 60 * 60 * 1000
+/**
  * How long this tab has to have been in the background before the catch-up opens itself on
  * the way back. A flick to another window and back is not being away, and a panel that
  * covered the map every time somebody alt-tabbed would be closed on reflex.
@@ -250,6 +258,7 @@ function App() {
       setUnreachableSince(null)
       setReceivedAt(Date.now())
       setFrame(next)
+      setAgedAt(0)
 
       const flashable = next.snapshot.notices.filter(
         (n) => n.toSessionId === 'dashboard' && FLASH_KINDS.has(n.kind),
@@ -284,6 +293,9 @@ function App() {
   // moments is known in advance. So they are derived at the frame's own hub timestamp and
   // re-derived at each threshold, rather than against a clock that ticks whether or not
   // anything is due. A board nobody is touching rebuilds nothing between two of them.
+  // Reset by every frame (the SSE handler): a snapshot carries the hub's own timestamp,
+  // which is a better clock than anything derived here, and clearing this is what stops a
+  // single bad value outliving the frame that provoked it.
   const [agedAt, setAgedAt] = useState(0)
   const modelAt = frame === null ? 0 : Math.max(frame.at, agedAt)
   const graph = useMemo(() => (snapshot ? buildGraph(snapshot, modelAt) : EMPTY_GRAPH), [snapshot, modelAt])
@@ -293,12 +305,17 @@ function App() {
     if (snapshot === null) return
     const due = nextModelChangeAt(snapshot, modelAt)
     if (due === null) return
-    const t = window.setTimeout(
-      () => setAgedAt(Date.now() + clockOffset),
-      due - modelAt + DEADLINE_SLACK_MS,
-    )
+    // Advance to the threshold that just came due, NOT to this browser's idea of now.
+    // `modelAt` is a running maximum, so a value from a client clock that is ahead — or an
+    // offset taken from a frame that arrived late — would latch and never come down: every
+    // lease would read expired, held paths would vanish from the map, and on a quiet hub
+    // nextModelChangeAt would return null past that point and never schedule another wake.
+    // The wall would show a false map and stay there. `due` is derived from hub-stamped
+    // data and is exactly the moment being waited for, so it cannot run away.
+    const delay = Math.min(Math.max(0, due - modelAt + DEADLINE_SLACK_MS), MAX_SLEEP_MS)
+    const t = window.setTimeout(() => setAgedAt(due + DEADLINE_SLACK_MS), delay)
     return () => window.clearTimeout(t)
-  }, [snapshot, modelAt, clockOffset])
+  }, [snapshot, modelAt])
 
   if (!frame || !snapshot) {
     return (
