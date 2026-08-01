@@ -25,7 +25,7 @@ import type { SettingsJson } from './settings.ts'
 // .mcp.json is deliberately NOT here: it is meant to be committed (mcpjson.ts —
 // it holds no secret, and a clone that does not have it has no hub_* tools in
 // its first session). Only per-clone state is ignored.
-const GITIGNORE_LINES = [
+export const GITIGNORE_LINES = [
   '.switchboard/local.json',
   '.switchboard/*.pid',
   '.switchboard/cache.json',
@@ -143,6 +143,14 @@ export function runInit(args: {
   console.log('              tool names + targets) stream to the hub for the operator view. Thinking')
   console.log('              blocks, tool outputs and file contents never leave the machine.')
   console.log('              `"transcripts": false` in .switchboard/config.json disables this.')
+  console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided')
+  console.log('              excerpt of each tool result to those turns — command output leaves the')
+  console.log('              machine capped. The default, `"summary"`, sends none. Thinking blocks are')
+  console.log('              dropped at both levels.')
+  console.log('  resume:     a session start brings up this clone\'s resident resumer, which runs')
+  console.log('              `claude --resume` here for prompts the board sends to a session that has')
+  console.log('              ended. One per clone, outliving its sessions; `switchboard serve --stop`')
+  console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.')
   console.log('')
   console.log('Next steps:')
   console.log('  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')

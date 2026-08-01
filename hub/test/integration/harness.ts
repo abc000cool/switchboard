@@ -41,7 +41,7 @@ import { ask, askJson, setProvider } from '../../src/model/ask.ts'
 import { resolveProvider } from '../../src/model/provider.ts'
 import { toRoom, toSession } from '../../src/routing.ts'
 import { cancelTask, forceReleaseSession } from '../../src/ops.ts'
-import { queuePrompt } from '../../src/prompts.ts'
+import { queuePrompt, requestResumeCancel } from '../../src/prompts.ts'
 import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from '../../src/transcripts.ts'
 import { requestResync, windDownSession } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
@@ -562,6 +562,18 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       queuePrompt: ({ sessionId, text, operator }) => {
         const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
+      },
+      // §8, assembled as index.ts assembles it: the registry the resumer polls feed is
+      // what decides whether a clone is running the named session.
+      cancelResume: ({ sessionId, operator }) => {
+        const at = now()
+        return requestResumeCancel(store, {
+          sessionId,
+          operator,
+          at,
+          newId,
+          resumer: (cloneId) => hooks.resumers.view(cloneId, at),
+        })
       },
     },
     cloneGate,

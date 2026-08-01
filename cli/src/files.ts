@@ -4,6 +4,7 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
+import type { TranscriptDetail } from './transcript.ts'
 import type { LeaseSnapshot } from './wire.ts'
 
 /** Committed, public-repo safe — carries no secrets. */
@@ -16,6 +17,21 @@ export type SwitchboardConfig = {
   testCmd: string
   /** `false` disables transcript projection entirely (docs/MULTIPLAYER.md §2 opt-out). */
   transcripts?: boolean
+  /**
+   * How much of a tool use reaches the board (docs/MULTIPLAYER.md §2 addendum).
+   * `"summary"` (the default, and what any unrecognised value means) sends the
+   * tool's name and target; `"verbose"` adds a capped excerpt of its result.
+   * Read through readTranscriptDetail — this file is hand-edited JSON and the
+   * type says nothing about what is actually in it.
+   */
+  transcriptDetail?: TranscriptDetail
+  /**
+   * `false` stops a session start from bringing up this clone's resident resumer
+   * (`switchboard serve`, serve.ts). The daemon is what lets the board wake a
+   * session that has ended, so the opt-out is the repo saying it does not want a
+   * process that outlives its sessions. Default on.
+   */
+  resume?: boolean
 }
 
 /**

@@ -202,7 +202,15 @@ before(async () => {
     T0,
     { cloneId: 'clone-b', tokenFp: sessionIdentity.fingerprint('tok-b') },
   )
-  store.mutate('machineToken.add', { token: { token: 'tok-a', cloneId: 'clone-a', machine: 'mba', createdAt: T0 } }, T0)
+  // The legacy `?t=` source (docs/AUTH.md §Compatibility), seeded the one way it can now
+  // be reached: `machineToken.add` is replay-only (state.ts), so it arrives as a pre-auth
+  // WAL line rather than as a live mutation.
+  store.applyReplay({
+    rev: store.state.rev + 1,
+    at: T0,
+    kind: 'machineToken.add',
+    payload: { token: { token: 'tok-a', cloneId: 'clone-a', machine: 'mba', createdAt: T0 } },
+  })
   createTask(store, { id: 'T-01', title: 'Cart API route', area: 'backend', suggestedPaths: ['src/api/cart.ts'] }, T0)
 
   httpServer = http.createServer((req, res) => {

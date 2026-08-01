@@ -210,8 +210,20 @@ export type OperatorPrompt = {
    * resume means the daemon has not reported yet — or died mid-resume, which the panel
    * states plainly rather than re-offering: nothing hub-side can tell whether the agent
    * already did the work.
+   *
+   * `cancelling` is the one state the HUB authors rather than the daemon
+   * (docs/MULTIPLAYER.md §8): an operator asked for the run to stop, and the request
+   * rides that clone's next resumer poll. It leaves that state when the daemon reports
+   * `cancelled`, or when prompts.ts's sweep resolves a cancel the clone never collected.
    */
-  resume?: { state: ResumeOutcome; detail?: string; at: number }
+  resume?: {
+    state: ResumeState
+    detail?: string
+    at: number
+    /** The operator who asked for the stop (§8), kept across the daemon's own report so
+     *  the outcome's activity entry can name who stopped the run. */
+    cancelledBy?: string
+  }
 }
 
 /**
@@ -220,6 +232,9 @@ export type OperatorPrompt = {
  * a raw secret in HubState and therefore in every WAL line. Clone tokens replace it and
  * live sha256-hashed in the data dir (clones.ts). Nothing writes this record any more;
  * the legacy exchange retires each surviving one.
+ *
+ * `machineToken.add` is REPLAY-ONLY (state.ts): it is not a `MutationKind`, so no code
+ * path can write a new one, and a pre-auth WAL still replays to the same state.
  */
 export type MachineToken = {
   token: string
@@ -279,7 +294,24 @@ export type HubState = {
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
   /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */
   denials: DenialRecord[]
-  /** LEGACY, drained by the docs/AUTH.md §Compatibility exchange. See MachineToken. */
+  /**
+   * LEGACY, drained by the docs/AUTH.md §Compatibility exchange. See MachineToken.
+   *
+   * It holds RAW tokens, so it is kept out of everything that leaves the hub: the board
+   * snapshot omits it by name (http/board.ts `BoardSnapshot`), `hub_get_board`'s snapshot
+   * is an allow-list that never mentions it (index.ts), and /healthz reports counters.
+   * Reads are the two legacy paths alone — upgrade.ts's exchange and mcp.ts's `?t=`
+   * fallback for a checkout that has not been through it.
+   *
+   * DROPPABLE — this field, `MachineToken`, both `machineToken.*` mutators, upgrade.ts
+   * and mcp.ts's fallback, together — once no hub in service can be started on a WAL
+   * written before the auth pass AND no checkout still holds a pre-enrolment
+   * `machineToken` in its local.json. In practice that is the release that removes
+   * `--no-legacy-upgrade` (config.ts `legacyCloneUpgrade`), because the flag exists only
+   * to switch this path off: with the exchange gone there is nothing left to replay into
+   * and nothing left to retire. Deleting it earlier would silently change what an old
+   * WAL replays to, which is the one thing replay may not do.
+   */
   machineTokens: Record<string, MachineToken>
   /** Slow-path result caches (spec §2/§15): key → stringified result. WAL-logged like all state. */
   caches: {
@@ -420,7 +452,15 @@ export type HookResponse = {
 // POST /v1/hooks/resumer is registration, liveness and the poll for work in ONE request,
 // on the clone token every other /v1/hooks/* call presents.
 
-export type ResumeOutcome = 'started' | 'finished' | 'failed'
+/** What a daemon reports about a run. `cancelled` is the §8 answer to a cancel it took. */
+export type ResumeOutcome = 'started' | 'finished' | 'failed' | 'cancelled'
+
+/**
+ * A prompt's resume state as the hub holds it: every outcome a daemon can report, plus
+ * the hub-authored `cancelling` that exists between an operator's cancel and the poll
+ * that carries it. `cancelling` is never a wire value — no daemon sends it.
+ */
+export type ResumeState = ResumeOutcome | 'cancelling'
 
 export type ResumerBody = {
   /**
@@ -477,6 +517,17 @@ export type ResumerResponse = {
   ok?: boolean
   /** At most one job per session; the daemon runs one at a time and queues the rest. */
   work?: ResumeJob[]
+  /**
+   * An operator asked for this clone's running resume to stop (docs/MULTIPLAYER.md §8).
+   * The daemon kills the child it started for that session and reports `cancelled`
+   * through the ordinary report path. It rides the poll the daemon already makes, so
+   * cancelling opens no channel into anyone's laptop.
+   *
+   * Repeated on every poll while the prompt is `cancelling`: a response the daemon never
+   * received would otherwise leave the cancel undeliverable, and a cancel for a session
+   * the daemon is no longer running is a no-op on that side.
+   */
+  cancel?: { sessionId: string }
   /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
   pollMs?: number
   error?: string

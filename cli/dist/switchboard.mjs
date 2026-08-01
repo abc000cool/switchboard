@@ -558,6 +558,14 @@ function runInit(args) {
   console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
   console.log("              blocks, tool outputs and file contents never leave the machine.");
   console.log('              `"transcripts": false` in .switchboard/config.json disables this.');
+  console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided');
+  console.log("              excerpt of each tool result to those turns \u2014 command output leaves the");
+  console.log('              machine capped. The default, `"summary"`, sends none. Thinking blocks are');
+  console.log("              dropped at both levels.");
+  console.log("  resume:     a session start brings up this clone's resident resumer, which runs");
+  console.log("              `claude --resume` here for prompts the board sends to a session that has");
+  console.log("              ended. One per clone, outliving its sessions; `switchboard serve --stop`");
+  console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.');
   console.log("");
   console.log("Next steps:");
   console.log("  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.");
@@ -740,6 +748,59 @@ import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmS
 import { spawnSync as spawnSync2 } from "node:child_process";
 import path8 from "node:path";
 import readline from "node:readline/promises";
+var INSTALLED_FILES = [".claude/settings.json", ".mcp.json", "CLAUDE.md"];
+function isInstalledPath(p) {
+  return p === ".switchboard" || p.startsWith(".switchboard/") || INSTALLED_FILES.includes(p);
+}
+var GITIGNORE = ".gitignore";
+function lineSet(text) {
+  return new Set(
+    text.split("\n").map((l) => l.trim()).filter((l) => l.length > 0)
+  );
+}
+function gitignoreIsOnlyOurs(root) {
+  let now;
+  try {
+    now = lineSet(readFileSync5(path8.join(root, GITIGNORE), "utf8"));
+  } catch {
+    return false;
+  }
+  const committed = git(root, "show", `HEAD:${GITIGNORE}`);
+  const head = committed.ok ? lineSet(committed.out) : /* @__PURE__ */ new Set();
+  for (const line of now) if (!head.has(line) && !GITIGNORE_LINES.includes(line)) return false;
+  for (const line of head) if (!now.has(line)) return false;
+  return true;
+}
+function parsePorcelainZ(out) {
+  const tokens = out.split("\0").filter((t) => t.length > 0);
+  const entries = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (entry === void 0 || entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const to = entry.slice(3);
+    if (entry[0] === "R" || entry[0] === "C") {
+      const from = tokens[++i];
+      entries.push(from === void 0 ? { status, path: to } : { status, path: to, from });
+    } else {
+      entries.push({ status, path: to });
+    }
+  }
+  return entries;
+}
+function splitStatusEntries(entries, gitignoreIsOurs = () => false) {
+  const own = [];
+  const foreign = [];
+  for (const e of entries) {
+    const installed = isInstalledPath(e.path) && (e.from === void 0 || isInstalledPath(e.from));
+    const mine = installed || e.path === GITIGNORE && e.from === void 0 && gitignoreIsOurs(e.path);
+    (mine ? own : foreign).push(e);
+  }
+  return { own, foreign };
+}
+function describeEntry(e) {
+  return e.from === void 0 ? `${e.status} ${e.path}` : `${e.status} ${e.from} -> ${e.path}`;
+}
 var CONFIRM_PROMPT = "reset clears this clone's .switchboard/local.json (keeping its enrolment) and cache.json,\nstops the heartbeat, and deletes every local switchboard/* branch. Type y to continue: ";
 async function confirmInteractively() {
   if (!process.stdin.isTTY) return false;
@@ -787,17 +848,26 @@ async function runReset(args) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
-  const status = git(root, "status", "--porcelain");
-  if (!status.ok) {
+  const status = spawnSync2("git", ["status", "--porcelain", "-z", "--untracked-files=all"], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 15e3
+  });
+  if (status.error || status.status !== 0) {
     console.error("git status failed here; reset needs a readable working tree and changed nothing");
     return 1;
   }
-  if (status.out !== "") {
-    const lines = status.out.split("\n");
+  const { own, foreign } = splitStatusEntries(parsePorcelainZ(status.stdout ?? ""), () => gitignoreIsOnlyOurs(root));
+  if (foreign.length > 0) {
     console.error("the working tree has uncommitted changes, so reset stopped before touching anything:");
-    for (const l of lines.slice(0, 10)) console.error(`  ${l}`);
-    if (lines.length > 10) console.error(`  ...and ${lines.length - 10} more`);
+    for (const e of foreign.slice(0, 10)) console.error(`  ${describeEntry(e)}`);
+    if (foreign.length > 10) console.error(`  ...and ${foreign.length - 10} more`);
     console.error("commit or discard them, then run reset again");
+    if (own.length > 0) {
+      console.error(
+        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(", ")}${own.length > 5 ? `, and ${own.length - 5} more` : ""}); reset leaves those alone and they are not what stopped it`
+      );
+    }
     return 1;
   }
   const confirmed = args.yes || await (args.confirm ?? confirmInteractively)();
@@ -806,6 +876,11 @@ async function runReset(args) {
     return 1;
   }
   const problems = [];
+  if (own.length > 0) {
+    const shown = own.map((e) => e.path).slice(0, 5).join(", ");
+    const more = own.length > 5 ? `, and ${own.length - 5} more` : "";
+    console.log(`uncommitted switchboard install files left alone (${shown}${more})`);
+  }
   const heartbeatPid = killPidFile(heartbeatPidPath(root));
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : "no heartbeat pidfile");
   const bgSyncPid = killPidFile(bgSyncPidPath(root));
@@ -901,6 +976,13 @@ function resumeFailed(args) {
   const how = args.exitCode === null ? "ended without an exit code" : `exited ${args.exitCode}`;
   return `\`claude --resume ${args.sessionId}\` ${how}${args.detail.length > 0 ? `: ${args.detail}` : "."}`;
 }
+function resumeCancelled(args) {
+  if (!args.started) {
+    return `The resume of session ${args.sessionId} was cancelled from the board before \`claude --resume\` started, so the clone is unchanged.`;
+  }
+  const ran = args.ms === void 0 ? "" : ` after ${Math.round(args.ms / 1e3)}s`;
+  return `\`claude --resume ${args.sessionId}\` was cancelled from the board${ran} and stopped by the switchboard serve daemon; whatever it had already committed remains in the clone.`;
+}
 function resumeFinished(args) {
   const forked = args.resumedSessionId !== void 0 && args.resumedSessionId !== args.sessionId ? ` The resumed run reported session id ${args.resumedSessionId}.` : "";
   return `\`claude --resume ${args.sessionId}\` completed in ${Math.round(args.ms / 1e3)}s.${forked}`;
@@ -914,6 +996,7 @@ function envMs(name, fallback) {
 }
 var SERVE_POLL_MS = envMs("SWITCHBOARD_SERVE_MS", 5e3);
 var RESUME_TIMEOUT_MS = envMs("SWITCHBOARD_RESUME_TIMEOUT_MS", 9e5);
+var RESUME_KILL_GRACE_MS = envMs("SWITCHBOARD_RESUME_KILL_MS", 5e3);
 var RESUME_QUEUE_MAX = 8;
 var POLL_MIN_MS = 200;
 var POLL_MAX_MS = 6e4;
@@ -942,6 +1025,23 @@ function pidAlive(pid) {
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+function stopChild(child, graceMs) {
+  const gone = () => child.exitCode !== null || child.signalCode !== null;
+  if (gone()) return;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+  }
+  const timer = setTimeout(() => {
+    if (gone()) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+    }
+  }, graceMs);
+  timer.unref();
+  child.once("close", () => clearTimeout(timer));
 }
 function excerpt(text, cap = DETAIL_CAP) {
   const clean = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
@@ -1105,11 +1205,15 @@ function validJob(value) {
   const j = value;
   return typeof j.sessionId === "string" && j.sessionId.length > 0 && typeof j.text === "string" && j.text.trim().length > 0 && Array.isArray(j.promptIds) && j.promptIds.every((id) => typeof id === "string");
 }
-async function runJob(ctx, job, report, onSpawn) {
+async function runJob(ctx, job, report, onSpawn, cancelled = () => false) {
   const base = { promptIds: job.promptIds, sessionId: job.sessionId };
   const fail = (detail, extra) => {
     ctx.log(`resume of ${job.sessionId} did not run: ${detail}`);
     report({ ...base, outcome: "failed", detail: excerpt(detail), at: Date.now(), ...extra ?? {} });
+  };
+  const cancel = (detail, extra) => {
+    ctx.log(`resume of ${job.sessionId} was cancelled`);
+    report({ ...base, outcome: "cancelled", detail: excerpt(detail), at: Date.now(), ...extra ?? {} });
   };
   const bin = resolveExecutable("claude", ctx.env);
   if (bin === null) return fail(resumeNoClaudeBinary());
@@ -1125,6 +1229,7 @@ async function runJob(ctx, job, report, onSpawn) {
   if (located.state === "missing") {
     return fail(resumeUnknownSession({ sessionId: job.sessionId, searched: located.searched }));
   }
+  if (cancelled()) return cancel(resumeCancelled({ sessionId: job.sessionId, started: false }));
   ctx.log(`resuming ${job.sessionId} for operator ${job.operator}`);
   report({ ...base, outcome: "started", at: Date.now() });
   const run = await runClaude({
@@ -1136,6 +1241,11 @@ async function runJob(ctx, job, report, onSpawn) {
     onSpawn: (child) => onSpawn(child)
   });
   onSpawn(null);
+  if (cancelled()) {
+    return cancel(resumeCancelled({ sessionId: job.sessionId, started: true, ms: run.ms }), {
+      ...run.exitCode !== null ? { exitCode: run.exitCode } : {}
+    });
+  }
   if (run.spawnError !== null) {
     return fail(resumeSpawnFailed({ sessionId: job.sessionId, detail: excerpt(run.spawnError, 200) }));
   }
@@ -1183,6 +1293,7 @@ async function serveLoop(ctx) {
   const queue = [];
   const seen = /* @__PURE__ */ new Set();
   let busy = null;
+  let cancelling = false;
   let stated = "";
   const state = (key, line) => {
     if (stated === key) return;
@@ -1246,6 +1357,14 @@ async function serveLoop(ctx) {
     } else {
       state("ok", `registered with ${ctx.hubUrl} as the resumer for clone ${credential.cloneId}`);
       pollMs = clampPollMs(reply.body?.pollMs, SERVE_POLL_MS);
+      const cancel = reply.body?.cancel;
+      if (typeof cancel === "object" && cancel !== null && typeof cancel.sessionId === "string") {
+        if (busy !== null && cancel.sessionId === busy && !cancelling) {
+          cancelling = true;
+          ctx.log(`the hub cancelled the running resume of ${busy}; stopping it`);
+          if (child !== null) stopChild(child, RESUME_KILL_GRACE_MS);
+        }
+      }
       const work = Array.isArray(reply.body?.work) ? reply.body.work : [];
       for (const candidate of work) {
         if (!validJob(candidate)) continue;
@@ -1268,13 +1387,15 @@ async function serveLoop(ctx) {
     if (busy === null && queue.length > 0) {
       const job = queue.shift();
       busy = job.sessionId;
+      cancelling = false;
       void runJob(
         ctx,
         job,
         (r) => pending.push(r),
         (c) => {
           child = c;
-        }
+        },
+        () => cancelling
       ).catch((err) => {
         pending.push({
           promptIds: job.promptIds,
@@ -1285,6 +1406,7 @@ async function serveLoop(ctx) {
         });
       }).finally(() => {
         busy = null;
+        cancelling = false;
       });
     }
     await sleep(pollMs);
@@ -1423,7 +1545,11 @@ usage:
       has ended (docs/MULTIPLAYER.md \xA73). One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, and every refusal is
-      reported to the hub instead of leaving the prompt pending.
+      reported to the hub instead of leaving the prompt pending. An operator can
+      cancel a running resume from the board; the daemon stops the run and reports it.
+      Every session start in an enrolled clone starts this daemon if none is resident,
+      so this command is for starting one by hand and for --stop; \`"resume": false\`
+      in .switchboard/config.json turns the automatic start off.
 
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,

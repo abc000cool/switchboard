@@ -128,6 +128,27 @@ export function resumeFailed(args: { sessionId: string; exitCode: number | null;
   return `\`claude --resume ${args.sessionId}\` ${how}${args.detail.length > 0 ? `: ${args.detail}` : '.'}`
 }
 
+/**
+ * An operator cancelled the resume from the board (docs/MULTIPLAYER.md §8). Two
+ * facts, both of which the board is owed: the run was stopped by a human rather
+ * than by failing, and whatever it had already committed is still in the clone —
+ * a cancelled agent leaves its finished micro-commits behind, and a line that
+ * implied otherwise would send somebody looking for work that is not missing.
+ */
+export function resumeCancelled(args: { sessionId: string; started: boolean; ms?: number }): string {
+  if (!args.started) {
+    return (
+      `The resume of session ${args.sessionId} was cancelled from the board before \`claude --resume\` started, ` +
+      'so the clone is unchanged.'
+    )
+  }
+  const ran = args.ms === undefined ? '' : ` after ${Math.round(args.ms / 1000)}s`
+  return (
+    `\`claude --resume ${args.sessionId}\` was cancelled from the board${ran} and stopped by the switchboard serve ` +
+    'daemon; whatever it had already committed remains in the clone.'
+  )
+}
+
 export function resumeFinished(args: { sessionId: string; ms: number; resumedSessionId?: string }): string {
   const forked =
     args.resumedSessionId !== undefined && args.resumedSessionId !== args.sessionId

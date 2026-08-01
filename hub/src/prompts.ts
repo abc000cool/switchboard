@@ -16,14 +16,25 @@
 // Nothing here is silent: queueing states itself to the affected session as a notice
 // and to the room as an activity entry, both naming the operator (§4).
 
-import type { HubState, OperatorPrompt, ResumeJob, ResumeReport } from './types.ts'
+import type { HubState, OperatorPrompt, ResumeJob, ResumeReport, ResumeState } from './types.ts'
 import type { Store } from './state.ts'
+import type { ResumerView } from './resumers.ts'
+import { RESUMER_MISSED_POLLS, RESUMER_POLL_MS } from './resumers.ts'
 import { toSession } from './routing.ts'
 import {
   operatorPromptRecord,
   operatorPromptRelay,
   promptQueuedForResume,
   promptToEndedSessionRefused,
+  resumeCancelAccepted,
+  resumeCancelActivity,
+  resumeCancelAlreadyPending,
+  resumeCancelNoResumer,
+  resumeCancelNotRunning,
+  resumeCancelNothingInFlight,
+  resumeCancelPending,
+  resumeCancelRequestedToSession,
+  resumeCancelUnanswered,
   resumeHandedOff,
   resumeOutcomeLine,
 } from './messages.ts'
@@ -161,8 +172,14 @@ export function takeResumeJob(
 ): ResumeJob | null {
   const { cloneId, at } = args
   const state = store.state
+  // A session with a cancel in flight is skipped whole (§8). The daemon is being told to
+  // stop that session's run; handing it a fresh job for the same session in the same
+  // breath would race the kill against a start nobody asked for.
+  const cancelling = new Set(
+    state.prompts.filter((p) => p.resume?.state === 'cancelling').map((p) => p.sessionId),
+  )
   const eligible = state.prompts.filter((p) => {
-    if (p.delivered) return false
+    if (p.delivered || cancelling.has(p.sessionId)) return false
     const session = state.sessions[p.sessionId]
     return session !== undefined && session.cloneId === cloneId && session.status === 'gone'
   })
@@ -206,6 +223,10 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
   const first = known[0]
   if (!first) return false
 
+  // Read before the mutation rewrites `resume`: a 'cancelled' report answers a cancel some
+  // operator asked for, and the entry names them as well as the operator whose words ran.
+  const cancelledBy = known.find((p) => p.resume?.cancelledBy !== undefined)?.resume?.cancelledBy
+
   store.mutate(
     'prompt.resumeOutcome',
     {
@@ -230,6 +251,7 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
           ...(report.detail !== undefined ? { detail: report.detail } : {}),
           ...(report.exitCode !== undefined ? { exitCode: report.exitCode } : {}),
           ...(report.resumedSessionId !== undefined ? { resumedSessionId: report.resumedSessionId } : {}),
+          ...(cancelledBy !== undefined ? { cancelledBy } : {}),
         }),
         sessionId: report.sessionId,
         severity: report.outcome === 'failed' ? 'warn' : 'info',
@@ -238,4 +260,178 @@ export function recordResumeOutcome(store: Store, args: { report: ResumeReport; 
     at,
   )
   return true
+}
+
+// ---- Cancelling a running resume (docs/MULTIPLAYER.md §8) ----
+//
+// An operator who can wake a session has to be able to stop it, and `switchboard serve
+// --stop` is typed on the machine the operator is least likely to be at. The shape here
+// is deliberately the smallest one that works: the hub marks the prompt `cancelling` and
+// the daemon COLLECTS the cancel on the poll it was already going to make. No new
+// endpoint on the clone, no inbound connection to a laptop, no second channel to keep
+// alive — and a hub that cannot reach a clone was never able to reach it anyway.
+
+/** Resume states that are answers rather than intentions; a cancel has nothing to add. */
+const TERMINAL_RESUME_STATES = new Set<ResumeState>(['finished', 'failed', 'cancelled'])
+
+/**
+ * How long a prompt may sit `cancelling` with its clone silent before the sweep resolves
+ * it. One liveness window (§7's 3 missed polls) — the same window that decides a resumer
+ * is gone — and it is measured from the mark, so a hub restart, which empties the
+ * in-memory registry, gets a full window for the daemon to beat again before its cancel
+ * is written off.
+ */
+export const RESUME_CANCEL_GRACE_MS = RESUMER_POLL_MS * RESUMER_MISSED_POLLS
+
+export type ResumeCancelResult = { ok: true; detail: string } | { ok: false; error: string }
+
+/** The prompts a cancel would act on: handed to a resumer, and still without an answer. */
+function inFlightResumePrompts(state: HubState, sessionId: string): OperatorPrompt[] {
+  return state.prompts.filter(
+    (p) =>
+      p.sessionId === sessionId &&
+      p.deliveredVia === 'resume' &&
+      !(p.resume !== undefined && TERMINAL_RESUME_STATES.has(p.resume.state)),
+  )
+}
+
+/**
+ * POST /v1/ops/resume/cancel, hub-side. Refuses factually unless the named session's own
+ * clone has a beating daemon that says it is resuming THAT session — the registry's
+ * `busySessionId`, which is the only account of what is running anywhere, and which the
+ * daemon restates on every poll.
+ *
+ * A clone that has gone quiet is refused HERE, before anything is marked, which is what
+ * keeps the common wedge from existing at all: the daemon that would have taken the
+ * cancel is the same daemon whose silence the refusal reports.
+ */
+export function requestResumeCancel(
+  store: Store,
+  args: {
+    sessionId: string
+    operator: string
+    at: number
+    newId: () => string
+    /** That clone's resident daemon as the registry last saw it (resumers.ts), or null. */
+    resumer: (cloneId: string) => ResumerView | null
+  },
+): ResumeCancelResult {
+  const { sessionId, operator, at, newId } = args
+  const session = store.state.sessions[sessionId]
+  if (!session) {
+    return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
+  }
+
+  const view = args.resumer(session.cloneId)
+  if (!view || !view.resident) {
+    return { ok: false, error: resumeCancelNoResumer({ session }) }
+  }
+  if (view.busySessionId !== sessionId) {
+    return { ok: false, error: resumeCancelNotRunning({ session, running: view.busySessionId ?? null }) }
+  }
+
+  const inFlight = inFlightResumePrompts(store.state, sessionId)
+  if (inFlight.length === 0) {
+    return { ok: false, error: resumeCancelNothingInFlight({ session }) }
+  }
+  // Already marked: accepted, and nothing written. Re-marking would put a second entry in
+  // the feed and reset the sweep's clock for a cancel that is already on its way.
+  if (inFlight.every((p) => p.resume?.state === 'cancelling')) {
+    return { ok: true, detail: resumeCancelAlreadyPending({ session }) }
+  }
+
+  const promptIds = inFlight.map((p) => p.id)
+  store.mutate(
+    'prompt.resumeOutcome',
+    { promptIds, state: 'cancelling', detail: resumeCancelPending({ operator }), at, cancelledBy: operator },
+    at,
+  )
+  // §4: everything a human does from the board is visible to the session it was done to
+  // and lands in the room's feed, operator named — a cancel no less than a prompt.
+  toSession(
+    store,
+    sessionId,
+    { id: newId(), kind: 'info', severity: 'info', message: resumeCancelRequestedToSession({ operator, at }), at },
+    at,
+  )
+  store.mutate(
+    'activity.add',
+    { entry: { at, text: resumeCancelActivity({ session, operator }), sessionId, severity: 'info' } },
+    at,
+  )
+  return { ok: true, detail: resumeCancelAccepted({ session, prompts: promptIds.length }) }
+}
+
+/**
+ * The cancel this clone's next poll carries, if any. Derived from prompt state rather
+ * than held in a queue: the mark is WAL-logged, so a hub restart mid-cancel still answers
+ * the next poll with it, and there is exactly one place that says whether a cancel is
+ * outstanding.
+ *
+ * It keeps answering until the daemon's report clears the state, so a response lost on
+ * the wire costs one poll rather than the cancel.
+ */
+export function pendingResumeCancel(state: HubState, cloneId: string): { sessionId: string } | null {
+  for (const prompt of state.prompts) {
+    if (prompt.resume?.state !== 'cancelling') continue
+    if (state.sessions[prompt.sessionId]?.cloneId === cloneId) return { sessionId: prompt.sessionId }
+  }
+  return null
+}
+
+/**
+ * The way out of `cancelling` when the clone never polls again — a daemon killed, a
+ * laptop closed, a machine off. Without this the prompt sits in an intention forever and
+ * the panel shows a cancel that is neither in flight nor finished.
+ *
+ * What it records is what the hub actually knows: the run did not complete AS FAR AS THIS
+ * HUB OBSERVED, with a detail saying the cancel was never collected and the run's fate is
+ * unobserved. It deliberately does NOT record `cancelled` — that would assert something
+ * about a process on a machine that stopped talking — and it goes through the same
+ * `recordResumeOutcome` a real report does, so the feed entry and the prompt record are
+ * built in one place.
+ *
+ * Returns the sessions it resolved.
+ */
+export function sweepResumeCancels(
+  store: Store,
+  args: {
+    at: number
+    /** resumers.ts `resident`: has this clone beaten inside the liveness window. */
+    resident: (cloneId: string) => boolean
+    /** Overridable for tests; defaults to one liveness window. */
+    graceMs?: number
+  },
+): string[] {
+  const { at, resident } = args
+  const grace = args.graceMs ?? RESUME_CANCEL_GRACE_MS
+  const stale = new Map<string, OperatorPrompt[]>()
+  for (const prompt of store.state.prompts) {
+    const resume = prompt.resume
+    if (resume?.state !== 'cancelling' || at - resume.at < grace) continue
+    const session = store.state.sessions[prompt.sessionId]
+    if (session && resident(session.cloneId)) continue
+    const bucket = stale.get(prompt.sessionId)
+    if (bucket) bucket.push(prompt)
+    else stale.set(prompt.sessionId, [prompt])
+  }
+
+  for (const [sessionId, prompts] of stale) {
+    const session = store.state.sessions[sessionId] ?? null
+    recordResumeOutcome(store, {
+      report: {
+        promptIds: prompts.map((p) => p.id),
+        sessionId,
+        outcome: 'failed',
+        detail: resumeCancelUnanswered({
+          session,
+          machine: session?.machine ?? 'that machine',
+          operator: prompts[0]?.resume?.cancelledBy ?? null,
+        }),
+        at,
+      },
+      at,
+    })
+  }
+  return [...stale.keys()]
 }

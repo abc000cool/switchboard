@@ -37,6 +37,7 @@ import {
   clock,
   mcpRegistrationIncomplete,
   mcpToolsFromNextSession,
+  resumeCancelled,
   resumeDirtyTree,
   resumeFinished,
   resumeNoClaudeBinary,
@@ -44,11 +45,14 @@ import {
 } from '../src/strings.ts'
 import {
   projectTranscriptLine,
+  readTranscriptDetail,
   tailTranscriptFile,
   TRANSCRIPT_BATCH_MAX,
+  TRANSCRIPT_EXCERPT_CAP,
   TRANSCRIPT_TARGET_CAP,
   TRANSCRIPT_TEXT_CAP,
 } from '../src/transcript.ts'
+import type { TranscriptDetail } from '../src/transcript.ts'
 
 const pkgRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distCli = path.join(pkgRoot, 'dist', 'switchboard.mjs')
@@ -195,8 +199,8 @@ async function waitFor(cond: () => boolean, timeoutMs = 8_000): Promise<void> {
   }
 }
 
-function killHeartbeat(repo: string): void {
-  const pidFile = path.join(repo, '.switchboard', 'heartbeat.pid')
+function killPidFile(repo: string, name: string): void {
+  const pidFile = path.join(repo, '.switchboard', name)
   if (!existsSync(pidFile)) return
   const pid = Number(readFileSync(pidFile, 'utf8').trim())
   if (Number.isInteger(pid) && pid > 0) {
@@ -207,6 +211,15 @@ function killHeartbeat(repo: string): void {
     }
   }
   rmSync(pidFile, { force: true })
+}
+
+function killHeartbeat(repo: string): void {
+  killPidFile(repo, 'heartbeat.pid')
+}
+
+/** The resumer outlives its sessions by design, so a test that starts one stops it. */
+function killServe(repo: string): void {
+  killPidFile(repo, 'serve.pid')
 }
 
 before(() => {
@@ -1334,13 +1347,21 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     }
   })
 
-  test('uninstall strips hooks, deletes .switchboard/, and removes the L2 git guard', () => {
+  test('uninstall strips hooks, deletes .switchboard/, and removes the L2 git guard', async () => {
     const settingsFile = path.join(repo, '.claude', 'settings.json')
     writeFileSync(settingsFile, JSON.stringify({ ...readJson(settingsFile), model: 'opus' }))
     const guardFile = path.join(repo, '.git', 'hooks', 'pre-commit')
     assert.ok(existsSync(guardFile)) // installed by the session-start above
+    // The resumer outlives sessions by design and a session start now brings it
+    // up, so an uninstall that left it resident would leave a daemon polling for
+    // a clone that no longer has an install.
+    const daemon = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })
+    writeFileSync(path.join(repo, '.switchboard', 'serve.pid'), `${daemon.pid}\n`)
+    const daemonExit = new Promise<void>((resolve) => daemon.on('close', () => resolve()))
+
     const r = runCli(repo, 'uninstall')
     assert.equal(r.status, 0, r.stderr)
+    await daemonExit
     const settings = readJson(settingsFile)
     assert.equal(settings.model, 'opus')
     assert.equal('hooks' in settings, false)
@@ -1638,6 +1659,79 @@ describe('switchboard reset', () => {
     assert.match(r.stdout, /kept .*local\.json enrolment only \(clone clone-1\)/)
   })
 
+  /**
+   * The dirty-tree refusal exists to protect a human's uncommitted WORK from a
+   * command that moves the branch under it. It used to count switchboard's own
+   * installer output as that work, which made the recovery command unusable in
+   * exactly the state a fresh install leaves a clone in.
+   */
+  test('a fresh install is not a dirty tree: reset works before any of it is committed', () => {
+    const fresh = makeRepo()
+    try {
+      const installed = runCli(fresh, 'init', '--hub', 'http://127.0.0.1:9', '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(installed.status, 0, installed.stderr)
+      // Everything init writes, uncommitted, exactly as it lands.
+      const dirty = sh(fresh, 'git', ['status', '--porcelain']).stdout
+      for (const p of ['.switchboard/', '.claude/', '.mcp.json', 'CLAUDE.md', '.gitignore']) {
+        assert.ok(dirty.includes(p), `${p} was expected in the fresh install's status`)
+      }
+
+      const r = spawnSync(process.execPath, [distCli, 'reset', '--yes'], {
+        cwd: fresh,
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: cliEnv({ SWITCHBOARD_SKIP_MCP: '1' }),
+      }) as RunResult
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stdout, /uncommitted switchboard install files left alone/)
+      // reset clears per-clone state and nothing else: the install is still there.
+      assert.ok(existsSync(path.join(fresh, '.switchboard', 'config.json')))
+      assert.ok(existsSync(path.join(fresh, '.switchboard', 'hook.mjs')))
+      assert.ok(existsSync(path.join(fresh, 'CLAUDE.md')))
+      assert.ok(existsSync(path.join(fresh, '.mcp.json')))
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
+  test('a genuinely modified file still refuses, is named, and is told apart from the install', () => {
+    const fresh = makeRepo()
+    try {
+      const installed = runCli(fresh, 'init', '--hub', 'http://127.0.0.1:9', '--base', 'main', '--build', 'true', '--test', 'true')
+      assert.equal(installed.status, 0, installed.stderr)
+      writeFileSync(path.join(fresh, 'README.md'), 'seed\nwork nobody committed\n')
+      const r = spawnSync(process.execPath, [distCli, 'reset', '--yes'], {
+        cwd: fresh,
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: cliEnv({ SWITCHBOARD_SKIP_MCP: '1' }),
+      }) as RunResult
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /uncommitted changes/)
+      assert.match(r.stderr, /README\.md/)
+      // "commit or discard them" is advice about README.md alone; the install
+      // files are named separately as what did NOT stop it.
+      assert.match(r.stderr, /reset leaves those alone and they are not what stopped it/)
+      assert.ok(!/commit or discard[\s\S]*CLAUDE\.md/.test(r.stderr.split('switchboard\'s own')[0] ?? ''))
+      assert.equal(readFileSync(path.join(fresh, 'README.md'), 'utf8'), 'seed\nwork nobody committed\n')
+
+      // A human's own .gitignore line is theirs, even though init appends to that
+      // file too: only switchboard's own entries are ignorable.
+      sh(fresh, 'git', ['checkout', '--', 'README.md'])
+      appendFileSync(path.join(fresh, '.gitignore'), 'node_modules/\n')
+      const r2 = spawnSync(process.execPath, [distCli, 'reset', '--yes'], {
+        cwd: fresh,
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: cliEnv({ SWITCHBOARD_SKIP_MCP: '1' }),
+      }) as RunResult
+      assert.equal(r2.status, 1)
+      assert.match(r2.stderr, /\.gitignore/)
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
   test('an uninitialized repo is reported, not reset', () => {
     const bare = makeRepo()
     try {
@@ -1907,6 +2001,191 @@ describe('transcript projection and tailing', () => {
     const t = tailTranscriptFile(path.join(os.tmpdir(), 'swb-does-not-exist.jsonl'), state, ROOT, 42)
     assert.deepEqual(t.turns, [])
     assert.deepEqual(t.state, state)
+  })
+})
+
+/* ------------------- verbose transcript detail (§2 addendum) --------------- */
+
+/** An assistant record using a tool, then the user record carrying its result. */
+function toolPairLines(args: { id?: string; name?: string; command?: string; result: unknown }): string[] {
+  const id = args.id ?? 'toolu_pair'
+  return [
+    JSON.stringify({
+      type: 'assistant',
+      uuid: `a-${id}`,
+      timestamp: '2026-07-30T11:00:00.000Z',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id, name: args.name ?? 'Bash', input: { command: args.command ?? 'npm test' } }],
+      },
+    }),
+    JSON.stringify({
+      type: 'user',
+      uuid: `u-${id}`,
+      timestamp: '2026-07-30T11:00:01.000Z',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: args.result }] },
+    }),
+  ]
+}
+
+/** Tail a throwaway transcript built from the given lines. */
+function tailLines(lines: string[], detail: TranscriptDetail, root = os.tmpdir()) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'swb-detail-'))
+  try {
+    const file = path.join(dir, 'session.jsonl')
+    writeFileSync(file, lines.join('\n') + '\n')
+    return tailTranscriptFile(file, { offset: 0, seq: 0 }, root, 42, detail)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+describe('transcript detail: summary (default) vs verbose', () => {
+  const ROOT = path.join(os.tmpdir(), 'swb-fixture-root')
+  const lines = transcriptFixtureRecords(ROOT, 'sess-fixture-0001').map((r) => JSON.stringify(r))
+
+  test('an absent or unrecognised transcriptDetail is summary — a typo never starts shipping output', () => {
+    assert.equal(readTranscriptDetail(undefined), 'summary')
+    assert.equal(readTranscriptDetail('summary'), 'summary')
+    assert.equal(readTranscriptDetail('verbose'), 'verbose')
+    assert.equal(readTranscriptDetail('Verbose'), 'summary')
+    assert.equal(readTranscriptDetail('vebrose'), 'summary')
+    assert.equal(readTranscriptDetail(true), 'summary')
+    assert.equal(readTranscriptDetail(null), 'summary')
+  })
+
+  test('summary is unchanged on a transcript full of tool results: no excerpt, anywhere, ever', () => {
+    const t = tailLines(lines, 'summary', ROOT)
+    // Byte for byte what the default did before the flag existed.
+    const explicit = tailLines(lines, 'summary', ROOT)
+    const implicit = (() => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'swb-detail-'))
+      try {
+        const file = path.join(dir, 's.jsonl')
+        writeFileSync(file, lines.join('\n') + '\n')
+        return tailTranscriptFile(file, { offset: 0, seq: 0 }, ROOT, 42)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })()
+    assert.deepEqual(JSON.parse(JSON.stringify(explicit)), JSON.parse(JSON.stringify(implicit)))
+    assert.equal(JSON.stringify(t.turns).includes('excerpt'), false)
+    for (const marker of FIXTURE_MARKERS) {
+      assert.ok(!JSON.stringify(t.turns).includes(marker), `${marker} leaked in summary`)
+    }
+  })
+
+  test('verbose attaches the result to the tool that produced it, and to no other', () => {
+    const summary = tailLines(lines, 'summary', ROOT)
+    const verbose = tailLines(lines, 'verbose', ROOT)
+
+    // The turns themselves are the same turns: same count, same seqs, same tail
+    // state. Verbose adds one optional field and moves nothing else.
+    assert.deepEqual(
+      verbose.turns.map((t) => t.seq),
+      summary.turns.map((t) => t.seq),
+    )
+    assert.deepEqual(verbose.state, summary.state)
+    assert.deepEqual(
+      verbose.turns.map((t) => t.text),
+      summary.turns.map((t) => t.text),
+    )
+
+    const read = verbose.turns[1]!.tools[0]!
+    assert.equal(read.name, 'Read')
+    assert.equal(read.target, 'src/cart.ts')
+    assert.match(read.excerpt!, /TOOL-RESULT-MUST-NOT-LEAVE const stripeKey/)
+
+    // The Bash tool's result never arrives in this transcript (the session ended
+    // mid-tool). That is no excerpt at all — not an empty one, which would be a
+    // disclosure that lies about there being output.
+    const bash = verbose.turns[2]!.tools[0]!
+    assert.equal(bash.name, 'Bash')
+    assert.equal('excerpt' in bash, false)
+  })
+
+  test('thinking is dropped in verbose too — that is not the setting', () => {
+    const verbose = tailLines(lines, 'verbose', ROOT)
+    const serialized = JSON.stringify(verbose.turns)
+    // Everything the projection drops stays dropped. The ONE marker verbose
+    // makes visible is the tool result the repo opted into.
+    for (const marker of FIXTURE_MARKERS.filter((m) => !m.startsWith('TOOL-RESULT') && m !== 'sk-live-1234')) {
+      assert.ok(!serialized.includes(marker), `${marker} leaked into a verbose projection`)
+    }
+    assert.ok(!serialized.includes('THINKING-MUST-NOT-LEAVE'))
+    // A verbose line-level projection of the thinking record drops it just as hard.
+    const turn = projectTranscriptLine(lines[3]!, ROOT, 42, 'verbose')!
+    assert.equal(turn.text, 'The rounding happens in cart.ts.')
+    assert.ok(!JSON.stringify(turn).includes('THINKING-MUST-NOT-LEAVE'))
+  })
+
+  test('an excerpt is capped at exactly 400 with the middle elided', () => {
+    const result = 'HEAD-OF-OUTPUT ' + 'x'.repeat(5_000) + ' TAIL-EXIT-1'
+    const verbose = tailLines(toolPairLines({ result }), 'verbose')
+    const excerpt = verbose.turns[0]!.tools[0]!.excerpt!
+    assert.equal(excerpt.length, TRANSCRIPT_EXCERPT_CAP)
+    assert.equal(TRANSCRIPT_EXCERPT_CAP, 400)
+    // Head AND tail: the interesting part of a failing command is at both ends.
+    assert.ok(excerpt.startsWith('HEAD-OF-OUTPUT '))
+    assert.ok(excerpt.endsWith(' TAIL-EXIT-1'))
+    assert.ok(excerpt.includes(' … '))
+    // Exactly at the cap nothing is elided.
+    const exact = tailLines(toolPairLines({ id: 'toolu_exact', result: 'e'.repeat(400) }), 'verbose')
+    assert.equal(exact.turns[0]!.tools[0]!.excerpt, 'e'.repeat(400))
+  })
+
+  test('control characters are stripped before the cap, and an empty result is no excerpt', () => {
+    const noisy = '\u001b[32mPASS\u001b[0m src/app.test.ts\r\n\u0000  2 passed'
+    const verbose = tailLines(toolPairLines({ result: noisy }), 'verbose')
+    const excerpt = verbose.turns[0]!.tools[0]!.excerpt!
+    assert.equal(excerpt, 'PASS src/app.test.ts\n  2 passed')
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(excerpt))
+
+    for (const empty of ['', '   \n\t ', '\u001b[0m', [], [{ type: 'image', source: {} }]]) {
+      const t = tailLines(toolPairLines({ id: 'toolu_empty', result: empty }), 'verbose')
+      assert.equal(
+        'excerpt' in t.turns[0]!.tools[0]!,
+        false,
+        `an empty result produced an excerpt: ${JSON.stringify(empty)}`,
+      )
+    }
+  })
+
+  test('a result reaches its own tool when several are in flight, and a string result is read too', () => {
+    const parallel = [
+      JSON.stringify({
+        type: 'assistant',
+        uuid: 'a-par',
+        timestamp: '2026-07-30T11:00:00.000Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_a', name: 'Read', input: { file_path: '/tmp/a.ts' } },
+            { type: 'tool_use', id: 'toolu_b', name: 'Bash', input: { command: 'npm test' } },
+          ],
+        },
+      }),
+      // Out of order, and both content shapes real transcripts carry.
+      JSON.stringify({
+        type: 'user',
+        uuid: 'u-par',
+        timestamp: '2026-07-30T11:00:01.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_b', content: [{ type: 'text', text: 'suite green' }] },
+            { type: 'tool_result', tool_use_id: 'toolu_a', content: 'export const a = 1' },
+            { type: 'tool_result', tool_use_id: 'toolu_gone', content: 'belongs to nothing here' },
+          ],
+        },
+      }),
+    ]
+    const verbose = tailLines(parallel, 'verbose')
+    assert.equal(verbose.turns.length, 1, 'a tool_result-only user record is still no turn of its own')
+    const [a, b] = verbose.turns[0]!.tools
+    assert.equal(a!.excerpt, 'export const a = 1')
+    assert.equal(b!.excerpt, 'suite green')
+    assert.ok(!JSON.stringify(verbose.turns).includes('belongs to nothing here'))
   })
 })
 
@@ -2342,6 +2621,43 @@ describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
       await new Promise((res) => setTimeout(res, 400)) // a wrongly spawned pump would have posted by now
       assert.equal(transcriptPosts(mark).length, 0, 'opted out — nothing may reach /v1/hooks/transcript')
       assert.equal(readJson(localFile()).transcriptTail.seq, 14, 'the tail did not move')
+    } finally {
+      writeFileSync(configFile, JSON.stringify(config))
+    }
+  })
+
+  test('"transcriptDetail": "verbose" ships a capped tool-result excerpt; the default ships none', async () => {
+    const configFile = path.join(repo, '.switchboard', 'config.json')
+    const config = readJson(configFile)
+    const toolsOf = (from: number) =>
+      transcriptPosts(from)
+        .flatMap((q) => q.body.turns as any[])
+        .flatMap((t) => t.tools as any[])
+    try {
+      // The default first: the same tool use, the same result on disk, and the
+      // hub is told the tool's name and target and nothing of its output.
+      appendFileSync(tfile, toolPairLines({ id: 'toolu_sum', command: 'npm test', result: 'SECRET-OUTPUT ok' }).join('\n') + '\n')
+      let mark = hub.requests.length
+      let r = await runHook(repo, 'transcript-pump')
+      assert.equal(r.status, 0, r.stderr)
+      const summaryTools = toolsOf(mark)
+      assert.equal(summaryTools.length, 1)
+      assert.equal(summaryTools[0].name, 'Bash')
+      assert.equal(summaryTools[0].excerpt, undefined)
+      assert.ok(!JSON.stringify(transcriptPosts(mark)).includes('SECRET-OUTPUT'))
+
+      writeFileSync(configFile, JSON.stringify({ ...config, transcriptDetail: 'verbose' }))
+      appendFileSync(
+        tfile,
+        toolPairLines({ id: 'toolu_verb', command: 'npm test', result: 'OPTED-IN 2 passed' }).join('\n') + '\n',
+      )
+      mark = hub.requests.length
+      r = await runHook(repo, 'transcript-pump')
+      assert.equal(r.status, 0, r.stderr)
+      const verboseTools = toolsOf(mark)
+      assert.equal(verboseTools.length, 1)
+      assert.equal(verboseTools[0].name, 'Bash')
+      assert.equal(verboseTools[0].excerpt, 'OPTED-IN 2 passed')
     } finally {
       writeFileSync(configFile, JSON.stringify(config))
     }
@@ -3059,6 +3375,12 @@ describe('resumer helpers (unit)', () => {
     assert.match(dirty, /uncommitted changes to 2 tracked files \(a\.ts, b\.ts\)/)
     assert.match(dirty, /the uncommitted work is untouched/)
     assert.match(resumeFinished({ sessionId: 's9', ms: 4200 }), /completed in 4s/)
+    // A cancel is a thing a human did, not a failure, and it says what survived it.
+    const cancelled = resumeCancelled({ sessionId: 's9', started: true, ms: 3000 })
+    assert.match(cancelled, /cancelled from the board after 3s/)
+    assert.match(cancelled, /remains in the clone/)
+    assert.match(resumeCancelled({ sessionId: 's9', started: false }), /before `claude --resume` started/)
+    assert.match(resumeCancelled({ sessionId: 's9', started: false }), /the clone is unchanged/)
     // A fork is stated as a fact about the run, never asserted when it did not happen.
     assert.doesNotMatch(resumeFinished({ sessionId: 's9', ms: 1, resumedSessionId: 's9' }), /reported session id/)
     assert.match(resumeFinished({ sessionId: 's9', ms: 1, resumedSessionId: 's10' }), /reported session id s10/)
@@ -3092,6 +3414,11 @@ const CLAUDE_SHIM = [
   '  entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT || null,',
   '  projectDir: process.env.CLAUDE_PROJECT_DIR || null,',
   '})',
+  // A run that survives SIGTERM, so the daemon's SIGKILL escalation is what ends
+  // it: the listener means node catches the signal instead of dying on it, and the
+  // blocking sleep below means the listener never gets to run. A wedged `claude`
+  // behaves exactly this way.
+  "if (process.env.SHIM_IGNORE_SIGTERM === '1') process.on('SIGTERM', () => {})",
   "const sleepMs = Number(process.env.SHIM_SLEEP_MS || '0')",
   'if (sleepMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs)',
   "if (process.env.SHIM_DRIVE_HOOKS === '1') {",
@@ -3121,6 +3448,8 @@ type ResumerHub = {
   url: string
   requests: AuthRequest[]
   offer: (job: Record<string, unknown>) => void
+  /** docs/MULTIPLAYER.md §8: the cancel rides the next poll, once. */
+  cancel: (sessionId: string) => void
   setStatus: (code: number) => void
   close: () => Promise<void>
 }
@@ -3133,6 +3462,7 @@ function startResumerHub(): Promise<ResumerHub> {
   const requests: AuthRequest[] = []
   const pending: Record<string, unknown>[] = []
   let status = 200
+  let cancelNext: string | null = null
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (c) => chunks.push(c))
@@ -3150,10 +3480,14 @@ function startResumerHub(): Promise<ResumerHub> {
         res.end(JSON.stringify({ ok: false, error: 'this hub has no resumer surface' }))
         return
       }
-      const payload =
-        urlPath === '/v1/hooks/resumer'
-          ? { ok: true, work: pending.splice(0, pending.length), pollMs: 200 }
-          : {}
+      let payload: Record<string, unknown> = {}
+      if (urlPath === '/v1/hooks/resumer') {
+        payload = { ok: true, work: pending.splice(0, pending.length), pollMs: 200 }
+        if (cancelNext !== null) {
+          payload.cancel = { sessionId: cancelNext }
+          cancelNext = null
+        }
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(payload))
     })
@@ -3165,6 +3499,7 @@ function startResumerHub(): Promise<ResumerHub> {
         url: `http://127.0.0.1:${addr.port}`,
         requests,
         offer: (job) => pending.push(job),
+        cancel: (sessionId) => (cancelNext = sessionId),
         setStatus: (code) => (status = code),
         close: () =>
           new Promise((r) => {
@@ -3506,6 +3841,94 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
     }
   })
 
+  /* ------------- cancelling a running resume (docs/MULTIPLAYER.md §8) ------------ */
+
+  test('a cancel naming the running session stops the run and reports it as cancelled', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    const mark = hub.requests.length
+    // Long enough that only the cancel can end it inside the test.
+    const { child } = spawnServe(serveEnv({ SHIM_SLEEP_MS: '20000' }))
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-cancel'] }))
+      await waitFor(() => shimEvents().some((e) => e.event === 'start'))
+      // The beat names the session being resumed, which is what a cancel names back.
+      await waitFor(() => polls(mark).some((q) => q.body.busySessionId === SID))
+
+      hub.cancel(SID)
+      await waitFor(() => reports(mark).some((r) => r.outcome === 'cancelled'), 15_000)
+      const cancelled = reports(mark).find((r) => r.outcome === 'cancelled')!
+      assert.deepEqual(cancelled.promptIds, ['p-cancel'])
+      assert.equal(cancelled.sessionId, SID)
+      assert.match(cancelled.detail, /cancelled from the board/)
+      assert.match(cancelled.detail, /remains in the clone/)
+      // A run a human stopped on purpose is not a failure, and the daemon says so
+      // exactly once: `started` then `cancelled`, never `failed` alongside it.
+      const forThisJob = reports(mark).filter((r) => r.promptIds[0] === 'p-cancel')
+      assert.deepEqual(
+        forThisJob.map((r) => r.outcome),
+        ['started', 'cancelled'],
+      )
+      assert.equal(shimEvents().filter((e) => e.event === 'end').length, 0, 'the run was killed mid-flight')
+
+      // The daemon is not wedged by the cancel: it keeps polling and takes the
+      // next job.
+      const after = hub.requests.length
+      hub.offer(job({ promptIds: ['p-after'], sessionId: SID }))
+      await waitFor(() => reports(after).some((r) => r.promptIds[0] === 'p-after'))
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a run that ignores SIGTERM is killed after the grace period, not waited out', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    const mark = hub.requests.length
+    const { child } = spawnServe(
+      serveEnv({ SHIM_SLEEP_MS: '20000', SHIM_IGNORE_SIGTERM: '1', SWITCHBOARD_RESUME_KILL_MS: '300' }),
+    )
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-sigkill'] }))
+      await waitFor(() => shimEvents().some((e) => e.event === 'start'))
+      const at = Date.now()
+      hub.cancel(SID)
+      await waitFor(() => reports(mark).some((r) => r.outcome === 'cancelled'), 15_000)
+      assert.ok(
+        Date.now() - at < 10_000,
+        'a child that swallows SIGTERM has to be SIGKILLed — the cancel cannot wait out the run',
+      )
+    } finally {
+      await stopServe(child)
+    }
+  })
+
+  test('a cancel naming a session this daemon is not running is a no-op, not an error', async () => {
+    writeLocalJson(repo, CLONE)
+    rmSync(shimLog, { force: true })
+    const mark = hub.requests.length
+    const { child, out } = spawnServe(serveEnv({ SHIM_SLEEP_MS: '900' }))
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      hub.offer(job({ promptIds: ['p-untouched'] }))
+      await waitFor(() => shimEvents().some((e) => e.event === 'start'))
+      hub.cancel('sess-some-other-clone')
+      await waitFor(() => reports(mark).some((r) => r.outcome === 'finished'), 15_000)
+      assert.equal(reports(mark).filter((r) => r.outcome === 'cancelled').length, 0)
+      assert.equal(reports(mark).filter((r) => r.outcome === 'failed').length, 0)
+      assert.deepEqual(
+        shimEvents().map((e) => e.event),
+        ['start', 'end'],
+        'the running resume ran to completion',
+      )
+      assert.ok(!out.text.includes('sess-some-other-clone'), 'nothing is refused and nothing is reported')
+    } finally {
+      await stopServe(child)
+    }
+  })
+
   test('a hub with no resumer surface is stated once, and the daemon keeps polling', async () => {
     writeLocalJson(repo, CLONE)
     hub.setStatus(404)
@@ -3520,5 +3943,156 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
       hub.setStatus(200)
       await stopServe(child)
     }
+  })
+})
+
+/**
+ * The resumer's other half: nothing used to start it. A clone whose owner never
+ * typed `switchboard serve` went dark the moment its session ended, and the
+ * board's "wake it" path worked only where a human happened to have a daemon
+ * resident. A session start is the one moment the CLI is running in the clone
+ * anyway, so that is where the daemon comes up — detached, guarded by the same
+ * pidfile, and skipped where it would have nothing to do.
+ */
+describe('the resumer is started by a session start (docs/MULTIPLAYER.md §7)', () => {
+  let hub: ResumerHub
+  let repo: string
+  const CLONE = { cloneId: 'clone-autostart', machineToken: 'mt-auto', cloneToken: 'tok-auto' }
+  const servePid = () => path.join(repo, '.switchboard', 'serve.pid')
+  const configFile = () => path.join(repo, '.switchboard', 'config.json')
+  const polls = (from = 0) => hub.requests.slice(from).filter((q) => q.path === '/v1/hooks/resumer')
+
+  /** A real SessionStart, with the poll cadence turned down so a test can watch it. */
+  function sessionStart(sessionId: string) {
+    return runHook(
+      repo,
+      'session-start',
+      { session_id: sessionId, cwd: repo, hook_event_name: 'SessionStart' },
+      { SWITCHBOARD_SERVE_MS: '120', SWITCHBOARD_HEARTBEAT_MS: '5000' },
+    )
+  }
+
+  /** Nothing may be resident when a case starts: each one is about what IT started. */
+  function quiesce(): void {
+    killServe(repo)
+    killHeartbeat(repo)
+  }
+
+  before(async () => {
+    hub = await startResumerHub()
+    repo = installedRepo(hub.url)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '-m', 'install switchboard')
+  })
+
+  after(async () => {
+    quiesce()
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('an unenrolled clone starts no resumer — it would only spin on 401s', async () => {
+    quiesce()
+    rmSync(path.join(repo, '.switchboard', 'local.json'), { force: true })
+    const mark = hub.requests.length
+    const r = await sessionStart('sess-auto-unenrolled')
+    assert.equal(r.status, 0, r.stderr)
+    await new Promise((res) => setTimeout(res, 500)) // a daemon that started would have polled by now
+    assert.equal(existsSync(servePid()), false)
+    assert.equal(polls(mark).length, 0)
+  })
+
+  test('an enrolled clone gets a resident resumer, and the hook stays the platform shape', async () => {
+    quiesce()
+    writeLocalJson(repo, CLONE)
+    const mark = hub.requests.length
+    const r = await sessionStart('sess-auto-1')
+    // Detached: the session start neither waits for the daemon nor reports it.
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '')
+
+    await waitFor(() => polls(mark).length >= 1)
+    const first = polls(mark)[0]!
+    assert.equal(first.auth, `Bearer ${CLONE.cloneToken}`)
+    assert.equal(first.body.cloneId, CLONE.cloneId)
+    assert.equal(typeof first.body.pid, 'number')
+    // The daemon owns its pidfile, so what is on disk is a process that is really there.
+    await waitFor(() => existsSync(servePid()))
+    assert.equal(readFileSync(servePid(), 'utf8').trim(), String(first.body.pid))
+    assert.notEqual(first.body.pid, process.pid)
+  })
+
+  test('a second session start does not start a second daemon', async () => {
+    writeLocalJson(repo, CLONE)
+    await waitFor(() => existsSync(servePid()))
+    const resident = readFileSync(servePid(), 'utf8').trim()
+    const mark = hub.requests.length
+    const r = await sessionStart('sess-auto-2')
+    assert.equal(r.status, 0, r.stderr)
+    await waitFor(() => polls(mark).length >= 2)
+    assert.equal(readFileSync(servePid(), 'utf8').trim(), resident, 'the resident daemon was left alone')
+    assert.deepEqual(
+      [...new Set(polls(mark).map((q) => q.body.pid))],
+      [Number(resident)],
+      'exactly one process is polling for this clone',
+    )
+  })
+
+  test('a dead daemon is replaced at the next session start', async () => {
+    writeLocalJson(repo, CLONE)
+    quiesce()
+    // The pidfile of a daemon that crashed: a pid that is not there any more.
+    const dead = spawnSync(process.execPath, ['-e', ''], { timeout: 20_000 })
+    assert.ok(typeof dead.pid === 'number' && dead.pid > 0)
+    writeFileSync(servePid(), String(dead.pid) + '\n')
+    const mark = hub.requests.length
+    const r = await sessionStart('sess-auto-3')
+    assert.equal(r.status, 0, r.stderr)
+    await waitFor(() => polls(mark).length >= 1)
+    assert.notEqual(readFileSync(servePid(), 'utf8').trim(), String(dead.pid))
+  })
+
+  test('"resume": false in the repo config starts nothing', async () => {
+    quiesce()
+    writeLocalJson(repo, CLONE)
+    const config = readJson(configFile())
+    try {
+      writeFileSync(configFile(), JSON.stringify({ ...config, resume: false }))
+      const mark = hub.requests.length
+      const r = await sessionStart('sess-auto-optout')
+      assert.equal(r.status, 0, r.stderr)
+      await new Promise((res) => setTimeout(res, 500))
+      assert.equal(existsSync(servePid()), false)
+      assert.equal(polls(mark).length, 0, 'the repo opted out of a process that outlives its sessions')
+    } finally {
+      writeFileSync(configFile(), JSON.stringify(config))
+      quiesce()
+    }
+  })
+
+  test('`switchboard serve --stop` stops the daemon a session start left resident', async () => {
+    quiesce()
+    writeLocalJson(repo, CLONE)
+    const mark = hub.requests.length
+    await sessionStart('sess-auto-4')
+    await waitFor(() => polls(mark).length >= 1)
+    await waitFor(() => existsSync(servePid()))
+    const pid = Number(readFileSync(servePid(), 'utf8').trim())
+
+    const stopped = runCliWith(repo, { SWITCHBOARD_SKIP_MCP: '1' }, 'serve', '--stop')
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.match(stopped.stdout, new RegExp(`stopped the switchboard serve daemon \\(pid ${pid}\\)`))
+    assert.equal(existsSync(servePid()), false)
+    await waitFor(() => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    })
+    const quiet = hub.requests.length
+    await new Promise((res) => setTimeout(res, 400))
+    assert.equal(polls(quiet).length, 0, 'nothing is polling for this clone any more')
   })
 })

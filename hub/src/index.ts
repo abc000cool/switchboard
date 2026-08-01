@@ -16,7 +16,7 @@ import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './message
 import { queueNotice } from './notices.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
 import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
-import { queuePrompt } from './prompts.ts'
+import { queuePrompt, requestResumeCancel, sweepResumeCancels } from './prompts.ts'
 import { createTranscriptStore, handleTranscriptWrite, streamTranscript } from './transcripts.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
@@ -412,6 +412,19 @@ async function start(): Promise<void> {
         })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
       },
+      // Stopping a running resume (docs/MULTIPLAYER.md §8). The registry is the same one
+      // the polls feed, so "is that clone running that session" is answered by what the
+      // daemon itself last stated, and the cancel rides its next poll.
+      cancelResume: ({ sessionId, operator }) => {
+        const at = now()
+        return requestResumeCancel(store, {
+          sessionId,
+          operator,
+          at,
+          newId,
+          resumer: (cloneId) => hooks.resumers.view(cloneId, at),
+        })
+      },
     },
     // The panel's control-tier read of a session learns whether that session's clone can
     // be woken; the board snapshot stays HubState alone.
@@ -468,6 +481,10 @@ async function start(): Promise<void> {
         )
       }
       livenessSweep(store, at, newId)
+      // A cancel whose clone stopped polling is resolved rather than left as an
+      // intention: the daemon that owed the answer is gone, and §8's `cancelling` is not
+      // a state a prompt may rest in (prompts.ts states what is and is not observed).
+      sweepResumeCancels(store, { at, resident: (cloneId) => hooks.resumers.resident(cloneId, at) })
       // Nothing else in the model shrinks: without this, every departed session and
       // every ended lease rides the board payload, the SSE frames and the WAL replay
       // forever. Tasks are kept on purpose — they are the board's memory.

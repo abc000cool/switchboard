@@ -81,19 +81,25 @@ function ResyncControl({ sessionId, humanName }: { sessionId: string; humanName:
  * then a confirm. Every destructive control on the board is an instance of this — the
  * reason is not optional because the hub quotes it verbatim into the activity feed and
  * into the notice the affected session reads.
+ *
+ * `requireReason={false}` is for the one action whose wire carries no reason field
+ * (MULTIPLAYER §8's resume cancel): asking for words that the hub would then drop on the
+ * floor is worse than not asking. The stated consequence and the second click stay.
  */
-function ConfirmAction({
+export function ConfirmAction({
   label,
   warning,
   confirmLabel,
   successText,
   run,
+  requireReason = true,
 }: {
   label: string
   warning: string
   confirmLabel: string
   successText: string
   run: (reason: string) => Promise<{ ok: boolean; detail?: string; error?: string }>
+  requireReason?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [reason, setReason] = useState('')
@@ -115,17 +121,19 @@ function ConfirmAction({
   return (
     <div className="card-confirm" ref={confirmRef}>
       <div className="card-note bad">{warning}</div>
-      <input
-        type="text"
-        autoFocus
-        placeholder="reason (required)"
-        value={reason}
-        onChange={(e) => setReason(e.target.value)}
-      />
+      {requireReason && (
+        <input
+          type="text"
+          autoFocus
+          placeholder="reason (required)"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+        />
+      )}
       <div className="card-actions">
         <button
           className="btn danger"
-          disabled={reason.trim() === '' || state === 'sending'}
+          disabled={(requireReason && reason.trim() === '') || state === 'sending'}
           onClick={() => {
             setState('sending')
             void run(reason.trim()).then((res) => {

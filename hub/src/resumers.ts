@@ -40,10 +40,12 @@ export type ResumerRecord = {
 }
 
 /**
- * A record plus the one derived fact the board's session rows want: whether a prompt
- * for an ended session in this clone has somewhere to go.
+ * A record plus the two derived facts its readers want: whether the daemon is still
+ * beating at all (`resident` — what a cancel needs, since a daemon that is running a
+ * resume plainly has a `claude` to have run), and whether a prompt for an ended session
+ * in this clone has somewhere to go (`resumable`, the board's session rows).
  */
-export type ResumerView = ResumerRecord & { resumable: boolean }
+export type ResumerView = ResumerRecord & { resident: boolean; resumable: boolean }
 
 export type ResumerBeat = {
   cloneId: string
@@ -62,6 +64,12 @@ export type ResumerRegistry = {
   observe(beat: ResumerBeat): ResumerView
   view(cloneId: string, now: number): ResumerView | null
   /**
+   * A beat inside the last 3 polls: the daemon is there to be spoken to. This is the test
+   * a cancel uses (§8) — it needs a process that will poll again, not one that could
+   * start a new run — and it is half of `resumable`.
+   */
+  resident(cloneId: string, now: number): boolean
+  /**
    * The §7 rule, in one place: a beat inside the last 3 polls AND a `claude` the daemon
    * could actually run. A registered clone with no binary is reachable and not wakeable,
    * and a board that says "resumable" has to mean it.
@@ -75,9 +83,12 @@ export function createResumerRegistry(pollMs: number = RESUMER_POLL_MS): Resumer
   const records = new Map<string, ResumerRecord>()
   const windowMs = pollMs * RESUMER_MISSED_POLLS
 
+  const beating = (record: ResumerRecord, now: number): boolean => now - record.lastSeen < windowMs
+
   const derive = (record: ResumerRecord, now: number): ResumerView => ({
     ...record,
-    resumable: record.claudeAvailable && now - record.lastSeen < windowMs,
+    resident: beating(record, now),
+    resumable: record.claudeAvailable && beating(record, now),
   })
 
   return {
@@ -102,9 +113,14 @@ export function createResumerRegistry(pollMs: number = RESUMER_POLL_MS): Resumer
       return record ? derive(record, now) : null
     },
 
+    resident(cloneId, now) {
+      const record = records.get(cloneId)
+      return record !== undefined && beating(record, now)
+    },
+
     resumable(cloneId, now) {
       const record = records.get(cloneId)
-      return record !== undefined && record.claudeAvailable && now - record.lastSeen < windowMs
+      return record !== undefined && record.claudeAvailable && beating(record, now)
     },
 
     list(now) {
@@ -136,7 +152,10 @@ function str(value: unknown, cap: number): string | null {
   return trimmed.length === 0 ? null : trimmed.slice(0, cap)
 }
 
-const OUTCOMES = new Set<ResumeOutcome>(['started', 'finished', 'failed'])
+/** The wire's outcomes. `cancelling` is deliberately absent: it is the hub's own state
+ *  (types.ts ResumeState), and a daemon that claimed it would be reporting the hub's
+ *  intention back as a fact. */
+const OUTCOMES = new Set<ResumeOutcome>(['started', 'finished', 'failed', 'cancelled'])
 
 /** One report off the network; anything that is not the wire shape is dropped whole. */
 export function readResumeReport(raw: unknown): ResumeReport | null {

@@ -83,16 +83,33 @@ export type StopBody = HookCommon & {
 }
 
 /**
+ * One tool use inside a projected turn (hub/src/transcripts.ts sanitizeTurn,
+ * hub/board/src/session.ts ToolUse — the field names are theirs).
+ *
+ * `excerpt` exists only when the repo asked for it with
+ * `"transcriptDetail": "verbose"` (docs/MULTIPLAYER.md §2 addendum). In the
+ * default `summary` detail the field is simply absent, which is what keeps a
+ * summary clone, an old clone and a new hub interoperating.
+ */
+export type ToolUse = {
+  name: string
+  target?: string
+  /** verbose only: ≤400 chars, elided in the middle, control characters stripped. */
+  excerpt?: string
+}
+
+/**
  * One projected conversation turn (docs/MULTIPLAYER.md §2). Projection keeps
- * role, capped text, and tool uses as name + target; thinking blocks and
- * tool_result contents never leave the machine.
+ * role, capped text, and tool uses as name + target; thinking blocks never
+ * leave the machine in either detail level, and tool_result contents leave only
+ * as the capped `ToolUse.excerpt` a verbose repo opted into.
  */
 export type TranscriptTurn = {
   seq: number
   at: number
   role: 'user' | 'assistant'
   text: string
-  tools: { name: string; target?: string }[]
+  tools: ToolUse[]
   truncated?: boolean
 }
 
@@ -138,7 +155,13 @@ export type ResumerBody = {
   results?: ResumeReport[]
 }
 
-export type ResumeOutcome = 'started' | 'finished' | 'failed'
+/**
+ * `cancelled` is the §8 outcome: an operator stopped a running resume from the
+ * board, the daemon killed its child, and the hub records that as the prompt's
+ * resume `state` (hub/src/prompts.ts maps `state: report.outcome`). It is a
+ * distinct outcome from `failed` because the run did not fail — it was stopped.
+ */
+export type ResumeOutcome = 'started' | 'finished' | 'failed' | 'cancelled'
 
 /**
  * What became of one resume. A prompt handed to a resumer and never spoken of
@@ -179,6 +202,15 @@ export type ResumerResponse = {
   work?: ResumeJob[]
   /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
   pollMs?: number
+  /**
+   * An operator cancelled a running resume (docs/MULTIPLAYER.md §8). The daemon
+   * is already polling, so the cancel rides the poll rather than needing an
+   * inbound connection to somebody's laptop. Naming the session this daemon is
+   * running kills that child (SIGTERM, then SIGKILL after a grace period) and
+   * reports `cancelled` through the ordinary report path; naming anything else
+   * is a no-op, because a daemon that is not running that job has nothing to stop.
+   */
+  cancel?: { sessionId: string }
   error?: string
 }
 

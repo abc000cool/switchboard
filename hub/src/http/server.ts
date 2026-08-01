@@ -50,6 +50,13 @@ export type OpsDeps = {
     text: string
     operator: string
   }) => { ok: true; promptId: string } | { ok: false; error: string }
+  /**
+   * Stop a resume that is running in the session's own clone (docs/MULTIPLAYER.md §8).
+   * Required rather than optional for the same reason the three above are: an assembled
+   * control surface that silently 404s one of its actions is worse than one that does not
+   * compile. The hub only marks the intent — the daemon collects it on its next poll.
+   */
+  cancelResume: (args: { sessionId: string; operator: string }) => OpsResponse
 }
 
 /** Transcript surface (transcripts.ts): clone-token-gated write, control-tier reads. */
@@ -425,6 +432,22 @@ export function createServer(deps: ServerDeps): http.Server {
             return json(res, 400, { ok: false, error: 'A prompt carries non-empty text.' })
           }
           const result = deps.ops.queuePrompt({ sessionId: prompt.sessionId, text: prompt.text, operator })
+          return json(res, result.ok ? 200 : 409, result)
+        }
+        case '/v1/ops/resume/cancel': {
+          // Control tier, like every other action that reaches into someone's machine.
+          // No `reason` is required here, unlike /v1/ops: force-release and cancel_task
+          // take scope or work away from a session that did nothing wrong, and the feed
+          // quotes the reason back to it. A cancel stops a run this same operator surface
+          // started, and the attribution is the record.
+          if (!deps.ops || !deps.control) return json(res, 404, { error: 'not_found' })
+          const { operator } = resolveTiers(url, req.headers, deps.control)
+          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          const cancel = body as { sessionId?: unknown }
+          if (!nonEmpty(cancel.sessionId)) {
+            return json(res, 400, { ok: false, error: 'A resume cancel carries a sessionId.' })
+          }
+          const result = deps.ops.cancelResume({ sessionId: cancel.sessionId.trim(), operator })
           return json(res, result.ok ? 200 : 409, result)
         }
         default:

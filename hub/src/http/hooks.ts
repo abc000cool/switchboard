@@ -22,7 +22,7 @@ import { drainForSession, needsCompaction } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
-import { deliverPrompts, recordResumeOutcome, takeResumeJob } from '../prompts.ts'
+import { deliverPrompts, pendingResumeCancel, recordResumeOutcome, takeResumeJob } from '../prompts.ts'
 import { createResumerRegistry, readResumerBeat, type ResumerRegistry } from '../resumers.ts'
 import type { SessionIdentity } from '../identity.ts'
 import type { CloneAuth } from './clone-gate.ts'
@@ -227,10 +227,21 @@ export function createHookHandlers(deps: HookDeps) {
       const { beat, results } = readResumerBeat(body, { cloneId: auth.cloneId, at })
       resumers.observe(beat)
       // Reports first: a poll that both reports a finished resume and collects the next
-      // job leaves the board consistent in that order, never the other way round.
+      // job leaves the board consistent in that order, never the other way round. It also
+      // means a `cancelled` report in THIS body clears the cancelling state before the
+      // cancel below is computed, so a taken cancel is never handed back a second time.
       for (const report of results) recordResumeOutcome(store, { report, at })
+      // The cancel outranks new work (docs/MULTIPLAYER.md §8): takeResumeJob already
+      // skips a session with a cancel in flight, so the two can ride one response without
+      // the daemon being told to start and stop the same session at once.
+      const cancel = pendingResumeCancel(store.state, auth.cloneId)
       const job = takeResumeJob(store, { cloneId: auth.cloneId, at })
-      return { ok: true, ...(job ? { work: [job] } : {}), pollMs: resumers.pollMs }
+      return {
+        ok: true,
+        ...(job ? { work: [job] } : {}),
+        ...(cancel ? { cancel } : {}),
+        pollMs: resumers.pollMs,
+      }
     },
 
     /** Fast path. Returns the platform hookSpecificOutput JSON. */

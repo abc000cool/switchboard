@@ -80,6 +80,7 @@ async function boot(boardKey: string): Promise<Harness> {
       forceRelease: () => ({ ok: true, detail: 'released' }),
       cancelTask: () => ({ ok: true, detail: 'cancelled' }),
       queuePrompt: () => ({ ok: true, promptId: 'p-1' }),
+      cancelResume: () => ({ ok: true, detail: 'cancelling' }),
     },
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -248,6 +249,7 @@ test('handleOps still refuses a reasonless action, independent of the tier check
     forceRelease: () => ({ ok: true as const, detail: 'released' }),
     cancelTask: () => ({ ok: true as const, detail: 'cancelled' }),
     queuePrompt: () => ({ ok: true as const, promptId: 'p-1' }),
+    cancelResume: () => ({ ok: true as const, detail: 'cancelling' }),
   }
   assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1' }, 'ansh').status, 400)
   assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's-1', reason: '  ' }, 'ansh').status, 400)

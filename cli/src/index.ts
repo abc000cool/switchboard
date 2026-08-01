@@ -50,7 +50,11 @@ usage:
       has ended (docs/MULTIPLAYER.md §3). One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, and every refusal is
-      reported to the hub instead of leaving the prompt pending.
+      reported to the hub instead of leaving the prompt pending. An operator can
+      cancel a running resume from the board; the daemon stops the run and reports it.
+      Every session start in an enrolled clone starts this daemon if none is resident,
+      so this command is for starting one by hand and for --stop; \`"resume": false\`
+      in .switchboard/config.json turns the automatic start off.
 
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,

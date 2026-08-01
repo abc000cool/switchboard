@@ -227,6 +227,7 @@ test('handleOps requires a reason and a known kind before any state changes, and
       return { ok: true, detail: 'cancelled' }
     },
     queuePrompt: () => ({ ok: true, promptId: 'p-1' }),
+    cancelResume: () => ({ ok: true, detail: 'cancelling' }),
   }
   assert.equal(handleOps(ops, { kind: 'force_release', sessionId: 's' }, OPERATOR).status, 400)
   assert.equal(handleOps(ops, { kind: 'force_release', reason: '   ' }, OPERATOR).status, 400)
@@ -285,6 +286,7 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
       cancelTask: ({ taskId, reason, operator }) =>
         cancelTask(store, { taskId, reason, operator, at: T0 + 40, newId }),
       queuePrompt: () => ({ ok: false, error: 'not under test here' }),
+      cancelResume: () => ({ ok: false, error: 'not under test here' }),
     },
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))

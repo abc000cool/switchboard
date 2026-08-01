@@ -90,11 +90,26 @@ function snapshot(extra = {}) {
       adjudicationVerdict: 'co_located',
     },
   ]
-  state.prompts = [
+  state.prompts = extra.prompts ?? [
     { id: 'p-1', sessionId: 's-maya', at: NOW - 10_000, operator: 'ansh', text: 'note the new shape in the summary', delivered: false },
   ]
   return sanitizeForBoard(state)
 }
+
+/** A prompt the hub handed to the clone's resumer (MULTIPLAYER §7), in one of its states. */
+const resumed = (resume) => [
+  {
+    id: 'p-r',
+    sessionId: 's-maya',
+    at: NOW - 20_000,
+    operator: 'ansh',
+    text: 'pick the cart type back up and finish the widget',
+    delivered: true,
+    deliveredAt: NOW - 19_000,
+    deliveredVia: 'resume',
+    ...(resume === null ? {} : { resume }),
+  },
+]
 
 const drawer = (tier, extra = {}, sessionId = 's-maya') =>
   renderToStaticMarkup(
@@ -128,6 +143,30 @@ const report = {
   invalid: drawer({ kind: 'invalid' }),
   ended: drawer({ kind: 'control', operator: 'ansh' }, { session: { status: 'gone' } }),
   missing: drawer({ kind: 'control', operator: 'ansh' }, {}, 's-nobody'),
+  // MULTIPLAYER §8: the four states a resume passes through, as the panel renders them.
+  resumeHandedOff: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed(null) }),
+  resumeStarted: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed({ state: 'started', at: NOW - 18_000 }) }),
+  resumeCancelling: drawer(
+    { kind: 'control', operator: 'ansh' },
+    { prompts: resumed({ state: 'cancelling', at: NOW - 2_000, cancelledBy: 'ansh' }) },
+  ),
+  resumeCancelled: drawer(
+    { kind: 'control', operator: 'ansh' },
+    {
+      prompts: resumed({
+        state: 'cancelled',
+        at: NOW - 1_000,
+        cancelledBy: 'ansh',
+        detail: 'Stopped by operator ansh after 41s; the run was killed with SIGTERM.',
+      }),
+    },
+  ),
+  resumeFinished: drawer(
+    { kind: 'control', operator: 'ansh' },
+    { prompts: resumed({ state: 'finished', at: NOW - 1_000, detail: 'Exit 0 after 62s.' }) },
+  ),
+  // A resume in flight is still control-tier only: the view link must not offer the stop.
+  resumeView: drawer({ kind: 'view' }, { prompts: resumed({ state: 'started', at: NOW - 18_000 }) }),
   turnVerbose: turn([{ name: 'Bash', target: 'npx tsc --noEmit', excerpt: EXCERPT }]),
   turnSummary: turn([{ name: 'Bash', target: 'npx tsc --noEmit' }]),
   turnHostile: turn([{ name: 'Bash', target: 'cat evil.txt', excerpt: HOSTILE }]),

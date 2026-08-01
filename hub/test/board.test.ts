@@ -86,11 +86,14 @@ import {
   excerptText,
   mergeTurns,
   parseHashParams,
+  promptDetailText,
+  promptMark,
   promptStatusText,
   promptsFor,
   readOperatorName,
   readTurns,
   resumeCommand,
+  resumeControlState,
   toolChip,
   type TranscriptTurn,
 } from '../board/src/session.ts'
@@ -107,11 +110,15 @@ function makeStore(): Store {
     emptyState({ name: 'demo', remote: 'file:///origin', baseBranch: 'main', liveBranch: 'switchboard/live' }),
     null,
   )
-  store.mutate(
-    'machineToken.add',
-    { token: { token: SECRET_TOKEN, cloneId: 'clone-1', machine: 'mba', createdAt: 1000 } },
-    1000,
-  )
+  // A legacy machine-token record can only reach state by REPLAY now (state.ts:
+  // `machineToken.add` is replay-only, because the record holds a raw secret). The
+  // sanitization assertions below need one in state, and this is the one road left to it.
+  store.applyReplay({
+    rev: 1,
+    at: 1000,
+    kind: 'machineToken.add',
+    payload: { token: { token: SECRET_TOKEN, cloneId: 'clone-1', machine: 'mba', createdAt: 1000 } },
+  })
   store.mutate('cache.set', { cache: 'adjudication', key: 'pair', value: SECRET_CACHE }, 1001)
   return store
 }
@@ -1775,6 +1782,81 @@ test('a prompt row states its delivery as a fact: queued, turn boundary, or cont
   assert.equal(promptStatusText(prompt('p', { delivered: true, deliveredVia: 'context' })), 'delivered as context')
 })
 
+/** A prompt handed to the clone's resident resumer (MULTIPLAYER §7), in a given state. */
+const resumed = (resume?: OperatorPrompt['resume'], extra: Partial<OperatorPrompt> = {}): OperatorPrompt =>
+  prompt('p-r', { delivered: true, deliveredAt: 200, deliveredVia: 'resume', ...(resume ? { resume } : {}), ...extra })
+
+test('a resumed prompt never claims the run happened: hand-off, run and outcome are separate facts', () => {
+  // 'delivered' on a resume means the daemon HAS THE WORDS (§7 marks at hand-off). Saying
+  // "delivered as context" there — what this said before — describes a delivery that did
+  // not happen, on the one path where the difference is a process on someone else's laptop.
+  assert.equal(promptStatusText(resumed()), 'handed to switchboard serve — no report yet')
+  assert.equal(promptStatusText(resumed({ state: 'started', at: 300 })), 'running under claude --resume')
+  assert.equal(promptStatusText(resumed({ state: 'finished', at: 400 })), 'the resumed run finished')
+  assert.equal(promptStatusText(resumed({ state: 'failed', at: 400 })), 'the resumed run failed')
+  assert.match(promptStatusText(resumed({ state: 'cancelling', at: 400 })), /^cancelling — the daemon has not reported/)
+  assert.equal(promptStatusText(resumed({ state: 'cancelled', at: 400 })), 'the resumed run was cancelled')
+  // Shape, not colour alone (board.css): each phase has its own mark.
+  assert.equal(promptMark(prompt('p')), '◌')
+  assert.equal(promptMark(prompt('p', { delivered: true, deliveredVia: 'stop_block' })), '✓')
+  assert.equal(promptMark(resumed()), '⟳')
+  assert.equal(promptMark(resumed({ state: 'cancelling', at: 400 })), '⟳')
+  assert.equal(promptMark(resumed({ state: 'finished', at: 400 })), '✓')
+  assert.equal(promptMark(resumed({ state: 'cancelled', at: 400 })), '✕')
+})
+
+test("the daemon's report is shown as its own words, cleaned and capped like any machine text", () => {
+  assert.equal(promptDetailText(prompt('p')), null)
+  assert.equal(promptDetailText(resumed({ state: 'started', at: 300 })), null)
+  assert.equal(promptDetailText(resumed({ state: 'failed', at: 400, detail: 'Exit 1 after 12s.' })), 'Exit 1 after 12s.')
+  // Control characters a terminal would have eaten never reach the panel.
+  assert.equal(promptDetailText(resumed({ state: 'failed', at: 400, detail: '[31mExit 1[0m\r\n' })), 'Exit 1\n')
+  // A detail that is only control characters is no detail: an empty line would imply the
+  // daemon said something it did not.
+  assert.equal(promptDetailText(resumed({ state: 'failed', at: 400, detail: ' ' })), null)
+  const long = promptDetailText(resumed({ state: 'failed', at: 400, detail: 'x'.repeat(900) }))
+  assert.equal(long?.length, TOOL_EXCERPT_CAP)
+})
+
+test('the drawer offers to stop a resume only while one is in flight (MULTIPLAYER §8)', () => {
+  assert.deepEqual(resumeControlState([]), { kind: 'none' })
+  // A prompt still queued has no run to stop, and neither do the two hook-borne paths.
+  assert.equal(resumeControlState([prompt('p')]).kind, 'none')
+  assert.equal(resumeControlState([prompt('p', { delivered: true, deliveredVia: 'stop_block' })]).kind, 'none')
+  assert.equal(resumeControlState([prompt('p', { delivered: true, deliveredVia: 'context' })]).kind, 'none')
+
+  // Handed over and not yet reported: cancellable, and the panel must not call it running.
+  const handedOff = resumeControlState([resumed()])
+  assert.equal(handedOff.kind, 'cancellable')
+  assert.equal(handedOff.kind === 'cancellable' && handedOff.started, false)
+  const started = resumeControlState([resumed({ state: 'started', at: 300 })])
+  assert.equal(started.kind === 'cancellable' && started.started, true)
+
+  // Asked for and not yet answered: stated, and never offered a second time.
+  assert.equal(resumeControlState([resumed({ state: 'cancelling', at: 400 })]).kind, 'cancelling')
+  // Settled, whichever way: nothing left to stop.
+  for (const state of ['finished', 'failed', 'cancelled'] as const) {
+    assert.equal(resumeControlState([resumed({ state, at: 400 })]).kind, 'none', `${state} is settled`)
+  }
+})
+
+test('a settled resume does not resurrect the stop control for the run before it', () => {
+  // One clone runs one resume at a time (§7), so what matters is whether ANY prompt is
+  // still in flight — the newest settled one must not mask an older live one, and an
+  // older settled one must not offer a stop for a run that already ended.
+  const older = resumed({ state: 'started', at: 300 }, { id: 'p-old', at: 100 })
+  const newer = resumed({ state: 'finished', at: 500 }, { id: 'p-new', at: 400 })
+  assert.equal(resumeControlState([newer, older]).kind, 'cancellable')
+  const bothSettled = [
+    resumed({ state: 'cancelled', at: 300 }, { id: 'p-old', at: 100 }),
+    resumed({ state: 'finished', at: 500 }, { id: 'p-new', at: 400 }),
+  ]
+  assert.equal(resumeControlState(bothSettled).kind, 'none')
+  // Cancelling wins over an older in-flight prompt: one stop is on its way for the clone.
+  const cancelling = [older, resumed({ state: 'cancelling', at: 600 }, { id: 'p-new', at: 400 })]
+  assert.equal(resumeControlState(cancelling).kind, 'cancelling')
+})
+
 test('the tier gate is silent at control and states the missing credential everywhere else', () => {
   assert.equal(controlGate({ kind: 'control', operator: 'ansh' }), null)
   for (const tier of [{ kind: 'view' } as const, { kind: 'invalid' } as const, { kind: 'checking' } as const]) {
@@ -1831,6 +1913,8 @@ test('the built bundle carries the session drawer and never a localStorage write
   assert.ok(bundle.includes('/v1/ops/whoami'), 'the tier check cannot reach whoami')
   assert.ok(!bundle.includes('localStorage'), 'the op token must live in memory only (MULTIPLAYER §1)')
   assert.ok(bundle.includes('tool-result'), 'the verbose tool_result disclosure is not in the bundle')
+  assert.ok(bundle.includes('/v1/ops/resume/cancel'), 'the resume stop cannot reach its endpoint (§8)')
+  assert.ok(bundle.includes('stop this resume'), 'the resume stop control never made it into the bundle')
 })
 
 // ---- verbose transcript detail (MULTIPLAYER §2 addendum: "transcriptDetail") ----
@@ -1953,6 +2037,44 @@ test('an ended session is stated with its resume command instead of a composer t
   assert.ok(r.ended!.includes('class="convo"'))
   assert.match(r.ended!, /drawer-strip">conversation</)
   assert.ok(!r.ended!.includes('conversation · live'), 'a gone session cannot produce more turns')
+})
+
+test('a running resume can be stopped from the drawer, and it takes two steps (MULTIPLAYER §8)', () => {
+  const r = renderedDrawers()
+  assert.match(r.resumeStarted!, /class="drawer-resume"/)
+  assert.match(r.resumeStarted!, /running under claude --resume on maya-mbp/)
+  assert.match(r.resumeStarted!, /stop this resume/)
+  // A bare one-click would stop someone's agent on a mis-click: the consequence and the
+  // confirm are behind the first press, exactly as revert's are.
+  assert.ok(!r.resumeStarted!.includes('confirm stop'), 'the confirm must not be in the first paint')
+  assert.ok(!r.resumeStarted!.includes('SIGTERM'), 'the warning belongs behind the first press')
+
+  // Handed over but unreported: the offer stands, and the wording does not claim a run.
+  assert.match(r.resumeHandedOff!, /has the words and has not reported the run yet/)
+  assert.match(r.resumeHandedOff!, /stop this resume/)
+})
+
+test('a cancel already asked for reads as cancelling, and is not offered again', () => {
+  const r = renderedDrawers()
+  assert.match(r.resumeCancelling!, /class="drawer-resume cancelling"/)
+  assert.match(r.resumeCancelling!, /Cancelling: the hub is holding the stop for maya-mbp/)
+  // Honest about who has it: the hub, until the daemon's next poll answers.
+  assert.match(r.resumeCancelling!, /takes it on its next poll/)
+  assert.ok(!r.resumeCancelling!.includes('stop this resume'), 'a second stop must not be offered')
+  assert.match(r.resumeCancelling!, /⟳ cancelling — the daemon has not reported the kill yet/)
+
+  // Settled: the control is gone and the daemon's own account of the kill is shown.
+  assert.ok(!r.resumeCancelled!.includes('drawer-resume'), 'a cancelled run has nothing left to stop')
+  assert.match(r.resumeCancelled!, /✕ the resumed run was cancelled/)
+  assert.match(r.resumeCancelled!, /class="prompt-detail">Stopped by operator ansh after 41s/)
+  assert.ok(!r.resumeFinished!.includes('drawer-resume'), 'a finished run has nothing left to stop')
+})
+
+test('stopping a resume is control tier: the projector link is not offered it', () => {
+  const r = renderedDrawers()
+  assert.ok(!r.resumeView!.includes('drawer-resume'), 'the view tier was offered a resume control')
+  assert.ok(!r.resumeView!.includes('stop this resume'))
+  assert.match(r.resumeView!, /view-only/)
 })
 
 test('a verbose tool chip opens onto its output; a summary chip has nothing to open', () => {
