@@ -10,6 +10,7 @@ import type {
   FastPathLatency,
   HookResponse,
   PostToolUseBody,
+  ResumerResponse,
   ScopeLease,
   Session,
   SessionStartBody,
@@ -21,7 +22,8 @@ import { drainForSession, needsCompaction } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
-import { deliverPrompts } from '../prompts.ts'
+import { deliverPrompts, recordResumeOutcome, takeResumeJob } from '../prompts.ts'
+import { createResumerRegistry, readResumerBeat, type ResumerRegistry } from '../resumers.ts'
 import type { SessionIdentity } from '../identity.ts'
 import type { CloneAuth } from './clone-gate.ts'
 import { createTask } from '../tasks.ts'
@@ -48,6 +50,13 @@ export type HookDeps = {
    * then states the id alone, exactly as it did before the key existed.
    */
   identity?: SessionIdentity
+  /**
+   * The resident-resumer registry (resumers.ts). Optional so a caller can share ONE
+   * registry with the surfaces that read it (index.ts hands the same instance to
+   * queuePrompt); absent, the handler set owns a private one, like the latency window
+   * and the progress tracker beside it. Either way it lives outside HubState.
+   */
+  resumers?: ResumerRegistry
 }
 
 // Platform stdin JSON for native http hooks (fields we consume).
@@ -150,6 +159,7 @@ export function createHookHandlers(deps: HookDeps) {
   // the handler set: neither is state anyone can act on, so neither touches HubState.
   const latency = createLatencyWindow()
   const progress = createProgressTracker()
+  const resumers = deps.resumers ?? createResumerRegistry()
 
   /** Notices first, then operator prompt relays: undefined when both are empty. */
   function joinContext(drained: string | undefined, promptLines: string[]): string | undefined {
@@ -185,6 +195,42 @@ export function createHookHandlers(deps: HookDeps) {
     /** Rolling hub-side fast-path decision latency (ARCHITECTURE §2), for /healthz and the board. */
     latency(): FastPathLatency {
       return latency.stats()
+    },
+
+    /** The live resumer registry, for the surfaces that read it (queuePrompt, the panel). */
+    resumers,
+
+    /**
+     * POST /v1/hooks/resumer — the resident resumer's registration, liveness beat and
+     * poll for work, in one request (docs/MULTIPLAYER.md §7).
+     *
+     * `auth` is the enrolment the clone gate already verified, and `auth.cloneId` is the
+     * ONLY identity read here. `body.cloneId` is a claim: honouring it would let any
+     * enrolled clone collect another clone's queued prompts and execute them on its own
+     * disk — the same class of hole the auth pass closed for leases. The body names no
+     * session, so the gate's ownership check found nothing to check, which is correct:
+     * this request acts for a CLONE, not a session.
+     *
+     * `auth` is null only where no clone identity is wired at all (unit fixtures). Such
+     * a request registers nothing and is answered as what it is: unidentified.
+     */
+    resumer(body: unknown, auth: CloneAuth | null = null): ResumerResponse {
+      const at = now()
+      if (!auth) {
+        return {
+          ok: false,
+          error:
+            'This request proved no clone, so no resumer was registered for one. A resumer poll presents its clone token as an Authorization bearer header, exactly as every other /v1/hooks/* call does.',
+          pollMs: resumers.pollMs,
+        }
+      }
+      const { beat, results } = readResumerBeat(body, { cloneId: auth.cloneId, at })
+      resumers.observe(beat)
+      // Reports first: a poll that both reports a finished resume and collects the next
+      // job leaves the board consistent in that order, never the other way round.
+      for (const report of results) recordResumeOutcome(store, { report, at })
+      const job = takeResumeJob(store, { cloneId: auth.cloneId, at })
+      return { ok: true, ...(job ? { work: [job] } : {}), pollMs: resumers.pollMs }
     },
 
     /** Fast path. Returns the platform hookSpecificOutput JSON. */

@@ -198,7 +198,20 @@ export type OperatorPrompt = {
   text: string
   delivered: boolean
   deliveredAt?: number
-  deliveredVia?: 'stop_block' | 'context'
+  /**
+   * 'resume' is the third path (docs/MULTIPLAYER.md §7): the prompt was handed to the
+   * clone's resident `switchboard serve` daemon, which runs it through
+   * `claude --resume`. It is marked delivered AT HAND-OFF, which is what stops the
+   * resumed run's own SessionStart from delivering the same words again as context.
+   */
+  deliveredVia?: 'stop_block' | 'context' | 'resume'
+  /**
+   * What the daemon reported back about that run. Absent on a prompt delivered via
+   * resume means the daemon has not reported yet — or died mid-resume, which the panel
+   * states plainly rather than re-offering: nothing hub-side can tell whether the agent
+   * already did the work.
+   */
+  resume?: { state: ResumeOutcome; detail?: string; at: number }
 }
 
 /**
@@ -398,6 +411,75 @@ export type HookResponse = {
    * attributed by name; never set when the request said stopHookActive.
    */
   stopBlockReason?: string
+}
+
+// ---- The resident resumer's wire (docs/MULTIPLAYER.md §7) ----
+//
+// Mirrors cli/src/wire.ts field for field, by hand: the two packages share no code, and
+// the CLI half is the one that has actually run, so it is the authority on these shapes.
+// POST /v1/hooks/resumer is registration, liveness and the poll for work in ONE request,
+// on the clone token every other /v1/hooks/* call presents.
+
+export type ResumeOutcome = 'started' | 'finished' | 'failed'
+
+export type ResumerBody = {
+  /**
+   * A CLAIM, and read by nothing. The hub takes the clone identity from the token the
+   * gate authenticated (http/clone-gate.ts, resumers.ts), exactly as a session's
+   * registration does: honouring this field would let any enrolled clone collect a
+   * peer's queued prompts and run them on its own disk.
+   */
+  cloneId: string
+  machine: string
+  at: number
+  /** The daemon's own pid, so a clone's resident process is nameable. */
+  pid: number
+  /** False when no `claude` resolved on the daemon's PATH: registered, and not wakeable. */
+  claudeAvailable: boolean
+  /** The session this clone is resuming right now; the beat continues throughout. */
+  busySessionId?: string
+  queued?: number
+  /** Outcomes since the previous poll; re-sent until a poll succeeds, never dropped. */
+  results?: ResumeReport[]
+}
+
+/**
+ * What became of one resume. Every path out of a job reports one — including the ones
+ * that never spawn anything — because a prompt handed over and never spoken of again is
+ * the "pending forever" this feature exists to end.
+ */
+export type ResumeReport = {
+  promptIds: string[]
+  sessionId: string
+  outcome: ResumeOutcome
+  /** A factual statement of what happened (cli/src/strings.ts), ≤400 chars. */
+  detail?: string
+  exitCode?: number
+  /** The id the resumed run reported, when the platform forked a new one. */
+  resumedSessionId?: string
+  at: number
+}
+
+/**
+ * One unit of work: every prompt pending for one ended session, joined by the hub into
+ * the text the resumed run receives. `text` is already the attributed relay
+ * (messages.ts operatorPromptRelay) and the CLI passes it to `-p` verbatim.
+ */
+export type ResumeJob = {
+  promptIds: string[]
+  sessionId: string
+  text: string
+  operator: string
+  at: number
+}
+
+export type ResumerResponse = {
+  ok?: boolean
+  /** At most one job per session; the daemon runs one at a time and queues the rest. */
+  work?: ResumeJob[]
+  /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
+  pollMs?: number
+  error?: string
 }
 
 export const PROTOCOL_VERSION = 2

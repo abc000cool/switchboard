@@ -14,6 +14,7 @@ import type {
   MachineToken,
   Notice,
   OperatorPrompt,
+  ResumeOutcome,
   ScopeLease,
   Session,
   SyncEvent,
@@ -258,13 +259,34 @@ const mutators = {
       s.prompts = s.prompts.filter((x) => !dropIds.has(x.id))
     }
   },
-  'prompt.delivered': (s: HubState, p: { ids: string[]; deliveredAt: number; via: 'stop_block' | 'context' }) => {
+  'prompt.delivered': (
+    s: HubState,
+    p: { ids: string[]; deliveredAt: number; via: 'stop_block' | 'context' | 'resume' },
+  ) => {
     const ids = new Set(p.ids)
     for (const prompt of s.prompts) {
       if (!ids.has(prompt.id) || prompt.delivered) continue
       prompt.delivered = true
       prompt.deliveredAt = p.deliveredAt
       prompt.deliveredVia = p.via
+    }
+  },
+  /**
+   * What the clone's resident resumer reported about a prompt it was handed
+   * (docs/MULTIPLAYER.md §7). Separate from `prompt.delivered` because delivery and
+   * outcome are separate facts here: the hand-off is what marks it delivered, and the
+   * run's result arrives one or more polls later — 'started' first, then 'finished' or
+   * 'failed'. The latest report wins; a prompt with no report is one whose daemon has
+   * not answered yet.
+   */
+  'prompt.resumeOutcome': (
+    s: HubState,
+    p: { promptIds: string[]; state: ResumeOutcome; detail?: string; at: number },
+  ) => {
+    const ids = new Set(p.promptIds)
+    for (const prompt of s.prompts) {
+      if (!ids.has(prompt.id)) continue
+      prompt.resume = { state: p.state, at: p.at, ...(p.detail !== undefined ? { detail: p.detail } : {}) }
     }
   },
 

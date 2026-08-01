@@ -96,6 +96,15 @@ export type ServerDeps = {
   /** Transcript ring surface; absent means its endpoints 404. */
   transcripts?: TranscriptDeps
   /**
+   * Whether this session's clone has a resident resumer right now (resumers.ts), which
+   * is what decides whether the panel can offer a composer on an ENDED session
+   * (docs/MULTIPLAYER.md §7). It rides the control-tier transcript read — the request
+   * the panel already makes when it opens on a session — rather than the board snapshot:
+   * the snapshot is HubState, and this is liveness that lives outside it. Absent means
+   * the field is simply not stated, and the panel behaves as it did before §7.
+   */
+  sessionResumable?: (sessionId: string) => boolean
+  /**
    * The board panel's revert, control-gated here because /v1/board/actions is
    * otherwise a view-tier surface: a revert rewrites the live branch, so it needs the
    * per-human credential and lands attributed to the operator.
@@ -293,7 +302,11 @@ export function createServer(deps: ServerDeps): http.Server {
           if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
           const sessionId = decodeURIComponent(sessionRoute[1] as string)
           if (sessionRoute[2] === 'transcript') {
-            return json(res, 200, { sessionId, turns: deps.transcripts.ring(sessionId) })
+            return json(res, 200, {
+              sessionId,
+              turns: deps.transcripts.ring(sessionId),
+              ...(deps.sessionResumable ? { resumable: deps.sessionResumable(sessionId) } : {}),
+            })
           }
           const after = url.searchParams.get('after')
           deps.transcripts.stream(sessionId, res, after === null ? undefined : Number(after))
@@ -357,6 +370,13 @@ export function createServer(deps: ServerDeps): http.Server {
           return json(res, 200, deps.hooks.heartbeat(body))
         case '/v1/hooks/session-end':
           return json(res, 200, deps.hooks.sessionEnd(body))
+        case '/v1/hooks/resumer':
+          // The resident resumer's poll (docs/MULTIPLAYER.md §7). It is here, inside the
+          // /v1/hooks/ prefix, so the clone gate above authenticated it before dispatch;
+          // the handler reads the clone identity from `cloneAuth` and never from the
+          // body. The body names no session, so the gate's session-ownership check was a
+          // no-op — correct, because this request acts for a clone, not a session.
+          return json(res, 200, deps.hooks.resumer(body, cloneAuth))
         case '/v1/hooks/transcript': {
           // The gate above already proved this clone owns the named session; the handler
           // re-checks the same binding through the same one comparison (transcripts.ts).

@@ -7,7 +7,10 @@
 //     control-tier reads and the per-session SSE topic;
 //  §3 prompts — queued WAL-logged, delivered exactly once via stopBlockReason at a
 //     turn boundary, or riding `context` when stop_hook_active is true or the
-//     delivery point is any other hook.
+//     delivery point is any other hook;
+//  §7 the resident resumer — the liveness registry outside HubState, the third
+//     delivery path for a session that has ENDED, and the identity rule that keeps one
+//     clone's queued prompts out of another clone's hands.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -28,7 +31,21 @@ import { sanitizeForBoard } from '../src/http/board.ts'
 import { registerSession } from '../src/sessions.ts'
 import { pendingFor } from '../src/notices.ts'
 import { cancelTask, forceReleaseSession } from '../src/ops.ts'
-import { deliverPrompts, pendingPrompts, queuePrompt, PROMPT_TEXT_MAX } from '../src/prompts.ts'
+import {
+  deliverPrompts,
+  pendingPrompts,
+  queuePrompt,
+  recordResumeOutcome,
+  takeResumeJob,
+  PROMPT_TEXT_MAX,
+} from '../src/prompts.ts'
+import {
+  cleanDetail,
+  createResumerRegistry,
+  readResumerBeat,
+  RESUMER_MISSED_POLLS,
+  RESUMER_POLL_MS,
+} from '../src/resumers.ts'
 import {
   createTranscriptStore,
   handleTranscriptWrite,
@@ -36,7 +53,7 @@ import {
   TRANSCRIPT_RING_TURNS,
   type TranscriptTurn,
 } from '../src/transcripts.ts'
-import type { Session, StopBody } from '../src/types.ts'
+import type { ResumeReport, ResumerResponse, Session, StopBody } from '../src/types.ts'
 import { makeCloneFixture, type CloneFixture } from './clone-fixture.ts'
 
 const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
@@ -210,6 +227,7 @@ type HttpHarness = {
   store: Store
   identity: ReturnType<typeof makeIdentity>
   transcripts: ReturnType<typeof createTranscriptStore>
+  hooks: ReturnType<typeof createHookHandlers>
   base: string
   boardActionCalls: Record<string, unknown>[]
   revertCalls: [string, string, string][]
@@ -269,7 +287,14 @@ async function bootHttp(): Promise<HttpHarness> {
       cancelTask: ({ taskId, reason, operator }) =>
         cancelTask(store, { taskId, reason, operator, at: clockNow, newId }),
       queuePrompt: ({ sessionId, text, operator }) => {
-        const result = queuePrompt(store, { sessionId, text, operator, at: clockNow, newId })
+        const result = queuePrompt(store, {
+          sessionId,
+          text,
+          operator,
+          at: clockNow,
+          newId,
+          resumable: (cloneId) => hooks.resumers.resumable(cloneId, clockNow),
+        })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
       },
     },
@@ -278,6 +303,10 @@ async function bootHttp(): Promise<HttpHarness> {
         handleTranscriptWrite({ transcripts, sessions: () => store.state.sessions }, body, tokenFp),
       ring: (sessionId) => transcripts.ring(sessionId),
       stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+    },
+    sessionResumable: (sessionId) => {
+      const session = store.state.sessions[sessionId]
+      return session !== undefined && hooks.resumers.resumable(session.cloneId, clockNow)
     },
     boardRevert: async (taskId, reason, operator) => {
       revertCalls.push([taskId, reason, operator])
@@ -291,6 +320,7 @@ async function bootHttp(): Promise<HttpHarness> {
     store,
     identity,
     transcripts,
+    hooks,
     clones,
     base,
     boardActionCalls,
@@ -706,6 +736,402 @@ test('a session-start that merely NAMES the session does not consume its prompt;
   })
   assert.match(own.context ?? '', /Operator ansh sent: second wave/)
   assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+})
+
+// ---- §7 the resident resumer ----
+
+test('the resumer registry: one poll makes a clone wakeable, three missed polls age it out, no claude never wakes it', () => {
+  const registry = createResumerRegistry()
+  const beat = (over: Partial<Parameters<typeof registry.observe>[0]> = {}) =>
+    registry.observe({
+      cloneId: 'clone-sess-a',
+      machine: 'Maya-mbp',
+      pid: 4242,
+      claudeAvailable: true,
+      queued: 0,
+      at: T0,
+      ...over,
+    })
+
+  assert.equal(registry.resumable('clone-sess-a', T0), false, 'an unregistered clone read as wakeable')
+  assert.equal(registry.view('clone-sess-a', T0), null)
+
+  const view = beat()
+  assert.equal(view.resumable, true)
+  assert.equal(view.machine, 'Maya-mbp')
+  assert.equal(view.pid, 4242)
+  assert.deepEqual(
+    registry.list(T0).map((r) => [r.cloneId, r.resumable]),
+    [['clone-sess-a', true]],
+  )
+
+  // The window is exactly 3 polls wide, and the record survives the fact expiring:
+  // the board can still say WHICH clone went quiet.
+  const window = RESUMER_POLL_MS * RESUMER_MISSED_POLLS
+  assert.equal(registry.resumable('clone-sess-a', T0 + window - 1), true)
+  assert.equal(registry.resumable('clone-sess-a', T0 + window), false, 'a clone stayed wakeable past 3 missed polls')
+  assert.equal(registry.view('clone-sess-a', T0 + window)?.resumable, false)
+  assert.equal(registry.view('clone-sess-a', T0 + window)?.machine, 'Maya-mbp')
+
+  // A later beat revives it; a beat with no `claude` on PATH does not.
+  beat({ at: T0 + window })
+  assert.equal(registry.resumable('clone-sess-a', T0 + window + 1), true)
+  beat({ at: T0 + window + 2, claudeAvailable: false, busySessionId: 'sess-a', queued: 3 })
+  assert.equal(
+    registry.resumable('clone-sess-a', T0 + window + 3),
+    false,
+    'a clone with no claude binary was reported wakeable',
+  )
+  const busy = registry.view('clone-sess-a', T0 + window + 3)
+  assert.equal(busy?.busySessionId, 'sess-a')
+  assert.equal(busy?.queued, 3)
+
+  registry.drop('clone-sess-a')
+  assert.equal(registry.view('clone-sess-a', T0 + window + 3), null)
+})
+
+test('a resumer beat is read from the wire only for facts, never for identity: body.cloneId is ignored', () => {
+  const { beat, results } = readResumerBeat(
+    {
+      cloneId: 'clone-somebody-else',
+      machine: 'Maya-mbp',
+      at: T0,
+      pid: 99,
+      claudeAvailable: true,
+      busySessionId: 'sess-a',
+      queued: 2,
+      results: [
+        { promptIds: ['p-1'], sessionId: 'sess-a', outcome: 'finished', detail: 'ok in 4s', at: T0 },
+        { promptIds: [], sessionId: 'sess-a', outcome: 'finished', at: T0 }, // no ids: not a report
+        { promptIds: ['p-2'], sessionId: 'sess-a', outcome: 'exploded', at: T0 }, // not an outcome
+        'not a report',
+      ],
+    },
+    { cloneId: 'clone-from-the-token', at: T0 + 5 },
+  )
+  assert.equal(beat.cloneId, 'clone-from-the-token', 'the body claim overrode the authenticated clone')
+  assert.equal(beat.at, T0 + 5, 'the client clock was trusted over the hub clock')
+  assert.equal(beat.machine, 'Maya-mbp')
+  assert.equal(beat.busySessionId, 'sess-a')
+  assert.equal(beat.queued, 2)
+  assert.equal(results.length, 1, 'a malformed report was kept')
+  assert.equal(results[0]?.detail, 'ok in 4s', 'a control character reached the board')
+
+  // An empty body registers the clone the token named and nothing else.
+  const bare = readResumerBeat({}, { cloneId: 'clone-x', at: T0 })
+  assert.deepEqual(bare.results, [])
+  assert.equal(bare.beat.claudeAvailable, false, 'claudeAvailable defaulted to true')
+  assert.equal(bare.beat.machine, 'unknown')
+
+  // The hub caps a detail the CLI did not cap: it is the boundary that holds.
+  assert.equal(cleanDetail('z'.repeat(900)).length, 400)
+  assert.match(cleanDetail('z'.repeat(900)), /…$/)
+})
+
+test('a prompt for an ENDED session: accepted while its clone has a live resumer, refused factually when it has none', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: 'clone-sess-a' })
+    h.setNow(T0 + 100)
+    h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+
+    // No resumer resident: the refusal names what is absent, and queues nothing.
+    const refused = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, {
+      sessionId: sess.id,
+      text: 'pick the failing test back up',
+    })
+    assert.equal(refused.status, 409)
+    const error = ((await refused.json()) as { error: string }).error
+    assert.match(error, /has ended/)
+    assert.match(error, /switchboard serve/)
+    assert.equal(h.store.state.prompts.length, 0, 'a refused prompt was queued anyway')
+
+    // The panel's control-tier read says the same thing.
+    const before = await fetch(`${h.base}/v1/sessions/${sess.id}/transcript?op=${OP_TOKEN}`)
+    assert.equal(((await before.json()) as { resumable: boolean }).resumable, false)
+
+    // The clone's daemon registers…
+    const poll = await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 101, pid: 777, claudeAvailable: true },
+      'token-a',
+    )
+    assert.equal(poll.status, 200)
+    const answered = (await poll.json()) as ResumerResponse
+    assert.equal(answered.ok, true)
+    assert.equal(answered.pollMs, RESUMER_POLL_MS)
+    assert.equal(answered.work, undefined, 'work was handed out with nothing queued')
+
+    // …and the same prompt is accepted, because now it has somewhere to go.
+    const accepted = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, {
+      sessionId: sess.id,
+      text: 'pick the failing test back up',
+    })
+    assert.equal(accepted.status, 200)
+    assert.equal(h.store.state.prompts.length, 1)
+    assert.equal(h.store.state.prompts[0]?.operator, 'ansh')
+    const after = await fetch(`${h.base}/v1/sessions/${sess.id}/transcript?op=${OP_TOKEN}`)
+    assert.equal(((await after.json()) as { resumable: boolean }).resumable, true)
+
+    // §4: the ended session's own record says a human steered it, and the room's feed
+    // names the operator and the daemon that will carry the words.
+    const record = pendingFor(h.store.state, sess.id).find((n) => n.message.includes('Operator ansh sent this session a prompt'))
+    assert.match(record?.message ?? '', /after it had ended/)
+    const activity = h.store.state.activity.find((e) => e.text.startsWith('Operator ansh sent a prompt to'))
+    assert.match(activity?.text ?? '', /resident switchboard serve daemon on Maya-mbp/)
+
+    // Three missed polls later the clone is not wakeable and the refusal is back.
+    h.setNow(T0 + 101 + RESUMER_POLL_MS * RESUMER_MISSED_POLLS)
+    const aged = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: sess.id, text: 'and again' })
+    assert.equal(aged.status, 409, 'a clone whose daemon went quiet still accepted a prompt')
+    assert.equal(h.store.state.prompts.length, 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the hand-off: one job to the clone that owns the session, marked deliveredVia resume, never handed twice', async () => {
+  const h = await bootHttp()
+  try {
+    const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: 'clone-sess-a' })
+    h.setNow(T0 + 100)
+    h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+    const beat = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 777, claudeAvailable: true }
+    await postJson(`${h.base}/v1/hooks/resumer`, beat, 'token-a')
+
+    for (const text of ['pick the failing test back up', 'then push the branch']) {
+      const queued = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: sess.id, text })
+      assert.equal(queued.status, 200)
+    }
+
+    h.setNow(T0 + 200)
+    const first = (await (await postJson(`${h.base}/v1/hooks/resumer`, beat, 'token-a')).json()) as ResumerResponse
+    const job = first.work?.[0]
+    assert.ok(job, 'the pending prompts were not handed to the resident resumer')
+    assert.equal(job.sessionId, sess.id)
+    assert.equal(job.operator, 'ansh')
+    assert.equal(job.promptIds.length, 2)
+    // Both prompts for one session ride ONE job, joined by the same attributed relay a
+    // live session's delivery uses — the CLI passes this to `-p` verbatim.
+    assert.equal(
+      job.text,
+      'Operator ansh sent: pick the failing test back up\nOperator ansh sent: then push the branch',
+    )
+
+    for (const prompt of h.store.state.prompts) {
+      assert.equal(prompt.delivered, true)
+      assert.equal(prompt.deliveredVia, 'resume')
+      assert.equal(prompt.deliveredAt, T0 + 200)
+    }
+    // The room learns the hand-off, attributed.
+    assert.match(
+      h.store.state.activity.map((e) => e.text).join('\n'),
+      /resident switchboard serve daemon on Maya-mbp was handed 2 prompts from operator ansh/,
+    )
+
+    // Exactly once: the next poll — and a SECOND daemon for the same clone, which the
+    // pidfile makes impossible in practice — collects nothing.
+    const second = (await (await postJson(`${h.base}/v1/hooks/resumer`, beat, 'token-a')).json()) as ResumerResponse
+    assert.equal(second.work, undefined, 'the same job was handed out twice')
+  } finally {
+    await h.close()
+  }
+})
+
+test("a clone cannot collect another clone's jobs: identity is the token, and the body's cloneId is ignored", async () => {
+  const h = await bootHttp()
+  try {
+    const maya = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+    const dev = addBoundSession(h.store, h.identity, 'sess-b', 'Dev', 'token-b')
+    h.clones.enrol({ machine: 'Maya-mbp', token: 'token-a', cloneId: 'clone-sess-a' })
+    h.clones.enrol({ machine: 'Dev-mbp', token: 'token-b', cloneId: 'clone-sess-b' })
+    h.setNow(T0 + 100)
+    for (const s of [maya, dev]) h.store.mutate('session.status', { sessionId: s.id, status: 'gone' }, T0 + 100)
+
+    // Both clones are resident.
+    const beatA = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 1, claudeAvailable: true }
+    await postJson(`${h.base}/v1/hooks/resumer`, beatA, 'token-a')
+    await postJson(
+      `${h.base}/v1/hooks/resumer`,
+      { cloneId: 'clone-sess-b', machine: 'Dev-mbp', at: T0 + 100, pid: 2, claudeAvailable: true },
+      'token-b',
+    )
+    const queued = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, {
+      sessionId: maya.id,
+      text: 'only Maya clone may run this',
+    })
+    assert.equal(queued.status, 200)
+
+    // Dev's daemon polls CLAIMING to be Maya's clone. The claim is ignored: the token is
+    // the identity, so it collects its own clone's work — of which there is none.
+    const thief = (await (
+      await postJson(`${h.base}/v1/hooks/resumer`, { ...beatA, pid: 2 }, 'token-b')
+    ).json()) as ResumerResponse
+    assert.equal(thief.ok, true)
+    assert.equal(thief.work, undefined, "a clone collected another clone's queued prompt")
+    assert.equal(pendingPrompts(h.store.state, maya.id).length, 1, 'the prompt was consumed by the wrong clone')
+
+    // An unenrolled token never reaches the handler at all, and registers nothing.
+    const stranger = await postJson(`${h.base}/v1/hooks/resumer`, beatA, 'token-never-enrolled')
+    assert.equal(stranger.status, 401)
+    const bare = await postJson(`${h.base}/v1/hooks/resumer`, beatA)
+    assert.equal(bare.status, 401)
+
+    // The clone that owns the session collects it.
+    const owner = (await (await postJson(`${h.base}/v1/hooks/resumer`, beatA, 'token-a')).json()) as ResumerResponse
+    assert.equal(owner.work?.[0]?.sessionId, maya.id)
+    assert.equal(pendingPrompts(h.store.state, maya.id).length, 0)
+  } finally {
+    await h.close()
+  }
+})
+
+test("the resumed run's own SessionStart does not deliver the same words a second time", () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const auth = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  h.setNow(T0 + 100)
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+  h.handlers.resumer({ cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, auth)
+
+  const queued = queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 101,
+    newId,
+    resumable: (cloneId) => h.handlers.resumers.resumable(cloneId, T0 + 101),
+  })
+  assert.equal(queued.ok, true)
+
+  h.setNow(T0 + 102)
+  const job = h.handlers.resumer(
+    { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 102, pid: 7, claudeAvailable: true },
+    auth,
+  ).work?.[0]
+  assert.match(job?.text ?? '', /Operator ansh sent: finish the rebase/)
+
+  // The resume is an ordinary Claude Code run, so it fires SessionStart from this very
+  // clone. Marking at hand-off is what stops it re-delivering the words it is already
+  // running with.
+  h.setNow(T0 + 103)
+  const started = h.handlers.sessionStart(sessionBody(sess.id, 'Maya'), auth)
+  assert.ok(
+    !(started.context ?? '').includes('Operator ansh sent: finish the rebase'),
+    'the resumed run was handed the operator prompt a second time as context',
+  )
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+  // …and its Stop hook has nothing left to block on either.
+  assert.equal(h.handlers.stop({ ...wire(sess.id) } as StopBody).stopBlockReason, undefined)
+})
+
+test('a resume report lands on the prompt and in the activity feed, naming the operator', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const auth = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  const beat = (results?: ResumeReport[]) => ({
+    cloneId: 'clone-sess-a',
+    machine: 'Maya-mbp',
+    at: T0 + 100,
+    pid: 7,
+    claudeAvailable: true,
+    ...(results ? { results } : {}),
+  })
+  h.setNow(T0 + 100)
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
+  h.handlers.resumer(beat(), auth)
+  queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 101,
+    newId,
+    resumable: () => true,
+  })
+  const promptId = h.store.state.prompts[0]?.id as string
+  h.setNow(T0 + 102)
+  h.handlers.resumer(beat(), auth)
+
+  // 'started' first: the panel says the resume is running rather than pending forever.
+  h.setNow(T0 + 103)
+  h.handlers.resumer(beat([{ promptIds: [promptId], sessionId: sess.id, outcome: 'started', at: T0 + 102 }]), auth)
+  assert.deepEqual(h.store.state.prompts[0]?.resume, { state: 'started', at: T0 + 103 })
+
+  // …then the run's own answer, with the daemon's factual detail.
+  h.setNow(T0 + 104)
+  h.handlers.resumer(
+    beat([
+      {
+        promptIds: [promptId],
+        sessionId: sess.id,
+        outcome: 'failed',
+        detail: 'the resume of sess-a did not run: no claude executable resolves on this PATH',
+        exitCode: 127,
+        at: T0 + 103,
+      },
+    ]),
+    auth,
+  )
+  const resume = h.store.state.prompts[0]?.resume
+  assert.equal(resume?.state, 'failed')
+  assert.match(resume?.detail ?? '', /no claude executable/)
+  assert.equal(resume?.at, T0 + 104, 'the client clock was recorded instead of the hub clock')
+
+  const feed = h.store.state.activity.filter((e) => e.text.includes("operator ansh's prompt"))
+  assert.equal(feed.length, 2, 'each report is one activity entry')
+  assert.match(feed[0]?.text ?? '', /resume of Maya's session on Maya-mbp with operator ansh's prompt started/)
+  assert.match(feed[1]?.text ?? '', /did not complete/)
+  assert.match(feed[1]?.text ?? '', /no claude executable/)
+  assert.match(feed[1]?.text ?? '', /Exit code 127/)
+  assert.equal(feed[1]?.severity, 'warn')
+
+  // A report naming prompts this hub does not know annotates nothing and attributes
+  // nothing — there is no operator to name.
+  const before = h.store.state.activity.length
+  h.handlers.resumer(beat([{ promptIds: ['p-unknown'], sessionId: sess.id, outcome: 'finished', at: T0 + 105 }]), auth)
+  assert.equal(h.store.state.activity.length, before)
+})
+
+test('the resume path survives the WAL: hand-off and outcome replay to the same state', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-resume-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  const identity = makeIdentity(store)
+  const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
+  store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
+  queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 2,
+    newId,
+    resumable: () => true,
+  })
+  const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
+  assert.ok(job)
+  recordResumeOutcome(store, {
+    report: { promptIds: job.promptIds, sessionId: sess.id, outcome: 'finished', detail: 'completed in 12s', at: T0 + 4 },
+    at: T0 + 5,
+  })
+  wal.close()
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
+  assert.deepEqual(j(replayed.state.prompts), j(store.state.prompts))
+  assert.equal(replayed.state.prompts[0]?.deliveredVia, 'resume')
+  assert.deepEqual(replayed.state.prompts[0]?.resume, { state: 'finished', at: T0 + 5, detail: 'completed in 12s' })
+})
+
+test('a resumer poll with no clone identity registers nothing and states why', () => {
+  const h = makeHookHarness()
+  const answer = h.handlers.resumer({ cloneId: 'clone-sess-a', machine: 'x', at: T0, pid: 1, claudeAvailable: true })
+  assert.equal(answer.ok, false)
+  assert.match(answer.error ?? '', /clone token/)
+  assert.equal(h.handlers.resumers.list(T0).length, 0)
 })
 
 test('prompt lifecycle survives the WAL: queued and delivered replay to the same state', async () => {
