@@ -116,7 +116,14 @@ export function selfInvocation(
   const script = argv[1]
   if (!script) return 'switchboard-hub'
   const loader = execArgv.find((a) => a.includes('/node_modules/tsx/'))
-  const pkgDir = loader?.replace(/^file:\/\//, '').split('/node_modules/')[0]
+  // The loader reaches execArgv either as its own token (`--import <url>`) or fused to
+  // its flag (`--import=<url>`); both are valid ways to start this process, and only the
+  // fused form leaves the flag in the string. Stripping it is what stops the banner
+  // printing `cd --import=file:///…`, which is the very failure this function exists to
+  // avoid. The absolute-path check is what keeps a shape neither form produces from
+  // reaching the banner as a plausible-looking directory.
+  const loaderPath = loader?.replace(/^--[A-Za-z][\w-]*=/, '').replace(/^file:\/\//, '')
+  const pkgDir = loaderPath?.startsWith('/') ? loaderPath.split('/node_modules/')[0] : undefined
   if (pkgDir) {
     const rel = path.relative(pkgDir, script)
     const entry = rel.length > 0 && !rel.startsWith('..') ? rel : script
