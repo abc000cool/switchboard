@@ -247,7 +247,12 @@ export function reconcilePending(
   prompts: readonly OperatorPrompt[],
 ): PendingPrompt[] {
   const kept = pending.filter((p) => {
-    if (p.phase === 'failed') return true
+    // A `failed` row is not exempt. It means the RESPONSE was lost, which is not the same
+    // as the send being lost: the hub can commit the queue mutation and then have the
+    // connection break before answering. If its queue carries these words for this session
+    // the prompt did land, and keeping the row would show one prompt as both delivered and
+    // not sent — with a retry button that would put the same instruction into the agent a
+    // second time. A failure with nothing matching it in the queue still stays.
     if (p.promptId !== undefined) return !prompts.some((q) => q.id === p.promptId)
     return !prompts.some((q) => q.sessionId === p.sessionId && q.text === p.text && q.at >= p.at - MATCH_SLOP_MS)
   })
