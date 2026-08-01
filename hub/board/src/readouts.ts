@@ -5,6 +5,7 @@
 // it asserts graph.ts.
 
 import type { BoardSnapshot } from '../../src/http/board.ts'
+import { ACTIVITY_CAP, DENIAL_CAP, NOTICE_CAP, PROMPT_CAP, SYNC_LOG_CAP } from '../../src/state.ts'
 import type {
   ActivityEntry,
   DenialRecord,
@@ -179,10 +180,13 @@ export type CatchUp = {
   merged: number
   reverted: number
   /** Syncs the build gate held. */
-  heldByBuild: number
+  /** Of `merged` + `reverted`, the ones that landed with no gate to verify them. */
+  ungated: number
   /** Operator prompts queued from any board, this one included. */
   prompts: number
   blocks: number
+  /** Info-severity notices — a room note is a thing that happened, not silence. */
+  notes: number
   warns: number
   /** Names of sessions that were in contact at the mark and are not now. */
   droppedOut: string[]
@@ -197,11 +201,22 @@ export type CatchUp = {
 const SEVERITY_RANK: Record<NoticeSeverity, number> = { block: 0, warn: 1, info: 2 }
 
 /**
- * The oldest moment a newest-last log still holds, or null when it holds nothing — an
- * empty log has dropped nothing, so it constrains no window.
+ * The oldest moment a newest-last log still holds, or null when it constrains no window.
+ *
+ * A log only constrains one once it has actually dropped something, which is to say once
+ * it is at its cap. Treating any non-empty log as a floor made the youngest log on the hub
+ * win the Math.max below, so the first denial ever recorded announced that "this hub's
+ * record starts 30 seconds ago" and disowned counts that were in fact complete — on a
+ * fresh hub, permanently, and it is the one sentence this panel exists to get right.
+ *
+ * `prompts` and `notices` are not pure rings: they trim the oldest DELIVERED entry and
+ * never an undelivered one (hub/src/state.ts), so one old undelivered entry can pin
+ * `log[0]` in the past while entries inside the window are dropped from the middle. Being
+ * at the cap is therefore the honest signal for them too — the floor it yields is a lower
+ * bound on what was lost, not a promise about it.
  */
-function oldestAt(log: readonly { at: number }[]): number | null {
-  return log.length === 0 ? null : (log[0] as { at: number }).at
+function oldestAt(log: readonly { at: number }[], cap: number): number | null {
+  return log.length < cap ? null : ((log[0] as { at: number }).at ?? null)
 }
 
 export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
@@ -220,20 +235,32 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
 
   let merged = 0
   let reverted = 0
-  let heldByBuild = 0
+  let ungated = 0
   for (const s of snapshot.syncLog) {
     if (s.at <= since) continue
-    if (s.buildResult !== 'green') heldByBuild += 1
-    else if (s.kind === 'revert') reverted += 1
+    // A sync the gate HELD never reaches this log: both writers (hub/src/sync/engine.ts,
+    // revert.ts) run only after the gate passed and the push succeeded. So a non-green
+    // entry here is never a hold — it is 'ungated', a merge that landed on live with no
+    // build and no test command to verify it. Reading it as a hold said the opposite of
+    // what happened, and suppressed the true "merges to live" line while doing so.
+    if (s.kind === 'revert') reverted += 1
     else merged += 1
+    if (s.buildResult === 'ungated') ungated += 1
   }
 
   let blocks = 0
   let warns = 0
+  let notes = 0
   for (const n of snapshot.notices) {
     if (n.at <= since || isAmbient(n)) continue
     if (n.severity === 'block') blocks += 1
     else if (n.severity === 'warn') warns += 1
+    // Info-severity notices were counted by nothing, so a window holding only these was
+    // reported as one in which nothing was recorded at all — with the note sitting in the
+    // notices panel beside that sentence. Several arrive with no activity entry to stand
+    // in for them: the board's own note line and resync request, hub_note between agents,
+    // and hub_report findings.
+    else notes += 1
   }
 
   const droppedOut: string[] = []
@@ -249,11 +276,11 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
   const prompts = snapshot.prompts.filter((p) => p.at > since).length
 
   const floors = [
-    oldestAt(snapshot.activity),
-    oldestAt(snapshot.denials),
-    oldestAt(snapshot.syncLog),
-    oldestAt(snapshot.notices),
-    oldestAt(snapshot.prompts),
+    oldestAt(snapshot.activity, ACTIVITY_CAP),
+    oldestAt(snapshot.denials, DENIAL_CAP),
+    oldestAt(snapshot.syncLog, SYNC_LOG_CAP),
+    oldestAt(snapshot.notices, NOTICE_CAP),
+    oldestAt(snapshot.prompts, PROMPT_CAP),
   ].filter((f): f is number => f !== null)
   const coversFrom = floors.length === 0 ? null : Math.max(...floors)
 
@@ -265,18 +292,19 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
     coLocatedDenials,
     merged,
     reverted,
-    heldByBuild,
+    ungated,
     prompts,
     blocks,
     warns,
+    notes,
     droppedOut,
     entries: ranked.slice(0, CATCHUP_ENTRIES),
     moreEntries: Math.max(0, ranked.length - CATCHUP_ENTRIES),
     quiet:
       entries.length === 0 &&
       denials === 0 &&
-      merged + reverted + heldByBuild === 0 &&
-      blocks + warns === 0 &&
+      merged + reverted === 0 &&
+      blocks + warns + notes === 0 &&
       prompts === 0 &&
       droppedOut.length === 0,
   }
@@ -296,9 +324,10 @@ export function catchUpPhrases(c: CatchUp): string[] {
   }
   if (c.blocks > 0) out.push(`${plural(c.blocks, 'blocking notice', 'blocking notices')}`)
   if (c.warns > 0) out.push(`${plural(c.warns, 'warning', 'warnings')}`)
+  if (c.notes > 0) out.push(`${plural(c.notes, 'note', 'notes')}`)
   if (c.merged > 0) out.push(`${plural(c.merged, 'merge', 'merges')} to live`)
   if (c.reverted > 0) out.push(`${plural(c.reverted, 'revert', 'reverts')}`)
-  if (c.heldByBuild > 0) out.push(`${plural(c.heldByBuild, 'sync', 'syncs')} the build gate held`)
+  if (c.ungated > 0) out.push(`${plural(c.ungated, 'of them', 'of them')} unverified — this hub runs no build gate`)
   if (c.droppedOut.length > 0) out.push(`${c.droppedOut.join(', ')} out of contact`)
   if (c.prompts > 0) out.push(`${plural(c.prompts, 'operator prompt', 'operator prompts')} queued`)
   return out
