@@ -704,56 +704,67 @@ test('stop_hook_active true routes the prompt into context instead — the block
   assert.ok(!(later.context ?? '').includes('Operator ansh sent:'))
 })
 
-test('mid-turn hooks deliver via context: post-tool-use, pre-tool-use and user-prompt-submit all relay attributed', () => {
+test('mid-turn hooks never consume a prompt; the Stop hook is what delivers it', () => {
   const h = makeHookHarness()
   const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(h.store, { sessionId: sess.id, text: 'do the thing', operator: 'ansh', at: T0 + 1, newId })
 
-  // PostToolUse.
-  queuePrompt(h.store, { sessionId: sess.id, text: 'via post', operator: 'ansh', at: T0 + 1, newId })
+  // Only Stop's decision:block makes the operator's words the agent's next instruction.
+  // A turn fires many tool hooks and one Stop, so a mid-turn hook that consumed the
+  // prompt would win the race and downgrade it to context the agent may read past.
   const post = h.handlers.postToolUse({ ...wire(sess.id), toolName: 'Edit', paths: [] } as never)
-  assert.match(post.context ?? '', /Operator ansh sent: via post/)
-  assert.equal(h.handlers.stop({ ...wire(sess.id) } as StopBody).stopBlockReason, undefined, 'delivered mid-turn, not again at stop')
-
-  // PreToolUse (platform dialect: rides additionalContext).
-  queuePrompt(h.store, { sessionId: sess.id, text: 'via pre', operator: 'ansh', at: T0 + 2, newId })
+  assert.doesNotMatch(post.context ?? '', /do the thing/)
   const pre = h.handlers.preToolUse({
     session_id: sess.id,
     cwd: '/repo',
     tool_name: 'Edit',
     tool_input: { file_path: '/repo/src/a.ts' },
   }) as { hookSpecificOutput?: { additionalContext?: string } }
-  assert.match(pre.hookSpecificOutput?.additionalContext ?? '', /Operator ansh sent: via pre/)
-
-  // UserPromptSubmit.
-  queuePrompt(h.store, { sessionId: sess.id, text: 'via ups', operator: 'ansh', at: T0 + 3, newId })
+  assert.doesNotMatch(pre.hookSpecificOutput?.additionalContext ?? '', /do the thing/)
   const ups = h.handlers.userPromptSubmit({ session_id: sess.id, prompt: 'hi' }) as {
     hookSpecificOutput?: { additionalContext?: string }
   }
-  assert.match(ups.hookSpecificOutput?.additionalContext ?? '', /Operator ansh sent: via ups/)
+  assert.doesNotMatch(ups.hookSpecificOutput?.additionalContext ?? '', /do the thing/)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1, 'still pending after three mid-turn hooks')
 
+  // Stop takes it, once, as a block.
+  const stopped = h.handlers.stop({ ...wire(sess.id) } as StopBody)
+  assert.match(stopped.stopBlockReason ?? '', /Operator ansh sent: do the thing/)
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+  assert.equal(h.handlers.stop({ ...wire(sess.id) } as StopBody).stopBlockReason, undefined, 'never twice')
+})
+
+test('a Stop already blocked once falls back to context, since blocking again is not available', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  queuePrompt(h.store, { sessionId: sess.id, text: 'second wind', operator: 'ansh', at: T0 + 1, newId })
+  const out = h.handlers.stop({ ...wire(sess.id), stopHookActive: true } as StopBody)
+  assert.equal(out.stopBlockReason, undefined, 'the platform caps consecutive blocks')
+  assert.match(out.context ?? '', /Operator ansh sent: second wind/)
   assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
 })
 
-test('a session-start that merely NAMES the session does not consume its prompt; its own clone does', () => {
+test('an unauthenticated session-start cannot consume a prompt, and no session-start delivers one', () => {
   const h = makeHookHarness()
   const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
-  queuePrompt(h.store, { sessionId: sess.id, text: 'waiting for the real clone', operator: 'ansh', at: T0 + 1, newId })
-  // Drain the queue-time record notice so the next assertions see only the relay.
-  h.handlers.postToolUse({ ...wire(sess.id), toolName: 'Edit', paths: [] } as never)
-  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0, 'postToolUse already delivered — reset the fixture')
-
   queuePrompt(h.store, { sessionId: sess.id, text: 'second wave', operator: 'ansh', at: T0 + 2, newId })
-  const impostor = h.handlers.sessionStart({ ...sessionBody(sess.id, 'Maya') })
-  assert.ok(!(impostor.context ?? '').includes('Operator ansh sent:'), 'naming the session took its prompt')
-  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1, 'the prompt was consumed by an unauthenticated POST')
 
+  // Naming a session is not being it: the unauthenticated POST neither reads the
+  // prompt nor consumes it.
+  const impostor = h.handlers.sessionStart({ ...sessionBody(sess.id, 'Maya') })
+  assert.ok(!(impostor.context ?? '').includes('Operator ansh sent:'), 'naming the session read its prompt')
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1)
+
+  // Nor does the session's OWN clone take it at session-start — only Stop delivers to a
+  // live session, so the prompt survives for the boundary where it can compel action.
   const own = h.handlers.sessionStart(sessionBody(sess.id, 'Maya'), {
     cloneId: 'clone-sess-a',
     machine: 'Maya-mbp',
     tokenFp: h.identity.fingerprint('token-a'),
   })
-  assert.match(own.context ?? '', /Operator ansh sent: second wave/)
-  assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
+  assert.ok(!(own.context ?? '').includes('Operator ansh sent:'))
+  assert.equal(pendingPrompts(h.store.state, sess.id).length, 1)
+  assert.match(h.handlers.stop({ ...wire(sess.id) } as StopBody).stopBlockReason ?? '', /second wave/)
 })
 
 // ---- §7 the resident resumer ----
