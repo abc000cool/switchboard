@@ -140,6 +140,10 @@ function App() {
   // Bumped when a palette pick asked for the caret in that session's composer; the drawer
   // reads the bump, never the value.
   const [composeSeq, setComposeSeq] = useState(0)
+  // The session that bump was FOR. Without it the bump is a standing order: once an
+  // operator had used the palette's compose once, merely clicking a person on the wall put
+  // the caret in that agent's prompt box and swallowed their next keystroke.
+  const [composeFor, setComposeFor] = useState<string | null>(null)
   const [panels, setPanels] = useState<ReadonlySet<PanelKey>>(
     () => new Set(window.innerWidth >= WIDE_PANELS_PX ? DEFAULT_PANELS : []),
   )
@@ -436,6 +440,7 @@ function App() {
           clockOffset={clockOffset}
           tier={tier}
           composeSeq={composeSeq}
+          composeFor={composeFor}
           onClose={() => setFocusNodeId(null)}
         />
       )}
@@ -447,6 +452,9 @@ function App() {
           onPick={(row, compose) => {
             setPalette(false)
             revealNode(row.nodeId)
+            // Session NODE ids are prefixed (graph.ts); the drawer keys on the bare session
+            // id, and the two must be the same thing here or the caret never arrives.
+            setComposeFor(compose && row.nodeId.startsWith('s:') ? row.nodeId.slice(2) : null)
             if (compose) setComposeSeq((n) => n + 1)
           }}
           onClose={() => setPalette(false)}
