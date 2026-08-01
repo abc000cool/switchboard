@@ -25,9 +25,9 @@ import type {
 import type { SessionKeyBinding } from './identity.ts'
 import type { Wal } from './wal.ts'
 
-const ACTIVITY_CAP = 500
-const NOTICE_CAP = 800
-const SYNC_LOG_CAP = 500
+export const ACTIVITY_CAP = 500
+export const NOTICE_CAP = 800
+export const SYNC_LOG_CAP = 500
 /** Prompt-queue cap: delivered prompts trim first; an undelivered one is never dropped. */
 export const PROMPT_CAP = 200
 /** Denial-log cap: the report script reads the WAL, so trimming state loses no measurement. */
