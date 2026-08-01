@@ -29,6 +29,7 @@ import {
   FIRST_KEY_EPOCH,
 } from '../../src/identity.ts'
 import { HubRepo } from '../../src/sync/git.ts'
+import { gateCommands } from '../../src/config.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../../src/sync/engine.ts'
 import { performRevert } from '../../src/sync/revert.ts'
@@ -554,7 +555,12 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,
       rev: store.state.rev,
       fastPath: hooks.latency(),
-      buildGate: { configured: false, commands: 0 },
+      // Derived from this harness's own gate config, exactly as index.ts derives it, so
+      // a scenario that flips testCmd is described honestly rather than by a constant.
+      buildGate: {
+        configured: gateCommands(gateConfig).length > 0,
+        commands: gateCommands(gateConfig).length,
+      },
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
