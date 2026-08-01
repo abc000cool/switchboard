@@ -206,7 +206,9 @@ if (opToken) {
   console.log(`    ${hubUrl}/board#k=${key}&op=${opToken}\n`)
 } else {
   console.log(`  There is no control link: minting an operator token failed, so the board opens`)
-  console.log(`  view-only. \`switchboard-hub operator add <name> --data-dir ${dataDir}\` mints one.\n`)
+  console.log(`  view-only. This mints one — it is the command the demo just tried, and it does`)
+  console.log(`  not need \`switchboard-hub\` to be on PATH, which a fresh clone has no reason to be:`)
+  console.log(`    cd ${HUB} && npx tsx src/index.ts operator add demo --repo ${bare} --data-dir ${dataDir}\n`)
 }
 console.log(`  ${tasksCreated} tasks are on the board. Start an agent in each clone:\n`)
 for (const c of madeClones) console.log(`    cd ${c.dir} && claude`)

@@ -951,6 +951,21 @@ test('selfInvocation derives a command that exists in the situation the hub is i
     `cd ${hub} && npx tsx src/index.ts`,
   )
 
+  // Same launch, written `--import=<url>`: Node keeps the flag fused to the value in
+  // execArgv, and a resolver that only stripped `file://` produced `cd --import=file:///…`
+  // — a banner line whose whole purpose is to be runnable, and which is not.
+  assert.equal(
+    selfInvocation(['/usr/local/bin/node', entry], [`--import=${loader}`], bin),
+    `cd ${hub} && npx tsx src/index.ts`,
+  )
+
+  // A tsx-shaped token that is not an absolute path resolves to nothing rather than to
+  // a plausible-looking directory.
+  assert.equal(
+    selfInvocation(['/usr/local/bin/node', entry], ['--loader=tsx/node_modules/tsx/x.mjs'], bin),
+    `/usr/local/bin/node --loader=tsx/node_modules/tsx/x.mjs ${entry}`,
+  )
+
   // Built bundle run by path, nothing linked: node plus the script that is running.
   const bundle = path.join(hub, 'dist', 'switchboard-hub.mjs')
   assert.equal(selfInvocation(['/usr/local/bin/node', bundle], [], bin), `/usr/local/bin/node ${bundle}`)
