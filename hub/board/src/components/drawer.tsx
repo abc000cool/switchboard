@@ -357,7 +357,11 @@ function Composer({
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey) {
+          // isComposing: an IME uses Enter to commit the characters being chosen. Without
+          // this an operator typing Japanese, Chinese or Korean cannot write a prompt at
+          // all — the first commit key sends the raw reading to the agent and empties the
+          // box.
+          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault()
             send()
           }
