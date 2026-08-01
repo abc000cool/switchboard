@@ -115,11 +115,14 @@ function Conversation({
   humanName,
   color,
   prompts,
+  onResumable,
 }: {
   sessionId: string
   humanName: string
   color: string
   prompts: OperatorPrompt[]
+  /** The hub reports whether this clone runs a daemon that can wake an ended session. */
+  onResumable?: (resumable: boolean) => void
 }) {
   const [turns, setTurns] = useState<TranscriptTurn[]>([])
   const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading')
@@ -145,6 +148,7 @@ function Conversation({
         return
       }
       setTurns(res.turns)
+      onResumable?.(res.resumable)
       setPhase('ready')
       const after = res.turns.length > 0 ? (res.turns[res.turns.length - 1] as TranscriptTurn).seq : -1
       es = new EventSource(sessionStreamUrl(sessionId, after))
@@ -281,6 +285,9 @@ export function SessionDrawer({
   const gate = controlGate(tier)
   const prompts = promptsFor(snapshot.prompts, sessionId)
   const ended = s !== undefined && s.status === 'gone'
+  // Set from the control-tier transcript read: whether this clone runs a resident
+  // daemon that can wake an ended session (MULTIPLAYER §3.3).
+  const [resumable, setResumable] = useState(false)
 
   return (
     <div className={`panel drawer${gate !== null ? ' gated' : ''}`} style={{ borderTopColor: color }}>
@@ -318,18 +325,33 @@ export function SessionDrawer({
               can still produce turns. */}
           <div className="drawer-strip">conversation{ended || s === undefined ? '' : ' · live'}</div>
           {s !== undefined && (
-            <Conversation sessionId={sessionId} humanName={s.humanName} color={color} prompts={prompts} />
+            <Conversation
+              sessionId={sessionId}
+              humanName={s.humanName}
+              color={color}
+              prompts={prompts}
+              onResumable={setResumable}
+            />
           )}
           {/* An ended session is not driven (MULTIPLAYER §3): the panel states the end
               and offers the resume command instead of a composer that would queue into
               nothing. */}
-          {ended || s === undefined ? (
+          {ended && resumable && s !== undefined ? (
+            <>
+              <div className="drawer-ended">
+                This session has ended. {s.machine} runs a switchboard serve daemon, so a
+                prompt sent here wakes it with <code className="mono">claude --resume</code>.
+              </div>
+              <Composer sessionId={sessionId} humanName={s.humanName} />
+            </>
+          ) : ended || s === undefined ? (
             <div className="drawer-ended">
               This session has ended; a queued prompt would have no hook to ride.
               {s !== undefined && (
                 <>
                   {' '}
-                  On {s.machine}, <code className="mono">{resumeCommand(sessionId)}</code> picks it back up.
+                  On {s.machine}, <code className="mono">{resumeCommand(sessionId)}</code> picks it back up,
+                  and <code className="mono">switchboard serve</code> there lets the board wake it directly.
                 </>
               )}
             </div>

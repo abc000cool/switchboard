@@ -86,7 +86,9 @@ export async function fetchWhoami(): Promise<string | null> {
   }
 }
 
-export type TranscriptFetch = { ok: true; turns: TranscriptTurn[] } | { ok: false; error: string }
+export type TranscriptFetch =
+  | { ok: true; turns: TranscriptTurn[]; resumable: boolean }
+  | { ok: false; error: string }
 
 /** The session's held ring, for panel open (MULTIPLAYER §5). */
 export async function fetchTranscript(sessionId: string): Promise<TranscriptFetch> {
@@ -102,7 +104,11 @@ export async function fetchTranscript(sessionId: string): Promise<TranscriptFetc
           : `The hub answered ${res.status} for this session's transcript.`
       return { ok: false, error: msg }
     }
-    return { ok: true, turns: readTurns(body) }
+    // `resumable` says this clone runs a `switchboard serve` daemon, so an ENDED
+    // session can still be steered (MULTIPLAYER §3.3). Absent on older hubs → false.
+    const resumable =
+      body !== null && typeof body === 'object' && (body as { resumable?: unknown }).resumable === true
+    return { ok: true, turns: readTurns(body), resumable }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
