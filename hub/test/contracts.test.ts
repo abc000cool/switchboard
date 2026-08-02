@@ -11,7 +11,7 @@ import type { Contract, ScopeLease, Session, Task } from '../src/types.ts'
 import { drainForSession, pendingFor } from '../src/notices.ts'
 import { claimTask } from '../src/tasks.ts'
 import { parseContracts } from '../src/contracts/parser.ts'
-import { contractsTouchedBy, refreshContracts } from '../src/contracts/registry.ts'
+import { contractsTouchedBy, refreshContracts, shapeMoved } from '../src/contracts/registry.ts'
 import {
   DEFAULT_SETTLE_SECONDS,
   joinOpenProposals,
@@ -674,4 +674,307 @@ test('parser: a generation word in prose is not a banner, and a dot-directory ca
   assert.equal(byId.has('type:ReleasePlan'), true, 'a dot-directory holding source is read')
   assert.equal(byId.has('env_var:RELEASE_TOKEN_NAME'), true)
   assert.equal(byId.has('type:HookState'), false, "a tool's own installed bundle is not")
+})
+
+// ---- shape diff: one file, ten types, one edit ----
+//
+// The trial: a two-line edit to src/types.ts queued 130 contract_proposed and 179
+// contract_changed notices — 94.5% of everything queued in the run — because a
+// contract was announced for sharing a file with the edit rather than for moving.
+// These tests hold the line at the contract that actually moved.
+
+const TEN_TYPES = [
+  'export type Money = { cents: number; currency: string }',
+  'export type ProductId = { value: string }',
+  'export type CartItem = {',
+  '  productId: string',
+  '  qty: number',
+  '}',
+  'export interface CartState { items: CartItem[]; updatedAt: number }',
+  'export type Address = { line1: string; city: string; postcode: string }',
+  'export type Customer = { id: string; email: string; address: Address }',
+  'export type OrderLine = { item: CartItem; price: Money }',
+  'export interface Order { id: string; lines: OrderLine[]; customer: Customer }',
+  'export type Shipment = { orderId: string; carrier: string; eta: number }',
+  'export type Refund = { orderId: string; amount: Money; reason: string }',
+].join('\n')
+
+const TYPES_FILE = 'src/types.ts'
+const CART_CLIENT = 'src/cart/client.ts'
+const CART_UI = 'src/ui/cart.tsx'
+// One file, one contract: a lease on it is unambiguous evidence about that contract.
+const PRICING = 'src/lib/pricing.ts'
+
+const SHAPE_FILES: Record<string, string> = {
+  [TYPES_FILE]: TEN_TYPES,
+  [CART_CLIENT]: [
+    "import type { CartItem, Order, Money } from '../types.ts'",
+    "import type { PriceBreakdown } from '../lib/pricing.ts'",
+    'export async function addItem(item: CartItem): Promise<void> {',
+    "  await fetch('/api/cart/items', { method: 'POST', body: JSON.stringify(item) })",
+    '}',
+    'export function total(o: Order): Money { return o.lines[0]!.price }',
+    'export function split(b: PriceBreakdown): number { return b.subtotalCents }',
+  ].join('\n'),
+  [CART_UI]: [
+    "import type { CartState } from '../types.ts'",
+    'export function render(s: CartState): string { return String(s.items.length) }',
+  ].join('\n'),
+  [PRICING]: 'export type PriceBreakdown = { subtotalCents: number; taxCents: number }',
+}
+
+const shapeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-shapes-'))
+const shapeTree = Object.keys(SHAPE_FILES)
+after(() => fs.rmSync(shapeDir, { recursive: true, force: true }))
+
+function writeShapeFile(rel: string, body: string): void {
+  const abs = path.join(shapeDir, rel)
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  fs.writeFileSync(abs, body)
+}
+
+/** Three sessions on three files, the ten-type registry parsed once as a baseline. */
+function shapeStore(): Store {
+  for (const [rel, body] of Object.entries(SHAPE_FILES)) writeShapeFile(rel, body)
+  const store = new Store(
+    emptyState({ name: 'fixture', remote: 'origin', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    null,
+  )
+  const seats: [string, string, string][] = [
+    ['sess-a', 'Alice', TYPES_FILE],
+    ['sess-b', 'Bob', CART_CLIENT],
+    ['sess-c', 'Carol', CART_UI],
+  ]
+  seats.forEach(([id, name, filePath], i) => {
+    store.mutate('session.register', { session: makeSession(id, name, T0) }, T0)
+    const task: Task = {
+      id: `T-0${i + 1}`,
+      title: `work on ${filePath}`,
+      area: i === 0 ? 'backend' : 'frontend',
+      suggestedPaths: [filePath],
+      dependsOn: [],
+      status: 'in_progress',
+      claimedBy: id,
+    }
+    store.mutate('task.create', { task }, T0)
+    store.mutate('session.task', { sessionId: id, taskId: task.id }, T0)
+  })
+  refreshContracts(store, shapeDir, shapeTree, T0)
+  return store
+}
+
+function noticeMark(store: Store): Set<string> {
+  return new Set(store.state.notices.map((n) => n.id))
+}
+
+/** Contract names announced since `mark`, by notice kind. Replaces count as announcements. */
+function announcedSince(store: Store, mark: Set<string>): { proposed: string[]; changed: string[] } {
+  const fresh = store.state.notices.filter((n) => !mark.has(n.id))
+  const names = (kind: string) =>
+    [...new Set(fresh.filter((n) => n.kind === kind).map((n) => String(n.contractName)))].sort()
+  return { proposed: names('contract_proposed'), changed: names('contract_changed') }
+}
+
+/**
+ * The contracts in `files` the hub still owes the room a word about — the same two
+ * production functions announcementDue composes, in the same order. Written out here
+ * rather than exported from the registry: no production path asks this question about a
+ * file list, and a helper that exists only for its test is a helper that lies about
+ * being used.
+ */
+function changedIn(store: Store, files: string[]): string[] {
+  return contractsTouchedBy(store.state, files)
+    .filter((c) => shapeMoved(store, c.id))
+    .map((c) => c.id)
+}
+
+/** A lease grant over `paths`, the moment §12 drift and fold-back run. */
+function grantLease(store: Store, id: string, paths: string[], at: number): ScopeLease {
+  const lease: ScopeLease = {
+    id,
+    sessionId: 'sess-a',
+    humanId: 'alice',
+    taskId: 'T-01',
+    paths,
+    status: 'held',
+    grantedAt: at,
+    expiresAt: at + 600_000,
+    intent: 'reshape the cart item',
+    editCount: 1,
+    deferredEdits: [],
+  }
+  store.mutate('lease.create', { lease }, at)
+  onDefinerLeaseGranted(store, { lease, now: at, newId: idFactory(`d-${id}`) })
+  return lease
+}
+
+test('shape diff: the first parse of a repo is a baseline, not ten contracts of new work', () => {
+  const store = shapeStore()
+  assert.equal(contractsTouchedBy(store.state, [TYPES_FILE]).length, 10)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), [], 'the first parse announces nothing')
+
+  // A lease on a file defining ten contracts is evidence about the file, not about
+  // any one of them: the hub says nothing until a parse shows which shape moved.
+  const mark = noticeMark(store)
+  grantLease(store, 'L-baseline', [TYPES_FILE], T0 + 60_000)
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: [] })
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'implemented')
+})
+
+test('shape diff: a two-line addition to one type in a file of ten proposes at most that one', () => {
+  const store = shapeStore()
+  writeShapeFile(
+    TYPES_FILE,
+    TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  variantId: string\n  giftNote: string\n}'),
+  )
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+
+  assert.deepEqual(
+    changedIn(store, [TYPES_FILE]),
+    ['type:CartItem'],
+    'nine untouched types share the file and nothing else',
+  )
+
+  const mark = noticeMark(store)
+  grantLease(store, 'L-add', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(store, mark), { proposed: ['CartItem'], changed: ['CartItem'] })
+
+  const proposed = Object.values(store.state.contracts).filter((c) => c.lifecycle === 'proposed')
+  assert.deepEqual(proposed.map((c) => c.id), ['type:CartItem'])
+  assert.equal(contract(store, 'type:Order').version, 1, 'a co-located type keeps its version')
+})
+
+test('shape diff: a reformat proposes nothing', () => {
+  const store = shapeStore()
+  // Every kind of move that is not a reshape at once: a comment added, a one-line type
+  // broken across lines with its separators dropped, and a type moved to the bottom.
+  const reformatted = TEN_TYPES.replace(
+    'export type Money = { cents: number; currency: string }',
+    ['// money is always minor units', 'export type Money = {', '  cents: number', '  currency: string', '}'].join('\n'),
+  )
+    .replace('export type ProductId = { value: string }\n', '')
+    .concat('\n\nexport type ProductId = { value: string }\n')
+  writeShapeFile(TYPES_FILE, reformatted)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), [])
+  const mark = noticeMark(store)
+  grantLease(store, 'L-reformat', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: [] })
+})
+
+test('shape diff: a renamed field and a renamed type are both real changes', () => {
+  const store = shapeStore()
+  const renamedField = TEN_TYPES.replace('  qty: number', '  quantity: number')
+  writeShapeFile(TYPES_FILE, renamedField)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'], 'a renamed field moves the shape it belongs to')
+
+  writeShapeFile(TYPES_FILE, renamedField.replace('export type Shipment', 'export type Delivery'))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 120_000)
+  // Neither change has been stated yet, so both are still owed: the rename appears
+  // under its new name and the old name is gone from the registry entirely.
+  assert.deepEqual(changedIn(store, [TYPES_FILE]).sort(), ['type:CartItem', 'type:Delivery'])
+  assert.equal(store.state.contracts['type:Shipment'], undefined)
+
+  const mark = noticeMark(store)
+  grantLease(store, 'L-rename', [TYPES_FILE], T0 + 180_000)
+  assert.deepEqual(announcedSince(store, mark).proposed, ['CartItem', 'Delivery'])
+})
+
+test('shape diff: an unrelated re-parse does not cancel a reshape nobody has been told about', () => {
+  // The trial's other half. refreshContracts runs at startup and after EVERY green sync,
+  // so anything remembered only until the next parse is remembered until the next merge
+  // by somebody else — and CartItem's reshape reached no consumer at all.
+  const store = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  variantId: string\n}'))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'])
+
+  // Three unrelated syncs land, none of them touching src/types.ts.
+  writeShapeFile(CART_UI, `${SHAPE_FILES[CART_UI] as string}\nexport const version = 2\n`)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 70_000)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 80_000)
+  writeShapeFile(PRICING, 'export type PriceBreakdown = { subtotalCents: number; taxCents: number; tipCents: number }')
+  refreshContracts(store, shapeDir, shapeTree, T0 + 90_000)
+
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'], 'the reshape is still owed to the room')
+
+  const mark = noticeMark(store)
+  grantLease(store, 'L-late', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(store, mark), { proposed: ['CartItem'], changed: ['CartItem'] })
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'proposed', 'the fold-back ran')
+
+  // Stated once and only once: a second lease over the same unmoved shape adds no fact.
+  const mark2 = noticeMark(store)
+  grantLease(store, 'L-late-2', [TYPES_FILE], T0 + 130_000)
+  assert.deepEqual(announcedSince(store, mark2), { proposed: [], changed: [] })
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), [])
+
+  writeShapeFile(CART_UI, SHAPE_FILES[CART_UI] as string)
+  writeShapeFile(PRICING, SHAPE_FILES[PRICING] as string)
+})
+
+test('shape diff: a shape that returns to what the room already has is not owed a notice', () => {
+  const store = shapeStore()
+  const edited = TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  giftNote: string\n}')
+  writeShapeFile(TYPES_FILE, edited)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'])
+
+  // The author backs the edit out before any lease covered the file. Consumers hold
+  // exactly the declaration on disk, so "CartItem changed" would be a false statement.
+  writeShapeFile(TYPES_FILE, TEN_TYPES)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 70_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), [])
+  const mark = noticeMark(store)
+  grantLease(store, 'L-reverted', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: [] })
+
+  // The comparison is against what was last STATED, not against the first parse
+  // forever: once the room hears a shape, going back to the older one is a change too.
+  writeShapeFile(TYPES_FILE, edited)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 130_000)
+  grantLease(store, 'L-stated', [TYPES_FILE], T0 + 140_000)
+  writeShapeFile(TYPES_FILE, TEN_TYPES)
+  refreshContracts(store, shapeDir, shapeTree, T0 + 150_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'])
+})
+
+test('drift: a lease that grows paths does not restate what it already stated', () => {
+  const store = shapeStore()
+  const t1 = T0 + 60_000
+
+  // pricing.ts defines exactly one contract, so the lease alone is evidence about it:
+  // §12 fires with no parse having shown a change (an edit has not landed yet).
+  let mark = noticeMark(store)
+  grantLease(store, 'L-grow', [PRICING], t1)
+  assert.deepEqual(announcedSince(store, mark).proposed, ['PriceBreakdown'])
+  const afterFirst = contract(store, 'type:PriceBreakdown')
+  assert.equal(afterFirst.lifecycle, 'proposed')
+  assert.equal(afterFirst.version, 2)
+
+  // The lease grows a path. The whole path list re-enters §12 — restating an unmoved
+  // shape adds no fact, and in the trial this accretion was the notice multiplier.
+  mark = noticeMark(store)
+  store.mutate('lease.addPaths', { leaseId: 'L-grow', paths: [TYPES_FILE] }, t1 + 1000)
+  onDefinerLeaseGranted(store, {
+    lease: store.state.leases['L-grow'] as ScopeLease,
+    now: t1 + 1000,
+    newId: idFactory('d2'),
+  })
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: [] })
+  assert.equal(contract(store, 'type:PriceBreakdown').version, 2, 'no second version bump')
+
+  // Once the shape actually moves, the same lease has something new to say.
+  writeShapeFile(PRICING, 'export type PriceBreakdown = { subtotalCents: number; taxCents: number; tipCents: number }')
+  refreshContracts(store, shapeDir, shapeTree, t1 + 2000)
+  mark = noticeMark(store)
+  onDefinerLeaseGranted(store, {
+    lease: store.state.leases['L-grow'] as ScopeLease,
+    now: t1 + 3000,
+    newId: idFactory('d3'),
+  })
+  assert.deepEqual(announcedSince(store, mark).changed, ['PriceBreakdown'])
+  writeShapeFile(PRICING, SHAPE_FILES[PRICING] as string)
 })

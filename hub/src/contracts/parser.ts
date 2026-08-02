@@ -3,6 +3,7 @@
 // routing, not enforcement, so over-approximation (literal-match consumers) is the
 // accepted trade: a spurious consumer costs one extra notice, a missed one costs a drift.
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Contract, ContractKind } from '../types.ts'
@@ -67,6 +68,119 @@ export function contractId(kind: ContractKind, name: string): string {
   return `${kind}:${name}`
 }
 
+// ---- shape digests ----
+//
+// A contract's shape is its OWN declaration, not the file it sits in: the span from
+// its defining keyword to the end of that declaration, with comments dropped and
+// whitespace normalized. Two parses that produce the same digest for a contract
+// describe the same shape, so the hub has nothing new to say about it — which is
+// what keeps a ten-type file from announcing ten contracts when one of them moved.
+//
+// A span is bounded rather than parsed: 20k characters is far past any real
+// declaration, and a file whose brackets never balance (a template literal the
+// scanner misreads, a truncated file) stops there instead of running to EOF.
+const MAX_SPAN_CHARS = 20_000
+// A line ending in one of these, or the next line opening with one, is the same
+// declaration wrapped — a union split across lines is a reformat, not a reshape.
+const SPAN_CONTINUES_BEFORE = new Set(['=', '|', '&', '?', ':', ',', '<', '(', '[', '{', '+', '-', '*', '/', '.'])
+const SPAN_CONTINUES_AFTER = /^\s*(?:[|&?:.,)\]}=]|extends\b|implements\b)/
+
+/**
+ * Source text of the declaration beginning at `start`, comments removed. Brackets
+ * are balanced, strings and template literals pass through whole, and the span ends
+ * at the first statement boundary reached outside them.
+ */
+function declarationSource(content: string, start: number): string {
+  const out: string[] = []
+  const end = Math.min(content.length, start + MAX_SPAN_CHARS)
+  let depth = 0
+  let lastCode = ''
+  let i = start
+  while (i < end) {
+    const ch = content[i] as string
+    const next = content[i + 1]
+    // Comments never reach the digest: editing one is not a shape change.
+    if (ch === '/' && next === '/') {
+      while (i < end && content[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < end && !(content[i] === '*' && content[i + 1] === '/')) i += 1
+      i += 2
+      out.push(' ')
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      out.push(ch)
+      i += 1
+      while (i < end) {
+        const c = content[i] as string
+        out.push(c)
+        i += 1
+        if (c === '\\') {
+          if (i < end) {
+            out.push(content[i] as string)
+            i += 1
+          }
+          continue
+        }
+        if (c === ch) break
+      }
+      lastCode = ch
+      continue
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth -= 1
+      // Below the depth it started at: the declaration's own scope has closed.
+      if (depth < 0) break
+    }
+    if (ch === ';' && depth === 0) {
+      out.push(ch)
+      break
+    }
+    if (ch === '\n' && depth === 0) {
+      const wraps =
+        SPAN_CONTINUES_BEFORE.has(lastCode) || SPAN_CONTINUES_AFTER.test(content.slice(i + 1, i + 48))
+      if (!wraps) break
+    }
+    out.push(ch)
+    if (ch.trim() !== '') lastCode = ch
+    i += 1
+  }
+  return out.join('')
+}
+
+/**
+ * Normalized declaration text. Indentation and line breaks carry no shape, and
+ * neither does the choice of separator between members: `{ a: string; b: number }`,
+ * the comma form and the line-broken form are one shape written three ways, so `;`
+ * and `,` are read as whitespace. Spaces between two word characters survive —
+ * `extends Foo` and `extendsFoo` are different declarations.
+ */
+function normalizeShape(raw: string): string {
+  return raw
+    .replace(/[;,]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s*([^\w\s$])\s*/g, '$1')
+}
+
+/** Digest of one contract's own shape; identical text always digests identically. */
+export function shapeDigest(kind: ContractKind, name: string, declaration: string): string {
+  const normalized = normalizeShape(declaration)
+  return crypto.createHash('sha1').update(`${kind}|${name}|${normalized}`).digest('hex').slice(0, 16)
+}
+
+/** The declaration of `name` in this file, wherever it sits — a props type need not be exported. */
+function namedTypeDeclaration(content: string, name: string): string | null {
+  const re = new RegExp(`(?:^|[\\s;}])((?:export\\s+)?(?:declare\\s+)?(?:type|interface)\\s+${name}\\b)`)
+  const m = re.exec(content)
+  if (!m) return null
+  return declarationSource(content, m.index + m[0].length - (m[1] as string).length)
+}
+
 function isCodeFile(p: string): boolean {
   if (!CODE_EXTS.some((e) => p.endsWith(e))) return false
   if (MINIFIED_RE.test(p)) return false
@@ -120,12 +234,23 @@ function resolveImports(fromFile: string, content: string, treeSet: Set<string>)
   return out
 }
 
+export type ParsedContracts = {
+  contracts: Contract[]
+  /** Shape digest per contract id (see shapeDigest); an env var has no declaration to digest. */
+  shapes: Map<string, string>
+}
+
 /**
  * Scan the tree and return the derived contract registry. Every contract arrives
  * `implemented` at version 1 with empty parties — reconciliation with in-flight
  * negotiation state is registry.ts's job, not the parser's.
  */
 export function parseContracts(repoDir: string, tree: string[]): Contract[] {
+  return parseContractsWithShapes(repoDir, tree).contracts
+}
+
+/** As parseContracts, plus the shape digest of every contract it derived. */
+export function parseContractsWithShapes(repoDir: string, tree: string[]): ParsedContracts {
   // Sorted copy: ids, consumer lists, and the env "first reader" are then independent
   // of the order the tree walk produced.
   const files = [...tree].sort()
@@ -152,9 +277,17 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
   }
 
   const out = new Map<string, Contract>()
-  const add = (kind: ContractKind, name: string, definedIn: string, consumedBy: string[]): void => {
+  const shapes = new Map<string, string>()
+  const add = (
+    kind: ContractKind,
+    name: string,
+    definedIn: string,
+    consumedBy: string[],
+    declaration: string,
+  ): void => {
     const id = contractId(kind, name)
     if (out.has(id)) return // same name defined twice: first definer in sorted order wins
+    shapes.set(id, shapeDigest(kind, name, declaration))
     out.set(id, {
       id,
       kind,
@@ -170,13 +303,13 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
 
   // http_route — Next.js app-router files + express-style registrations.
   for (const [f, content] of contents) {
-    const routes: { method: string; url: string }[] = []
+    const routes: { method: string; url: string; at: number }[] = []
     const url = nextRouteUrl(f)
     if (url) {
-      for (const m of content.matchAll(NEXT_METHOD_RE)) routes.push({ method: m[1] as string, url })
+      for (const m of content.matchAll(NEXT_METHOD_RE)) routes.push({ method: m[1] as string, url, at: m.index })
     }
     for (const m of content.matchAll(EXPRESS_ROUTE_RE)) {
-      routes.push({ method: (m[1] as string).toUpperCase(), url: m[3] as string })
+      routes.push({ method: (m[1] as string).toUpperCase(), url: m[3] as string, at: m.index })
     }
     for (const r of routes) {
       const consumers = importersOf(f)
@@ -192,14 +325,18 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
           if (g !== f && c.includes(needle)) consumers.push(g)
         }
       }
-      add('http_route', `${r.method} ${r.url}`, f, consumers)
+      // A route's shape is its handler: the payload it reads and the body it returns
+      // live there, so the handler span is the closest thing to the wire contract a
+      // regex scan can reach. Refactoring inside a handler therefore reads as a
+      // change to that one route — over-approximation kept to a single contract.
+      add('http_route', `${r.method} ${r.url}`, f, consumers, declarationSource(content, r.at))
     }
   }
 
   // type — exported type/interface names; consumers are importers of the defining file.
   for (const [f, content] of contents) {
     for (const m of content.matchAll(TYPE_EXPORT_RE)) {
-      add('type', m[1] as string, f, importersOf(f))
+      add('type', m[1] as string, f, importersOf(f), declarationSource(content, m.index))
     }
   }
 
@@ -210,7 +347,12 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
       const fnName = m[1] as string
       const propsType = m[2] as string
       if (HTTP_METHODS.has(fnName) || NON_PROP_TYPES.has(propsType)) continue
-      add('component_prop', propsType, f, importersOf(f))
+      // The props type declaration is the shape under negotiation. When it is not
+      // declared in this file (imported, or written inline), the component's own
+      // signature stands in — enough to catch the props type being swapped, not the
+      // body edits around it.
+      const declared = namedTypeDeclaration(content, propsType)
+      add('component_prop', propsType, f, importersOf(f), declared ?? (m[0] as string))
     }
   }
 
@@ -237,7 +379,9 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
   for (const [name, readers] of envReaders) {
     const definer = envExample !== null && envExample.includes(name) ? ENV_EXAMPLE : readers[0]
     if (definer === undefined) continue
-    add('env_var', name, definer, readers)
+    // An env var is a name, not a declaration: there is no shape to digest, so the
+    // digest is constant and an env var is only ever reported as appearing or gone.
+    add('env_var', name, definer, readers, '')
   }
 
   // A component's props type matches both the component_prop rule and the exported-type
@@ -247,8 +391,11 @@ export function parseContracts(repoDir: string, tree: string[]): Contract[] {
   for (const c of [...out.values()]) {
     if (c.kind !== 'component_prop') continue
     const twin = out.get(contractId('type', c.name))
-    if (twin && twin.definedIn === c.definedIn) out.delete(twin.id)
+    if (twin && twin.definedIn === c.definedIn) {
+      out.delete(twin.id)
+      shapes.delete(twin.id)
+    }
   }
 
-  return [...out.values()].sort((a, b) => a.id.localeCompare(b.id))
+  return { contracts: [...out.values()].sort((a, b) => a.id.localeCompare(b.id)), shapes }
 }

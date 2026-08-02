@@ -12,7 +12,7 @@
 
 import type { ScopeLease, Session, Task } from './types.ts'
 import type { Store } from './state.ts'
-import { releaseLease } from './leases.ts'
+import { releaseLease, sequencingRecipients } from './leases.ts'
 import { leaseForceReleasedToHolder, leaseForceReleasedToRoom, taskCancelled } from './messages.ts'
 import { toRoom, toSession } from './routing.ts'
 import { emitSequencingNotices } from './sync/engine.ts'
@@ -22,7 +22,14 @@ export type OpsResult = { ok: true; detail: string } | { ok: false; error: strin
 
 export type OpsArgs = { at: number; newId: () => string }
 
-/** Distinct sessions that had edits queued behind this lease (one notice each). */
+/**
+ * Distinct sessions that had edits queued behind this lease. This is the DEFERRED
+ * population only, and it is deliberately narrower than the notice count below: it
+ * feeds leaseForceReleasedToHolder's "N sessions with edits queued behind the lease",
+ * a sentence about deferred edits specifically. Sessions the lease merely denied also
+ * get a sequencing notice, but they queued no edit and that sentence does not describe
+ * them.
+ */
 function waitingSessions(lease: ScopeLease, holderId: string): number {
   const ids = new Set<string>()
   for (const edit of lease.deferredEdits) if (edit.sessionId !== holderId) ids.add(edit.sessionId)
@@ -49,14 +56,18 @@ export function forceReleaseSession(
 
   const freedPaths: string[] = []
   const returnedTasks: string[] = []
+  // Two different true claims about the same event: `deferredWaiters` is what the
+  // holder's notice states, `sequencingNotices` is every notice the release queued.
+  let deferredWaiters = 0
   let sequencingNotices = 0
   let noticeTask: Task | null = null
 
   for (const lease of held) {
     const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
-    const { deferredEdits } = releaseLease(store, lease.id, at)
+    const { deferredEdits, freedSessionIds } = releaseLease(store, lease.id, at)
     for (const path of lease.paths) if (!freedPaths.includes(path)) freedPaths.push(path)
-    sequencingNotices += waitingSessions(lease, sessionId)
+    deferredWaiters += waitingSessions(lease, sessionId)
+    sequencingNotices += sequencingRecipients({ holderSessionId: sessionId, deferredEdits, freedSessionIds })
     emitSequencingNotices(store, newId, session, task, deferredEdits, at)
     if (task && task.status === 'in_progress') {
       returnTaskToPool(store, task.id, at, true)
@@ -87,7 +98,13 @@ export function forceReleaseSession(
       id: newId(),
       kind: 'info',
       severity: 'warn',
-      message: leaseForceReleasedToHolder({ paths: freedPaths, reason, operator, task: noticeTask, sequencingNotices }),
+      message: leaseForceReleasedToHolder({
+        paths: freedPaths,
+        reason,
+        operator,
+        task: noticeTask,
+        deferredWaiters,
+      }),
       relatedPaths: freedPaths,
       at,
     },
@@ -144,12 +161,15 @@ export function cancelTask(
   for (const lease of Object.values(store.state.leases)) {
     if (lease.status !== 'held' || lease.taskId !== task.id) continue
     const holder = store.state.sessions[lease.sessionId] ?? null
-    const { deferredEdits } = releaseLease(store, lease.id, at)
+    const { deferredEdits, freedSessionIds } = releaseLease(store, lease.id, at)
     for (const path of lease.paths) if (!freedPaths.includes(path)) freedPaths.push(path)
-    if (holder) {
-      sequencingNotices += waitingSessions(lease, holder.id)
-      emitSequencingNotices(store, newId, holder, task, deferredEdits, at)
-    }
+    // A lease whose holder row has already been pruned still owes its denied waiters the
+    // freed-path notices releaseLease just queued; its deferred edits get none, because
+    // emitSequencingNotices has no releasing session to name in them.
+    sequencingNotices += holder
+      ? sequencingRecipients({ holderSessionId: holder.id, deferredEdits, freedSessionIds })
+      : freedSessionIds.length
+    if (holder) emitSequencingNotices(store, newId, holder, task, deferredEdits, at)
   }
 
   returnTaskToPool(store, task.id, at, true)

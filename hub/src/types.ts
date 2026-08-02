@@ -167,6 +167,13 @@ export type SyncEvent = {
   kind: 'merge' | 'revert'
   /** Resulting live-branch commit for this event (green merges and reverts). */
   sha?: string
+  /**
+   * The session-branch commit a merge squashed onto live. Recorded because it is the only
+   * durable answer to "has this exact work already landed": a squash makes the branch an
+   * ancestor of nothing, and comparing trees only works while live carries nothing else.
+   * Absent on events written before this field existed, and on reverts.
+   */
+  sourceTip?: string
   at: number
 }
 

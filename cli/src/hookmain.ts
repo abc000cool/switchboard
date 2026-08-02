@@ -40,6 +40,7 @@ import {
   headSha,
   headShaAndBranch,
   mergeBaseWithLive,
+  pushSessionBranch,
   repoRelative,
   stagedFiles,
   stagedSummary,
@@ -734,27 +735,119 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
 
 /* -------------------------------- bg-sync --------------------------------- */
 
+/**
+ * Where a bg-sync pass that could not run leaves its request for the pass that
+ * is running (see modeBgSync). The name ends in `.pid` so init's `.switchboard/
+ * *.pid` ignore rule already covers it — an untracked file in .switchboard is
+ * swept into the next Bash micro-commit — and its contents are the requesting
+ * pid, which is what a reader would want from it.
+ */
+function bgSyncRerunPath(root: string): string {
+  return path.join(root, '.switchboard', 'bgsync-rerun.pid')
+}
+
+/**
+ * The cap on consecutive passes one holder serves before handing off to a fresh
+ * spawn. Each pass is a real push plus a fetch, so an uncapped loop under steady
+ * tool use would pin one detached process on the network indefinitely; the
+ * handoff at the end of the loop is what keeps the cap from dropping a request.
+ */
+const BG_SYNC_MAX_PASSES = 4
+
+/** One pass: push this clone's session branch if it has one, then refresh live. */
+function bgSyncPass(root: string, config: SwitchboardConfig): void {
+  const branch = currentBranch(root)
+  if (branch !== null && branch.startsWith('switchboard/')) {
+    const push = pushSessionBranch(root, branch)
+    // A push that fails is not a fact this hook may shrug off the way it
+    // shrugs off an unreadable sha: it leaves the turn's work on one machine,
+    // which is precisely the failure this whole path exists to prevent. Most
+    // failures self-heal — the next tool use runs bg-sync again and it lands.
+    // A refusal does not: origin holds commits this clone has never fetched,
+    // so the same push is refused on every later pass, forever, in silence.
+    //
+    // Fetching origin's copy is what puts those commits where a human's `git
+    // status` and `git log origin/<branch>` can show them, so the refusal is
+    // inspectable rather than invisible. It is only safe because the push above
+    // enforced --force-if-includes: with that tip now in refs/remotes the lease
+    // alone would match, and the includes check is the thing that keeps the next
+    // push from deleting those commits off origin.
+    if (push.state === 'refused' && push.enforcedIncludes) git(root, 'fetch', 'origin', branch)
+  }
+  git(root, 'fetch', 'origin', config.liveBranch)
+}
+
+/**
+ * bg-sync is single-flight per clone, and a pass that finds the pidfile held
+ * cannot simply exit: what it would have pushed is not what the holder is
+ * pushing. The holder read the branch when IT started, and the Stop hook rewrites
+ * the branch (rebase onto live, or a hard reset onto it) and only then spawns
+ * bg-sync — so a bg-sync started just before that rewrite is pushing the
+ * PRE-rewrite branch, and its success says nothing about the rewritten one.
+ * Dropping the Stop request there leaves the rewritten branch unpushed until the
+ * next tool use, and unpushed for good if the session ends at that stop.
+ *
+ * So a pass that cannot run leaves a request behind and the holder serves it.
+ * The request is cleared BEFORE the work, not after: one arriving mid-pass is
+ * about a branch state that pass may not have read, so it has to survive into
+ * another one.
+ */
 async function modeBgSync(): Promise<void> {
   const root = resolveRoot({})
   const config = readConfig(root)
   if (config === null) process.exit(0)
   const pidFile = bgSyncPidPath(root)
+  const rerunFile = bgSyncRerunPath(root)
   const running = readPid(pidFile)
-  if (running !== null && running !== process.pid && pidAlive(running)) process.exit(0)
-  writeFileSync(pidFile, String(process.pid) + '\n')
-  try {
-    const branch = currentBranch(root)
-    if (branch !== null && branch.startsWith('switchboard/')) {
-      git(root, 'push', '--set-upstream', 'origin', branch)
+  if (running !== null && running !== process.pid && pidAlive(running)) {
+    try {
+      writeFileSync(rerunFile, String(process.pid) + '\n')
+    } catch {
+      // Unwritable .switchboard: the holder's pass is all this clone gets, which
+      // is the behaviour before the request file existed. Never a thrown hook.
     }
-    git(root, 'fetch', 'origin', config.liveBranch)
+    process.exit(0)
+  }
+  writeFileSync(pidFile, String(process.pid) + '\n')
+  let handoff = false
+  try {
+    for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
+      rmSync(rerunFile, { force: true })
+      bgSyncPass(root, config)
+      if (!existsSync(rerunFile)) break
+      handoff = pass === BG_SYNC_MAX_PASSES - 1
+    }
   } finally {
     rmSync(pidFile, { force: true })
   }
+  // A request still standing at the cap belongs to a process that has already
+  // exited believing this one would serve it, so it is handed to a fresh spawn
+  // (the pidfile is gone above, so that spawn becomes the holder) rather than
+  // dropped. The pidfile is released first so the two cannot deadlock.
+  if (handoff) spawnDetachedHook(root, ['bg-sync'])
   process.exit(0)
 }
 
 /* ---------------------------------- stop ---------------------------------- */
+
+// A stop-time "your branch has diverged from origin" advisory used to live here.
+// It was removed rather than softened, because both things it said were false on
+// the path it actually fired on. It read local ahead/behind counts, and the Stop
+// pull immediately above REWRITES the branch — so it fired on essentially every
+// pull-advised stop, where the honest state is "rewritten, not yet pushed". It
+// then claimed the background push had been "refused rather than forced" while
+// that push had merely not run yet (it wins the race: one hub POST against
+// spawning node and reaching the network), and it advised `git rebase
+// origin/<branch>`, which replays the pre-rewrite commits back on top —
+// duplicating them after a rebase, and after a reset restoring exactly the
+// already-squashed micro-commits the reset existed to drop.
+//
+// Making it true would need a fact this process cannot read from refs: whether
+// origin's copy moved under this clone, or this clone moved out from under it.
+// The one place that fact exists is a push git actually refused
+// (pushSessionBranch → 'refused' with enforcedIncludes), which happens in a
+// detached bg-sync, not here. Until a stop can read that outcome, silence is
+// what this hook can honestly say.
 
 async function modeStop(input: HookStdin): Promise<void> {
   const root = resolveRoot(input)
@@ -804,6 +897,17 @@ async function modeStop(input: HookStdin): Promise<void> {
           body: { ...body, pullFailed: true },
         })
       } else {
+        // The pull just REWROTE this branch (rebase) or moved it wholesale
+        // (reset), so origin's copy is now the pre-rewrite one and every commit
+        // since diverges from it. Nothing else would push it until the agent's
+        // next tool use, and a session that ends at this stop would never push
+        // it at all — the branch would sit rewritten and unpushed for good.
+        // Detached, like all network git: the 8s stop window stays untouched.
+        // A bg-sync already running here started BEFORE the rewrite and is
+        // therefore pushing the pre-rewrite branch, so this spawn must not be
+        // swallowed by its single-flight guard: modeBgSync leaves a request
+        // rather than exiting, and the holder runs another pass for it.
+        spawnDetachedHook(root, ['bg-sync'])
         const baseSha = mergeBaseWithLive(root, config.liveBranch)
         if (local !== null && baseSha !== null) {
           local.baseSha = baseSha
@@ -832,7 +936,7 @@ async function modeStop(input: HookStdin): Promise<void> {
     emitAndExit({ decision: 'block', reason: res.stopBlockReason })
     return
   }
-  if (res?.context) {
+  if (typeof res?.context === 'string' && res.context.length > 0) {
     emitAndExit({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: res.context } })
     return
   }

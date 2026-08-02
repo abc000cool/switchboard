@@ -139,6 +139,22 @@ function headContainedIn(root, sha) {
   if (head === sha) return true;
   return git(root, "merge-base", "--is-ancestor", head, sha).ok;
 }
+function classifyPush(r, enforcedIncludes) {
+  if (r.ok) return { state: "pushed", enforcedIncludes, out: r.out };
+  return { state: /\[rejected\]/.test(r.out) ? "refused" : "unavailable", enforcedIncludes, out: r.out };
+}
+function pushSessionBranch(root, branch) {
+  const upstream = ["--set-upstream", "origin", branch];
+  if (!git(root, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`).ok) {
+    return classifyPush(git(root, "push", ...upstream), false);
+  }
+  const guarded = git(root, "push", "--force-with-lease", "--force-if-includes", ...upstream);
+  const unknownOption = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
+  if (!guarded.ok && unknownOption) {
+    return classifyPush(git(root, "push", "--force-with-lease", ...upstream), false);
+  }
+  return classifyPush(guarded, true);
+}
 function gitUserName(root) {
   const r = git(root, "config", "user.name");
   return r.ok && r.out.length > 0 ? r.out : null;
@@ -268,11 +284,11 @@ function clock(at) {
   return `${hh}:${mm}`;
 }
 function l1LeaseDenied(args) {
-  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local lease snapshot).`;
+  return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`;
 }
 function commitBlockedByLeases(violations) {
   const lines = violations.map(
-    (v) => `${v.path} is leased by ${v.holderName}'s session until ${clock(v.expiresAt)} (local snapshot).`
+    (v) => `${v.path} is leased by ${v.holderName}'s session; that lease lapses at ${clock(v.expiresAt)} if no further edit refreshes it (local snapshot).`
   );
   lines.push("The commit was not created; the leased paths remain staged.");
   return lines.join("\n");
@@ -1631,23 +1647,45 @@ async function modePostToolUse(input) {
   }
   process.exit(0);
 }
+function bgSyncRerunPath(root) {
+  return path6.join(root, ".switchboard", "bgsync-rerun.pid");
+}
+var BG_SYNC_MAX_PASSES = 4;
+function bgSyncPass(root, config) {
+  const branch = currentBranch(root);
+  if (branch !== null && branch.startsWith("switchboard/")) {
+    const push = pushSessionBranch(root, branch);
+    if (push.state === "refused" && push.enforcedIncludes) git(root, "fetch", "origin", branch);
+  }
+  git(root, "fetch", "origin", config.liveBranch);
+}
 async function modeBgSync() {
   const root = resolveRoot({});
   const config = readConfig(root);
   if (config === null) process.exit(0);
   const pidFile = bgSyncPidPath(root);
+  const rerunFile = bgSyncRerunPath(root);
   const running = readPid2(pidFile);
-  if (running !== null && running !== process.pid && pidAlive2(running)) process.exit(0);
-  writeFileSync3(pidFile, String(process.pid) + "\n");
-  try {
-    const branch = currentBranch(root);
-    if (branch !== null && branch.startsWith("switchboard/")) {
-      git(root, "push", "--set-upstream", "origin", branch);
+  if (running !== null && running !== process.pid && pidAlive2(running)) {
+    try {
+      writeFileSync3(rerunFile, String(process.pid) + "\n");
+    } catch {
     }
-    git(root, "fetch", "origin", config.liveBranch);
+    process.exit(0);
+  }
+  writeFileSync3(pidFile, String(process.pid) + "\n");
+  let handoff = false;
+  try {
+    for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
+      rmSync2(rerunFile, { force: true });
+      bgSyncPass(root, config);
+      if (!existsSync2(rerunFile)) break;
+      handoff = pass === BG_SYNC_MAX_PASSES - 1;
+    }
   } finally {
     rmSync2(pidFile, { force: true });
   }
+  if (handoff) spawnDetachedHook(root, ["bg-sync"]);
   process.exit(0);
 }
 async function modeStop(input) {
@@ -1682,6 +1720,7 @@ async function modeStop(input) {
           body: { ...body, pullFailed: true }
         });
       } else {
+        spawnDetachedHook(root, ["bg-sync"]);
         const baseSha = mergeBaseWithLive(root, config.liveBranch);
         if (local !== null && baseSha !== null) {
           local.baseSha = baseSha;
@@ -1701,7 +1740,7 @@ async function modeStop(input) {
     emitAndExit({ decision: "block", reason: res.stopBlockReason });
     return;
   }
-  if (res?.context) {
+  if (typeof res?.context === "string" && res.context.length > 0) {
     emitAndExit({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: res.context } });
     return;
   }

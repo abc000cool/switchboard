@@ -15,7 +15,14 @@ import { branchHistoryRewritten, mergedSummary, reportedShaMissing } from './str
 import { NO_CHANGES, type HubRepo } from './git.ts'
 import type { runGate } from './buildgate.ts'
 
-export type SyncTrigger = 'task_done' | 'release' | 'resync' | 'claim_next'
+/**
+ * 'reap' is the sync no agent asked for: a session went away without releasing and
+ * the hub runs the boundary on its behalf (sync/reap.ts). Same fetch, same candidate
+ * merge, same gate — what differs is that there is no author left to hold a red
+ * result with, and no claim that the work is finished, so the reap branches below
+ * suppress the author-directed reporting and the task bookkeeping.
+ */
+export type SyncTrigger = 'task_done' | 'release' | 'resync' | 'claim_next' | 'reap'
 
 export type SyncDeps = {
   store: Store
@@ -35,7 +42,8 @@ export type SyncDeps = {
 
 export type SyncResult =
   | { result: 'green'; sha: string }
-  | { result: 'red' }
+  /** `output` is the gate's tail; the reap path reports it itself, having no author to notify. */
+  | { result: 'red'; output?: string }
   | { result: 'noop' }
   | { result: 'error'; reason: string }
 
@@ -93,16 +101,72 @@ export function emitSequencingNotices(
   }
 }
 
+/**
+ * Has this hub already published this exact branch tip's content to the live branch?
+ *
+ * Ancestry cannot answer it. squashMergeToLive runs `merge --squash`, so a landed branch
+ * is an ancestor of nothing: `isAncestor(branchTip, liveTip)` never fires for work this
+ * hub merged, and the only thing that made a repeat merge a no-op was CONTENT equality
+ * (the tip-vs-live check above, and NO_CHANGES inside squashMergeToLive). Content
+ * equality stops guarding the moment live moves away from that content — a human
+ * reverting a landed reap on live is exactly that, and a reap on a hub that has since
+ * restarted (the reaper's ledger is process-local) then merges the revert straight back
+ * out. Undoing a decision someone made on the live branch is worse than the stranding
+ * this whole path exists to repair.
+ *
+ * The sync log is the durable record and survives WAL replay, and every merge this hub
+ * publishes now names the branch commit it squashed (`sourceTip`). That is exact and does
+ * not care what live has done since: the same tip landing twice is a repeat, and live
+ * having moved on from it is a decision rather than stranded work.
+ *
+ * The tree comparison below is only the fallback for events written before that field
+ * existed. It asks whether the merge commit's whole live tree equals the branch tip's,
+ * which holds ONLY if live carried nothing the branch lacked at merge time — on a shared
+ * live branch with other sessions landing work, that is the exception. It therefore
+ * misses, and a miss re-lands rather than strands.
+ *
+ * Both git calls fail closed — `changedFiles` reports an empty diff when git itself
+ * fails, so a broken read here says "already landed" and holds the merge. That is the
+ * conservative direction: the branch keeps its commits and the next attempt tries again.
+ * The log is capped (SYNC_LOG_CAP), so a landing old enough to have aged out of it is
+ * back to the content check alone.
+ */
+async function alreadyLandedByHub(
+  deps: SyncDeps,
+  sessionId: string,
+  branchTip: string,
+): Promise<boolean> {
+  for (let i = deps.store.state.syncLog.length - 1; i >= 0; i -= 1) {
+    const event = deps.store.state.syncLog[i]
+    if (!event || event.kind !== 'merge' || event.sessionId !== sessionId || !event.sha) continue
+    // The exact answer, when the event carries it: this hub squashed THIS branch commit onto
+    // live once already, whatever live has done since.
+    if (event.sourceTip !== undefined) {
+      if (event.sourceTip === branchTip) return true
+      continue
+    }
+    // Events written before sourceTip existed fall back to the tree comparison. It is only
+    // sound while live carried nothing the branch lacked at merge time — on a shared live
+    // branch that is the exception, not the rule — so it can miss, and missing means the
+    // work lands again rather than being stranded.
+    if (!(await deps.repo.hasCommit(event.sha))) continue
+    if ((await deps.repo.changedFiles(event.sha, branchTip)).length === 0) return true
+  }
+  return false
+}
+
 export async function performSync(
   deps: SyncDeps,
-  args: { sessionId: string; taskId: string | null; trigger: 'task_done' | 'release' | 'resync' | 'claim_next' },
+  args: { sessionId: string; taskId: string | null; trigger: SyncTrigger },
 ): Promise<SyncResult> {
   const { store, repo } = deps
   const { sessionId, taskId, trigger } = args
   const session = store.state.sessions[sessionId]
   if (!session) return { result: 'error', reason: `no session ${sessionId}` }
   const task = taskId ? (store.state.tasks[taskId] ?? null) : null
-  const gateLabel = taskId ?? 'the released scope'
+  const branch = session.sync.workBranch
+  const reaping = trigger === 'reap'
+  const gateLabel = taskId ?? (reaping ? `the unreleased scope on ${branch}` : 'the released scope')
 
   if (!(await repo.fetch())) {
     const at = deps.now()
@@ -121,9 +185,15 @@ export async function performSync(
     return { result: 'error', reason: 'fetch failed' }
   }
 
-  const branch = session.sync.workBranch
   let branchTip = await repo.tipOf(branch)
-  if (!branchTip) return { result: 'error', reason: `origin/${branch} not found` }
+  if (!branchTip) {
+    // For a reap this is not a failure to report: a departed session whose branch never
+    // reached origin has nothing the hub could land, which is the same silent outcome as
+    // a branch already contained in live. Reporting it as an error would put a warning on
+    // the board for every session that ended before its first push.
+    if (reaping) return { result: 'noop' }
+    return { result: 'error', reason: `origin/${branch} not found` }
+  }
 
   // Tip-freshness guard (§5 step 3): the session branch is pushed by a best-effort
   // detached bg-sync, so origin can lag the last micro-commit the hooks reported
@@ -132,7 +202,12 @@ export async function performSync(
   // covered too.
   const containsReported = async (tip: string, reported: string): Promise<boolean> =>
     reported === tip || (await repo.isAncestor(reported, tip))
-  const reported = ownLease(store.state, sessionId, deps.now())?.commitRange?.to
+  // A reap skips the guard entirely. Its purpose is to stop a boundary from flipping a
+  // task done with commits missing — but a reap flips nothing done, and no further push
+  // is coming from a session that is gone. Applied here it would invert into the very
+  // defect this path exists to repair: one micro-commit that never reached origin would
+  // block the merge of the nine that did, and the branch would sit unmerged forever.
+  const reported = reaping ? undefined : ownLease(store.state, sessionId, deps.now())?.commitRange?.to
   if (reported && !(await containsReported(branchTip, reported))) {
     // Two shapes reach here. (a) The reported commit is in the clone's object store
     // (an earlier fetch had it) yet the fetched ref no longer contains it: origin's
@@ -193,6 +268,11 @@ export async function performSync(
   if (branchTip === liveTipBefore || (await repo.isAncestor(branchTip, liveTipBefore))) {
     return { result: 'noop' }
   }
+  // Only the reap needs this. Every other trigger is an author asking, in the present,
+  // for their current work to be published; a reap is the hub deciding on its own to
+  // republish a branch whose author is gone, which is the case where "live no longer has
+  // this content" must not be read as "this content is missing from live".
+  if (reaping && (await alreadyLandedByHub(deps, sessionId, branchTip))) return { result: 'noop' }
 
   const label = task ? `${task.id} ${task.title}` : 'scope release'
   const merge = await repo.squashMergeToLive({
@@ -229,6 +309,15 @@ export async function performSync(
     // the task stays in_progress and the lease is retained.
     await repo.resetToRemote(repo.liveBranch)
     const at = deps.now()
+    if (reaping) {
+      // Everything below this branch addresses the author: a block notice to a session
+      // that stopped reading, an 'erroring' health state on a lane that is already gone,
+      // and a team-wide 'failing' build status for a candidate that was discarded before
+      // it touched live — the live branch is exactly what it was, and its last real gate
+      // verdict still stands. The reaper states this outcome to the room instead, since
+      // it is the only caller that knows the branch was abandoned rather than released.
+      return { result: 'red', output: gate.output }
+    }
     const message =
       gate.result === 'timeout'
         ? buildGateTimeout({ taskId: gateLabel })
@@ -253,7 +342,7 @@ export async function performSync(
       },
       at,
     )
-    return { result: 'red' }
+    return { result: 'red', output: gate.output }
   }
 
   if (!(await repo.push(repo.liveBranch))) {
@@ -287,6 +376,7 @@ export async function performSync(
     buildResult: gate.commandsRun > 0 ? 'green' : 'ungated',
     kind: 'merge',
     sha: merge.sha,
+    sourceTip: branchTip,
     at,
   }
   store.mutate('sync.record', { event }, at)
@@ -336,14 +426,19 @@ export async function performSync(
     emitSequencingNotices(store, deps.newId, session, task ? (store.state.tasks[task.id] ?? null) : null, deferredEdits, at)
   }
 
-  const line = syncEventLine({ event, bySession: session, task: task ? (store.state.tasks[task.id] ?? null) : null })
-  toRoom(
-    store,
-    { id: deps.newId(), kind: 'sync_event', severity: 'info', message: line, relatedSessionId: sessionId, relatedPaths: files, at },
-    at,
-    sessionId,
-  )
-  store.mutate('activity.add', { entry: { at, text: line, sessionId, severity: 'info' } }, at)
+  // syncEventLine narrates a task boundary ("T-01 from Ansh's session synced…"), which
+  // is not what happened on a reap: there is no task and there was no boundary. The
+  // reaper broadcasts the same files under wording that says so.
+  if (!reaping) {
+    const line = syncEventLine({ event, bySession: session, task: task ? (store.state.tasks[task.id] ?? null) : null })
+    toRoom(
+      store,
+      { id: deps.newId(), kind: 'sync_event', severity: 'info', message: line, relatedSessionId: sessionId, relatedPaths: files, at },
+      at,
+      sessionId,
+    )
+    store.mutate('activity.add', { entry: { at, text: line, sessionId, severity: 'info' } }, at)
+  }
 
   // A gate that ran zero commands checked nothing (buildgate.ts): this hub was started
   // with neither --build nor --test. The merge still lands — a repo with no build is a
@@ -368,7 +463,9 @@ export async function performSync(
       at,
     )
   }
-  if (store.state.sessions[sessionId]?.health.state !== 'working') {
+  // A reaped session is gone; 'working' would be a live-lane state for a lane that has
+  // nobody in it, and the board reads health to colour exactly that.
+  if (!reaping && store.state.sessions[sessionId]?.health.state !== 'working') {
     store.mutate('session.health', { sessionId, state: 'working' }, at)
   }
 

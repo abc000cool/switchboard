@@ -15,18 +15,49 @@ function list(items: string[]): string {
   return items.join(', ')
 }
 
+/**
+ * `expiresAt` is when a lease LAPSES if nothing touches it — not when the holder's work
+ * ends, and every edit under the lease pushes it later. A trial denial quoted it as
+ * "until 19:27"; the reader armed a timer against 19:27 and the holder released at
+ * 19:20. These two lines are the only sanctioned way to state a lease's clock to an
+ * agent: the lapse named as a lapse, and the disclaimer that no end time is on offer.
+ * The hub has no signal for when work finishes, so nothing here estimates one.
+ *
+ * No most-recent-edit time is stated, because no lease stores one. Callers derived it as
+ * `expiresAt - LEASE_TTL_MS`, which names an edit only when an edit was the last thing to
+ * set expiresAt — and two paths break that: tasks.ts pre-leases suggestedPaths at CLAIM
+ * time with editCount 0 (the derivation then yields grantedAt, a moment at which nothing
+ * was edited, and the denial read "0 gated edits are recorded under that lease, the most
+ * recent at 20:32"), and a later claim refreshes the TTL without bumping editCount (the
+ * derivation then yields the claim, not the edit). grantedAt and editCount are stored
+ * fields; they are the whole of what this hub knows about a lease's history.
+ */
+function ttlFacts(lease: ScopeLease, path: string): string[] {
+  const edits = `${lease.editCount} gated edit${lease.editCount === 1 ? ' is' : 's are'} recorded under it`
+  return [
+    `The lease was granted at ${clock(lease.grantedAt)} and ${edits}.`,
+    `It states no end time for the work: it lapses at ${clock(lease.expiresAt)} if no further edit refreshes it, and a release can free ${path} before then.`,
+  ]
+}
+
 export function denialReason(args: {
   path: string
   holder: Session
   lease: ScopeLease
   freeSiblings: string[]
   openTasks: Task[]
+  /**
+   * Accepted, never rendered. fastpath.ts derives this as `expiresAt - LEASE_TTL_MS`,
+   * which is not an edit time for a claim-time lease (see ttlFacts). The field stays in
+   * the signature only so this module could stop lying without a same-commit edit to a
+   * file it does not own; it can be deleted here once fastpath.ts stops passing it.
+   */
+  lastEditAt?: number
 }): string {
   const { path, holder, lease, freeSiblings, openTasks } = args
-  const parts = [
-    `${path} is leased by ${holder.humanName}'s session on ${holder.machine} until ${clock(lease.expiresAt)}.`,
-  ]
+  const parts = [`${path} is leased by ${holder.humanName}'s session on ${holder.machine}.`]
   if (lease.intent) parts.push(`Recorded intent for that lease: ${lease.intent}.`)
+  parts.push(...ttlFacts(lease, path))
   if (freeSiblings.length > 0) parts.push(`Currently unleased in the same directory: ${list(freeSiblings)}.`)
   if (openTasks.length > 0) {
     parts.push(`Open and unassigned: ${list(openTasks.map((t) => `${t.id} (${t.title})`))}.`)
@@ -40,11 +71,12 @@ export function deferReason(args: {
   lease: ScopeLease
   holderTask: Task | null
   requesterTask: Task | null
+  /** Accepted, never rendered — same derivation problem as denialReason's. */
+  lastEditAt?: number
 }): string {
   const { path, holder, lease, holderTask, requesterTask } = args
-  const parts = [
-    `${path} is leased by ${holder.humanName}'s session on ${holder.machine} until ${clock(lease.expiresAt)}.`,
-  ]
+  const parts = [`${path} is leased by ${holder.humanName}'s session on ${holder.machine}.`]
+  parts.push(...ttlFacts(lease, path))
   if (holderTask && requesterTask) {
     parts.push(`${requesterTask.id} depends on ${holderTask.id}, which is in progress.`)
   }
@@ -88,6 +120,34 @@ export function sequencingLeaseExpired(args: {
 }
 
 /**
+ * The answer a denial owes: the path it refused is unleased again. A denial gives the
+ * refused session no queue position — only defers are queued — so before this the
+ * denied session heard the refusal in one synchronous hook response and nothing ever
+ * after, while CLAUDE.md told agents a notice would arrive when the lease freed.
+ * `paths` is this recipient's own denied subset of what the lease freed.
+ */
+export function deniedPathFreed(args: {
+  paths: string[]
+  holder: Session | null
+  lease: ScopeLease
+  task: Task | null
+  ended: 'released' | 'expired'
+  endedAt: number
+}): string {
+  const { paths, holder, lease, task, ended, endedAt } = args
+  const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
+  const how =
+    ended === 'released'
+      ? `was released at ${clock(endedAt)}`
+      : `lapsed at ${clock(endedAt)} without a release`
+  const parts = [
+    `An edit from this session to ${list(paths)} was denied while ${who} held the lease. That lease ${how}; ${list(paths)} ${paths.length === 1 ? 'is' : 'are'} unleased now.`,
+  ]
+  if (task) parts.push(`${task.id} (${task.title}) is ${task.status}.`)
+  return parts.join(' ')
+}
+
+/**
  * A Bash micro-commit sweep changed files another session holds (§3: Bash is not
  * path-gated up front; the sweep attributes after the fact). The lease is not
  * stolen — the overlap is stated to both sides and the dashboard.
@@ -99,7 +159,7 @@ export function bashOverlapFinding(args: {
   paths: string[]
 }): string {
   const { editor, holder, lease, paths } = args
-  return `A Bash command in ${editor.humanName}'s session changed ${list(paths)}, leased by ${holder.humanName}'s session until ${clock(lease.expiresAt)}. The lease is unchanged; the changes are micro-committed on ${editor.humanName}'s session branch.`
+  return `A Bash command in ${editor.humanName}'s session changed ${list(paths)}, leased by ${holder.humanName}'s session; that lease lapses at ${clock(lease.expiresAt)} if no further edit refreshes it. The lease is unchanged; the changes are micro-committed on ${editor.humanName}'s session branch.`
 }
 
 export function leaseExpired(args: { lease: ScopeLease; holder: Session | null; task: Task | null }): string {
@@ -170,7 +230,9 @@ export function peerDisconnected(args: {
   const parts = [`${peer.humanName}'s session on ${peer.machine} went stale ${sinceSeconds}s ago.`]
   if (task) parts.push(`${task.id} is paused.`)
   if (leasePaths.length > 0 && leaseFreesInSeconds !== null) {
-    parts.push(`Its lease on ${list(leasePaths)} frees in ${leaseFreesInSeconds}s.`)
+    // A stale session may yet come back and edit, which pushes the lapse out again —
+    // so this is the TTL remaining, not a countdown to the paths being free.
+    parts.push(`Its lease on ${list(leasePaths)} lapses in ${leaseFreesInSeconds}s if nothing refreshes it.`)
   }
   return parts.join(' ')
 }
@@ -259,9 +321,10 @@ export function leaseForceReleasedToHolder(args: {
   reason: string
   operator: string
   task: Task | null
-  sequencingNotices: number
+  /** Sessions whose edits the lease DEFERRED. Sessions it merely denied queued no edit. */
+  deferredWaiters: number
 }): string {
-  const { paths, reason, operator, task, sequencingNotices } = args
+  const { paths, reason, operator, task, deferredWaiters: sequencingNotices } = args
   const parts = [
     `The lease on ${list(paths)} held by this session was released from the board by operator ${operator}. Reason given: ${reason}.`,
   ]

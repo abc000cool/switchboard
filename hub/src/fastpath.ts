@@ -3,7 +3,7 @@
 
 import type { HubState, Task, TaskArea } from './types.ts'
 import type { Store } from './state.ts'
-import { activeLeases, ensureLease, findBlockingLease, freeSiblings } from './leases.ts'
+import { activeLeases, ensureLease, findBlockingLease, freeSiblings, LEASE_TTL_MS } from './leases.ts'
 import { recordDenial } from './denials.ts'
 import { denialReason, deferReason } from './messages.ts'
 import { toDashboard } from './routing.ts'
@@ -103,6 +103,9 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
     const holder = state.sessions[blocker.sessionId]
     const holderTask = blocker.taskId ? (state.tasks[blocker.taskId] ?? null) : null
     const requesterTask = session.currentTaskId ? (state.tasks[session.currentTaskId] ?? null) : null
+    // A lease carries no last-edit timestamp; every refresh sets expiresAt to
+    // now + TTL, so the last edit under it is exactly one TTL back from that.
+    const lastEditAt = blocker.expiresAt - LEASE_TTL_MS
 
     if (!holder) continue // holder session evaporated; sweep will expire the lease — do not block on a ghost
 
@@ -156,7 +159,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
       )
       return {
         decision: 'defer',
-        reason: deferReason({ path, holder, lease: blocker, holderTask, requesterTask }),
+        reason: deferReason({ path, holder, lease: blocker, holderTask, requesterTask, lastEditAt }),
         blockedBy: holder.id,
       }
     }
@@ -165,6 +168,9 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
     // Part VIII open problem 3: every Tier-1 denial is logged with both intents so the
     // false-denial rate is measurable afterwards. The adjudication job this hook
     // enqueues attaches its verdict to this record (denials.ts attachVerdict).
+    // The record is also the only trace that this session is waiting on the path: a
+    // denial queues no deferred edit, so leases.ts reads the denial log when the
+    // holder's lease ends and tells the denied session its path is free.
     recordDenial(store, {
       id: input.newId(),
       at: now,
@@ -210,6 +216,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
         lease: blocker,
         freeSiblings: freeSiblings(state, repoTree, path, now),
         openTasks: openUnassignedTasks(state, now, requesterTask?.area ?? null),
+        lastEditAt,
       }),
       blockedBy: holder.id,
     }

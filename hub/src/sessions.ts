@@ -6,7 +6,7 @@
 import type { HubState, Session, SessionStartBody } from './types.ts'
 import type { Store } from './state.ts'
 import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
-import { emitExpiredDeferredNotices, isHeld } from './leases.ts'
+import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
 import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
@@ -32,6 +32,34 @@ export const STALE_AFTER_MS = 90_000
 export const GONE_AFTER_MS = 5 * 60_000
 /** How long a gone session stays in state before the sweep drops it. */
 export const SESSION_RETENTION_MS = 30 * 60_000
+/**
+ * How long a session has to be gone AND silent before the hub tries to land its
+ * branch (sync/reap.ts).
+ *
+ * The hard part is that 'gone' is not an ending and silence is not evidence. The
+ * SessionEnd hook fires at the end of every one-shot `claude -p` run and takes the 20s
+ * heartbeat daemon down with it, so `lastSeen` FREEZES the instant the run ends. From
+ * the hub's side, a human reading the output and typing the next prompt and a human who
+ * closed the laptop produce byte-identical state; only the LENGTH of the gap separates
+ * them. The first value here was a minute, which is shorter than an ordinary turn gap:
+ * it squash-merged half-written turns to live un-asked, on people who were still sitting
+ * at the keyboard.
+ *
+ * There is no threshold that never reaps a live human, so the threshold is anchored to
+ * the one thing the hub already treats as the end of a session's claim on the tree: the
+ * scope lease TTL. Below it, the room has been told those paths belong to that human and
+ * a successor in the same clone can still inherit the lease intact (inheritCloneLeases
+ * requires status 'held'). At it, the lease has lapsed on its own clock, expireLeases
+ * has already returned the task to the pool, and the hub has stopped promising anyone
+ * that this session still holds anything — so landing the branch takes nothing away that
+ * the TTL had not already taken. That makes it late rather than eager, which is the side
+ * to err on: reaping work nobody asked to have reaped costs a human their turn, while
+ * reaping late only costs the wait.
+ *
+ * It must also stay well under SESSION_RETENTION_MS, or the row would be pruned before
+ * its branch was ever offered to git (sync.test.ts asserts both relations).
+ */
+export const REAP_AFTER_MS = LEASE_TTL_MS
 
 // Per-human lane colors (board §24): deterministic from humanId so lanes are stable
 // across restarts. Palette chosen for dark-background contrast.
@@ -211,6 +239,7 @@ export function registerSession(
     )
   } else {
     inheritCloneLeases(store, session, now)
+    inheritCloneSyncPoint(store, session, now)
   }
   return { session, authenticated: tokenFp !== null, created: true }
 }
@@ -260,6 +289,33 @@ function inheritCloneLeases(store: Store, session: Session, now: number): void {
       now,
     )
   }
+}
+
+/**
+ * The clone's post-merge reset marker follows the clone, not the session that earned it.
+ *
+ * A green sync writes syncedTip = the merged branch tip, and hooks.ts rides it on every
+ * pull advisory so the clone RESETS onto live instead of rebasing its already-squashed
+ * micro-commits onto their own squashed result (a guaranteed self-conflict). The session
+ * that earned it may be gone before the clone next asks — the reaper lands a departed
+ * session's branch, and a one-shot `claude -p` run ends between every prompt — and the
+ * successor is a different session id on the same working tree, so without this it starts
+ * with no marker and takes the rebase path into that conflict.
+ *
+ * Handing over the predecessor's tip is safe because the CLI checks it against the tree
+ * it actually has (hookmain.ts: reset only on a clean tree whose HEAD the marker
+ * contains, rebase otherwise). A marker that does not describe this clone is ignored
+ * there rather than acted on.
+ */
+function inheritCloneSyncPoint(store: Store, session: Session, now: number): void {
+  let donor: Session | null = null
+  for (const other of Object.values(store.state.sessions)) {
+    if (other.id === session.id || other.cloneId !== session.cloneId) continue
+    if (!other.sync.syncedTip) continue
+    if (!donor || other.lastSeen > donor.lastSeen) donor = other
+  }
+  if (!donor) return
+  store.mutate('session.divergence', { sessionId: session.id, syncedTip: donor.sync.syncedTip }, now)
 }
 
 export function capturePrompt(store: Store, sessionId: string, prompt: string, now: number): void {
@@ -317,6 +373,15 @@ export function clampLivenessToBoot(store: Store, bootAt: number): void {
  * SessionEnd share it: status 'gone', held leases expired (draining deferred edits
  * into sequencing notices — the defer promise survives the holder disappearing),
  * in-progress tasks returned to the open pool with micro-commits preserved (§22).
+ *
+ * What it deliberately does NOT do is touch git. Landing the departed session's
+ * branch is the reaper's job (sync/reap.ts), driven off the same sweep but
+ * asynchronously: the build gate takes tens of seconds, and this function runs inside
+ * a loop over every session on a 5s tick. Reaping keys off status 'gone' rather than
+ * off a call from here so that it also covers the sessions that reach 'gone' through
+ * the SessionEnd hook, which never comes through this function on its own — the reaper
+ * calls this one at the end of the attempt instead, and the call is idempotent so the
+ * sweep path (which came through here already) pays nothing for it.
  */
 export function windDownSession(store: Store, session: Session, now: number, newId: () => string): void {
   if (session.status !== 'gone') {
@@ -363,18 +428,69 @@ export function windDownSession(store: Store, session: Session, now: number, new
 }
 
 /**
- * Drop sessions gone for longer than the retention window that still hold nothing:
- * no held lease, and no in_progress task claimed in their name. What a departed
- * session did stays in the tasks, the sync log and the activity feed — its own row
- * is bookkeeping, and unbounded bookkeeping costs every board payload, every SSE
- * frame and every WAL replay. Returns the pruned ids.
+ * Sessions whose branch the hub should try to land, newest departure first
+ * (sync/reap.ts owns the attempt; this owns the eligibility and the order).
+ *
+ * Three conditions, and the third is the interesting one. A session in a clone that
+ * still has a live session is skipped: the successor inherited its predecessor's
+ * leases and works the same tree from a branch cut off the predecessor's tip, so
+ * reaping under it would land a fraction of work that is still being written and that
+ * the successor's own release will land in full. When that successor departs too, its
+ * branch carries both.
+ *
+ * Newest first for the same reason: the last branch cut in a clone usually carries its
+ * predecessors' commits too, so landing it leaves the earlier branches holding nothing
+ * live does not already have and they come back 'noop' instead of a second gate run over
+ * the same commits. Not because they become ancestors of live — squashMergeToLive
+ * squashes, so a landed branch is an ancestor of nothing — but because their content is
+ * already there. It is an ordering, never an assumption: every candidate is still
+ * offered to git on its own.
+ *
+ * Whether a branch actually holds anything unmerged is NOT decided here. Only git
+ * knows that, the answer changes with every push, and reading it costs a fetch — so
+ * the reaper asks the sync engine, which comes back 'noop' when there was nothing.
  */
-export function pruneSessions(store: Store, now: number): string[] {
+export function sessionsAwaitingReap(state: HubState, now: number): Session[] {
+  const clonesWithLiveSession = new Set<string>()
+  for (const session of Object.values(state.sessions)) {
+    if (session.status !== 'gone') clonesWithLiveSession.add(session.cloneId)
+  }
+  const out: Session[] = []
+  for (const session of Object.values(state.sessions)) {
+    if (session.status !== 'gone') continue
+    // No branch recorded is a session that never reached the work-branch hook: there
+    // is no ref to merge and no name to state one by.
+    if (!session.sync.workBranch) continue
+    if (now - session.lastSeen < REAP_AFTER_MS) continue
+    if (clonesWithLiveSession.has(session.cloneId)) continue
+    out.push(session)
+  }
+  out.sort((a, b) => b.lastSeen - a.lastSeen)
+  return out
+}
+
+/**
+ * Drop sessions gone for longer than the retention window that still hold nothing:
+ * no held lease, no in_progress task claimed in their name, and no reap of their
+ * branch in flight. What a departed session did stays in the tasks, the sync log and
+ * the activity feed — its own row is bookkeeping, and unbounded bookkeeping costs
+ * every board payload, every SSE frame and every WAL replay. Returns the pruned ids.
+ *
+ * `retain` is how the reaper keeps a row alive across its own merge: performSync
+ * resolves the branch and the human name from the session, so pruning mid-reap turns
+ * a landing merge into `no session <id>` and strands the work it was rescuing.
+ */
+export function pruneSessions(
+  store: Store,
+  now: number,
+  retain: (sessionId: string) => boolean = () => false,
+): string[] {
   const state = store.state
   const ids: string[] = []
   for (const session of Object.values(state.sessions)) {
     if (session.status !== 'gone') continue
     if (now - session.lastSeen <= SESSION_RETENTION_MS) continue
+    if (retain(session.id)) continue
     if (Object.values(state.leases).some((l) => l.sessionId === session.id && isHeld(l, now))) continue
     const claims = Object.values(state.tasks).some(
       (t) => t.status === 'in_progress' && t.claimedBy === session.id,

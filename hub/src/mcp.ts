@@ -58,7 +58,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { Contract, HubState, Session } from './types.ts'
 import type { Store } from './state.ts'
 import { requestResync, sessionForClone } from './sessions.ts'
-import { isHeld, ownLease, releaseLease } from './leases.ts'
+import { isHeld, ownLease, releaseLease, sequencingRecipients } from './leases.ts'
 import { pendingFor } from './notices.ts'
 import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toRoom, toSession } from './routing.ts'
 import { findingRelay, helpWanted, noteRelay, sequencingFreed } from './messages.ts'
@@ -496,7 +496,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       outputSchema: {
         released: z.boolean(),
         freedPaths: z.array(z.string()),
-        sequencingNoticesQueued: z.number(),
+        // Scoped to the release this call performed itself. On a green taskDone the
+        // sync engine owns the release and queues the notices, and this field reads 0
+        // — it counts what this call queued, not what the whole board is holding.
+        sequencingNoticesQueued: z
+          .number()
+          .describe('Sequencing notices this call queued: one per session whose edits the released lease deferred or denied.'),
         syncResult: z.string().optional(),
       },
     },
@@ -515,7 +520,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       let sequencingNoticesQueued = 0
       const releaseHere = () => {
         if (!lease) return
-        const { deferredEdits } = releaseLease(deps.store, lease.id, now)
+        const { deferredEdits, freedSessionIds } = releaseLease(deps.store, lease.id, now)
         const byRecipient = new Map<string, string[]>()
         for (const edit of deferredEdits) {
           if (edit.sessionId === sessionId) continue
@@ -543,8 +548,16 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
             },
             now,
           )
-          sequencingNoticesQueued += 1
         }
+        // Both populations, counted once each: releaseLease has already queued a
+        // freed-path notice for every session this lease DENIED on a path it just
+        // freed, and sequencingQueuedLine names both. Counting only the loop above
+        // reported "0 sequencing notices are queued" while N sat in N queues.
+        sequencingNoticesQueued = sequencingRecipients({
+          holderSessionId: sessionId,
+          deferredEdits,
+          freedSessionIds,
+        })
         deps.store.mutate(
           'activity.add',
           { entry: { at: now, text: releasedActivity(sess.humanName, freedPaths), sessionId, severity: 'info' } },
