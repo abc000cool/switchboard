@@ -236,6 +236,9 @@ fresh clone.
 switchboard status                       # local config + hub reachability
 switchboard status --sessions --key <k>  # the hub's live session table
 switchboard reset --yes                  # put one clone back to pre-session state
+node scripts/report.mjs --data-dir ~/.switchboard-hub/<repo>  # the period's receipt, read
+                                         # from the hub's own WAL: gated merges, rescued
+                                         # sessions, overlaps adjudicated, edits denied
 cd hub && node scripts/denial-report.mjs # measured false-denial rate from the WAL
 ```
 
@@ -292,6 +295,7 @@ browser: `hub/test/board.test.ts` renders the real component tree through
 | `hub/` | The coordination hub: fast path, sync engine, contracts, slow-path intelligence, MCP server, the graph board. Publishes as `switchboard-hub` |
 | `cli/` | `switchboard` CLI + the agent-side hook bundle (`init`, `join`, `task`, `profile`, `status`, `reset`, fallback tiers) — see `cli/README.md`. Publishes as `switchboard-agent` |
 | `scripts/demo.mjs` | Stands up a complete demo: fixture repo, bare origin, hub, N clones, tasks |
+| `scripts/report.mjs` | The coordination report, read from the hub's WAL: what this hub landed, rescued, adjudicated and denied over a period |
 | `SWITCHBOARD_FEATURES.md` | The product spec (Parts I–VII are implemented; Part VIII is the explicit not-yet list) |
 | `ARCHITECTURE.md` | How the spec maps to this codebase, and every platform-reality decision |
 | `docs/OPERATIONS.md` | Runbook: configuration, latency budget, degradation tiers, operator controls, troubleshooting |

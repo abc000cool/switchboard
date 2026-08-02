@@ -1,13 +1,19 @@
 // Slow-path intelligence + model layer, offline: injected fake ask/askJson, provider
-// 'none' for the degradation checks. No network, no model, no disk.
+// 'none' for the degradation checks. No network, no model; no disk except the stale
+// shape-book tests, which parse a tmp fixture exactly as contracts.test.ts does — the
+// shape book is only fed by a real parse (registry.ts keeps no test seam, on purpose).
 
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Store, emptyState } from '../src/state.ts'
 import type { Contract, Notice, NoticeKind, ScopeLease, Session, SyncEvent, Task } from '../src/types.ts'
 import { drainForSession, pendingFor } from '../src/notices.ts'
 import { resolveProvider } from '../src/model/provider.ts'
 import { ask, askJson, extractJson, lastFailure, setProvider, type AskArgs, type AskFn, type AskJsonFn } from '../src/model/ask.ts'
+import { refreshContracts } from '../src/contracts/registry.ts'
 import { createSlowPath, type SlowPathDeps } from '../src/slowpath/queue.ts'
 import { runAdjudication } from '../src/slowpath/adjudicate.ts'
 import { runSemanticSweep } from '../src/slowpath/semantic.ts'
@@ -338,7 +344,11 @@ test('semantic sweep dedupes by intent-set hash and notifies both sessions', asy
 
 // ---- stale context ----
 
-test('stale-context deterministic pass flags the right session and scales severity', async () => {
+// Contracts here are injected via addContract, never parsed: the shape book is
+// unbaselined, which is exactly the fresh-hub fallback — the file-based set is used,
+// so BOTH co-located contracts count. The shape-book filter itself is exercised by
+// the fixture-parsed tests further down.
+test('stale-context deterministic pass coalesces the hits into one notice and scales severity', async () => {
   const store = newStore()
   addContract(store, 'c1', 'POST /api/cart/items', 'api/routes/cart.ts', ['web/cart.tsx'])
   addContract(store, 'c2', 'CartItemInput', 'api/types.ts', ['web/cart.tsx'])
@@ -358,14 +368,22 @@ test('stale-context deterministic pass flags the right session and scales severi
   const deps = makeDeps(store) // askJson → null: deterministic pass only
   const result = await runStaleCheck(deps, { syncEventId: 'E1' })
 
+  // Two hit contracts, ONE notice: both names in the message, contractName carries
+  // the first hit (the dedup/board key), relatedPaths carries every changed definer.
   const staleForS1 = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
-  assert.equal(staleForS1.length, 2)
-  for (const notice of staleForS1) {
-    assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
-  }
+  assert.equal(staleForS1.length, 1)
+  const notice = staleForS1[0] as Notice
+  assert.ok(notice.message.includes('POST /api/cart/items'))
+  assert.ok(notice.message.includes('CartItemInput'))
+  assert.equal(notice.contractName, 'POST /api/cart/items')
+  assert.deepEqual(notice.relatedPaths?.slice().sort(), ['api/routes/cart.ts', 'api/types.ts'])
+  assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
   assert.equal(pendingFor(store.state, 's2').filter((n) => n.kind === 'stale_context').length, 0)
+  // The dashboard mirror coalesces with it: one line, not two.
+  assert.equal(pendingFor(store.state, 'dashboard').filter((n) => n.kind === 'stale_context').length, 1)
 
-  // 2 changed contracts → auto-resync advisory + flagged for pause-and-resync.
+  // 2 changed contracts → auto-resync advisory + flagged for pause-and-resync (§13
+  // severity ladder, unchanged by the coalescing).
   assert.deepEqual(result.flaggedSessions, ['s1'])
   const advisory = pendingFor(store.state, 's1').filter((n) => n.kind === 'info')
   assert.equal(advisory.length, 1)
@@ -450,10 +468,11 @@ test('stale-context: a held lease on a consumer path flags a session with no cla
   const result = await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
 
   const stale = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
-  assert.equal(stale.length, 2)
-  for (const notice of stale) {
-    assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
-  }
+  assert.equal(stale.length, 1, 'both hits coalesce into one notice')
+  const notice = stale[0] as Notice
+  assert.ok(notice.message.includes('POST /api/cart/items'))
+  assert.ok(notice.message.includes('CartItemInput'))
+  assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
   // Both changed contracts land on the held path → severity scales to flagged.
   assert.deepEqual(result.flaggedSessions, ['s1'])
 })
@@ -481,6 +500,167 @@ test('stale-context: an expired lease on a consumer path does not flag', async (
 
   await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
   assert.equal(pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context').length, 0)
+})
+
+// ---- stale context: shape-book filter (fixture-parsed) ----
+//
+// These stores parse a real tmp-dir fixture through refreshContracts, because the
+// shape book (registry.ts) is only ever fed by a parse. Six types co-located in
+// src/types.ts — the dogfood merge's exact shape, where adding one field to Item
+// implicated Item, ItemId, Order, OrderId, OrderLine AND Page.
+
+const STALE_TYPES = [
+  'export type Item = { id: string; name: string }',
+  'export type ItemId = { value: string }',
+  'export type Order = { id: string; lines: string[] }',
+  'export type OrderId = { value: string }',
+  'export type OrderLine = { sku: string; qty: number }',
+  'export type Page = { size: number; cursor: string }',
+].join('\n')
+const STALE_CONSUMER = [
+  "import type { Item } from './types.ts'",
+  'export function label(i: Item): string { return i.name }',
+].join('\n')
+const staleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'switchboard-stale-'))
+const staleTree = ['src/types.ts', 'src/consumer.ts']
+after(() => fs.rmSync(staleDir, { recursive: true, force: true }))
+
+function writeStaleFile(rel: string, body: string): void {
+  const abs = path.join(staleDir, rel)
+  fs.mkdirSync(path.dirname(abs), { recursive: true })
+  fs.writeFileSync(abs, body)
+}
+
+/** Fresh store with the six-type fixture parsed once as the shape-book baseline. */
+function staleShapeStore(): Store {
+  writeStaleFile('src/types.ts', STALE_TYPES)
+  writeStaleFile('src/consumer.ts', STALE_CONSUMER)
+  const store = newStore()
+  refreshContracts(store, staleDir, staleTree, NOW)
+  return store
+}
+
+// MEASURED, trial-4 shape: 3 sessions, one merge touching src/types.ts in which ONE
+// type changed shape. The recorded run produced 8 stale notices from this shape; the
+// same shape below produces at most 1 session notice + 1 dashboard line per affected
+// session — here exactly 1 + 1, because only Maya's intent references the moved type.
+test('stale-context: only the contract whose own declaration moved notifies, once per session', async () => {
+  const store = staleShapeStore()
+  addSession(store, 's0', 'Sam')
+  addSession(store, 's1', 'Maya', { prompt: 'wiring the Item editor form' })
+  addSession(store, 's2', 'Dev', { prompt: 'building the checkout review screen' })
+  addSession(store, 's3', 'Eve', { prompt: 'polishing the settings sidebar' })
+  // The merge adds a 'sku' field to Item; the other five types in the file are
+  // untouched. doSync order holds in production too: refreshContracts runs before
+  // runStaleCheck on every green sync, so the book is post-merge when read here.
+  writeStaleFile('src/types.ts', STALE_TYPES.replace('name: string }', 'name: string; sku: string }'))
+  refreshContracts(store, staleDir, staleTree, NOW + 60_000)
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['src/types.ts'] })
+
+  const result = await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
+
+  const staleForS1 = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
+  assert.equal(staleForS1.length, 1)
+  const notice = staleForS1[0] as Notice
+  assert.ok(notice.message.includes('Item'))
+  // None of the five same-file, unmoved contracts ride along.
+  for (const untouched of ['ItemId', 'Order', 'OrderId', 'OrderLine', 'Page']) {
+    assert.ok(!notice.message.includes(untouched), `${untouched} did not change shape yet appears in: ${notice.message}`)
+  }
+  assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
+  assert.equal(pendingFor(store.state, 's2').filter((n) => n.kind === 'stale_context').length, 0)
+  assert.equal(pendingFor(store.state, 's3').filter((n) => n.kind === 'stale_context').length, 0)
+  assert.equal(pendingFor(store.state, 'dashboard').filter((n) => n.kind === 'stale_context').length, 1)
+  // One moved contract: warn only, below the §13 flag threshold.
+  assert.deepEqual(result.flaggedSessions, [])
+})
+
+test('stale-context: three hits produce one notice naming all three; the severity ladder still flags', async () => {
+  const store = staleShapeStore()
+  addSession(store, 's0', 'Sam')
+  addSession(store, 's1', 'Maya', { prompt: 'the Item and Order admin table with Page cursors' })
+  // Item, Order and Page change shape; ItemId, OrderId, OrderLine do not.
+  writeStaleFile(
+    'src/types.ts',
+    STALE_TYPES.replace('name: string }', 'name: string; sku: string }')
+      .replace('lines: string[] }', 'lines: string[]; total: number }')
+      .replace('cursor: string }', 'cursor: string; total: number }'),
+  )
+  refreshContracts(store, staleDir, staleTree, NOW + 60_000)
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['src/types.ts'] })
+
+  const result = await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
+
+  const stale = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
+  assert.equal(stale.length, 1, 'one notice per (session, sync event)')
+  const notice = stale[0] as Notice
+  for (const hit of ['Item', 'Order', 'Page']) assert.ok(notice.message.includes(hit))
+  assert.ok(!notice.message.includes('OrderLine'))
+  // First hit keys the notice (dedup/board compatibility); every definer rides in relatedPaths.
+  assert.equal(notice.contractName, 'Item')
+  assert.deepEqual(notice.relatedPaths, ['src/types.ts'])
+  assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
+  // The dashboard mirror carries one line, not three.
+  assert.equal(pendingFor(store.state, 'dashboard').filter((n) => n.kind === 'stale_context').length, 1)
+  // 3 hits ≥ 2: flagged, with the resync advisory (§13 ladder unchanged).
+  assert.deepEqual(result.flaggedSessions, ['s1'])
+  const advisory = pendingFor(store.state, 's1').filter((n) => n.kind === 'info')
+  assert.equal(advisory.length, 1)
+  assert.ok((advisory[0]?.message ?? '').includes('3 contracts'))
+})
+
+// The revert decision: a revert moves shapes BACK, so after its re-parse shapeMoved is
+// false for exactly the contracts whose on-disk truth changed under every session that
+// built on the reverted work. Reverts therefore keep the file-based set.
+test('stale-context: a merge with no shape movement says nothing; the same files as a revert still notify and flag', async () => {
+  const store = staleShapeStore()
+  addSession(store, 's0', 'Sam')
+  addSession(store, 's1', 'Maya', { prompt: 'wiring the Item editor form' })
+  // A merge that touched the file without moving any declaration (formatting,
+  // comments, code around the types): the book shows nothing moved → silence.
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['src/types.ts'] })
+  const mergeResult = await runStaleCheck(makeDeps(store), { syncEventId: 'E1' })
+  assert.deepEqual(mergeResult.flaggedSessions, [])
+  assert.equal(pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context').length, 0)
+
+  // The same book state as a revert: the shapes match what the room heard because the
+  // revert restored them, yet the tree changed under the session → file-based set.
+  addSyncEvent(store, 'E2', { sessionId: 's0', files: ['src/types.ts'], kind: 'revert' })
+  const revertResult = await runStaleCheck(makeDeps(store), { syncEventId: 'E2' })
+  const stale = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
+  assert.equal(stale.length, 1)
+  assert.ok((stale[0]?.message ?? '').includes('Item'))
+  assert.deepEqual(revertResult.flaggedSessions, ['s1'], 'a revert of built-on code flags at one hit')
+})
+
+test('stale-context: the fuzzy pass emits the coalesced shape — one notice for two matches', async () => {
+  const store = newStore() // unbaselined book: file-based set feeds the fuzzy prompt
+  addContract(store, 'c1', 'POST /api/cart/items', 'api/routes/cart.ts', ['web/cart.tsx'])
+  addContract(store, 'c2', 'CartItemInput', 'api/types.ts', ['web/cart.tsx'])
+  addSession(store, 's0', 'Sam')
+  // No keyword/graph link: the session lands in the unresolved set for the model pass.
+  addSession(store, 's1', 'Maya', { prompt: 'checkout affordances' })
+  addSyncEvent(store, 'E1', { sessionId: 's0', files: ['api/routes/cart.ts', 'api/types.ts'] })
+
+  const fakeJson: AskJsonFn = async <T>(_args: AskArgs): Promise<T | null> =>
+    ({
+      matches: [
+        { sessionId: 's1', contractName: 'POST /api/cart/items' },
+        { sessionId: 's1', contractName: 'CartItemInput' },
+        { sessionId: 's1', contractName: 'POST /api/cart/items' }, // repeat: collapses
+        { sessionId: 'ghost', contractName: 'CartItemInput' }, // not unresolved: dropped
+      ],
+    }) as T
+  await runStaleCheck(makeDeps(store, { askJson: fakeJson }), { syncEventId: 'E1' })
+
+  const stale = pendingFor(store.state, 's1').filter((n) => n.kind === 'stale_context')
+  assert.equal(stale.length, 1)
+  const notice = stale[0] as Notice
+  assert.ok(notice.message.includes('POST /api/cart/items'))
+  assert.ok(notice.message.includes('CartItemInput'))
+  assert.equal(notice.contractName, 'POST /api/cart/items')
+  assert.equal(pendingFor(store.state, 'ghost').length, 0)
+  assert.equal(pendingFor(store.state, 'dashboard').filter((n) => n.kind === 'stale_context').length, 1)
 })
 
 // ---- handoff ----

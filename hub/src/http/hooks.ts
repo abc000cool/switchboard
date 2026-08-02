@@ -19,7 +19,7 @@ import type {
 } from '../types.ts'
 import { activeHeat, decidePreToolUse } from '../fastpath.ts'
 import { createLatencyWindow } from '../latency.ts'
-import { drainForSession, needsCompaction } from '../notices.ts'
+import { drainForSession, needsCompaction, type NoticeUrgency } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
 import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
@@ -208,12 +208,25 @@ export function createHookHandlers(deps: HookDeps) {
    * the compacted paragraph ships on the next drain. If the job never lands
    * (no provider, model failure), the grace window expires and the pile falls
    * through to drainForSession's documented budget rules.
+   *
+   * `urgency` is delivery timing (notices.ts NoticeUrgency): post-tool-use drains
+   * 'urgent' — a mid-task interruption has to earn itself, and trial 4 measured
+   * each info notice on a PostToolUse response costing a pure-latency reasoning
+   * turn — while the turn boundaries (Stop, UserPromptSubmit) and PreToolUse
+   * (whose context rides the edit decision itself, first-overlap FYI included)
+   * drain 'all'. needsCompaction sees the same filter, so an info pile that
+   * cannot ship on a drain neither compacts from it nor holds an urgent notice
+   * behind a compact job it is not part of.
    */
-  function drainWithCompaction(sessionId: string): string | undefined {
+  function drainWithCompaction(sessionId: string, urgency: NoticeUrgency): string | undefined {
     const at = now()
-    if (!needsCompaction(store.state, sessionId)) {
-      compactInFlight.delete(sessionId)
-      return drainForSession(store, sessionId, at).context
+    if (!needsCompaction(store.state, sessionId, urgency)) {
+      // The in-flight marker tracks the FULL pile; only an 'all' drain can observe
+      // that pile shrinking below the threshold, so only an 'all' drain clears it —
+      // a mid-task 'urgent' drain leaving it alone keeps a boundary-enqueued
+      // compact job's grace window intact.
+      if (urgency === 'all') compactInFlight.delete(sessionId)
+      return drainForSession(store, sessionId, at, urgency).context
     }
     const enqueuedAt = compactInFlight.get(sessionId)
     if (enqueuedAt === undefined) {
@@ -223,7 +236,7 @@ export function createHookHandlers(deps: HookDeps) {
     }
     if (at - enqueuedAt <= COMPACT_GRACE_MS) return undefined
     compactInFlight.delete(sessionId)
-    return drainForSession(store, sessionId, at).context
+    return drainForSession(store, sessionId, at, urgency).context
   }
 
   return {
@@ -344,8 +357,13 @@ export function createHookHandlers(deps: HookDeps) {
 
       // A queued operator prompt rides this hook's context too (docs/MULTIPLAYER.md §3
       // fallback 2): mid-turn is a legitimate delivery point, attributed by name.
+      // This drain stays 'all': the advisory first-overlap FYI the decision above just
+      // queued for THIS session (fastpath.ts) is info-severity and delivers on this
+      // very response — the moment the facts are about. The measured mid-task noise
+      // (trial 4) was info on POST-tool-use responses, and that is where the 'urgent'
+      // filter sits.
       const additionalContext = joinContext(
-        drainWithCompaction(sessionId),
+        drainWithCompaction(sessionId, 'all'),
         deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
       )
       const out: Record<string, unknown> = { hookEventName: 'PreToolUse' }
@@ -365,8 +383,9 @@ export function createHookHandlers(deps: HookDeps) {
       const sessionId = body.session_id ?? ''
       touchSession(store, sessionId, at)
       if (body.prompt) capturePrompt(store, sessionId, body.prompt, at)
+      // A submitted prompt IS a turn boundary: everything queued drains here.
       const additionalContext = joinContext(
-        drainWithCompaction(sessionId),
+        drainWithCompaction(sessionId, 'all'),
         deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
       )
       return additionalContext
@@ -542,8 +561,12 @@ export function createHookHandlers(deps: HookDeps) {
       progress.observe(store, { sessionId: body.sessionId, now: at, newId })
 
       return {
+        // 'urgent' only: this response interrupts the agent's current move, so a
+        // mid-task delivery has to earn itself — a denial or a stale warning does,
+        // an FYI does not (trial 4: each mid-task info notice cost a reasoning
+        // turn of pure latency). Info waits, undropped, for the Stop drain below.
         context: joinContext(
-          drainWithCompaction(body.sessionId),
+          drainWithCompaction(body.sessionId, 'urgent'),
           deliverPrompts(store, { sessionId: body.sessionId, hook: 'other', at }).contextLines,
         ),
         leaseSnapshot: leaseSnapshot(store, at, body.sessionId, leaseMode()),
@@ -595,7 +618,8 @@ export function createHookHandlers(deps: HookDeps) {
       })
       return {
         ...(delivery.stopBlockReason ? { stopBlockReason: delivery.stopBlockReason } : {}),
-        context: joinContext(drainWithCompaction(body.sessionId), delivery.contextLines),
+        // The turn boundary: everything queued — info included — drains here.
+        context: joinContext(drainWithCompaction(body.sessionId, 'all'), delivery.contextLines),
         leaseSnapshot: leaseSnapshot(store, at, body.sessionId, leaseMode()),
         ...pullAdvice(deps, body.sessionId),
       }

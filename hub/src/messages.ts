@@ -267,9 +267,25 @@ export function contractDrift(args: {
   return `${definerPath} was modified by ${editor.humanName}'s session ${ago}. It defines ${contract.name}, which ${consumerPath} consumes.`
 }
 
-export function staleContext(args: { changedFile: string; contract: Contract; detail: string; secondsAgo: number }): string {
-  const { changedFile, contract, detail, secondsAgo } = args
-  return `Files synced ${secondsAgo} seconds ago include ${changedFile}. The recorded intent for this session references ${contract.name}. ${detail} The shape the current work assumes is no longer current.`
+/**
+ * One coalesced stale-context statement per (session, sync event): every invalidated
+ * contract in a single message, one compact detail line each. The per-contract form
+ * was the dominant notice category in trial 4 — a session with three hits read three
+ * near-identical paragraphs about one merge.
+ */
+export function staleContext(args: {
+  changedFiles: string[]
+  contracts: Contract[]
+  details: string[]
+  secondsAgo: number
+}): string {
+  const { changedFiles, contracts, details, secondsAgo } = args
+  const names = contracts.map((c) => c.name)
+  const reference =
+    names.length === 1
+      ? `${names[0]}; its definition may have moved`
+      : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}; their definitions may have moved`
+  return `Files synced ${secondsAgo} seconds ago include ${list(changedFiles)}. This session's recorded intent references ${reference}. ${details.join(' ')}`
 }
 
 export function peerDisconnected(args: {

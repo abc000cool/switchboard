@@ -355,5 +355,23 @@ from state the hub already records:
 - **Wasted-edit cost on incompatible pairs** — edits a session landed on its own
   branch between its first recorded overlap and the `incompatible` verdict that
   escalated it: the work advisory mode pays for and strict mode would have
-  refused up front. This is the honest price of the ladder, and it is unmeasured;
-  instrumenting it is the natural successor to this document.
+  refused up front. This is the honest price of the ladder. Measured 2026-08-02
+  (scratchpad `wasted-edit.mjs`: real hub, enrolled clones, live Anthropic
+  adjudication, five engineered incompatible pairs with distinct wordings so the
+  intent-pair cache could not collapse them):
+
+  | | |
+  | --- | --- |
+  | pairs escalated | **5 of 5** |
+  | window (first overlapping edit → evidence-backed deny) | **median 8.0s**, min 8.0s, max 10.0s |
+  | edits riding the window at one edit / 2s | **median 4** |
+  | denies citing their verdict | 5 of 5 |
+
+  Reading: on a genuinely incompatible pair the ladder's exposure is ~8–10
+  seconds — a handful of edits, landed on the editor's own branch, surfacing (if
+  the pair really conflicts textually) as a factual `conflict` result at release.
+  Strict mode's price for closing that window was a deny-wait cycle on *every*
+  overlap, 100% of which merged cleanly in the trials this document records.
+  Empirically, no incompatible pair has yet occurred in unscripted runs: trial 4
+  and the six-agent dogfood produced five overlaps, all adjudicated
+  `co_located`, zero escalations.

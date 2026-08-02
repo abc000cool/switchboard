@@ -36,6 +36,14 @@ type ShapeBook = {
    * shape moved; the text is what the member-level additive comparison reads.
    */
   statedDecls: Map<string, string>
+  /**
+   * contract id → the digest at the parse BEFORE the most recent one. `parsedMoved`
+   * reads it: `stated` cannot answer "did this very parse change the shape?" because an
+   * announced change reads unmoved and a merge that RESTORES the stated shape (a hand
+   * revert landing as an ordinary merge) reads unmoved too — while it is exactly the
+   * change a session that built on the intermediate shape has to hear about.
+   */
+  prevShapes: Map<string, string>
   /** False until the first parse: nothing can have moved before there was a baseline. */
   baselined: boolean
 }
@@ -45,7 +53,7 @@ const books = new WeakMap<Store, ShapeBook>()
 function bookOf(store: Store): ShapeBook {
   let book = books.get(store)
   if (!book) {
-    book = { shapes: new Map(), decls: new Map(), stated: new Map(), statedDecls: new Map(), baselined: false }
+    book = { shapes: new Map(), decls: new Map(), stated: new Map(), statedDecls: new Map(), prevShapes: new Map(), baselined: false }
     books.set(store, book)
   }
   return book
@@ -72,6 +80,18 @@ export function statedDeclaration(store: Store, contractId: string): string {
  * they already are, not a repo's worth of new work. False again once the change has been
  * announced — and true continuously until then, however many unrelated parses intervene.
  */
+/**
+ * Whether the MOST RECENT parse changed this contract's shape — regardless of what the
+ * room has been told. Complements shapeMoved: an announced-then-merged change reads
+ * unmoved there but parse-moved here, and so does a merge restoring the stated shape
+ * over work a session built on the intermediate one.
+ */
+export function parsedMoved(store: Store, contractId: string): boolean {
+  const book = bookOf(store)
+  if (!book.baselined) return false
+  return (book.prevShapes.get(contractId) ?? '') !== (book.shapes.get(contractId) ?? '')
+}
+
 export function shapeMoved(store: Store, contractId: string): boolean {
   const book = bookOf(store)
   return (book.shapes.get(contractId) ?? '') !== (book.stated.get(contractId) ?? '')
@@ -114,6 +134,9 @@ export function refreshContracts(store: Store, repoDir: string, tree: string[], 
     book.stated = new Map(shapes)
     book.statedDecls = new Map(declarations)
   }
+  // The baseline parse is its own predecessor: nothing "moved in this parse" on a fresh
+  // hub, where every contract would otherwise read as parse-moved once.
+  book.prevShapes = book.baselined ? book.shapes : new Map(shapes)
   book.shapes = shapes
   book.decls = declarations
   book.baselined = true

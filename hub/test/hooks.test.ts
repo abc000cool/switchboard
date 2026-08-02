@@ -11,8 +11,8 @@ import { buildSessionSeed, createHookHandlers } from '../src/http/hooks.ts'
 import { registerSession, livenessSweep, GONE_AFTER_MS, STALE_AFTER_MS } from '../src/sessions.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { ensureLease } from '../src/leases.ts'
-import { pendingFor } from '../src/notices.ts'
-import type { PostToolUseBody, Session, SessionStartBody, StopBody } from '../src/types.ts'
+import { pendingFor, queueNotice } from '../src/notices.ts'
+import type { Notice, PostToolUseBody, Session, SessionStartBody, StopBody } from '../src/types.ts'
 import type { CloneAuth } from '../src/http/clone-gate.ts'
 
 const REPO = { name: 'demo', remote: 'file:///tmp/demo', baseBranch: 'main', liveBranch: 'switchboard/live' }
@@ -78,6 +78,24 @@ function addSession(store: Store, id: string, humanName: string, baseSha = 'base
 
 function wire(id: string): { sessionId: string; cloneId: string; machine: string; at: number } {
   return { sessionId: id, cloneId: `clone-${id}`, machine: 'mbp', at: T0 }
+}
+
+/** Queue one notice for a session through the real §17 dedup path. */
+function queued(store: Store, toSessionId: string, over: Partial<Notice>): void {
+  queueNotice(
+    store,
+    {
+      id: newId(),
+      toSessionId,
+      kind: 'info',
+      severity: 'info',
+      message: 'A fact.',
+      at: T0,
+      delivered: false,
+      ...over,
+    },
+    T0,
+  )
 }
 
 // ---- adjudication enqueue on a blocked edit (§2 slow path) ----
@@ -391,7 +409,9 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
   assert.equal(h.store.state.leases[leaseA.id]!.status, 'held')
 
   // Both sessions and the dashboard hear the overlap facts. B's copy rides the
-  // very hook response that reported the sweep; A's stays queued for its next hook.
+  // very hook response that reported the sweep — severity 'warn' clears the
+  // mid-task urgency bar (an info notice would wait for the stop). A's copy
+  // stays queued for its next hook.
   assert.match(String(res.context), /Bash command in Dev's session changed shared\/config\.ts/)
   const toA = pendingFor(h.store.state, a.id).find((n) => n.kind === 'finding')
   const toB = h.store.state.notices.find((n) => n.toSessionId === b.id && n.kind === 'finding')
@@ -403,6 +423,110 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
     assert.doesNotMatch(n.message, /\byou\b/i)
   }
   assert.ok(h.store.state.notices.some((n) => n.toSessionId === 'dashboard' && n.kind === 'finding'))
+})
+
+// ---- notice delivery timing: info waits for a turn boundary (trial-4 latency cut) ----
+
+test('an info notice queued mid-task waits for the stop; block and warn still ride the mid-task response', () => {
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: 'The adjudication found the workstreams co-located.' })
+  queued(h.store, 'sess-a', { kind: 'finding', severity: 'warn', message: 'A Bash sweep overlapped a held path.' })
+  queued(h.store, 'sess-a', { kind: 'overlap_denied', severity: 'block', message: 'The edit to api.ts was denied.' })
+
+  const post = h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
+  assert.match(String(post.context), /was denied/, 'a block interrupts mid-task')
+  assert.match(String(post.context), /Bash sweep overlapped/, 'a warn interrupts mid-task')
+  assert.doesNotMatch(
+    String(post.context),
+    /co-located/,
+    'severity info no longer rides a post-tool-use response: trial 4 measured each such delivery costing a reasoning turn of pure latency, so info waits for the turn boundary',
+  )
+
+  // A second post-tool-use still withholds it — no amount of mid-task traffic ships info.
+  const post2 = h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
+  assert.doesNotMatch(String(post2.context ?? ''), /co-located/)
+
+  // The stop IS the boundary: the info notice delivers there, and nothing was dropped.
+  const stop = h.handlers.stop({ ...wire('sess-a') } as StopBody)
+  assert.match(String(stop.context), /co-located/)
+  assert.equal(pendingFor(h.store.state, 'sess-a').length, 0, 'the boundary drains everything; the filter defers, it never discards (§17)')
+})
+
+test('pre-tool-use remains a full drain: its context rides the edit decision, first-overlap FYI included', () => {
+  // The fast path queues the advisory first-overlap FYI (severity info) for the very
+  // edit this response answers, and that FYI delivering on this same response is
+  // pinned by the integration suite — the moment of the edit is what the facts are
+  // about, unlike the disconnected PostToolUse deliveries trial 4 measured as noise.
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: 'An FYI queued between hooks.' })
+  const pre = h.handlers.preToolUse(platformEdit('sess-a', 'src/own.ts')) as {
+    hookSpecificOutput?: { additionalContext?: string }
+  }
+  assert.match(pre.hookSpecificOutput?.additionalContext ?? '', /An FYI queued between hooks\./)
+})
+
+test('a submitted user prompt is a turn boundary: info queued mid-task delivers there', () => {
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  queued(h.store, 'sess-a', { message: 'The FYI queued mid-task.' })
+  const post = h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
+  assert.doesNotMatch(String(post.context ?? ''), /FYI queued mid-task/)
+  const ups = h.handlers.userPromptSubmit({ session_id: 'sess-a', prompt: 'next task' }) as {
+    hookSpecificOutput?: { additionalContext?: string }
+  }
+  assert.match(ups.hookSpecificOutput?.additionalContext ?? '', /FYI queued mid-task/)
+  assert.equal(pendingFor(h.store.state, 'sess-a').length, 0)
+})
+
+test('a session that only ever stops still hears everything queued for it', () => {
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: 'FYI one.' })
+  queued(h.store, 'sess-a', { kind: 'finding', severity: 'warn', message: 'A warning fact.' })
+  queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: 'FYI two.' })
+  const stop = h.handlers.stop({ ...wire('sess-a') } as StopBody)
+  for (const fact of ['FYI one.', 'A warning fact.', 'FYI two.']) {
+    assert.ok(String(stop.context).includes(fact), `the stop drain carries "${fact}"`)
+  }
+  assert.equal(pendingFor(h.store.state, 'sess-a').length, 0)
+})
+
+test('an info pile compacts at the boundary, not mid-task; an urgent pile still compacts mid-task', () => {
+  const h = makeHarness()
+  addSession(h.store, 'sess-a', 'Maya')
+  for (let i = 0; i < 5; i += 1) {
+    queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: `Info fact ${i}.` })
+  }
+
+  // Mid-task, the pile cannot ship, so it must not trigger compaction either: the
+  // compact hold would delay nothing deliverable and the job would run early.
+  const post = h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
+  assert.equal(h.jobs.filter((j) => j.kind === 'compact').length, 0, 'a pile that cannot ship mid-task does not compact mid-task')
+  assert.doesNotMatch(String(post.context ?? ''), /Info fact/)
+  assert.equal(pendingFor(h.store.state, 'sess-a').length, 5)
+
+  // The boundary sees the pile over the threshold: compaction enqueues and delivery
+  // holds one hook, exactly as any pile always has (§17).
+  const stop1 = h.handlers.stop({ ...wire('sess-a') } as StopBody)
+  assert.equal(h.jobs.filter((j) => j.kind === 'compact').length, 1)
+  assert.equal(stop1.context, undefined, 'held one hook for the compact job')
+
+  // No compact result within the grace: the next boundary delivers verbatim.
+  h.setNow(T0 + 10_000)
+  const stop2 = h.handlers.stop({ ...wire('sess-a') } as StopBody)
+  for (let i = 0; i < 5; i += 1) {
+    assert.match(String(stop2.context), new RegExp(`Info fact ${i}\\.`))
+  }
+  assert.equal(pendingFor(h.store.state, 'sess-a').length, 0)
+
+  // Five warn notices CAN ship mid-task, so they compact mid-task as before.
+  for (let i = 0; i < 5; i += 1) {
+    queued(h.store, 'sess-a', { kind: 'finding', severity: 'warn', message: `Warn fact ${i}.` })
+  }
+  h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
+  assert.equal(h.jobs.filter((j) => j.kind === 'compact').length, 2, 'an urgent pile compacts mid-task')
 })
 
 // ---- the SessionStart seed is where a session learns its own MCP identity ----

@@ -9,7 +9,7 @@ import { overflowPointer } from './messages.ts'
 export const PUSH_BUDGET = 4000
 /** Reserved tail so the overflow pointer line always fits (§17 rule 4). */
 const POINTER_RESERVE = 120
-/** 4+ pending for one session triggers slow-path compaction (§17 additional rules). */
+/** MORE than this many pending for one session triggers compaction (§17): five does, four does not. */
 export const COMPACTION_THRESHOLD = 4
 
 // Lower number = higher priority. Order per §17 rule 2, with the kinds the spec's
@@ -78,12 +78,31 @@ export function queueNotice(store: Store, notice: Notice, now: number): void {
   }
 }
 
-export function pendingFor(state: HubState, sessionId: string): Notice[] {
-  return state.notices.filter((n) => !n.delivered && n.toSessionId === sessionId)
+/**
+ * Which pending notices a drain considers — delivery TIMING, not policy, so there is
+ * no config flag. 'urgent' is severity 'block' and 'warn': the notices that justify
+ * interrupting an agent mid-move (a denial, a stale warning). Severity 'info' waits
+ * for the next turn boundary — trial 4 measured each mid-task info delivery costing a
+ * reasoning turn (~3s of model time) of pure awareness latency. A future notice kind
+ * that is info-severity but genuinely urgent is fixed by changing its severity, never
+ * by widening this type or adding a flag.
+ */
+export type NoticeUrgency = 'all' | 'urgent'
+
+export function pendingFor(state: HubState, sessionId: string, urgency: NoticeUrgency = 'all'): Notice[] {
+  return state.notices.filter(
+    (n) => !n.delivered && n.toSessionId === sessionId && (urgency === 'all' || n.severity !== 'info'),
+  )
 }
 
-export function needsCompaction(state: HubState, sessionId: string): boolean {
-  return pendingFor(state, sessionId).length > COMPACTION_THRESHOLD
+/**
+ * `urgency` keeps the threshold consistent with what the caller's drain can ship: an
+ * info pile that cannot ship mid-task must not trigger compaction mid-task either —
+ * the compact job would hold the drain for a pile whose delivery is not due yet. The
+ * pile compacts when the boundary drain that CAN ship it sees it over the threshold.
+ */
+export function needsCompaction(state: HubState, sessionId: string, urgency: NoticeUrgency = 'all'): boolean {
+  return pendingFor(state, sessionId, urgency).length > COMPACTION_THRESHOLD
 }
 
 /**
@@ -91,13 +110,24 @@ export function needsCompaction(state: HubState, sessionId: string): boolean {
  * hard budget. Notices that don't fit are dropped whole from this push (they stay
  * queued for MCP pull and later pushes), the drop is logged, and the one-line
  * pointer is appended so a truncated push is always visible as truncated.
+ *
+ * `urgency` selects WHICH pending notices are this drain's candidates (see
+ * NoticeUrgency); within the selected set the budget rules, priority order, the
+ * skipped pointer and deliveredIds semantics are identical. The §17 budget contract
+ * is unchanged by the filter: nothing is DROPPED — an info notice outside an
+ * 'urgent' drain was never a candidate, so it is not "skipped", earns no pointer
+ * line (a pointer mid-task would prompt the exact awareness turn the filter
+ * removes), and simply waits, still pullable via hub_get_notices, for the next
+ * 'all' drain. Stop and UserPromptSubmit drain 'all', and every session reaches
+ * Stop, so every queued notice still delivers.
  */
 export function drainForSession(
   store: Store,
   sessionId: string,
   now: number,
+  urgency: NoticeUrgency = 'all',
 ): { context?: string; deliveredIds: string[] } {
-  const pending = pendingFor(store.state, sessionId).sort(
+  const pending = pendingFor(store.state, sessionId, urgency).sort(
     (a, b) => (PRIORITY[a.kind] ?? 99) - (PRIORITY[b.kind] ?? 99) || a.at - b.at,
   )
   if (pending.length === 0) return { deliveredIds: [] }
