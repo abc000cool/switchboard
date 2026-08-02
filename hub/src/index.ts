@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gateCommands, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
@@ -58,7 +59,14 @@ function lanAddresses(): string[] {
 async function start(): Promise<void> {
   // Before anything reads process.env: model keys live in a gitignored .env so a
   // public checkout can never carry them. Exported variables still win.
-  const envFile = loadEnvFile()
+  //
+  // Two places, in order: the working directory, then the hub package itself. The
+  // documentation says "the key goes in hub/.env", and a hub launched from anywhere
+  // else — the demo script, a service manager, a trial harness — used to miss that
+  // file silently and come up with provider 'none' while the operator believed the
+  // key was configured. The package dir is where the docs point, so it is looked at.
+  const packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+  const envFile = loadEnvFile() ?? loadEnvFile(process.env, packageDir)
   const config = loadConfig(process.argv.slice(2))
   const newId = () => crypto.randomUUID()
   const now = () => Date.now()
