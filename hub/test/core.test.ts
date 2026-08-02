@@ -945,6 +945,61 @@ test('a pile-up over the push budget defers whole notices and delivers them on t
   assert.equal(pendingFor(store.state, 'sess-a').length, 0, 'the budget defers; it never discards')
 })
 
+// ---- urgency-filtered drains (delivery timing: info waits for a turn boundary) ----
+
+test("an 'urgent' drain delivers block and warn only; info stays queued for the next 'all' drain", () => {
+  const store = freshStore()
+  queueNotice(store, notice({ kind: 'overlap_denied', severity: 'block', message: 'The edit was denied.' }), T0)
+  queueNotice(store, notice({ kind: 'stale_context', severity: 'warn', message: 'The context is stale.' }), T0 + 1)
+  queueNotice(store, notice({ kind: 'info', severity: 'info', message: 'An adjudication FYI.' }), T0 + 2)
+
+  const urgent = drainForSession(store, 'sess-a', T0 + 10, 'urgent')
+  assert.match(urgent.context!, /The edit was denied\./)
+  assert.match(urgent.context!, /The context is stale\./)
+  assert.doesNotMatch(urgent.context!, /An adjudication FYI\./, 'severity info waits for a turn boundary')
+  assert.equal(urgent.deliveredIds.length, 2, 'deliveredIds marks only what shipped')
+  // No pointer line either: the info notice was never a candidate of this drain, so
+  // the push is not truncated — and a mid-task pointer would prompt the exact
+  // awareness turn the filter removes.
+  assert.doesNotMatch(urgent.context!, /additional notice/)
+
+  const held = pendingFor(store.state, 'sess-a')
+  assert.equal(held.length, 1)
+  assert.equal(held[0]!.severity, 'info')
+  assert.equal(held[0]!.delivered, false, 'the waiting info notice is not marked delivered')
+
+  const boundary = drainForSession(store, 'sess-a', T0 + 20, 'all')
+  assert.match(boundary.context!, /An adjudication FYI\./)
+  assert.equal(boundary.deliveredIds.length, 1)
+  assert.equal(pendingFor(store.state, 'sess-a').length, 0, 'the filter defers; it never discards (§17)')
+})
+
+test("the budget pointer and priority order hold within the 'urgent' class", () => {
+  const store = freshStore()
+  const big = 'F'.repeat(1500) + '.'
+  // Queued out of priority order on purpose; all three are urgent, only two fit.
+  queueNotice(store, notice({ kind: 'agent_error', severity: 'warn', message: `e ${big}` }), T0)
+  queueNotice(store, notice({ kind: 'overlap_denied', severity: 'block', message: `b ${big}` }), T0 + 1)
+  queueNotice(store, notice({ kind: 'stale_context', severity: 'warn', message: `s ${big}` }), T0 + 2)
+  queueNotice(store, notice({ kind: 'info', severity: 'info', message: 'An FYI.' }), T0 + 3)
+
+  const { context, deliveredIds } = drainForSession(store, 'sess-a', T0 + 10, 'urgent')
+  assert.ok(context!.length <= PUSH_BUDGET)
+  assert.match(context!, /^b F/, 'the blocking notice fills first, same order as an all drain')
+  assert.match(context!, /s F/)
+  assert.doesNotMatch(context!, /e F/, 'the lowest-priority urgent notice is budget-dropped whole')
+  assert.match(context!, /1 additional notice pending\. hub_get_notices/, 'the pointer counts budget skips of this drain, not the waiting info')
+  assert.doesNotMatch(context!, /An FYI/)
+  assert.equal(deliveredIds.length, 2)
+  assert.match(store.state.activity.at(-1)!.text, /deferred to hub_get_notices/)
+
+  // The boundary drain picks up both the budget-dropped warn and the waiting info.
+  const boundary = drainForSession(store, 'sess-a', T0 + 20, 'all')
+  assert.match(boundary.context!, /e F/)
+  assert.match(boundary.context!, /An FYI/)
+  assert.equal(pendingFor(store.state, 'sess-a').length, 0)
+})
+
 // ---- routing ----
 
 test('room notices expand per live session plus a dashboard copy', () => {

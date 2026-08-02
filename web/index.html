@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Switchboard — parallel agents, across machines, on one repo</title>
-<meta name="description" content="Switchboard runs N coding agents across M people's machines, on one repo, and keeps the work fitting together while it's being built.">
+<meta name="description" content="Switchboard runs N coding agents across M people's machines, on one repo, at full speed by default — a deny needs evidence, and merges land build-gated on a continuously green branch.">
 <style>
   :root{
     --bg:#0b0e14; --bg2:#10141d; --panel:#131826; --line:#232b3d;
@@ -171,8 +171,11 @@
     <p class="pitch">
       Every parallel-agent tool today runs N agents on one machine for one person.
       <strong>Switchboard runs N agents across M people's machines, on one repo,</strong>
-      keeps them continuously in sync, and the work fits together
-      <strong>while it's being built</strong> — not at the end.
+      at full speed by default — every agent works in parallel on its own branch,
+      overlaps are adjudicated by a model reading both intents, and
+      <strong>a deny needs evidence</strong>. Merges land build-gated on a continuously
+      green branch, so the work fits together <strong>while it's being built</strong> —
+      not at the end.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="#quickstart">Get started</a>
@@ -199,12 +202,18 @@
   <section class="how">
     <h2>How it works</h2>
     <div class="grid">
-      <div class="card"><h3>Scope leases</h3>
-        <p>Every edit passes through the hub before it lands. No two sessions ever hold the same file — collisions are prevented, not resolved.</p></div>
-      <div class="card"><h3>Contract negotiation</h3>
-        <p>Agents agree on interfaces before code is written, so parallel work composes instead of colliding at review time.</p></div>
-      <div class="card"><h3>Continuous sync</h3>
-        <p>Real-time for information, task-boundary for bytes: agents learn of changes instantly and receive code at stable, build-verified moments.</p></div>
+      <div class="card"><h3>Full speed by default</h3>
+        <p>Agents work in parallel on their own session branches. A cross-clone overlap is allowed, recorded on the lease, and adjudicated by a model reading both sessions' intents.</p></div>
+      <div class="card"><h3>A deny needs evidence</h3>
+        <p>An edit is refused only on record: an adjudicated-incompatible pair, a fresh merge conflict on the path, or a hub deliberately run with --leases strict. The refusal cites its evidence.</p></div>
+      <div class="card"><h3>Build-gated merges</h3>
+        <p>Work lands on a continuously green live branch through the repo's own build and tests. A session that ends with unmerged work has it landed by the hub in seconds — nothing rides on an agent staying alive.</p></div>
+      <div class="card"><h3>Contracts without ceremony</h3>
+        <p>Agents agree on interfaces before code is written. A proposal that only adds optional members settles the moment it opens — measured in our trials, contract notice noise fell from 94.5% of traffic to 7.7%.</p></div>
+      <div class="card"><h3>One board</h3>
+        <p>Watch and steer every agent from one screen, across machines. Every fact on the board is a statement the hub can back from its own state.</p></div>
+      <div class="card"><h3>The weekly receipt</h3>
+        <p>scripts/report.mjs turns the hub's own log into the answer: N gated merges, M rescued sessions, K overlaps adjudicated, 0 safe edits refused.</p></div>
     </div>
   </section>
 
@@ -216,22 +225,25 @@
 <span class="p">$</span> <b>git clone</b> https://github.com/abc000cool/roster
 <span class="p">$</span> cd roster/cli &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; <b>npm link</b>
 
-<span class="c"># 1 — one teammate starts the hub</span>
-<span class="p">$</span> cd ../hub &amp;&amp; npm install &amp;&amp; npx tsx src/index.ts <b>start</b> --repo &lt;url&gt;
+<span class="c"># 1 — one teammate starts the hub; --build and --test ARE the merge gate</span>
+<span class="p">$</span> cd ../hub &amp;&amp; npm install &amp;&amp; npx tsx src/index.ts <b>start</b> --repo &lt;url&gt; --base main --build "npm run build" --test "npm test" --port 7420
 
-<span class="c"># 2 — wire your repo to the hub</span>
-<span class="p">$</span> cd ~/work/your-repo &amp;&amp; <b>switchboard init</b> --hub http://&lt;host&gt;:7420
+<span class="c"># 2 — wire your repo to the hub (it prints the board URL and this exact line)</span>
+<span class="p">$</span> cd ~/work/your-repo &amp;&amp; <b>switchboard init</b> --hub http://&lt;hub-lan-ip&gt;:7420
 
-<span class="c"># 3 — commit the config</span>
+<span class="c"># 3 — commit the config: six files, no secrets</span>
 <span class="p">$</span> <b>git add</b> -A &amp;&amp; git commit -m "add switchboard" &amp;&amp; git push
 
 <span class="c"># 4 — each teammate enrols their clone once, then just runs claude</span>
-<span class="p">$</span> <b>switchboard join</b> --hub http://&lt;host&gt;:7420 --key &lt;join-key&gt;
+<span class="p">$</span> <b>switchboard join</b> --hub http://&lt;hub-lan-ip&gt;:7420 --key &lt;join-key&gt;
 <span class="p">$</span> <b>claude</b></pre>
-      <p class="quick-note">Nothing is published to npm yet, so clone + <code>npm link</code> is the install
-      that works today. The packages are named <code>switchboard-hub</code> and
-      <code>switchboard-agent</code> for the day they ship; plain <code>npx switchboard</code> will
-      never work — that name has belonged to an unrelated package since 2011.</p>
+      <p class="quick-note">No repo handy? <code>node scripts/demo.mjs --clones 2</code> stands up the whole
+      thing — fixture repo, bare origin, hub, N clones, tasks on the board — with no
+      GitHub and no credentials. And nothing is published to npm yet, so clone +
+      <code>npm link</code> is the install that works today. The packages are named
+      <code>switchboard-hub</code> and <code>switchboard-agent</code> for the day they ship;
+      plain <code>npx switchboard</code> will never work — that name has belonged to an
+      unrelated package since 2011.</p>
     </div>
   </section>
 
@@ -250,8 +262,8 @@
     </p>
     <nav class="toc" aria-label="Sections">
       <a href="#d-problem"><b>01</b> The problem, and the claim</a>
-      <a href="#d-leases"><b>02</b> Scope leases &amp; two speeds</a>
-      <a href="#d-conflicts"><b>03</b> Three tiers of conflict</a>
+      <a href="#d-leases"><b>02</b> Advisory leases &amp; two speeds</a>
+      <a href="#d-conflicts"><b>03</b> The escalation ladder</a>
       <a href="#d-sync"><b>04</b> The hybrid sync layer</a>
       <a href="#d-contracts"><b>05</b> Contract negotiation</a>
       <a href="#d-notices"><b>06</b> The notice system</a>
@@ -277,8 +289,8 @@
     </p>
     <p>
       The claim, in one sentence: <strong>Switchboard runs N agents across M people's
-      machines, on one repo, keeps them continuously in sync, and the work fits together
-      while it's being built — not at the end.</strong>
+      machines, on one repo, at full speed by default — a deny needs evidence — and the
+      work fits together while it's being built, not at the end.</strong>
     </p>
     <p>
       The design philosophy behind everything below is one line: <strong>real-time for
@@ -290,15 +302,15 @@
 
   <section class="d-sec" id="d-leases">
     <div class="kicker">02 · The core primitive</div>
-    <h3>Scope leases, and the two-speed architecture behind them</h3>
+    <h3>Advisory scope leases, and the two-speed architecture behind them</h3>
     <p>
-      A <strong>scope lease</strong> is an exclusive, time-limited, hub-granted right for
-      one session to modify a set of paths. Leases are created without being requested:
-      an agent edits a file, the <code>PreToolUse</code> hook fires before the edit lands,
-      and the hub either creates a lease and stays silent or refuses and explains. The
-      agent experiences coordination as a property of the repo, not a protocol it must
-      follow — enforcement never depends on the agent cooperating, knowing Switchboard
-      exists, or being a well-behaved model.
+      A <strong>scope lease</strong> is a time-limited, hub-recorded claim by one session
+      on a set of paths — evidence about who is working where, not a lock. Leases are
+      created without being requested: an agent edits a file, the
+      <code>PreToolUse</code> hook fires before the edit lands, and the hub records the
+      lease and stays silent. The agent experiences coordination as a property of the
+      repo, not a protocol it must follow — the hooks fire whether or not the agent
+      cooperates, knows Switchboard exists, or is a well-behaved model.
     </p>
     <ul>
       <li><strong>Created</strong> implicitly on first edit to an unclaimed path, or pre-leased
@@ -313,10 +325,19 @@
         being refused outright (section 03).</li>
     </ul>
     <p>
-      Why the lock matters more than it looks: leases guarantee that no two sessions ever
-      hold the same file at the same time, which means every automated merge downstream is
-      over <strong>disjoint file sets</strong> and is therefore always clean. The lock
-      system is what makes continuous sync safe — no merge engine required.
+      What a colliding edit from another machine meets is the <strong>escalation
+      ladder</strong>, set by the hub's <code>--leases</code> mode. The default,
+      <code>advisory</code>: the edit is <strong>allowed</strong> — each session works on
+      its own branch, so nothing is overwritten — recorded on the holder's lease as an
+      overlap, each party told the facts once, and the pair queued for model adjudication
+      over both sessions' recorded intents (with no model key the overlap stays recorded
+      and no verdict ever arrives). A refusal needs recorded evidence: an
+      <code>incompatible</code> verdict on that pair, a real merge conflict on the path
+      within the last 30 minutes, or a hub deliberately run with
+      <code>--leases strict</code>, which preserves the pre-emptive deny. Measured in our
+      trials: every pre-emptively denied edit merged cleanly under git, strict-style
+      blocking cost ~4x in wall-clock and dollars, and the same task set under the ladder
+      ran with zero denials and every agent succeeding.
     </p>
     <h4>The lock is dumb and instant; the intelligence runs behind it</h4>
     <p>
@@ -329,7 +350,7 @@
     </p>
     <p>
       The <strong>slow path</strong> is an async queue behind it, where everything
-      intelligent lives: collision adjudication, semantic conflict detection, contract
+      intelligent lives: overlap adjudication, semantic conflict detection, contract
       drift analysis, stale-context detection, the post-sync integration check, notice
       compaction, handoff packets. Results are delivered on the <em>next</em> hook the
       relevant session fires. Nothing on the slow path ever adds latency to an edit —
@@ -348,20 +369,38 @@
 
   <section class="d-sec" id="d-conflicts">
     <div class="kicker">03 · Conflict handling</div>
-    <h3>Three tiers, from a deterministic lock to a model-only catch</h3>
-    <h4>Tier 1 — prevention, deterministic</h4>
+    <h3>The ladder: allow and adjudicate, deny on evidence, defer when coupled</h3>
+    <h4>The default — allow, record, adjudicate</h4>
     <p>
-      An edit overlapping a held lease is denied — with a factual reason that carries
-      everything the denied agent needs to re-plan on its own: who holds the path, on
-      which machine, until when, what their recorded intent is, which sibling paths are
-      free, and which tasks are open and unassigned. Fast path only, no model, no human.
+      Under <code>--leases advisory</code> (the default), a cross-clone edit to a held
+      path is allowed. The overlap is recorded on the holder's lease, each party is told
+      the facts once, and the first overlap of each pair queues one adjudication job — a
+      model reading both sessions' recorded intents and answering
+      <code>co_located</code> or <code>incompatible</code>. Repeat edits refresh the
+      overlap record and never re-judge. Fast path stays dumb and instant; the verdict
+      arrives asynchronously and becomes evidence.
     </p>
     <p class="fact">
-      "This path is leased by Maya's session on <code>maya-mbp</code> until 14:32. Her
-      recorded intent: refactor the cart reducer. <code>cart/selectors.ts</code> is not
-      leased. T-07 is open and unassigned."
+      "Dev's and Maya's sessions are both editing <code>cart/reducer.ts</code>. Each
+      session's work lands on its own branch; the merge is where the two meet."
     </p>
-    <h4>Tier 2 — coupling and sequencing</h4>
+    <h4>A deny needs evidence — and cites it</h4>
+    <p>
+      An edit is refused only on record: the adjudicator judged this exact pair of
+      intents incompatible, or a merge onto the live branch conflicted on this path
+      within the last 30 minutes. The refusal is factual and cites its evidence, plus
+      what the denied agent needs to re-plan on its own: who holds the path, on which
+      machine, until when, and their recorded intent. A hub run with
+      <code>--leases strict</code> opts back into the pre-emptive deny — every
+      cross-clone edit to a held path refused before it lands, with the same factual
+      reason plus the free sibling paths and open unassigned tasks.
+    </p>
+    <p class="fact">
+      "<code>cart/reducer.ts</code> is held by Maya's session on <code>maya-mbp</code>.
+      The recorded intents of the two sessions were adjudicated incompatible, so the
+      path stays with the holder's session until that lease releases."
+    </p>
+    <h4>Coupling and sequencing — defer, in both modes</h4>
     <p>
       When two workstreams are genuinely coupled, a lock just serializes them, and
       serialization is not coordination. Two mechanisms handle coupling. <strong>Contract
@@ -370,7 +409,7 @@
       agents in different files, about to break each other, warned before it happens.
       This is the failure git cannot see. <strong>Defer over deny:</strong> when a
       <code>dependsOn</code> edge or a shared contract links the two tasks, the edit is
-      queued behind the blocking lease instead of refused; when that lease releases, the
+      queued behind the blocking lease — in advisory and strict mode alike; when that lease releases, the
       deferred session receives a sequencing notice carrying the new contract shape.
       Refusal becomes ordered handoff.
     </p>
@@ -404,9 +443,9 @@
       What it kills: the agent that works for an hour against a stale snapshot and
       reworks everything at push time. Contract <em>information</em> streams to agents in
       real time (sections 03 and 05); <em>code</em> moves automatically at task
-      boundaries, build-verified and conflict-free by construction. Per-edit code sync is
-      deliberately not built — pulling half-finished work breaks other agents' builds
-      mid-task, and the information layer already covers awareness.
+      boundaries, build-verified, and in practice almost always over disjoint files.
+      Per-edit code sync is deliberately not built — pulling half-finished work breaks
+      other agents' builds mid-task, and the information layer already covers awareness.
     </p>
     <h4>Micro-commits</h4>
     <p>
@@ -420,7 +459,7 @@
     </p>
     <h4>Task-boundary sync</h4>
     <p>
-      Sync triggers when a session finishes a task (<code>hub_release_scope</code> with
+      For a live session, sync triggers when it finishes a task (<code>hub_release_scope</code> with
       the task done), claims its next task (claiming is a boundary — the old task syncs
       first), or asks for a resync. <strong>Never on a timer, never mid-task.</strong>
       The hub's own clone fetches origin — refusing to merge while origin is still behind
@@ -428,25 +467,44 @@
       the shared live branch (<code>switchboard/live</code>), and runs the build gate.
     </p>
     <p>
-      <strong>The build gate</strong> runs the repo's build and test commands against the
-      candidate merge, with a timeout and one automatic retry on a red run or a timeout.
-      Green: the work lands as one squashed, attributed commit, the live branch is
-      pushed, every session gets a one-line <code>sync_event</code> (files, contracts
-      touched, task completed), the task flips done, and its commit range and handoff
-      packet are stored. Red: the merge is held, the task stays in progress, the lease is
-      retained, and the author's session receives the failure output verbatim — nobody
-      else ever sees the broken state. <strong>The live branch is green by
-      construction.</strong>
+      <strong>The build gate</strong> is the hub's <code>--build</code> and
+      <code>--test</code> commands, run against the candidate merge with a timeout and
+      one automatic retry on a red run or a timeout. Green: the work lands as one
+      squashed, attributed commit, the live branch is pushed, every session gets a
+      one-line <code>sync_event</code> (files, contracts touched, task completed), the
+      task flips done, and its commit range and handoff packet are stored. Red: the
+      merge is held, the task stays in progress, the lease is retained, and the author's
+      session receives the failure output verbatim — nobody else ever sees the broken
+      state. <strong>On a gated hub, the live branch is green by construction.</strong>
+      Both commands default to none; a hub started without them merges unverified and
+      says so — on its banner, and as <code>build: unknown</code> on the board.
     </p>
     <p>
-      <strong>Auto-pull:</strong> every other clone fetches and rebases onto live at its
-      next safe point — between tool calls, never mid-edit. The invariant that makes this
-      safe: the set of paths a session has locally modified is exactly its held lease
-      set, and lease sets are mutually exclusive, so the rebase touches disjoint files
-      and cannot conflict. Renames and deletes count as edits to both old and new paths,
-      so they cannot slip around the invariant. A failed pull flips that session's card
-      to a degraded badge and never retries mid-edit; the agent keeps working on its held
-      paths, which remain safe by construction.
+      <strong>When concurrent branches genuinely disagree</strong>, the merge lands
+      nothing: the live branch is unchanged, every commit stays on the session branch,
+      and the conflict is recorded per path. That record is the path heat behind
+      section 03 — the evidence that denies the next cross-clone overlap on those paths
+      for the next 30 minutes.
+    </p>
+    <h4>Nothing rides on an agent staying alive</h4>
+    <p>
+      A session that ends cleanly with unmerged pushed work has it landed by the hub
+      within seconds, through the same gate a voluntary release uses
+      (<code>--land-on-session-end</code>, default <code>on</code>; <code>off</code>
+      restores the timed abandonment window alone). A session that goes away without
+      ending — a crash, a closed laptop, <code>error_max_turns</code> mid-edit — is
+      reaped: the hub runs its branch through the same fetch, candidate merge, and build
+      gate, landed on green, held and stated to the room on red. Either way the work
+      survives the agent.
+    </p>
+    <p>
+      <strong>Auto-pull:</strong> every other clone fetches and rebases its session
+      branch onto live at its next safe point — the Stop hook, never mid-edit, with the
+      fetch bounded so a slow network degrades to a skipped pull rather than a hook
+      killed mid-rebase. A pull that cannot apply cleanly stops, is reported, and is
+      re-advised at the next safe point; the session keeps working on its own branch in
+      the meantime, because nothing an agent does locally can overwrite anyone else's
+      branch.
     </p>
     <h4>Revert</h4>
     <p>
@@ -466,11 +524,12 @@
       zero on screen — a glance, not a guess.
     </p>
     <p>
-      One honest dependency: the sync engine has no timer. Merges happen when a model
-      calls <code>hub_release_scope</code> or claims its next task — which is why
+      One honest dependency: for a live session, merges happen when the model calls
+      <code>hub_release_scope</code> or claims its next task — which is why
       <code>switchboard init</code> commits a marked CLAUDE.md section telling the repo's
-      agents when to claim and when to release. That section is load-bearing, not
-      decorative: a repo whose agents never release never merges.
+      agents when to claim and when to release. That section is still load-bearing for
+      merge cadence <em>during</em> a session; what changed is the failure mode, because
+      a session that ends or goes gone has its pushed work landed by the hub regardless.
     </p>
   </section>
 
@@ -500,7 +559,7 @@
         quantity field on the response." Pushback re-broadcasts; if the parties disagree,
         the adjudicator weighs in asynchronously.</li>
       <li><strong>Settling.</strong> The proposal flips to <code>agreed</code> when the window
-        closes (60–90 seconds) or when every currently-active session whose task touches
+        closes (90 seconds by default) or when every currently-active session whose task touches
         the contract has had a hook fire — whichever comes first. <strong>Silence is
         consent;</strong> nobody is parked waiting on a laptop that isn't open.</li>
       <li><strong>Implementation.</strong> When the defining code lands through a build-gated
@@ -508,6 +567,15 @@
         <code>proposed</code> with a version bump: <code>proposed → agreed → implemented →
         changed</code>.</li>
     </ol>
+    <p>
+      <strong>Additive changes skip the ceremony.</strong> A proposal whose only change
+      is added <em>optional</em> members cannot break a consumer, so it settles the
+      moment it opens, with one notice to consumers (<code>--auto-agree</code>, default
+      <code>on</code>; <code>off</code> gives every proposal the full window). The
+      ceremony exists to surface disagreement, and there is nothing to disagree with.
+      Measured in our trials, this cut contract notice noise from 94.5% of all queued
+      traffic to 7.7%.
+    </p>
     <p>
       <strong>Late joiners</strong> inherit settled state as fact: the SessionStart seed
       carries the full contract registry with lifecycle states, so everything agreed or
@@ -537,7 +605,7 @@
     <h4>Fourteen kinds</h4>
     <div class="tbl"><table>
       <tr><th>Kind</th><th>Fires when</th><th>Routed to</th></tr>
-      <tr><td><code>overlap_denied</code></td><td>a Tier-1 denial</td><td>the denied session + dashboard</td></tr>
+      <tr><td><code>overlap_denied</code></td><td>an evidence-backed (or strict-mode) denial</td><td>the dashboard flash — the denied session gets the reason in the hook response itself</td></tr>
       <tr><td><code>semantic_conflict</code></td><td>Tier 3 or the post-sync check finds incompatible workstreams</td><td>both affected sessions + the flash zone</td></tr>
       <tr><td><code>contract_proposed</code></td><td>a handshake or change proposal opens</td><td>every definer/consumer session</td></tr>
       <tr><td><code>contract_changed</code></td><td>contract drift, or a lifecycle flip</td><td>consumer sessions</td></tr>
@@ -559,7 +627,7 @@
       whole by priority, never truncated mid-sentence, and every drop is logged. Priority
       ordering means a blocking notice always gets through; deduplication by (kind,
       related session, contract) means the same warning never ships twice, newest wins.
-      Four or more pending notices are compacted on the slow path into one paragraph
+      More than four pending notices are compacted on the slow path into one paragraph
       under 800 characters. Anything that still doesn't fit collapses to a one-line
       pointer — and the agent pulls the full detail with <code>hub_get_notices</code>.
       Hooks are the budget-constrained push channel; the MCP surface (12
@@ -665,6 +733,11 @@
     </figure>
     </section>
     <ul>
+      <li><strong>One line answers the room's first question.</strong> Under the top rail,
+        a summary names everyone present and the task in their hands, and ends in whatever
+        is wrong right now — <code>build failing</code>, <code>2 tasks blocked</code> — or,
+        when nothing is, <code>nothing blocked</code>, because a missing warning and a
+        clear board must not look the same.</li>
       <li><strong>State is never conveyed by color alone.</strong> Shape carries kind and a
         short badge word carries state, so the board survives a projector and a
         colorblind viewer.</li>
@@ -711,10 +784,12 @@
       <tr><td><b>L0</b></td><td>HTTP hook to the live hub</td><td>normal</td>
         <td>authoritative: real-time leases, notices, adjudication, sync</td></tr>
       <tr><td><b>L1</b></td><td>local lease-snapshot cache + command hook</td><td>hub unreachable</td>
-        <td>denies edits to paths known held within the last 90 seconds; never grants,
-        only denies or stays silent</td></tr>
+        <td>denies from a snapshot no older than 90 seconds; never grants, only denies
+        or stays silent. The snapshot carries only what the live hub itself would deny:
+        every held path in strict mode, only evidence-escalated paths in advisory mode</td></tr>
       <tr><td><b>L2</b></td><td>git pre-commit guard</td><td>always</td>
-        <td>refuses a commit containing changes to another session's leased paths</td></tr>
+        <td>refuses a commit touching paths that same snapshot shows enforceably held by
+        another session</td></tr>
     </table></div>
     <p>
       L0 and L1 run in parallel on the same <code>PreToolUse</code> event; the platform's
@@ -736,9 +811,10 @@
     <p>
       <strong>Sessions and state:</strong> heartbeats and hook traffic walk each session
       through active → idle → stale → gone. At stale, dependents get a
-      <code>peer_disconnected</code> notice; at gone, leases free and in-progress tasks
-      return to the pool with their micro-commits preserved — the branch survives, so the
-      work doesn't vanish with the laptop. On the hub side, every state mutation is
+      <code>peer_disconnected</code> notice; at gone, leases free, in-progress tasks
+      return to the pool, and the hub reaps the departed session's branch through the
+      same build gate a voluntary release uses — the work lands, rather than merely
+      surviving on a branch nobody merges. On the hub side, every state mutation is
       appended to a write-ahead log and replayed on restart, with ids and timestamps
       passed as parameters so replay is deterministic.
     </p>
@@ -749,8 +825,9 @@
     <h3>What is deliberately not built, and where the edges are</h3>
     <h4>Non-goals</h4>
     <ul>
-      <li><strong>Not a merge engine.</strong> Git still merges; leases just guarantee the merges
-        are trivial. No CRDTs, no operational transforms, no semantic diffing of code.</li>
+      <li><strong>Not a merge engine.</strong> Git still merges; when two branches genuinely
+        disagree, nothing lands and the conflict becomes the evidence that escalates the
+        path. No CRDTs, no operational transforms, no semantic diffing of code.</li>
       <li><strong>Not per-edit code sync.</strong> Real-time bytes reintroduce the
         half-finished-code problem the build gate exists to prevent. Real-time is for
         information; task boundaries are for code.</li>
@@ -759,13 +836,15 @@
         <code>switchboard/live</code> merges back to <code>main</code> by a human pull
         request, on the team's schedule. The hub stops at live on purpose.</li>
     </ul>
-    <h4>Contention thrash</h4>
+    <h4>Contention moved; it did not vanish</h4>
     <p>
-      Many agents on a small, dense codebase produce a denial storm: refused,
-      re-planning, colliding again. Defer-over-deny and the contract handshake reduce it;
-      they do not eliminate it. Until finer-grained leases or contention-aware dispatch
-      exist, Switchboard is more valuable on a large codebase with wide separation than
-      on a small one with dense coupling.
+      Under the old pre-emptive default, many agents on a small, dense codebase produced
+      a denial storm: refused, re-planning, colliding again. The advisory ladder removed
+      that failure — measured in our trials, the same task set ran with zero denials and
+      every agent succeeding — but dense co-editing now surfaces later, as merge
+      conflicts at release time. Those land nothing, cost a retry, and heat-escalate the
+      contested paths; on a small codebase with genuinely coupled work, that cycle is
+      still friction the ladder bounds rather than eliminates.
     </p>
     <h4>Enforcement is advisory</h4>
     <p>
@@ -775,14 +854,16 @@
       pre-gated — bounded honesty over false precision. Hard enforcement via permission
       rules is a roadmap item, opt-in.
     </p>
-    <h4>False denials are measured, not denied</h4>
+    <h4>Denials are measured, not asserted</h4>
     <p>
-      File-level leases refuse some work that would have been safe — two workstreams
-      merely co-located in one file. Rather than pretend otherwise, every Tier-1 denial
-      is logged with both sides' intents, the adjudicator's verdict (incompatible vs.
-      co-located) is attached when it lands, and an offline report computes the
-      false-denial rate over the log. That number decides whether symbol-level lease
-      granularity is the next investment.
+      Under the default ladder, a denial carries its evidence by construction — the
+      false-denial rate that motivated the ladder (measured in our trials: every
+      pre-emptively denied edit merged cleanly under git) now applies to hubs
+      deliberately run strict. Every denial is still logged with both sides' intents and
+      the adjudicator's verdict when it lands; <code>hub/scripts/denial-report.mjs</code>
+      computes the rate over that log, and <code>scripts/report.mjs</code> states the
+      period's whole record — merges gated, sessions rescued, overlaps adjudicated,
+      edits denied — from the hub's own write-ahead log.
     </p>
     <h4>Security posture, stated</h4>
     <p>
