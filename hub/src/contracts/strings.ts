@@ -27,6 +27,17 @@ export function contractImplicitProposal(args: {
   return `Contract ${contract.name} v${contract.version} entered proposed: its definer ${contract.definedIn} is under edit by ${editor.humanName}'s session without a prior proposal. Settling window closes in ${settleSeconds} seconds.`
 }
 
+export function contractAutoAgreed(args: {
+  contract: Contract
+  editor: Session
+  addedMembers: string[]
+  shape: string
+}): string {
+  const { contract, editor, addedMembers, shape } = args
+  const noun = addedMembers.length === 1 ? 'member' : 'members'
+  return `Contract ${contract.name} v${contract.version} changed additively from ${editor.humanName}'s session: optional ${noun} ${addedMembers.join(', ')} added, every prior member unchanged. The change is auto-agreed as additive; no settling window opened. Agreed shape: ${shape}.`
+}
+
 export function noContractNamed(name: string): string {
   return `No contract named ${name} is registered.`
 }

@@ -279,6 +279,9 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
       buildGate: { configured: false, commands: 0 },
       model: { provider: 'none', keyOk: null },
       reap: { landed: 0, held: 0, nothing: 0, unfinished: 0 },
+      // These fixtures build their hook handlers with no lease mode stated, which is the
+      // strict (pre-ladder) fallback — /healthz says the same thing the hooks do.
+      leases: 'strict',
     }),
     control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? OPERATOR : null) },
     // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).

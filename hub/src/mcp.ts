@@ -124,6 +124,8 @@ export type McpDeps = {
   boardSnapshot: () => unknown
   /** Contract drift check on lease grants made through MCP (claim pre-leasing, §12). */
   onLeaseActivity?: (args: { lease: import('./types.ts').ScopeLease; now: number }) => void
+  /** Contract-subsystem options (config.autoAgreeAdditive), threaded per call. */
+  contractOptions?: import('./contracts/lifecycle.ts').ContractOptions
 }
 
 type TextResult = {
@@ -725,7 +727,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
-      const contract = proposeContract(deps.store, { sessionId: sess.id, kind, name, shape, now, newId: deps.newId })
+      const contract = proposeContract(deps.store, { sessionId: sess.id, kind, name, shape, now, newId: deps.newId, options: deps.contractOptions })
       const detail = contractFacts(contract, `${sess.humanName}'s session`)
       return ok(detail, {
         ok: true,

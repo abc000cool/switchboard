@@ -5,6 +5,31 @@ import type { SessionKeyBinding } from './identity.ts'
 
 export type LeaseStatus = 'held' | 'released' | 'expired' | 'deferred'
 
+/**
+ * Lease enforcement mode (the escalation ladder). 'advisory' allows a cross-clone
+ * overlap and adjudicates it, denying only on evidence; 'strict' is the pre-ladder
+ * posture that denies every cross-clone overlap while the lease is held. Three
+ * controlled trials produced the default: 100% of denied edits merged cleanly under
+ * git and a denial cost ~4x in wall-clock and dollars, so pre-emptive denial is the
+ * opt-in and evidence-gated denial is the baseline (config.ts).
+ */
+export type LeaseMode = 'advisory' | 'strict'
+
+/**
+ * One session observed editing a path this lease holds, under advisory mode. Recorded
+ * on the BLOCKER lease (the holder's), refreshed per edit, and the anchor the
+ * adjudicator's verdict lands on: verdict 'incompatible' is what escalates that
+ * session's next edit to a deny (fastpath.ts).
+ */
+export type LeaseOverlap = {
+  sessionId: string
+  humanId: string
+  firstAt: number
+  lastAt: number
+  editCount: number
+  verdict?: AdjudicationVerdict
+}
+
 export type DeferredEdit = {
   sessionId: string
   path: string
@@ -26,6 +51,9 @@ export type ScopeLease = {
   commitRange?: { from: string; to: string }
   /** Edits queued behind this lease (defer-over-deny); drained into sequencing notices on release. */
   deferredEdits: DeferredEdit[]
+  /** Advisory-mode overlappers, one entry per session (LeaseOverlap). Absent on leases
+   *  written before the ladder and on leases nothing has overlapped. */
+  overlaps?: LeaseOverlap[]
 }
 
 export type SessionStatus = 'active' | 'idle' | 'stale' | 'gone'
@@ -255,6 +283,13 @@ export type MachineToken = {
   createdAt: number
 }
 
+/**
+ * How long a merge conflict keeps its path escalated (the ladder's heat rung). Lives
+ * here rather than fastpath.ts so the state mutator can prune by it without importing
+ * the fast path — the value is part of the state's meaning, not the decision's.
+ */
+export const HEAT_TTL_MS = 30 * 60_000
+
 export type AdjudicationVerdict = 'incompatible' | 'co_located'
 
 /**
@@ -306,6 +341,13 @@ export type HubState = {
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
   /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */
   denials: DenialRecord[]
+  /**
+   * Last merge-CONFLICT time per repo-relative path (sync/engine.ts writes it). A
+   * conflict is the one hard signal that concurrent edits to a path did not stay
+   * divergence-safe, so within HEAT_TTL_MS (fastpath.ts) it escalates an advisory
+   * cross-clone overlap on that path to a deny.
+   */
+  pathHeat: Record<string, number>
   /**
    * LEGACY, drained by the docs/AUTH.md §Compatibility exchange. See MachineToken.
    *

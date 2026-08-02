@@ -60,6 +60,7 @@ import {
 } from '../../src/clones.ts'
 import { createCloneGate } from '../../src/http/clone-gate.ts'
 import { upgradeLegacyClone } from '../../src/upgrade.ts'
+import type { LeaseMode } from '../../src/types.ts'
 
 // Fully offline, no model keys: unset every key the provider resolution reads, then pin
 // the resolved provider to what a key-free environment yields — 'none'. Every slow-path
@@ -325,6 +326,13 @@ export type HubHandle = {
   transcripts: ReturnType<typeof createTranscriptStore>
   /** Mutable gate config shared with SyncDeps — tests flip testCmd per scenario. */
   gateConfig: { buildCmd?: string; testCmd?: string; gateTimeoutMs: number }
+  /**
+   * Mutable lease mode shared with the hook handlers, flipped the way gateConfig flips
+   * the gate. Production fixes the mode at startup (config.leases); the mutability here
+   * is a test device that lets one booted hub assert both rungs of the ladder. Boots
+   * 'advisory' — the product default.
+   */
+  leaseMode: { value: LeaseMode }
   slowpath: SlowPath
   liveTip: () => string | null
   repoTree: () => string[]
@@ -386,6 +394,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
   const slowpath = createSlowPath(slowDeps)
 
   const gateConfig = { testCmd: 'exit 0', gateTimeoutMs: 30_000 } as HubHandle['gateConfig']
+  const leaseMode: HubHandle['leaseMode'] = { value: 'advisory' }
   const syncDeps: SyncDeps = {
     store,
     repo,
@@ -469,6 +478,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     enqueue: slowpath.enqueue,
     onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
     identity: sessionIdentity,
+    leases: () => leaseMode.value,
   })
 
   const mcp = createMcp({
@@ -563,6 +573,9 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       },
       model: { provider: 'none', keyOk: null },
       reap: { landed: 0, held: 0, nothing: 0, unfinished: 0 },
+      // The live mode, exactly as index.ts states config.leases — a scenario that
+      // flips leaseMode is described honestly rather than by a constant.
+      leases: leaseMode.value,
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
@@ -647,6 +660,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     operatorName: OPERATOR_NAME,
     transcripts,
     gateConfig,
+    leaseMode,
     slowpath,
     liveTip: () => liveTip,
     repoTree: () => repoTree,

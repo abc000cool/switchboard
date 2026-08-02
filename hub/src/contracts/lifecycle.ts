@@ -10,14 +10,32 @@ import { contractAgreed, contractDrift, contractImplemented, contractProposed } 
 import {
   contractAccepted,
   contractAmended,
+  contractAutoAgreed,
   contractImplicitProposal,
   noContractNamed,
   noOpenProposal,
 } from './strings.ts'
-import { contractId } from './parser.ts'
-import { contractShape, contractsTouchedBy, markShapeStated, shapeMoved } from './registry.ts'
+import { contractId, shapeMembers } from './parser.ts'
+import {
+  contractDeclaration,
+  contractShape,
+  contractsTouchedBy,
+  markShapeStated,
+  shapeMoved,
+  statedDeclaration,
+} from './registry.ts'
 
 export const DEFAULT_SETTLE_SECONDS = 90
+
+/**
+ * Contract-subsystem options, passed per call. The hub-level flag (config.ts,
+ * `contracts.autoAgreeAdditive`) is wired by the config owner; callers that pass
+ * nothing get the default.
+ */
+export type ContractOptions = {
+  /** Additive shape changes settle in one step; absent reads as true. */
+  autoAgreeAdditive?: boolean
+}
 
 // Contract has no proposedAt field (spec Part VII), so the proposal/amendment time is
 // derived from the newest contract_proposed notice for the name — notices are WAL-logged
@@ -77,12 +95,99 @@ function addActivity(store: Store, text: string, sessionId: string | undefined, 
   store.mutate('activity.add', { entry: { at: now, text, sessionId, severity } }, now)
 }
 
+/**
+ * The added member names when `newDecl` is `oldDecl` with members only ADDED — every
+ * old member still present with unchanged optionality and type text — and null
+ * otherwise (including whenever either side resists the member split, and when
+ * nothing was added at all). The consumers this registry tracks are readers, for
+ * whom even a required addition breaks nothing; a consumer that CONSTRUCTS the type
+ * would still be broken by one, so conservatively only additions where every added
+ * member is optional qualify.
+ */
+function additiveAddition(oldDecl: string, newDecl: string): string[] | null {
+  const before = shapeMembers(oldDecl)
+  const after = shapeMembers(newDecl)
+  if (before === null || after === null) return null
+  for (const [name, was] of before) {
+    const is = after.get(name)
+    if (!is || is.optional !== was.optional || is.typeText !== was.typeText) return null
+  }
+  const added: string[] = []
+  for (const [name, member] of after) {
+    if (before.has(name)) continue
+    if (!member.optional) return null
+    added.push(name)
+  }
+  return added.length > 0 ? added : null
+}
+
+/**
+ * One-step settlement of an additive change: proposed and agreed in the same moment,
+ * no settling window. The ceremony exists to surface disagreement, and an addition
+ * every consumer can ignore has nothing to disagree about — measured, the round trip
+ * was pure turn burn. One statement reaches consumers; the normal §10.5 landing path
+ * still flips the contract to implemented.
+ */
+function settleAdditive(
+  store: Store,
+  contract: Contract,
+  editorSessionId: string,
+  addedMembers: string[],
+  shapeText: string,
+  now: number,
+  newId: () => string,
+): Contract {
+  store.mutate(
+    'contract.update',
+    {
+      contractId: contract.id,
+      patch: {
+        lifecycle: 'agreed',
+        version: contract.version + 1,
+        lastChangedBy: editorSessionId,
+        proposedShape: shapeText,
+      },
+    },
+    now,
+  )
+  const parties = [...new Set([...sessionsOnContract(store.state, contract.id), editorSessionId])]
+  store.mutate('contract.update', { contractId: contract.id, patch: { parties } }, now)
+  const updated = store.state.contracts[contract.id] as Contract
+  const message = contractAutoAgreed({
+    contract: updated,
+    editor: sessionRef(store.state, editorSessionId),
+    addedMembers,
+    shape: shapeText,
+  })
+  const consumers = sessionsTouchingPaths(store.state, updated.consumedBy).filter(
+    (sid) => sid !== editorSessionId,
+  )
+  broadcast(
+    store,
+    consumers,
+    {
+      kind: 'contract_changed',
+      severity: 'info',
+      message,
+      relatedSessionId: editorSessionId,
+      contractName: updated.name,
+      relatedPaths: [updated.definedIn, ...updated.consumedBy].filter((p) => p !== ''),
+      at: now,
+    },
+    now,
+    newId,
+  )
+  addActivity(store, message, editorSessionId, 'info', now)
+  return updated
+}
+
 export type ProposeContractArgs = {
   sessionId: string
   kind: ContractKind
   name: string
   shape: string
   settleSeconds?: number
+  options?: ContractOptions
   now: number
   newId: () => string
 }
@@ -98,6 +203,23 @@ export function proposeContract(store: Store, args: ProposeContractArgs): Contra
   const settleSeconds = args.settleSeconds ?? DEFAULT_SETTLE_SECONDS
   const id = contractId(kind, name)
   const existing = store.state.contracts[id]
+  // The measured turn burn: a proposal for "v2 (additive, backward-compatible)"
+  // followed by responses from consumers it could not break. When the proposed
+  // shape is the registered declaration with only optional members added, the
+  // negotiation settles in the same moment it opens. A proposal already open stays
+  // a negotiation — a mid-window re-propose is a counter, not an addition — and a
+  // free-text shape resists the member split, so today's ceremony runs.
+  // 'agreed' is excluded alongside 'proposed': an agreed-but-unimplemented contract's
+  // truth is the NEGOTIATED shape, and the disk still shows the old one — an additive
+  // read against disk would auto-settle right over the agreement, erasing a retype the
+  // parties already accepted with a notice claiming nothing changed. Implementation is
+  // what closes that gap, and until it lands the ceremony stands.
+  if (existing && existing.lifecycle !== 'proposed' && existing.lifecycle !== 'agreed' && (args.options?.autoAgreeAdditive ?? true)) {
+    const added = additiveAddition(contractDeclaration(store, id), shape)
+    if (added !== null) {
+      return settleAdditive(store, existing, sessionId, added, shape.replace(/\s+/g, ' ').trim(), now, newId)
+    }
+  }
   const contract: Contract = existing
     ? {
         ...existing,
@@ -481,6 +603,7 @@ function openImplicitProposal(
 
 export type DefinerLeaseArgs = {
   lease: ScopeLease
+  options?: ContractOptions
   now: number
   newId: () => string
 }
@@ -555,6 +678,23 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
   const editor = sessionRef(store.state, lease.sessionId)
   for (const contract of touched) {
     if (!announcementDue(store, ledger, contract, perDefiner.get(contract.definedIn) ?? 1)) continue
+    // Implementing an agreed contract is the expected §10.5 step, not drift: a
+    // party to the agreement already did the handshake, so its definer edit never
+    // folds back into a new proposal. Non-parties editing an 'agreed' contract,
+    // and any edit to 'implemented'/'changed' ones, still re-enter negotiation (§12).
+    const negotiatedByEditor =
+      contract.lifecycle === 'agreed' && contract.parties.includes(lease.sessionId)
+    const foldsBack = contract.lifecycle !== 'proposed' && !negotiatedByEditor
+    // The additive comparison reads the stated declaration against the one on disk,
+    // so it runs before markShapeStated below advances the stated side. Only a change
+    // that would otherwise fold back is eligible: an open proposal stays a
+    // negotiation, and a party implementing its agreement owes nothing new.
+    // Same 'agreed' exclusion as the explicit path: the negotiated shape, not the disk,
+    // is the baseline for an agreed contract, so drift lands as the ceremony instead.
+    const added =
+      foldsBack && contract.lifecycle !== 'agreed' && (args.options?.autoAgreeAdditive ?? true)
+        ? additiveAddition(statedDeclaration(store, contract.id), contractDeclaration(store, contract.id))
+        : null
     // Recorded against the shape it was true of: the next statement about this
     // contract under this lease waits for that shape to move.
     ledger.set(contract.id, contractShape(store, contract.id))
@@ -562,6 +702,20 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
     // it stops counting as an unannounced change. Until this line runs the change is
     // still owed to the room, which is why an unrelated re-parse cannot cancel it.
     markShapeStated(store, contract.id)
+    if (added !== null) {
+      // The one auto-agree statement carries what the drift notice and the implicit
+      // proposal would each have said, so it replaces both.
+      settleAdditive(
+        store,
+        contract,
+        lease.sessionId,
+        added,
+        contractDeclaration(store, contract.id).replace(/\s+/g, ' ').trim(),
+        now,
+        newId,
+      )
+      continue
+    }
     const consumers = sessionsTouchingPaths(store.state, contract.consumedBy).filter(
       (sid) => sid !== lease.sessionId,
     )
@@ -591,13 +745,7 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
         now,
       )
     }
-    // Implementing an agreed contract is the expected §10.5 step, not drift: a
-    // party to the agreement already did the handshake, so its definer edit never
-    // folds back into a new proposal. Non-parties editing an 'agreed' contract,
-    // and any edit to 'implemented'/'changed' ones, still re-enter negotiation (§12).
-    const negotiatedByEditor =
-      contract.lifecycle === 'agreed' && contract.parties.includes(lease.sessionId)
-    if (contract.lifecycle !== 'proposed' && !negotiatedByEditor) {
+    if (foldsBack) {
       openImplicitProposal(store, contract, lease.sessionId, now, newId)
     }
   }

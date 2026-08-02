@@ -21,7 +21,7 @@ const T0 = 1_500_000_000_000
 let idCounter = 0
 const newId = () => `hid-${++idCounter}`
 
-function makeHarness(liveTip: string | null = null) {
+function makeHarness(liveTip: string | null = null, leases: 'advisory' | 'strict' = 'strict') {
   const store = new Store(emptyState({ ...REPO }), null)
   const jobs: { kind: string; payload: unknown }[] = []
   let clockNow = T0
@@ -32,6 +32,9 @@ function makeHarness(liveTip: string | null = null) {
     repoTree: () => [],
     liveTip: () => liveTip,
     enqueue: (job) => jobs.push(job),
+    // Strict unless a test says otherwise: the pre-ladder assertions below are the
+    // strict rung's contract, and the advisory tests state their mode.
+    leases: () => leases,
   })
   return {
     store,
@@ -127,6 +130,106 @@ test('a deferred edit enqueues the same adjudication job; an allowed edit enqueu
   h.jobs.length = 0
   h.handlers.preToolUse(platformEdit('sess-b', 'ui.ts'))
   assert.equal(h.jobs.filter((j) => j.kind === 'adjudicate').length, 0)
+})
+
+// ---- advisory mode: the allowed first overlap enqueues the same adjudication ----
+
+test('advisory: an allowed first overlap enqueues one adjudication job (editor, holder, path); repeats enqueue none', () => {
+  const h = makeHarness(null, 'advisory')
+  addSession(h.store, 'sess-a', 'Maya')
+  addSession(h.store, 'sess-b', 'Dev')
+
+  h.handlers.preToolUse(platformEdit('sess-a', 'src/cart.ts'))
+  h.jobs.length = 0
+
+  const allowed = h.handlers.preToolUse(platformEdit('sess-b', 'src/cart.ts')) as {
+    hookSpecificOutput?: { permissionDecision?: string }
+  }
+  assert.equal(allowed.hookSpecificOutput?.permissionDecision, undefined, 'the overlap edit proceeds')
+  const adjudications = h.jobs.filter((j) => j.kind === 'adjudicate')
+  assert.equal(adjudications.length, 1, 'the first overlap of the pair is judged once')
+  assert.deepEqual(adjudications[0]!.payload, { sessionA: 'sess-b', sessionB: 'sess-a', path: 'src/cart.ts' })
+  assert.equal(h.store.state.denials.length, 0, 'an allowed overlap writes no denial record')
+
+  // Repeat edits refresh the overlap entry and enqueue nothing further.
+  h.jobs.length = 0
+  h.handlers.preToolUse(platformEdit('sess-b', 'src/cart.ts'))
+  assert.equal(h.jobs.filter((j) => j.kind === 'adjudicate').length, 0)
+})
+
+// ---- snapshot filtering per mode: the L1/L2 tiers deny from this and are dumb on purpose ----
+
+test('the lease snapshot ships every held path in strict mode and only enforceable paths in advisory', () => {
+  for (const mode of ['strict', 'advisory'] as const) {
+    const h = makeHarness(null, mode)
+    const holder = addSession(h.store, 'sess-holder', 'Maya')
+    ensureLease(h.store, holder, ['api/routes.ts', 'api/types.ts'], 'cart work', T0, newId())
+    const lease = Object.values(h.store.state.leases).find((l) => l.sessionId === holder.id)!
+
+    const bare = h.handlers.stop({ ...wire('sess-holder') }).leaseSnapshot ?? {}
+    if (mode === 'strict') {
+      assert.deepEqual(Object.keys(bare).sort(), ['api/routes.ts', 'api/types.ts'])
+    } else {
+      // An unescalated lease is advisory data; the offline tiers never see it, so
+      // enforcement policy stays hub-side and the tiers stay dumb.
+      assert.deepEqual(bare, {})
+    }
+
+    // Heat escalates exactly the conflicted path, while the window is open.
+    h.store.mutate('path.heat', { path: 'api/types.ts', at: T0 }, T0)
+    const heated = h.handlers.stop({ ...wire('sess-holder') }).leaseSnapshot ?? {}
+    if (mode === 'advisory') {
+      assert.deepEqual(Object.keys(heated), ['api/types.ts'])
+      assert.equal(heated['api/types.ts']?.humanName, 'Maya')
+    } else {
+      assert.deepEqual(Object.keys(heated).sort(), ['api/routes.ts', 'api/types.ts'])
+    }
+
+    // An incompatible verdict arms the lease FOR THE JUDGED SESSION ONLY. The fast path
+    // escalates per pair, and a snapshot that shipped the armed lease to everyone made
+    // the offline tier deny a third session's edit that the hub itself allows — the
+    // false-denial class the ladder exists to remove, confirmed by repro before this
+    // scoping existed.
+    addSession(h.store, 'sess-x', 'Dev')
+    addSession(h.store, 'sess-eve', 'Eve')
+    h.store.mutate('lease.overlap', { leaseId: lease.id, sessionId: 'sess-x', humanId: 'dev', at: T0 + 1 }, T0 + 1)
+    h.store.mutate('lease.overlapVerdict', { leaseId: lease.id, sessionId: 'sess-x', verdict: 'incompatible' }, T0 + 2)
+    const judged = h.handlers.stop({ ...wire('sess-x') }).leaseSnapshot ?? {}
+    const bystander = h.handlers.stop({ ...wire('sess-eve') }).leaseSnapshot ?? {}
+    const holderView = h.handlers.stop({ ...wire('sess-holder') }).leaseSnapshot ?? {}
+    if (mode === 'advisory') {
+      assert.deepEqual(Object.keys(judged).sort(), ['api/routes.ts', 'api/types.ts'], 'the judged session sees the whole armed lease')
+      assert.deepEqual(Object.keys(bystander), ['api/types.ts'], 'a bystander sees only the heat path — its edits are not escalated')
+      assert.deepEqual(Object.keys(holderView), ['api/types.ts'], "the verdict names Dev, not the holder; the holder's own lease needs no guard against itself")
+    } else {
+      for (const view of [judged, bystander, holderView]) {
+        assert.deepEqual(Object.keys(view).sort(), ['api/routes.ts', 'api/types.ts'])
+      }
+      // The viewer's own id still rides its own entries, as before.
+      assert.equal(holderView['api/routes.ts']?.sessionId, 'sess-holder')
+    }
+  }
+})
+
+test('a Bash-only collision reaches the overlap ledger and adjudication, once', () => {
+  // Bash edits are attributed after the fact, so this pair never passes through the
+  // fast path's overlap recording. Without its own wiring the pair stayed unjudged
+  // forever: no ledger entry, no adjudication, no possible escalation.
+  const h = makeHarness(null, 'advisory')
+  const holder = addSession(h.store, 'sess-holder', 'Maya')
+  addSession(h.store, 'sess-bash', 'Dev')
+  ensureLease(h.store, holder, ['api/routes.ts'], 'cart work', T0, newId())
+  const lease = Object.values(h.store.state.leases).find((l) => l.sessionId === holder.id)!
+
+  h.handlers.postToolUse({ ...wire('sess-bash'), toolName: 'Bash', paths: ['api/routes.ts'] } as PostToolUseBody)
+  assert.equal(lease.overlaps?.length, 1, 'the collision is on the ledger')
+  assert.equal(lease.overlaps?.[0]?.sessionId, 'sess-bash')
+  const jobs1 = h.jobs.filter((j) => j.kind === 'adjudicate')
+  assert.equal(jobs1.length, 1, 'one adjudication for the pair')
+
+  h.handlers.postToolUse({ ...wire('sess-bash'), toolName: 'Bash', paths: ['api/routes.ts'] } as PostToolUseBody)
+  assert.equal(lease.overlaps?.length, 1, 'a repeat refreshes, never duplicates')
+  assert.equal(h.jobs.filter((j) => j.kind === 'adjudicate').length, 1, 'and enqueues nothing new')
 })
 
 // ---- unknown-session re-registration (missed SessionStart) ----
