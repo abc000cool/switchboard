@@ -36,7 +36,7 @@ import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts
 import { createSlowPath } from './slowpath/queue.ts'
 import { runStaleCheck } from './slowpath/stale.ts'
 import { ask, askJson } from './model/ask.ts'
-import { providerLabel } from './model/provider.ts'
+import { providerLabel, verifyProvider } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createSessionIdentity } from './identity.ts'
 import { createBoardRoutes, sanitizeRepo } from './http/board.ts'
@@ -354,6 +354,10 @@ async function start(): Promise<void> {
     },
   })
 
+  // null until verification answers (or when there is no key to verify); healthz carries
+  // it so "the model is configured" and "the model is working" stay distinguishable.
+  let modelKeyOk: boolean | null = null
+
   const server = createServer({
     hooks,
     health: () => ({
@@ -367,6 +371,12 @@ async function start(): Promise<void> {
       // route, and an operator's --build/--test line is arbitrary shell that can carry a
       // token. Whether the guarantee is on is the fact a reader needs.
       buildGate: { configured: gate.length > 0, commands: gate.length },
+      model: { provider: providerLabel() === 'none' ? 'none' : providerLabel().startsWith('Anthropic') ? 'anthropic' : 'openai_compat', keyOk: modelKeyOk },
+      // Outcome counts, not session ids: 'nothing' is silent on the board by design, so
+      // without a counter "the reaper checked and found nothing stranded" and "the reaper
+      // never ran" read identically from outside — which is exactly how a correct reap
+      // was misdiagnosed as the reaper failing.
+      reap: reaper.counts(),
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
@@ -578,6 +588,17 @@ async function start(): Promise<void> {
         ? '[hub] model: none — adjudication, semantic conflicts and packets use their deterministic fallbacks'
         : `[hub] model: ${providerLabel()}${envFile ? ` (key from ${envFile})` : ''}`,
     )
+    // The line above is what the CONFIG says; this asks the API whether the key works. In
+    // a trial the two disagreed — a dead key behind a confident banner — and every
+    // adjudication silently fell back while the operator believed a model was on. The
+    // verification never blocks startup, and an unreachable API is reported as
+    // unverified rather than as a refusal.
+    void verifyProvider().then((v) => {
+      modelKeyOk = v === null ? null : v.ok
+      if (v !== null && !v.ok) {
+        console.log(`[hub] model: ${v.detail} — adjudication, semantic conflicts and packets are running their deterministic fallbacks`)
+      }
+    })
   })
 
   const shutdown = () => {

@@ -80,6 +80,7 @@ import {
   revertErrorLine,
   revertHeldLine,
   revertNotThisSessionsTask,
+  syncConflictLine,
   syncErrorLine,
   syncGreenLine,
   syncNoopLine,
@@ -117,7 +118,7 @@ export type McpDeps = {
    * then the only source, which is the pre-enrolment behaviour.
    */
   cloneOfToken?: (token: string) => { cloneId: string; machine: string } | null
-  performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<{ result: string }>
+  performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<import('./sync/engine.ts').SyncResult>
   performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string; reason?: string }>
   resyncSummary: (sessionId: string) => Promise<string>
   boardSnapshot: () => unknown
@@ -593,6 +594,8 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
           parts.push(lease ? leaseReleased(freedPaths, sess.humanName) : noHeldLease(), syncNoopLine())
         } else if (sync.result === 'red') {
           parts.push(syncRedLine(), leaseRetained(freedPaths))
+        } else if (sync.result === 'conflict') {
+          parts.push(syncConflictLine(deps.store.state.repo.liveBranch, sync.files), leaseRetained(freedPaths))
         } else {
           // Surface the engine's factual reason (e.g. the behind-origin facts when a
           // bg push has not landed) — the result token alone hides the remedy.
@@ -609,7 +612,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       if (sequencingNoticesQueued > 0) parts.push(sequencingQueuedLine(sequencingNoticesQueued))
       return ok(parts.join('\n'), {
         released,
-        freedPaths,
+        // The paths freed by THIS call. A red, conflicted or errored boundary sync retains
+        // the lease, and reporting the lease's paths under `freedPaths` anyway told an
+        // agent both "released: false" and "these paths freed" in one reply — a
+        // contradiction it burned a run trying to reconcile.
+        freedPaths: released ? freedPaths : [],
         sequencingNoticesQueued,
         ...(syncResult !== undefined ? { syncResult } : {}),
       })

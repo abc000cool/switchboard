@@ -3,12 +3,14 @@
 // problem 3) including its offline report, and the fast-path latency window behind the
 // spec's sub-50ms claim. Offline: no model, no network, no git.
 
-import { test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { verifyProvider } from '../src/model/provider.ts'
 import { emptyState, Store } from '../src/state.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
@@ -604,4 +606,51 @@ test('the published latency snapshot stays out of the WAL', () => {
   wal.close()
   assert.equal(fs.readFileSync(walPath, 'utf8').trim(), '')
   assert.equal(store.state.hubHealth.fastPath.total, 3)
+})
+
+describe('model-key verification (provider.ts)', () => {
+  // The startup banner used to print "model: Anthropic (…)" from config alone while the
+  // key behind it was dead, and a whole trial ran on silent deterministic fallbacks under
+  // a line claiming a model. Verification asks the API itself; these drive it against a
+  // local server standing in for an OpenAI-compatible endpoint.
+  let server: http.Server
+  let base = ''
+  let answer: number = 200
+
+  before(async () => {
+    server = http.createServer((_req, res) => {
+      res.writeHead(answer, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  })
+
+  after(() => server.close())
+
+  test('a working key verifies', async () => {
+    answer = 200
+    assert.deepEqual(await verifyProvider({ HQ_API_KEY: 'k', HQ_BASE_URL: base }), {
+      ok: true,
+      detail: 'key verified',
+    })
+  })
+
+  test('a refused key is stated as refused, not as configured', async () => {
+    answer = 401
+    assert.deepEqual(await verifyProvider({ HQ_API_KEY: 'dead', HQ_BASE_URL: base }), {
+      ok: false,
+      detail: 'the key was refused (401)',
+    })
+  })
+
+  test('an unreachable API is unverified, never called a refusal', async () => {
+    const v = await verifyProvider({ HQ_API_KEY: 'k', HQ_BASE_URL: 'http://127.0.0.1:1' }, 500)
+    assert.equal(v?.ok, false)
+    assert.match(v!.detail, /could not reach/, 'a network failure says nothing about the key')
+  })
+
+  test('no key at all is null — there is nothing to verify', async () => {
+    assert.equal(await verifyProvider({}), null)
+  })
 })

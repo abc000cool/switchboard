@@ -14,7 +14,7 @@ import { gateCommands, selfInvocation, shellArg } from '../src/config.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
-import { DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
+import { conflictFilesOf, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
 import { runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
 import { createReaper, MAX_REAP_ATTEMPTS, type Reaper } from '../src/sync/reap.ts'
@@ -230,6 +230,77 @@ test('green path: squash-merge to live, task done, deferred edit drains to a seq
   // Nothing new on the branch → second sync is a no-op (empty squash detected).
   const again = await performSync(deps, { sessionId: 'sessA', taskId: null, trigger: 'resync' })
   assert.equal(again.result, 'noop')
+})
+
+test('a conflicting branch is stated as a conflict naming its files, never as a hub error', async () => {
+  // In the trial the raw sequencer text ("Auto-merging… CONFLICT (content)…") reached the
+  // agent as syncResult 'error', and it burned its remaining run investigating the hub
+  // instead of resyncing its own branch. A conflict is a fact about the work.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  // Advance live with a DIFFERENT change to the same file the session branch edits.
+  git(fx.seed, 'checkout', 'main')
+  git(fx.seed, 'checkout', '-b', 'peer')
+  fs.mkdirSync(path.join(fx.seed, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(fx.seed, 'src', 'a.ts'), 'export const a = 999 // peer\n')
+  git(fx.seed, 'add', '.')
+  git(fx.seed, 'commit', '-m', 'peer change to a.ts')
+  git(fx.seed, 'push', 'origin', 'peer:switchboard/live')
+
+  const store = makeStore()
+  seedBoard(store, fx)
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+
+  assert.equal(out.result, 'conflict')
+  assert.ok(out.result === 'conflict' && out.files.includes('src/a.ts'), 'the disagreeing file is named')
+
+  const line = store.state.activity.find((e) => /hold different changes/.test(e.text))
+  assert.ok(line, 'the activity states the disagreement as a fact')
+  assert.match(line!.text, /src\/a\.ts/)
+  assert.doesNotMatch(line!.text, /Auto-merging|CONFLICT \(/, 'no raw git sequencer text reaches the feed')
+
+  // Nothing landed, nothing lost: live is the peer commit, the branch keeps its work.
+  git(fx.seed, 'fetch', 'origin')
+  assert.notEqual(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), fx.mainSha)
+  assert.equal(git(fx.seed, 'rev-parse', `origin/${fx.sessionBranch}`), fx.branchTip)
+  assert.equal(store.state.tasks['T-01']!.status, 'in_progress', 'the task is not flipped')
+  assert.equal(store.state.leases['lease-1']!.status, 'held', 'the lease is retained')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('an untracked file in the hub clone cannot block a merge that tracks it', async () => {
+  // The gate command runs in the hub clone and can create files (a package-lock, build
+  // output). The merge used to start from a bare checkout, which keeps untracked files,
+  // and one blocked a release in the trial with "untracked working tree files would be
+  // overwritten" until the failure path's cleanup incidentally cleared it.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  // Simulate a gate run leaving an untracked copy of a file the session branch tracks.
+  fs.mkdirSync(path.join(fx.repo.dir, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(fx.repo.dir, 'src', 'a.ts'), 'stale untracked copy\n')
+
+  const store = makeStore()
+  seedBoard(store, fx)
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
+  assert.equal(out.result, 'green', 'the merge proceeds from a pristine tree')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('conflictFilesOf reads the file names out of git\'s own conflict lines', () => {
+  // Phrasings captured from a real `git merge --squash` run, not paraphrased.
+  const files = conflictFilesOf({
+    stdout: [
+      'Auto-merging a.ts',
+      'CONFLICT (content): Merge conflict in a.ts',
+      'CONFLICT (modify/delete): b.ts deleted in side and modified in HEAD.  Version HEAD of b.ts left in tree.',
+      'Squash commit -- not updating HEAD',
+      'Automatic merge failed; fix conflicts and then commit the result.',
+    ].join('\n'),
+    stderr: '',
+  })
+  assert.deepEqual(files, ['a.ts', 'b.ts'])
 })
 
 test('red path: failing gate holds the merge, task stays in progress, lease retained', async () => {
@@ -1440,6 +1511,42 @@ test('a restarted hub does not re-land work a human reverted on live', async () 
     reverted,
     'the revert stands: a reap does not undo a decision made on live after it landed',
   )
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a reap of a conflicting branch is held once, with the files named to the room', async () => {
+  // A conflict is a verdict about the branch, like a red gate: terminal, not retried —
+  // and the room hears which files disagree, because the author is not there to.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  git(fx.seed, 'checkout', 'main')
+  git(fx.seed, 'checkout', '-b', 'peer2')
+  fs.mkdirSync(path.join(fx.seed, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(fx.seed, 'src', 'a.ts'), 'export const a = 777 // peer\n')
+  git(fx.seed, 'add', '.')
+  git(fx.seed, 'commit', '-m', 'peer edit that will conflict')
+  git(fx.seed, 'push', 'origin', 'peer2:switchboard/live')
+
+  const store = makeStore()
+  seedBoard(store, fx)
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const { reaper } = makeReaper(store, deps)
+  reaper.sweep(goneAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(reaper.outcomeOf('sessA'), 'held')
+  assert.deepEqual(reaper.counts(), { landed: 0, held: 1, nothing: 0, unfinished: 0 })
+  const line = store.state.activity.find((e) => /hold different changes/.test(e.text) && /gone/.test(e.text))
+  assert.ok(line, 'the room hears the disagreement as a fact')
+  assert.match(line!.text, /src\/a\.ts/)
+  assert.doesNotMatch(line!.text, /Auto-merging|CONFLICT \(/)
+
+  // Terminal: another sweep attempts nothing further.
+  reaper.sweep(goneAt + REAP_AFTER_MS + 60_000)
+  await reaper.settled()
+  assert.deepEqual(reaper.counts(), { landed: 0, held: 1, nothing: 0, unfinished: 0 })
   fs.rmSync(fx.root, { recursive: true, force: true })
 })
 

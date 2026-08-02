@@ -56,6 +56,43 @@ export function resolveProvider(env: Record<string, string | undefined>): Provid
   return { kind: 'none' }
 }
 
+/**
+ * Whether the resolved provider's key actually works, asked of the API itself with a
+ * free models-list call. The banner used to print "model: Anthropic (…)" from config
+ * alone, and in a trial the key was dead: every adjudication silently degraded to the
+ * deterministic fallback while the startup line claimed a model — the exact
+ * states-what-it-has-not-checked defect this codebase keeps paying for. `null` means
+ * there is no key to verify (provider 'none').
+ */
+export async function verifyProvider(
+  env: Record<string, string | undefined> = process.env,
+  timeoutMs = 5_000,
+): Promise<{ ok: boolean; detail: string } | null> {
+  const probe = async (url: string, headers: Record<string, string>): Promise<{ ok: boolean; detail: string }> => {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
+      if (res.ok) return { ok: true, detail: 'key verified' }
+      return { ok: false, detail: res.status === 401 ? 'the key was refused (401)' : `verification answered ${res.status}` }
+    } catch {
+      // An unreachable endpoint says nothing about the key; claiming refusal here would
+      // be its own unverified statement. The call sites treat it as unverified.
+      return { ok: false, detail: 'verification could not reach the API' }
+    }
+  }
+  if (env.ANTHROPIC_API_KEY) {
+    return probe('https://api.anthropic.com/v1/models', {
+      'x-api-key': env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    })
+  }
+  const compatKey = env.HQ_API_KEY || env.NVIDIA_API_KEY
+  if (compatKey) {
+    const base = (env.HQ_BASE_URL || DEFAULT_OPENAI_COMPAT_BASE_URL).replace(/\/$/, '')
+    return probe(`${base}/models`, { authorization: `Bearer ${compatKey}` })
+  }
+  return null
+}
+
 /** One-line description of the resolved provider, for the hub's startup banner. */
 export function providerLabel(env: Record<string, string | undefined> = process.env): string {
   const p = resolveProvider(env)

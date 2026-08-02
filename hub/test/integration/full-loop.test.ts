@@ -136,6 +136,8 @@ test('1. session-start registers A and B; the seed context carries board state; 
     rev: hub.store.state.rev,
     fastPath: { count: 0, total: 0, p50: 0, p95: 0, max: 0 },
     buildGate: { configured: true, commands: 1 },
+    model: { provider: 'none', keyOk: null },
+    reap: { landed: 0, held: 0, nothing: 0, unfinished: 0 },
   })
 })
 

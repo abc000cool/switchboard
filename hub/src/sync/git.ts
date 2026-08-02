@@ -50,9 +50,32 @@ const NON_INTERACTIVE_GIT_ENV = {
 /** squashMergeToLive failure reason when the branch adds nothing over live. */
 export const NO_CHANGES = 'no_changes'
 
-export type CommitResult = { ok: true; sha: string; files: string[] } | { ok: false; reason: string }
+export type CommitResult =
+  | { ok: true; sha: string; files: string[] }
+  | { ok: false; reason: string; conflictFiles?: string[] }
 
 type ExecResult = { ok: boolean; stdout: string; stderr: string }
+
+/**
+ * The files a failed merge reported as conflicted, from git's own
+ * "CONFLICT (…): Merge conflict in <path>" lines (the rename/delete variants put the
+ * path after " in " too). Empty for any failure that is not a content conflict, which is
+ * what lets a caller tell "these two branches disagree about these files" — a fact worth
+ * stating to an agent — from plumbing failures that are not.
+ */
+export function conflictFilesOf(r: { stdout: string; stderr: string }): string[] {
+  const out: string[] = []
+  for (const line of lines(r.stdout + '\n' + r.stderr)) {
+    if (!line.startsWith('CONFLICT (')) continue
+    // Two phrasings cover git's conflict families: "Merge conflict in <path>" for
+    // content/add-add, and "<path> deleted|modified|renamed in <ref>…" for the
+    // modify/delete and rename shapes, where the path leads.
+    const m =
+      /Merge conflict in (.+)$/.exec(line) ?? /^CONFLICT \([^)]+\): (.+?) (?:deleted|modified|renamed|added) in /.exec(line)
+    if (m?.[1] && !out.includes(m[1])) out.push(m[1])
+  }
+  return out
+}
 
 function reasonOf(r: ExecResult): string {
   return (r.stderr.trim() || r.stdout.trim() || 'git command failed').slice(0, 400)
@@ -222,10 +245,18 @@ export class HubRepo {
    * Commits locally only — the caller gates the build, then pushes or resets.
    */
   async squashMergeToLive(args: { sessionBranch: string; message: string }): Promise<CommitResult> {
-    const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.liveBranch}`])
-    if (!co.ok) return this.fail(reasonOf(co))
+    // The merge starts from a pristine tree, not a bare checkout. A checkout keeps
+    // untracked files, and an untracked file the branch tracks fails the merge with
+    // "untracked working tree files would be overwritten" — which is how a package-lock
+    // written into this clone by a gate run blocked a release in the trial. This clone is
+    // the hub's own bookkeeping (docs/OPERATIONS.md); nothing human lives here to lose.
+    if (!(await this.resetToRemote(this.liveBranch))) return this.fail('could not reset the hub clone')
     const merge = await this.exec(['merge', '--squash', `origin/${args.sessionBranch}`], this.dir, this.mergeTimeoutMs)
-    if (!merge.ok) return this.fail(reasonOf(merge))
+    if (!merge.ok) {
+      const conflictFiles = conflictFilesOf(merge)
+      const failed = await this.fail(reasonOf(merge))
+      return conflictFiles.length > 0 ? { ...failed, conflictFiles } : failed
+    }
     const staged = await this.exec(['diff', '--cached', '--quiet'])
     if (staged.ok) {
       await this.resetToRemote(this.liveBranch)

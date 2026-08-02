@@ -561,6 +561,8 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
         configured: gateCommands(gateConfig).length > 0,
         commands: gateCommands(gateConfig).length,
       },
+      model: { provider: 'none', keyOk: null },
+      reap: { landed: 0, held: 0, nothing: 0, unfinished: 0 },
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),

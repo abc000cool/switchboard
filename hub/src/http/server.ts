@@ -40,6 +40,15 @@ export type HubHealth = {
    * from a hub whose gate simply has not failed yet.
    */
   buildGate: { configured: boolean; commands: number }
+  /**
+   * The provider the config resolved and whether its key actually answered a
+   * verification call — `keyOk: null` until verification returns, or when there is no
+   * key to verify. Configured and working are different facts: a dead key behind a
+   * confident banner ran a whole trial on silent fallbacks.
+   */
+  model: { provider: 'anthropic' | 'openai_compat' | 'none'; keyOk: boolean | null }
+  /** Reap outcome tallies since boot; 'nothing' is silent on the board, so this is its only trace. */
+  reap: { landed: number; held: number; nothing: number; unfinished: number }
 }
 
 export type OpsResponse = { ok: true; detail: string } | { ok: false; error: string }

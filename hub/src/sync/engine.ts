@@ -45,6 +45,14 @@ export type SyncResult =
   /** `output` is the gate's tail; the reap path reports it itself, having no author to notify. */
   | { result: 'red'; output?: string }
   | { result: 'noop' }
+  /**
+   * The branch and the live branch disagree about these files. Split out from 'error'
+   * because it is a fact about the WORK, not the plumbing: an agent can act on "live now
+   * carries changes to items.ts that this branch also changed" — resync and re-release —
+   * where a raw git dump reads as a hub failure and, in the trial, cost the agent its run
+   * investigating one.
+   */
+  | { result: 'conflict'; files: string[] }
   | { result: 'error'; reason: string }
 
 /** Names of registered contracts whose definer or any consumer path is in `files`. */
@@ -282,6 +290,25 @@ export async function performSync(
   if (!merge.ok) {
     if (merge.reason === NO_CHANGES) return { result: 'noop' }
     const at = deps.now()
+    if (merge.conflictFiles && merge.conflictFiles.length > 0) {
+      // A conflict is stated as what it is: two lines of history disagreeing about named
+      // files. The raw sequencer text ("Auto-merging… CONFLICT (content)…") reads as a hub
+      // failure, and stating it as one sent an agent chasing the hub instead of its own
+      // branch.
+      store.mutate(
+        'activity.add',
+        {
+          entry: {
+            at,
+            text: `Sync for ${gateLabel}: ${branch} and ${repo.liveBranch} hold different changes to ${merge.conflictFiles.join(', ')}. Nothing landed; ${repo.liveBranch} is unchanged and the work remains on ${branch}.`,
+            sessionId,
+            severity: 'warn',
+          },
+        },
+        at,
+      )
+      return { result: 'conflict', files: merge.conflictFiles }
+    }
     store.mutate(
       'activity.add',
       {
