@@ -173,6 +173,125 @@ export function shapeDigest(kind: ContractKind, name: string, declaration: strin
   return crypto.createHash('sha1').update(`${kind}|${name}|${normalized}`).digest('hex').slice(0, 16)
 }
 
+// ---- structural members ----
+//
+// The digest answers "did this shape move"; the member split answers HOW it moved,
+// which is what lets an additive change settle without the ceremony (lifecycle.ts).
+// Parsing is deliberately conservative: only a declaration whose whole shape is
+// literally its member list splits. Unions, intersections, generics, extends
+// clauses, mapped and indexed members, method shorthand — anything exotic — returns
+// null, and null keeps the ceremony.
+
+export type ShapeMember = {
+  optional: boolean
+  /** Member type text, normalized exactly as the digest normalizes. */
+  typeText: string
+}
+
+const MEMBER_DECL_HEADER_RE = /^\s*(?:export\s+)?(?:declare\s+)?(type|interface)\s+[A-Za-z_$][\w$]*\s*/
+const MEMBER_RE = /^(readonly\s+)?([A-Za-z_$][\w$]*)\s*(\?)?\s*:\s*([\s\S]+)$/
+
+/**
+ * The member map of a type/interface declaration (or a bare object-literal shape,
+ * the form an explicit proposal tends to carry), keyed by member name. Null whenever
+ * the declaration cannot be split into members with confidence.
+ */
+export function shapeMembers(declaration: string): Map<string, ShapeMember> | null {
+  let rest = declaration
+  const header = MEMBER_DECL_HEADER_RE.exec(declaration)
+  if (header) {
+    rest = declaration.slice(header[0].length)
+    if (header[1] === 'type') {
+      // A generic parameter list lands here as '<' rather than '=': exotic, declined.
+      if (!rest.startsWith('=')) return null
+      rest = rest.slice(1).trimStart()
+    }
+  } else {
+    rest = declaration.trimStart()
+  }
+  // An interface with an extends clause reaches this point at the word 'extends':
+  // its member list is only part of its shape, so it does not split.
+  if (!rest.startsWith('{')) return null
+
+  const parts: string[] = []
+  let cur = ''
+  let depth = 0 // {([ nesting inside the body; the body's own braces sit at depth 0
+  // Angle depth keeps a comma inside Record<string, number> from splitting a member.
+  // '>' closes an angle only when one is open and the previous code character is not
+  // '=' — '=>' in a function member type is an arrow, not a close.
+  let angle = 0
+  let prev = ''
+  let closedAt = -1
+  let i = 1
+  while (i < rest.length) {
+    const ch = rest[i] as string
+    if (ch === "'" || ch === '"' || ch === '`') {
+      // Literal types pass through whole, exactly as declarationSource read them.
+      cur += ch
+      i += 1
+      let terminated = false
+      while (i < rest.length) {
+        const c = rest[i] as string
+        cur += c
+        i += 1
+        if (c === '\\') {
+          if (i < rest.length) {
+            cur += rest[i] as string
+            i += 1
+          }
+          continue
+        }
+        if (c === ch) {
+          terminated = true
+          break
+        }
+      }
+      if (!terminated) return null
+      prev = ch
+      continue
+    }
+    if (ch === '{' || ch === '(' || ch === '[') depth += 1
+    else if (ch === '}' || ch === ')' || ch === ']') {
+      if (ch === '}' && depth === 0) {
+        closedAt = i
+        break
+      }
+      depth -= 1
+      if (depth < 0) return null
+    } else if (ch === '<') angle += 1
+    else if (ch === '>' && angle > 0 && prev !== '=') angle -= 1
+    if (depth === 0 && angle === 0 && (ch === ';' || ch === ',' || ch === '\n')) {
+      parts.push(cur)
+      cur = ''
+    } else {
+      cur += ch
+    }
+    if (ch.trim() !== '') prev = ch
+    i += 1
+  }
+  if (closedAt === -1) return null
+  parts.push(cur)
+  // Anything after the closing brace joins this body to more shape — a union arm,
+  // an intersection — and the member list alone is then not the shape.
+  if (!/^[\s;]*$/.test(rest.slice(closedAt + 1))) return null
+
+  const members = new Map<string, ShapeMember>()
+  for (const part of parts) {
+    const text = part.trim()
+    if (text === '') continue
+    const m = MEMBER_RE.exec(text)
+    if (!m) return null
+    const name = m[2] as string
+    if (members.has(name)) return null
+    members.set(name, {
+      optional: m[3] === '?',
+      // readonly-ness rides in the type text: toggling it reads as a retype.
+      typeText: normalizeShape(`${m[1] ? 'readonly ' : ''}${m[4] as string}`),
+    })
+  }
+  return members
+}
+
 /** The declaration of `name` in this file, wherever it sits — a props type need not be exported. */
 function namedTypeDeclaration(content: string, name: string): string | null {
   const re = new RegExp(`(?:^|[\\s;}])((?:export\\s+)?(?:declare\\s+)?(?:type|interface)\\s+${name}\\b)`)
@@ -238,6 +357,8 @@ export type ParsedContracts = {
   contracts: Contract[]
   /** Shape digest per contract id (see shapeDigest); an env var has no declaration to digest. */
   shapes: Map<string, string>
+  /** Raw declaration text per contract id — the input shapeMembers splits; '' for env vars. */
+  declarations: Map<string, string>
 }
 
 /**
@@ -278,6 +399,7 @@ export function parseContractsWithShapes(repoDir: string, tree: string[]): Parse
 
   const out = new Map<string, Contract>()
   const shapes = new Map<string, string>()
+  const declarations = new Map<string, string>()
   const add = (
     kind: ContractKind,
     name: string,
@@ -288,6 +410,7 @@ export function parseContractsWithShapes(repoDir: string, tree: string[]): Parse
     const id = contractId(kind, name)
     if (out.has(id)) return // same name defined twice: first definer in sorted order wins
     shapes.set(id, shapeDigest(kind, name, declaration))
+    declarations.set(id, declaration)
     out.set(id, {
       id,
       kind,
@@ -394,8 +517,9 @@ export function parseContractsWithShapes(repoDir: string, tree: string[]): Parse
     if (twin && twin.definedIn === c.definedIn) {
       out.delete(twin.id)
       shapes.delete(twin.id)
+      declarations.delete(twin.id)
     }
   }
 
-  return { contracts: [...out.values()].sort((a, b) => a.id.localeCompare(b.id)), shapes }
+  return { contracts: [...out.values()].sort((a, b) => a.id.localeCompare(b.id)), shapes, declarations }
 }

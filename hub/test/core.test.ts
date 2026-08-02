@@ -28,7 +28,7 @@ import {
   releaseLease,
   sequencingRecipients,
 } from '../src/leases.ts'
-import { decidePreToolUse, tasksCoupled } from '../src/fastpath.ts'
+import { decidePreToolUse, HEAT_TTL_MS, tasksCoupled } from '../src/fastpath.ts'
 import { clock } from '../src/messages.ts'
 import { drainForSession, pendingFor, PUSH_BUDGET, queueNotice } from '../src/notices.ts'
 import { dependentSessionIds, toRoom, toSession } from '../src/routing.ts'
@@ -178,7 +178,7 @@ function denialFixture() {
   addSession(store, 'sess-eve', 'Eve')
   addSession(store, 'sess-frank', 'Frank')
   const edit = (sessionId: string, path: string, now: number) =>
-    decidePreToolUse(store, [], { sessionId, toolName: 'Edit', paths: [path], now, newId })
+    decidePreToolUse(store, [], { sessionId, toolName: 'Edit', paths: [path], now, newId, leases: 'strict' })
   edit('sess-carol', 'src/cart.ts', T0)
   edit('sess-carol', 'src/checkout.ts', T0 + 1)
   assert.equal(edit('sess-dev', 'src/cart.ts', T0 + 2).decision, 'deny')
@@ -236,7 +236,7 @@ test('a path another session already holds is not announced as free', () => {
   addSession(store, 'sess-gus', 'Gus')
   const leaseId = ensureLease(store, carol, ['src/cart.ts'], 'work', T0, newId())
   assert.equal(
-    decidePreToolUse(store, [], { sessionId: 'sess-dev', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 1, newId })
+    decidePreToolUse(store, [], { sessionId: 'sess-dev', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 1, newId, leases: 'strict' })
       .decision,
     'deny',
   )
@@ -345,9 +345,9 @@ test('freeSiblings lists same-directory unleased files only', () => {
 test('fast path: silent grant creates a lease; same-session edits refresh it', () => {
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')
-  const r1 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0, newId })
+  const r1 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0, newId, leases: 'strict' })
   assert.equal(r1.decision, 'allow')
-  const r2 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0 + 1, newId })
+  const r2 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0 + 1, newId, leases: 'strict' })
   assert.equal(r2.decision, 'allow')
   assert.equal(Object.keys(store.state.leases).length, 1)
 })
@@ -357,13 +357,14 @@ test('fast path: independent overlap denies with the §16 facts', () => {
   addSession(store, 'sess-a', 'Maya')
   addSession(store, 'sess-b', 'Dev')
   createTask(store, { id: 'T-09', title: 'Free work', area: 'frontend' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
   const r = decidePreToolUse(store, ['src/cart.ts', 'src/other.ts'], {
     sessionId: 'sess-b',
     toolName: 'Edit',
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   assert.match(r.reason!, /leased by Maya's session on Maya-mbp\./)
@@ -390,6 +391,7 @@ test('a denial states the TTL as a lapse-if-untouched, never as when the work wi
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   const reason = r.reason!
@@ -417,13 +419,14 @@ test('a defer states the same TTL fact and keeps its sequencing promise', () => 
   createTask(store, { id: 'T-02', title: 'Cart UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
   claimTask(store, maya.id, 'T-01', T0, newId)
   store.mutate('session.task', { sessionId: 'sess-b', taskId: 'T-02' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'defer')
   assert.doesNotMatch(r.reason!, /until \d{2}:\d{2}/)
@@ -451,6 +454,7 @@ test('a claim-time lease with zero edits names no edit time, because none exists
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   assert.match(r.reason!, /0 gated edits are recorded under it/)
@@ -470,13 +474,14 @@ test('fast path: a denial names no task whose every suggested path is leased', (
   addSession(store, 'sess-b', 'Dev')
   // The only open task points at exactly the file the denial is about.
   createTask(store, { id: 'T-07', title: 'Rework the cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   assert.deepEqual(namedTasks(r.reason!), [])
@@ -496,13 +501,14 @@ test('fast path: a denial names free tasks, the area of the denied session first
   store.mutate('task.update', { taskId: 'T-20', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
   store.mutate('session.task', { sessionId: b.id, taskId: 'T-20' }, T0)
 
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   assert.deepEqual(namedTasks(r.reason!), ['T-11', 'T-10', 'T-12'])
@@ -518,13 +524,14 @@ test('fast path: a partly leased task is named after the fully free ones — the
     T0,
   )
   createTask(store, { id: 'T-31', title: 'Checkout', area: 'backend', suggestedPaths: ['src/checkout.ts'] }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
     paths: ['src/cart.ts'],
     now: T0 + 5,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'deny')
   assert.deepEqual(namedTasks(r.reason!), ['T-31', 'T-30'])
@@ -534,8 +541,8 @@ test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), d
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')
   addSession(store, 'sess-b', 'Dev')
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
-  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 5, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 5, newId, leases: 'strict' })
 
   const denied = store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied')
   assert.equal(denied.length, 1)
@@ -547,7 +554,7 @@ test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), d
   assert.equal(pendingFor(store.state, 'sess-b').length, 0)
 
   // A rapid repeat deny from the same session replaces the pending notice, it does not stack.
-  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 6, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 6, newId, leases: 'strict' })
   assert.equal(
     store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied').length,
     1,
@@ -564,9 +571,9 @@ test('fast path: coupled tasks defer instead of deny, and the deferred edit is r
   store.mutate('session.task', { sessionId: a.id, taskId: 'T-01' }, T0)
   store.mutate('task.update', { taskId: 'T-02', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
   store.mutate('session.task', { sessionId: b.id, taskId: 'T-02' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['api.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['api.ts'], now: T0, newId, leases: 'strict' })
 
-  const r = decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['api.ts'], now: T0 + 5, newId })
+  const r = decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['api.ts'], now: T0 + 5, newId, leases: 'strict' })
   assert.equal(r.decision, 'defer')
   assert.match(r.reason!, /T-02 depends on T-01/)
   const lease = Object.values(store.state.leases)[0]!
@@ -609,7 +616,7 @@ test('fast path: a same-clone successor takes over the phantom predecessor lease
   registerSession(store, body('sess-a1', T0), T0)
   createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api/routes.ts'] }, T0)
   claimTask(store, 'sess-a1', 'T-01', T0, newId)
-  decidePreToolUse(store, [], { sessionId: 'sess-a1', toolName: 'Edit', paths: ['api/routes.ts'], now: T0, newId })
+  decidePreToolUse(store, [], { sessionId: 'sess-a1', toolName: 'Edit', paths: ['api/routes.ts'], now: T0, newId, leases: 'strict' })
 
   // Crash without SessionEnd: 25s later the relaunch registers in the same clone
   // while the predecessor still reads 'active', so SessionStart inheritance skips.
@@ -624,6 +631,7 @@ test('fast path: a same-clone successor takes over the phantom predecessor lease
     paths: ['api/routes.ts'],
     now: T0 + 25_500,
     newId,
+    leases: 'strict',
   })
   assert.equal(r.decision, 'allow')
   const lease = Object.values(store.state.leases).find((l) => l.status === 'held')
@@ -634,9 +642,177 @@ test('fast path: a same-clone successor takes over the phantom predecessor lease
 
 test('fast path: unknown session fails open with a board flag', () => {
   const store = freshStore()
-  const r = decidePreToolUse(store, [], { sessionId: 'ghost', toolName: 'Edit', paths: ['a.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, [], { sessionId: 'ghost', toolName: 'Edit', paths: ['a.ts'], now: T0, newId, leases: 'strict' })
   assert.equal(r.decision, 'allow')
   assert.match(store.state.activity.at(-1)!.text, /unregistered session/)
+})
+
+// ---- the escalation ladder (advisory mode, the product default) ----
+//
+// The strict tests above are the pre-emptive rung, preserved behind --leases strict.
+// Three controlled trials produced the default below: 100% of pre-emptively denied
+// edits merged cleanly under git, a denial cost ~4x in wall-clock and dollars, and
+// the live adjudicator discriminated incompatible from co-located correctly — so a
+// cross-clone overlap is allowed and adjudicated, and a deny needs evidence.
+
+function advisoryEdit(store: Store, sessionId: string, path: string, now: number) {
+  return decidePreToolUse(store, [], { sessionId, toolName: 'Edit', paths: [path], now, newId, leases: 'advisory' })
+}
+
+test('advisory: a cross-clone overlap is allowed, recorded on the blocker lease, and each party is told once', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  advisoryEdit(store, 'sess-a', 'src/cart.ts', T0)
+  const blocker = ownLease(store.state, 'sess-a', T0)!
+
+  const r = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 5)
+  assert.equal(r.decision, 'allow')
+  assert.deepEqual(r.overlapFirst, { leaseId: blocker.id, holderSessionId: 'sess-a', path: 'src/cart.ts' })
+  assert.deepEqual(blocker.overlaps, [
+    { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 5, lastAt: T0 + 5, editCount: 1 },
+  ])
+  // The contested path stays with the holder's lease: one lease per path keeps the
+  // blocker lookup, the ledger and the snapshot filter reading one record.
+  assert.equal(ownLease(store.state, 'sess-b', T0 + 6), null)
+  assert.equal(store.state.sessions['sess-b']?.health.state, 'working')
+  // No denial record for an allowed overlap: state.denials stays denied-only, so the
+  // board, catch-up counts and the DENIALS instrumentation keep their meaning — and
+  // the §24 flash zone now only ever fires on evidence-backed denials.
+  assert.equal(store.state.denials.length, 0)
+  assert.equal(store.state.notices.filter((n) => n.kind === 'overlap_denied').length, 0)
+  // One factual info notice to each party.
+  const toA = pendingFor(store.state, 'sess-a').filter((n) => /both editing/.test(n.message))
+  const toB = pendingFor(store.state, 'sess-b').filter((n) => /both editing/.test(n.message))
+  assert.equal(toA.length, 1)
+  assert.equal(toB.length, 1)
+  assert.match(toB[0]!.message, /Dev's and Maya's sessions are both editing src\/cart\.ts/)
+  assert.match(toB[0]!.message, /work lands on its own branch; the merge is where the two meet/)
+  assert.doesNotMatch(toB[0]!.message, /\byou\b/i)
+
+  // Repeat edits refresh the entry — lastAt and editCount move — without re-notifying,
+  // and carry no overlapFirst, so nothing re-enqueues adjudication for the pair.
+  const again = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 9)
+  assert.equal(again.decision, 'allow')
+  assert.equal(again.overlapFirst, undefined)
+  assert.deepEqual(blocker.overlaps, [
+    { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 5, lastAt: T0 + 9, editCount: 2 },
+  ])
+  assert.equal(pendingFor(store.state, 'sess-b').filter((n) => /both editing/.test(n.message)).length, 1)
+  assert.equal(pendingFor(store.state, 'sess-a').filter((n) => /both editing/.test(n.message)).length, 1)
+})
+
+test('advisory: an incompatible verdict on the pair escalates the next edit to a deny that cites the verdict', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  advisoryEdit(store, 'sess-a', 'src/cart.ts', T0)
+  const blocker = ownLease(store.state, 'sess-a', T0)!
+  advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 5)
+
+  // What slowpath/adjudicate.ts lands on the holder's live lease for the judged pair.
+  store.mutate('lease.overlapVerdict', { leaseId: blocker.id, sessionId: 'sess-b', verdict: 'incompatible' }, T0 + 10)
+
+  const denied = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 11)
+  assert.equal(denied.decision, 'deny')
+  assert.equal(denied.blockedBy, 'sess-a')
+  assert.match(denied.reason!, /^src\/cart\.ts is held by Maya's session on Maya-mbp\./)
+  assert.match(denied.reason!, /adjudicated incompatible/)
+  assert.match(denied.reason!, /stays with the holder's session until that lease releases/)
+  assert.match(denied.reason!, /it lapses at \d{2}:\d{2} if no further edit refreshes it/)
+  assert.doesNotMatch(denied.reason!, /\byou\b/i)
+  assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
+
+  // Evidence-backed, so the real denial bookkeeping fires: a record and the §24 flash.
+  assert.equal(store.state.denials.length, 1)
+  assert.equal(store.state.denials[0]!.deniedSessionId, 'sess-b')
+  assert.equal(store.state.denials[0]!.holderSessionId, 'sess-a')
+  const flash = store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied')
+  assert.equal(flash.length, 1)
+  assert.match(flash[0]!.message, /the recorded intents were adjudicated incompatible/)
+
+  // Escalation is per (lease, session) pair: a third session with no verdict is allowed.
+  addSession(store, 'sess-c', 'Eve')
+  assert.equal(advisoryEdit(store, 'sess-c', 'src/cart.ts', T0 + 12).decision, 'allow')
+})
+
+test('advisory: a co_located verdict never blocks', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  advisoryEdit(store, 'sess-a', 'src/cart.ts', T0)
+  const blocker = ownLease(store.state, 'sess-a', T0)!
+  advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 5)
+  store.mutate('lease.overlapVerdict', { leaseId: blocker.id, sessionId: 'sess-b', verdict: 'co_located' }, T0 + 10)
+
+  const r = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 11)
+  assert.equal(r.decision, 'allow')
+  assert.equal(r.overlapFirst, undefined, 'a judged pair is not a first overlap')
+  assert.equal(store.state.denials.length, 0)
+  // The refresh keeps the verdict: an entry is judged once, then only its clock moves.
+  assert.deepEqual(blocker.overlaps, [
+    { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 5, lastAt: T0 + 11, editCount: 2, verdict: 'co_located' },
+  ])
+})
+
+test('advisory: a recent merge conflict on the path denies within HEAT_TTL_MS and lapses after', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  advisoryEdit(store, 'sess-a', 'src/cart.ts', T0)
+  const blocker = ownLease(store.state, 'sess-a', T0)!
+  store.mutate('path.heat', { path: 'src/cart.ts', at: T0 + 1 }, T0 + 1)
+
+  const hot = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 1_000)
+  assert.equal(hot.decision, 'deny')
+  assert.match(hot.reason!, new RegExp(`A merge onto switchboard/live conflicted on src/cart\\.ts at ${clock(T0 + 1)}`))
+  assert.match(hot.reason!, /while that conflict is recent/)
+  assert.equal(store.state.denials.length, 1, 'a heat denial is evidence-backed and recorded')
+  const flash = store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied')
+  assert.equal(flash.length, 1)
+  assert.match(flash[0]!.message, /a recent merge conflict on the path is recorded/)
+
+  // Past the TTL the conflict is history and the ladder is back to allow-and-adjudicate.
+  // The lease has to outlive the window for the check to be reachable at all.
+  store.mutate('lease.refresh', { leaseId: blocker.id, expiresAt: T0 + HEAT_TTL_MS + LEASE_TTL_MS }, T0)
+  const cooled = advisoryEdit(store, 'sess-b', 'src/cart.ts', T0 + 1 + HEAT_TTL_MS)
+  assert.equal(cooled.decision, 'allow')
+
+  // Heat alone gates nothing: an edit to a hot path under no live lease is a plain grant.
+  store.mutate('path.heat', { path: 'free.ts', at: T0 }, T0)
+  assert.equal(advisoryEdit(store, 'sess-b', 'free.ts', T0 + 5).decision, 'allow')
+})
+
+test('the ladder mutations replay deterministically, and unknown targets are silent no-ops', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-ladder-wal-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  const session = addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  const leaseId = ensureLease(store, session, ['a.ts'], 'work', T0, newId())
+
+  store.mutate('lease.overlap', { leaseId, sessionId: 'sess-b', humanId: 'dev', at: T0 + 1 }, T0 + 1)
+  store.mutate('lease.overlap', { leaseId, sessionId: 'sess-b', humanId: 'dev', at: T0 + 2 }, T0 + 2)
+  store.mutate('lease.overlapVerdict', { leaseId, sessionId: 'sess-b', verdict: 'incompatible' }, T0 + 3)
+  store.mutate('path.heat', { path: 'a.ts', at: T0 + 4 }, T0 + 4)
+  // Unknown lease or session: silent no-ops, live and on replay alike — a lease can be
+  // pruned before an old WAL replays the line, and replay must never throw.
+  store.mutate('lease.overlap', { leaseId: 'gone', sessionId: 'sess-b', humanId: 'dev', at: T0 + 5 }, T0 + 5)
+  store.mutate('lease.overlapVerdict', { leaseId, sessionId: 'nobody', verdict: 'co_located' }, T0 + 6)
+  store.mutate('lease.overlapVerdict', { leaseId: 'gone', sessionId: 'sess-b', verdict: 'co_located' }, T0 + 7)
+  wal.close()
+
+  assert.deepEqual(store.state.leases[leaseId]?.overlaps, [
+    { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 1, lastAt: T0 + 2, editCount: 2, verdict: 'incompatible' },
+  ])
+  assert.deepEqual(store.state.pathHeat, { 'a.ts': T0 + 4 })
+
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  assert.equal(replayed.state.rev, store.state.rev)
+  assert.deepEqual(replayed.state.leases, store.state.leases)
+  assert.deepEqual(replayed.state.pathHeat, store.state.pathHeat)
 })
 
 // ---- notices ----

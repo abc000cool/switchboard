@@ -291,6 +291,13 @@ export async function performSync(
     if (merge.reason === NO_CHANGES) return { result: 'noop' }
     const at = deps.now()
     if (merge.conflictFiles && merge.conflictFiles.length > 0) {
+      // Path heat (the escalation ladder): a merge conflict is the one hard signal that
+      // concurrent edits to a path did not stay divergence-safe, so the time is recorded
+      // per file and the fast path denies the next advisory cross-clone overlap on these
+      // paths while it is within HEAT_TTL_MS (fastpath.ts) — the evidence-backed deny.
+      for (const file of merge.conflictFiles) {
+        store.mutate('path.heat', { path: file, at }, at)
+      }
       // A conflict is stated as what it is: two lines of history disagreeing about named
       // files. The raw sequencer text ("Auto-merging… CONFLICT (content)…") reads as a hub
       // failure, and stating it as one sent an agent chasing the hub instead of its own

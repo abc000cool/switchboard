@@ -452,18 +452,28 @@ describe('agent-facing strings', () => {
 describe('CLAUDE.md guidance section', () => {
   const section = switchboardClaudeMdSection({ hubUrl: 'http://hub.local:7420', baseBranch: 'main' })
 
-  test('names the hub, the sync triggers, and the peer channels, and stays short', () => {
+  test('names the release ceremony and the common-path tools, and stays short', () => {
     assert.ok(section.startsWith(CLAUDE_MD_START))
     assert.ok(section.endsWith(CLAUDE_MD_END))
     assert.match(section, /http:\/\/hub\.local:7420/)
-    // The reason this file exists: performSync has no trigger but these calls.
-    assert.match(section, /hub_claim_task/)
+    // The reason this file exists: performSync has no trigger but a model's call.
     assert.match(section, /hub_release_scope \{taskDone: true/)
+    // The rest of the common path, and nothing beyond it — trials showed the
+    // full tool catalogue burned ToolSearch turns without buying coordination.
+    assert.match(section, /hub_get_board/)
     assert.match(section, /hub_send_note/)
-    assert.match(section, /hub_report_finding/)
-    assert.match(section, /denial is a fact/)
+    assert.match(section, /hub_request_help/)
+    assert.doesNotMatch(section, /hub_claim_task/)
+    assert.doesNotMatch(section, /hub_report_finding/)
+    assert.doesNotMatch(section, /hub_resync/)
+    // The seed is the board; agents were polling hub_get_board on top of it.
+    assert.match(section, /session-start context carries the board/)
+    assert.match(section, /reads the same state again/)
+    // Escalation-ladder posture: peer notices are advisory, denials are evidence.
+    assert.match(section, /information, not an obstacle/)
+    assert.match(section, /rare and evidence-backed/)
     assert.match(section, /`main`/) // the base branch a human PRs live into
-    assert.ok(section.split('\n').length <= 40, `section is ${section.split('\n').length} lines`)
+    assert.ok(section.split('\n').length <= 34, `section is ${section.split('\n').length} lines`)
   })
 
   test('upsert appends once, replaces in place, and is idempotent', () => {

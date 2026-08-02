@@ -22,6 +22,8 @@ import { parseContractsWithShapes } from './parser.ts'
 type ShapeBook = {
   /** contract id → digest at the most recent parse. */
   shapes: Map<string, string>
+  /** contract id → raw declaration text at the most recent parse, alongside its digest. */
+  decls: Map<string, string>
   /**
    * contract id → the digest the room has heard: the shape at the baseline parse, or at
    * the most recent announcement about this contract. Entries for contracts that have
@@ -29,6 +31,11 @@ type ShapeBook = {
    * parse (an unreadable file, a raced delete) and returns unchanged look reshaped.
    */
   stated: Map<string, string>
+  /**
+   * contract id → the declaration text behind `stated`. The digest can only say THAT a
+   * shape moved; the text is what the member-level additive comparison reads.
+   */
+  statedDecls: Map<string, string>
   /** False until the first parse: nothing can have moved before there was a baseline. */
   baselined: boolean
 }
@@ -38,7 +45,7 @@ const books = new WeakMap<Store, ShapeBook>()
 function bookOf(store: Store): ShapeBook {
   let book = books.get(store)
   if (!book) {
-    book = { shapes: new Map(), stated: new Map(), baselined: false }
+    book = { shapes: new Map(), decls: new Map(), stated: new Map(), statedDecls: new Map(), baselined: false }
     books.set(store, book)
   }
   return book
@@ -47,6 +54,16 @@ function bookOf(store: Store): ShapeBook {
 /** The digest of this contract's own shape at the most recent parse; '' when unparsed. */
 export function contractShape(store: Store, contractId: string): string {
   return bookOf(store).shapes.get(contractId) ?? ''
+}
+
+/** This contract's declaration text at the most recent parse; '' when unparsed. */
+export function contractDeclaration(store: Store, contractId: string): string {
+  return bookOf(store).decls.get(contractId) ?? ''
+}
+
+/** The declaration text the room last heard for this contract; '' when never stated. */
+export function statedDeclaration(store: Store, contractId: string): string {
+  return bookOf(store).statedDecls.get(contractId) ?? ''
 }
 
 /**
@@ -68,8 +85,13 @@ export function shapeMoved(store: Store, contractId: string): boolean {
 export function markShapeStated(store: Store, contractId: string): void {
   const book = bookOf(store)
   const digest = book.shapes.get(contractId)
-  if (digest === undefined) book.stated.delete(contractId)
-  else book.stated.set(contractId, digest)
+  if (digest === undefined) {
+    book.stated.delete(contractId)
+    book.statedDecls.delete(contractId)
+  } else {
+    book.stated.set(contractId, digest)
+    book.statedDecls.set(contractId, book.decls.get(contractId) ?? '')
+  }
 }
 
 /**
@@ -80,7 +102,7 @@ export function markShapeStated(store: Store, contractId: string): void {
  * unless `proposed` — a proposal ahead of code is the handshake's whole point.
  */
 export function refreshContracts(store: Store, repoDir: string, tree: string[], now: number): Contract[] {
-  const { contracts: parsed, shapes } = parseContractsWithShapes(repoDir, tree)
+  const { contracts: parsed, shapes, declarations } = parseContractsWithShapes(repoDir, tree)
   const book = bookOf(store)
   // The first parse is the baseline: every shape it finds counts as already heard,
   // because the code around it was written against exactly those shapes. After that a
@@ -88,8 +110,12 @@ export function refreshContracts(store: Store, repoDir: string, tree: string[], 
   // change parsed now survives every later parse until something states it. A contract
   // absent from `stated` is a new declaration (including the second half of a rename,
   // whose old id simply disappeared) and reads as moved.
-  if (!book.baselined) book.stated = new Map(shapes)
+  if (!book.baselined) {
+    book.stated = new Map(shapes)
+    book.statedDecls = new Map(declarations)
+  }
   book.shapes = shapes
+  book.decls = declarations
   book.baselined = true
 
   const prev = store.state.contracts

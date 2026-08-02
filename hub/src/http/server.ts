@@ -15,7 +15,7 @@
 
 import http from 'node:http'
 import { Readable } from 'node:stream'
-import type { FastPathLatency } from '../types.ts'
+import type { FastPathLatency, LeaseMode } from '../types.ts'
 import type { TranscriptStore, TranscriptWriteBody, TranscriptWriter } from '../transcripts.ts'
 import type { PublicEnrolment } from '../clones.ts'
 import { resolveTiers, type ControlDeps } from './tiers.ts'
@@ -49,6 +49,13 @@ export type HubHealth = {
   model: { provider: 'anthropic' | 'openai_compat' | 'none'; keyOk: boolean | null }
   /** Reap outcome tallies since boot; 'nothing' is silent on the board, so this is its only trace. */
   reap: { landed: number; held: number; nothing: number; unfinished: number }
+  /**
+   * The lease enforcement mode (config.ts). Stated here for the same reason the build
+   * gate is: 'advisory' means a cross-clone overlap is allowed and adjudicated with
+   * denial reserved for evidence, and a reader of /healthz has no other way to tell
+   * that from a hub still denying every overlap pre-emptively ('strict').
+   */
+  leases: LeaseMode
 }
 
 export type OpsResponse = { ok: true; detail: string } | { ok: false; error: string }

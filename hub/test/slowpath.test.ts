@@ -265,6 +265,52 @@ test('adjudication caches by intent-pair hash; the second collision skips the mo
   assert.ok(!IMPERATIVE.test(message), `imperative tone in: ${message}`)
 })
 
+// The escalation ladder's arming step: the same verdict that answers the denial log
+// also lands on the holder's LIVE lease, on the overlap entry for the judged session —
+// 'incompatible' is what flips that session's next advisory edit to a deny (fastpath.ts).
+test("the verdict lands on the holder's live lease overlap entry; a released lease is a silent no-op", async () => {
+  const store = newStore()
+  const editor = addSession(store, 'sa', 'Maya', { prompt: 'refactor the cart api routes' })
+  const holder = addSession(store, 'sb', 'Dev', { prompt: 'add cart spinner states' })
+  const lease: ScopeLease = {
+    id: 'L-holder',
+    sessionId: holder.id,
+    humanId: 'dev',
+    taskId: null,
+    paths: ['src/cart.ts'],
+    status: 'held',
+    grantedAt: NOW,
+    expiresAt: NOW + 600_000,
+    intent: 'spinner states',
+    editCount: 2,
+    deferredEdits: [],
+  }
+  store.mutate('lease.create', { lease }, NOW)
+  // What an advisory allow records before the job is enqueued (fastpath.ts), for the
+  // judged session and for a bystander the verdict must not touch.
+  store.mutate('lease.overlap', { leaseId: 'L-holder', sessionId: editor.id, humanId: 'maya', at: NOW }, NOW)
+  store.mutate('lease.overlap', { leaseId: 'L-holder', sessionId: 'sc', humanId: 'eve', at: NOW }, NOW)
+
+  const fakeJson: AskJsonFn = async <T>(_args: AskArgs): Promise<T | null> => ({ verdict: 'incompatible' }) as T
+  const deps = makeDeps(store, { askJson: fakeJson })
+  await runAdjudication(deps, { sessionA: editor.id, sessionB: holder.id, path: 'src/cart.ts' })
+
+  const overlaps = store.state.leases['L-holder']?.overlaps ?? []
+  assert.equal(overlaps.find((o) => o.sessionId === editor.id)?.verdict, 'incompatible')
+  assert.equal(overlaps.find((o) => o.sessionId === 'sc')?.verdict, undefined, 'only the judged pair is marked')
+
+  // A released lease has nothing left to escalate: a verdict landing after the
+  // release is a silent no-op on the lease, never a throw.
+  addSession(store, 'sc', 'Eve', { prompt: 'polish the empty-cart state' })
+  store.mutate('lease.status', { leaseId: 'L-holder', status: 'released' }, NOW + 1)
+  await runAdjudication(deps, { sessionA: 'sc', sessionB: holder.id, path: 'src/cart.ts' })
+  assert.equal(
+    (store.state.leases['L-holder']?.overlaps ?? []).find((o) => o.sessionId === 'sc')?.verdict,
+    undefined,
+    'a verdict for a pair judged after the release marks nothing',
+  )
+})
+
 // ---- semantic sweep ----
 
 test('semantic sweep dedupes by intent-set hash and notifies both sessions', async () => {

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_GIT_MERGE_TIMEOUT_MS, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS } from './sync/git.ts'
+import type { LeaseMode } from './types.ts'
 
 /**
  * Load KEY=VALUE lines from an env file into process.env, without a dependency and
@@ -70,6 +71,24 @@ export type HubConfig = {
    * machineToken records, and `--no-legacy-upgrade` refuses the lot.
    */
   legacyCloneUpgrade: boolean
+  /**
+   * The escalation ladder (types.ts LeaseMode). 'advisory' is the default: three
+   * controlled trials showed pre-emptive file-level denial cost ~4x wall-clock and
+   * dollars and refused only work that merged cleanly under git, so a cross-clone
+   * overlap is allowed and adjudicated, and a deny needs evidence — an incompatible
+   * verdict or a recent merge conflict on the path. 'strict' (--leases strict /
+   * SWITCHBOARD_LEASES=strict) preserves pre-emptive denial. The startup banner
+   * states the active mode either way: a guarantee that can silently evaporate must
+   * be stated.
+   */
+  leases: LeaseMode
+  /**
+   * Auto-settle contract proposals whose only change is added OPTIONAL members
+   * (contracts/lifecycle.ts). On by default — the ceremony it removes was measured as
+   * pure turn burn — and `--auto-agree off` / SWITCHBOARD_AUTO_AGREE=off restores the
+   * full negotiation for teams that want every shape change windowed.
+   */
+  autoAgreeAdditive: boolean
 }
 
 /** The gate commands in run order — empty means neither --build nor --test was given. */
@@ -241,5 +260,10 @@ export function loadConfig(argv: string[]): HubConfig {
     // to enrol the first clone without anyone typing a key, and a hub that never wrote
     // one turned that documented path into a confusing refusal.
     legacyCloneUpgrade: !argv.includes('--no-legacy-upgrade') && process.env.SWITCHBOARD_NO_LEGACY_UPGRADE !== '1',
+    // 'strict' is the only value that opts in; anything else — including a typo — is
+    // the advisory default rather than a third mode. The banner states the resolved
+    // mode at every start, which is where a mistyped flag becomes visible.
+    leases: (flagValue(argv, '--leases') ?? process.env.SWITCHBOARD_LEASES) === 'strict' ? 'strict' : 'advisory',
+    autoAgreeAdditive: (flagValue(argv, '--auto-agree') ?? process.env.SWITCHBOARD_AUTO_AGREE ?? 'on') !== 'off',
   }
 }

@@ -9,6 +9,7 @@ import type { Store } from '../state.ts'
 import type {
   FastPathLatency,
   HookResponse,
+  LeaseMode,
   PostToolUseBody,
   ResumerResponse,
   ScopeLease,
@@ -16,7 +17,7 @@ import type {
   SessionStartBody,
   StopBody,
 } from '../types.ts'
-import { decidePreToolUse } from '../fastpath.ts'
+import { activeHeat, decidePreToolUse } from '../fastpath.ts'
 import { createLatencyWindow } from '../latency.ts'
 import { drainForSession, needsCompaction } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
@@ -57,6 +58,13 @@ export type HookDeps = {
    * and the progress tracker beside it. Either way it lives outside HubState.
    */
   resumers?: ResumerRegistry
+  /**
+   * The lease enforcement mode (config.ts `leases`), as a thunk like repoTree/liveTip.
+   * Absent means STRICT — the pre-ladder posture every fixture written before the
+   * ladder assumes — while the product default is advisory; index.ts always passes
+   * the configured mode, so the fallback is reachable only from tests that state none.
+   */
+  leases?: () => LeaseMode
 }
 
 // Platform stdin JSON for native http hooks (fields we consume).
@@ -90,16 +98,32 @@ function repoRelative(cwd: string | undefined, filePath: string | undefined): st
  * written the endpoint was unauthenticated too, so the roster went to anyone who could
  * reach the port.) The VIEWER's own id stays: the L1 guard needs it to tell its own
  * lease from a peer's (cli/src/l1.ts), and the viewer already has it.
+ *
+ * This snapshot is what the CLI's offline L1 tier and pre-commit L2 tier deny from,
+ * and those tiers are dumb on purpose: they compare a path against this map and never
+ * hold policy of their own, so enforcement policy lives hub-side alone. That is why
+ * the escalation ladder is applied HERE: in strict mode every active-lease path ships;
+ * in advisory mode only the currently ENFORCEABLE paths do — a lease carrying an
+ * 'incompatible' overlap verdict, or a path heat-escalated within HEAT_TTL_MS — and an
+ * unescalated lease is advisory data the tiers rightly never see.
  */
 function leaseSnapshot(
   store: Store,
   now: number,
   viewerSessionId: string,
+  mode: LeaseMode,
 ): NonNullable<HookResponse['leaseSnapshot']> {
   const out: NonNullable<HookResponse['leaseSnapshot']> = {}
   for (const lease of activeLeases(store.state, now)) {
     const holder = store.state.sessions[lease.sessionId]
+    // Scoped to the VIEWER: the fast path escalates per pair, and a snapshot that ships
+    // a lease armed against somebody else makes the offline tier deny an edit the hub
+    // itself allows — the exact false-denial class the ladder removes. Verified by repro:
+    // a third session's L1 denied on Maya's lease over a verdict that named only Dev.
+    const verdictEscalated =
+      lease.overlaps?.some((o) => o.verdict === 'incompatible' && o.sessionId === viewerSessionId) ?? false
     for (const p of lease.paths) {
+      if (mode === 'advisory' && !verdictEscalated && activeHeat(store.state, p, now) === undefined) continue
       out[p] = {
         ...(lease.sessionId === viewerSessionId ? { sessionId: lease.sessionId } : {}),
         humanName: holder?.humanName ?? lease.humanId,
@@ -160,6 +184,8 @@ export function createHookHandlers(deps: HookDeps) {
   const latency = createLatencyWindow()
   const progress = createProgressTracker()
   const resumers = deps.resumers ?? createResumerRegistry()
+  /** See HookDeps.leases: absent means strict, the pre-ladder fixture posture. */
+  const leaseMode = (): LeaseMode => deps.leases?.() ?? 'strict'
 
   /** Notices first, then operator prompt relays: undefined when both are empty. */
   function joinContext(drained: string | undefined, promptLines: string[]): string | undefined {
@@ -269,6 +295,7 @@ export function createHookHandlers(deps: HookDeps) {
         paths: rel ? [rel] : [],
         now: at,
         newId,
+        leases: leaseMode(),
       })
 
       if (result.decision !== 'allow' && result.blockedBy && rel) {
@@ -279,6 +306,20 @@ export function createHookHandlers(deps: HookDeps) {
         deps.enqueue({
           kind: 'adjudicate',
           payload: { sessionA: sessionId, sessionB: result.blockedBy, path: rel },
+        })
+      }
+      // Regardless of the decision: a deny for one path in the input can ride alongside a
+      // fresh overlap on another, and that pair still needs its adjudication.
+      if (result.overlapFirst && rel) {
+        // Advisory mode's first overlap of a (lease, session) pair: the same
+        // adjudication job a deny enqueues, from an edit that proceeded. Its verdict
+        // lands on the holder's lease (slowpath/adjudicate.ts), and 'incompatible'
+        // is what arms escalation for this session's next edit to the path.
+        deps.enqueue({
+          kind: 'adjudicate',
+          // The overlap's OWN path, not this edit's: on a multi-path input the deny that
+          // carried this overlapFirst names a different file.
+          payload: { sessionA: sessionId, sessionB: result.overlapFirst.holderSessionId, path: result.overlapFirst.path },
         })
       }
 
@@ -358,7 +399,7 @@ export function createHookHandlers(deps: HookDeps) {
         .join('\n\n')
       return {
         context: context || undefined,
-        leaseSnapshot: leaseSnapshot(store, at, session.id),
+        leaseSnapshot: leaseSnapshot(store, at, session.id, leaseMode()),
         ...(ownCall ? pullAdvice(deps, session.id) : {}),
         // The §Compatibility exchange states the new clone token exactly once, here.
         ...(auth?.enrolment ? { enrolment: auth.enrolment } : {}),
@@ -404,6 +445,23 @@ export function createHookHandlers(deps: HookDeps) {
           const base = { kind: 'finding' as const, severity: 'warn' as const, message, relatedPaths: paths, at }
           toSession(store, body.sessionId, { ...base, id: newId(), relatedSessionId: holder.id }, at)
           toSession(store, holder.id, { ...base, id: newId(), relatedSessionId: body.sessionId }, at)
+          // The ladder sees Bash collisions too: without this, a pair that only ever
+          // met through Bash sweeps stayed off the overlap ledger, so no adjudication
+          // ran and escalation could never arm — an advisory hub was blind to exactly
+          // the edits its gate is most nervous about. Same first-per-pair gating as
+          // the fast path's overlapFirst.
+          const firstForPair = !lease.overlaps?.some((o) => o.sessionId === body.sessionId)
+          store.mutate(
+            'lease.overlap',
+            { leaseId: lease.id, sessionId: body.sessionId, humanId: session.humanId, at },
+            at,
+          )
+          if (firstForPair && paths[0]) {
+            deps.enqueue({
+              kind: 'adjudicate',
+              payload: { sessionA: body.sessionId, sessionB: holder.id, path: paths[0] },
+            })
+          }
         }
       }
 
@@ -479,7 +537,7 @@ export function createHookHandlers(deps: HookDeps) {
           drainWithCompaction(body.sessionId),
           deliverPrompts(store, { sessionId: body.sessionId, hook: 'other', at }).contextLines,
         ),
-        leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
+        leaseSnapshot: leaseSnapshot(store, at, body.sessionId, leaseMode()),
         ...pullAdvice(deps, body.sessionId),
       }
     },
@@ -529,7 +587,7 @@ export function createHookHandlers(deps: HookDeps) {
       return {
         ...(delivery.stopBlockReason ? { stopBlockReason: delivery.stopBlockReason } : {}),
         context: joinContext(drainWithCompaction(body.sessionId), delivery.contextLines),
-        leaseSnapshot: leaseSnapshot(store, at, body.sessionId),
+        leaseSnapshot: leaseSnapshot(store, at, body.sessionId, leaseMode()),
         ...pullAdvice(deps, body.sessionId),
       }
     },

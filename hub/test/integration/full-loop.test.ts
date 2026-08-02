@@ -138,13 +138,16 @@ test('1. session-start registers A and B; the seed context carries board state; 
     buildGate: { configured: true, commands: 1 },
     model: { provider: 'none', keyOk: null },
     reap: { landed: 0, held: 0, nothing: 0, unfinished: 0 },
+    // The lease mode is stated for the same reason the gate is: whether overlaps are
+    // denied pre-emptively or on evidence is invisible until the first collision.
+    leases: 'advisory',
   })
 })
 
-// ---- 2. Lease + denial ----
+// ---- 2. Lease + the escalation ladder ----
 
-test('2. first edit silently grants a lease; a cross-session overlap is denied with the §16 facts', async () => {
-  // An open unassigned task exists so the denial can offer it (§3 Tier 1 facts).
+test('2. first edit silently grants a lease; an overlap denies under strict, and under advisory is allowed until evidence escalates it', async () => {
+  // An open unassigned task exists so the strict denial can offer it (§3 Tier 1 facts).
   // The clone token: /v1/tasks is a HubState writer and now takes the same credential
   // every other thing a checkout does takes (docs/AUTH.md).
   const created = await H.post(hub.baseUrl, '/v1/tasks', { title: 'Checkout flow polish', area: 'frontend' }, agentA.token)
@@ -159,8 +162,9 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
   assert.ok(leaseA, 'A holds a lease after the silent grant')
   assert.deepEqual(leaseA.paths, ['api/routes.ts'])
 
-  // B on the same file: deny carrying holder name, machine, the lease clock, intent,
-  // free siblings, and the open-task facts.
+  // THE STRICT RUNG, on the same booted hub: the pre-ladder deny, carrying holder
+  // name, machine, the lease clock, intent, free siblings, and the open-task facts.
+  hub.leaseMode.value = 'strict'
   const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
   assert.equal(denyB.status, 200)
   const out = denyB.json.hookSpecificOutput
@@ -180,6 +184,61 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
     /It states no end time for the work: it lapses at \d{2}:\d{2} if no further edit refreshes it, and a release can free api\/routes\.ts before then\./,
   )
   assert.equal(heldLease(agentA)?.deferredEdits.length, 0, 'a plain deny records no deferred edit')
+  const strictDenials = hub.store.state.denials.length
+  assert.ok(strictDenials >= 1, 'the strict deny is recorded for the false-denial measurement')
+
+  // THE ADVISORY RUNG — the mode this hub booted with: the same edit proceeds, and the
+  // overlap is recorded on the holder's lease instead of refused.
+  hub.leaseMode.value = 'advisory'
+  const allowB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  assert.equal(allowB.status, 200)
+  assert.equal(allowB.json.hookSpecificOutput?.permissionDecision, undefined, 'no evidence, no deny')
+  const overlap = heldLease(agentA)?.overlaps?.find((o) => o.sessionId === SESSION_B)
+  assert.ok(overlap, "the overlap landed on the holder's lease")
+  assert.equal(overlap.editCount, 1)
+  assert.equal(hub.store.state.denials.length, strictDenials, 'an allowed overlap writes no denial record')
+  // Both parties hear the facts once: B's copy rides this very response, A's queues.
+  assert.match(String(allowB.json.hookSpecificOutput?.additionalContext), /Maya's and Ansh's sessions are both editing api\/routes\.ts/)
+  assert.equal(pendingOf(agentA).filter((n) => /both editing/.test(n.message)).length, 1)
+
+  // A repeat edit refreshes the entry without re-notifying either side.
+  const repeatB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  assert.equal(repeatB.json.hookSpecificOutput?.permissionDecision, undefined)
+  assert.doesNotMatch(String(repeatB.json.hookSpecificOutput?.additionalContext ?? ''), /both editing/)
+  assert.equal(heldLease(agentA)?.overlaps?.find((o) => o.sessionId === SESSION_B)?.editCount, 2)
+  assert.equal(pendingOf(agentA).filter((n) => /both editing/.test(n.message)).length, 1)
+
+  // The first overlap enqueued adjudication; this harness runs provider 'none', so the
+  // model call deterministically resolves to null and no verdict lands on its own.
+  await hub.slowpath.idle()
+  assert.equal(heldLease(agentA)?.overlaps?.find((o) => o.sessionId === SESSION_B)?.verdict, undefined)
+
+  // Inject the verdict through the SAME WAL-logged mutation the live adjudicator uses
+  // (slowpath/adjudicate.ts 'lease.overlapVerdict'). With provider 'none' a verdict can
+  // enter this suite no other way, and injecting at the mutation exercises exactly the
+  // state transition production takes — faking the model would test the mock instead.
+  hub.store.mutate(
+    'lease.overlapVerdict',
+    { leaseId: leaseA.id, sessionId: SESSION_B, verdict: 'incompatible' },
+    Date.now(),
+  )
+
+  // The same edit now denies, citing its evidence, and the real denial bookkeeping
+  // fires: a record for the measurement and the §24 flash for the board.
+  const escalated = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const escalatedOut = escalated.json.hookSpecificOutput
+  assert.equal(escalatedOut.permissionDecision, 'deny')
+  const escalatedReason = String(escalatedOut.permissionDecisionReason)
+  assert.match(escalatedReason, /^api\/routes\.ts is held by Ansh's session on ansh-mbp\./)
+  assert.match(escalatedReason, /adjudicated incompatible/)
+  assert.match(escalatedReason, /stays with the holder's session until that lease releases/)
+  assert.equal(hub.store.state.denials.length, strictDenials + 1)
+  const record = hub.store.state.denials.at(-1)
+  assert.equal(record?.deniedSessionId, SESSION_B)
+  assert.equal(record?.holderSessionId, SESSION_A)
+  assert.equal(record?.path, 'api/routes.ts')
+  const flash = hub.store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied')
+  assert.ok(flash.some((n) => /adjudicated incompatible/.test(n.message)))
 
   // B on a different file: silent grant.
   const grantB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'ui/consumer.ts'), agentB.token)
@@ -274,7 +333,11 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
   }, agentA.token)
   assert.equal(postA.status, 200)
   assert.deepEqual(heldLease(agentA)?.commitRange, { from: sha, to: sha })
-  assert.equal(postA.json.leaseSnapshot?.['api/routes.ts']?.sessionId, SESSION_A)
+  // Advisory mode: the snapshot the offline L1/L2 tiers deny from ships only
+  // ENFORCEABLE paths, and this claim lease carries no incompatible verdict and no
+  // heat — so nothing ships, while the lease itself stays fully live hub-side.
+  assert.deepEqual(postA.json.leaseSnapshot, {})
+  assert.equal(heldLease(agentA)?.paths.includes('api/routes.ts'), true)
 
   const release = await H.callTool(await mcpFor(agentA), 'hub_release_scope', {
     taskDone: true,
@@ -594,6 +657,7 @@ test('9. teardown + WAL replay rebuilds rev, tasks, leases, contracts, notices, 
     machineTokens: live.machineTokens,
     notices: live.notices,
     sessions: live.sessions,
+    pathHeat: live.pathHeat,
   })
 
   await hub.close()
@@ -619,7 +683,11 @@ test('9. teardown + WAL replay rebuilds rev, tasks, leases, contracts, notices, 
   // trip drops. Normalizing both sides through JSON is the honest comparison.
   const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
   assert.deepEqual(j(fresh.state.tasks), j(snapshot.tasks))
+  // The leases carry the ladder's overlap ledger (scenario 2's entries and the
+  // injected verdict), so this equality is also the WAL-replay proof for
+  // 'lease.overlap' and 'lease.overlapVerdict'.
   assert.deepEqual(j(fresh.state.leases), j(snapshot.leases))
+  assert.deepEqual(j(fresh.state.pathHeat), j(snapshot.pathHeat))
   assert.deepEqual(j(fresh.state.contracts), j(snapshot.contracts))
   assert.deepEqual(j(fresh.state.machineTokens), j(snapshot.machineTokens))
   assert.deepEqual(j(fresh.state.notices), j(snapshot.notices))

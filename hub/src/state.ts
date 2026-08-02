@@ -22,6 +22,7 @@ import type {
   TeamMemberProfile,
   WalEntry,
 } from './types.ts'
+import { HEAT_TTL_MS } from './types.ts'
 import type { SessionKeyBinding } from './identity.ts'
 import type { Wal } from './wal.ts'
 
@@ -52,6 +53,7 @@ export function emptyState(repo: HubState['repo']): HubState {
     buildStatus: 'unknown',
     hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
     denials: [],
+    pathHeat: {},
     machineTokens: {},
     caches: { adjudication: {}, semantic: {}, integration: {} },
   }
@@ -173,8 +175,44 @@ const mutators = {
     l.humanId = p.humanId
   },
 
+  // Advisory-mode overlap bookkeeping (the escalation ladder). Record-or-refresh one
+  // overlapper on a lease: the timestamp rides the payload, so replay lands on the
+  // same firstAt/lastAt without a clock. An unknown lease is a silent no-op — the
+  // lease may have been pruned by the time an old WAL replays this line.
+  'lease.overlap': (s: HubState, p: { leaseId: string; sessionId: string; humanId: string; at: number }) => {
+    const l = s.leases[p.leaseId]
+    if (!l) return
+    const overlaps = (l.overlaps ??= []) // leases written before the ladder carry no array
+    const existing = overlaps.find((o) => o.sessionId === p.sessionId)
+    if (existing) {
+      existing.lastAt = p.at
+      existing.editCount += 1
+      return
+    }
+    overlaps.push({ sessionId: p.sessionId, humanId: p.humanId, firstAt: p.at, lastAt: p.at, editCount: 1 })
+  },
+  // The adjudicator's verdict, attached to the overlap entry for the judged session.
+  // Unknown lease or session = silent no-op: the pair may have been judged after the
+  // lease released, and replay must never throw.
+  'lease.overlapVerdict': (s: HubState, p: { leaseId: string; sessionId: string; verdict: AdjudicationVerdict }) => {
+    const entry = s.leases[p.leaseId]?.overlaps?.find((o) => o.sessionId === p.sessionId)
+    if (entry) entry.verdict = p.verdict
+  },
+
   'lease.prune': (s: HubState, p: { leaseIds: string[] }) => {
     for (const id of p.leaseIds) delete s.leases[id]
+  },
+
+  // Last merge-CONFLICT time per path (sync/engine.ts). Newest wins; the fast path
+  // reads it against HEAT_TTL_MS, so a stale entry lapses by comparison, not by sweep.
+  'path.heat': (s: HubState, p: { path: string; at: number }) => {
+    // Each write sweeps entries the TTL has already lapsed, against the PAYLOAD's clock —
+    // deterministic under replay, and it bounds the map at "paths conflicted within one
+    // TTL of the last conflict" instead of one entry per conflicted path forever.
+    for (const [path, at] of Object.entries(s.pathHeat)) {
+      if (at + HEAT_TTL_MS <= p.at) delete s.pathHeat[path]
+    }
+    s.pathHeat[p.path] = p.at
   },
 
   'task.create': (s: HubState, p: { task: Task }) => {

@@ -10,7 +10,7 @@ import { Store, emptyState } from '../src/state.ts'
 import type { Contract, ScopeLease, Session, Task } from '../src/types.ts'
 import { drainForSession, pendingFor } from '../src/notices.ts'
 import { claimTask } from '../src/tasks.ts'
-import { parseContracts } from '../src/contracts/parser.ts'
+import { parseContracts, shapeMembers } from '../src/contracts/parser.ts'
 import { contractsTouchedBy, refreshContracts, shapeMoved } from '../src/contracts/registry.ts'
 import {
   DEFAULT_SETTLE_SECONDS,
@@ -789,7 +789,13 @@ function changedIn(store: Store, files: string[]): string[] {
 }
 
 /** A lease grant over `paths`, the moment §12 drift and fold-back run. */
-function grantLease(store: Store, id: string, paths: string[], at: number): ScopeLease {
+function grantLease(
+  store: Store,
+  id: string,
+  paths: string[],
+  at: number,
+  options?: { autoAgreeAdditive?: boolean },
+): ScopeLease {
   const lease: ScopeLease = {
     id,
     sessionId: 'sess-a',
@@ -804,7 +810,7 @@ function grantLease(store: Store, id: string, paths: string[], at: number): Scop
     deferredEdits: [],
   }
   store.mutate('lease.create', { lease }, at)
-  onDefinerLeaseGranted(store, { lease, now: at, newId: idFactory(`d-${id}`) })
+  onDefinerLeaseGranted(store, { lease, options, now: at, newId: idFactory(`d-${id}`) })
   return lease
 }
 
@@ -977,4 +983,178 @@ test('drift: a lease that grows paths does not restate what it already stated', 
   })
   assert.deepEqual(announcedSince(store, mark).changed, ['PriceBreakdown'])
   writeShapeFile(PRICING, SHAPE_FILES[PRICING] as string)
+})
+
+// ---- auto-agree: additive changes ----
+//
+// Measured: contract traffic was 59% of all notices on a three-type repo, much of it
+// proposal round trips for changes that could break nobody. An addition where every
+// old member is untouched and every new member is optional settles in one step;
+// everything else — required additions, removals, retypes, declarations the member
+// split declines — keeps today's ceremony.
+
+test('parser: shapeMembers splits plain object shapes and declines exotic ones', () => {
+  const m = shapeMembers('export type A = { a: string; b?: number\n  cb: (x: string) => void }')
+  assert.ok(m)
+  assert.deepEqual([...m.keys()], ['a', 'b', 'cb'])
+  assert.equal(m.get('a')!.optional, false)
+  assert.equal(m.get('b')!.optional, true)
+  assert.equal(shapeMembers('export type U = { a: string } | { b: string }'), null)
+  assert.equal(shapeMembers('export type G<T> = { value: T }'), null)
+  assert.equal(shapeMembers('export interface E extends Base { a: string }'), null)
+  assert.equal(shapeMembers('export type M = { [K in keyof T]: string }'), null)
+  assert.equal(shapeMembers('export async function POST(req: Request) { return null }'), null)
+  assert.equal(shapeMembers(''), null)
+})
+
+test('additive: an added optional member auto-agrees in one step with one consumer notice', () => {
+  const store = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  giftNote?: string\n}'))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  assert.deepEqual(changedIn(store, [TYPES_FILE]), ['type:CartItem'])
+
+  const mark = noticeMark(store)
+  grantLease(store, 'L-optional', [TYPES_FILE], T0 + 120_000)
+  // One statement of fact; no proposal opens anywhere.
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: ['CartItem'] })
+
+  const c = contract(store, 'type:CartItem')
+  assert.equal(c.lifecycle, 'agreed')
+  assert.equal(c.version, 2)
+  assert.equal(c.lastChangedBy, 'sess-a')
+  assert.equal(c.settlesAt, undefined, 'no settling window opened')
+
+  // Exactly one notice reaches each consumer session, and it is the statement.
+  // (Carol counts: type consumers are importers of the defining FILE, the parser's
+  // documented over-approximation, and src/ui/cart.tsx imports src/types.ts.)
+  for (const sid of ['sess-b', 'sess-c']) {
+    const notices = pendingFor(store.state, sid).filter((n) => n.contractName === 'CartItem')
+    assert.equal(notices.length, 1, `${sid} hears the statement once`)
+    assert.equal(notices[0]!.kind, 'contract_changed')
+    assert.match(notices[0]!.message, /auto-agreed as additive/)
+    assert.match(notices[0]!.message, /giftNote/)
+  }
+  // The editor authored the change; no copy is queued back at it.
+  assert.equal(pendingFor(store.state, 'sess-a').filter((n) => n.contractName === 'CartItem').length, 0)
+
+  // The 1s sweep finds no open proposal; the normal §10.5 landing path still runs.
+  assert.deepEqual(settleSweep(store, T0 + 121_000, idFactory('s')), [])
+  const flipped = markImplemented(store, ['CartItem'], T0 + 130_000, idFactory('m'))
+  assert.equal(flipped.length, 1)
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'implemented')
+})
+
+test('additive: an added REQUIRED member keeps the ceremony', () => {
+  const store = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  giftNote: string\n}'))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  const mark = noticeMark(store)
+  grantLease(store, 'L-required', [TYPES_FILE], T0 + 120_000)
+  // Readers tolerate a required addition; a constructor of the value does not.
+  // Conservatively, this is not auto-agreed.
+  assert.deepEqual(announcedSince(store, mark), { proposed: ['CartItem'], changed: ['CartItem'] })
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'proposed')
+})
+
+test('additive: a removed or retyped member keeps the ceremony', () => {
+  const removed = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n', ''))
+  refreshContracts(removed, shapeDir, shapeTree, T0 + 60_000)
+  let mark = noticeMark(removed)
+  grantLease(removed, 'L-removed', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(removed, mark).proposed, ['CartItem'])
+  assert.equal(contract(removed, 'type:CartItem').lifecycle, 'proposed')
+
+  const retyped = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number', '  qty: string'))
+  refreshContracts(retyped, shapeDir, shapeTree, T0 + 60_000)
+  mark = noticeMark(retyped)
+  grantLease(retyped, 'L-retyped', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(retyped, mark).proposed, ['CartItem'])
+  assert.equal(contract(retyped, 'type:CartItem').lifecycle, 'proposed')
+})
+
+test('additive: a declaration the member split declines keeps the ceremony', () => {
+  const store = shapeStore()
+  // The same members plus an optional one, but written as an intersection: the shape
+  // is no longer literally its member list, so the split declines and nothing is
+  // auto-agreed on low confidence.
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', "  qty: number\n} & { giftNote?: string }"))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  const mark = noticeMark(store)
+  grantLease(store, 'L-exotic', [TYPES_FILE], T0 + 120_000)
+  assert.deepEqual(announcedSince(store, mark).proposed, ['CartItem'])
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'proposed')
+})
+
+test('additive: autoAgreeAdditive false keeps the ceremony for an optional addition', () => {
+  const store = shapeStore()
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', '  qty: number\n  giftNote?: string\n}'))
+  refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
+  const mark = noticeMark(store)
+  grantLease(store, 'L-strict', [TYPES_FILE], T0 + 120_000, { autoAgreeAdditive: false })
+  assert.deepEqual(announcedSince(store, mark), { proposed: ['CartItem'], changed: ['CartItem'] })
+  assert.equal(contract(store, 'type:CartItem').lifecycle, 'proposed')
+})
+
+test('additive: an agreed-but-unimplemented negotiation is never auto-settled over', () => {
+  // The hazard: disk still shows v1, the parties have AGREED a retype (v2) that nobody
+  // has landed yet, and a third session proposes something additive relative to DISK.
+  // Auto-settling that proposal would erase the negotiated retype with a notice claiming
+  // every prior member is unchanged — false relative to the agreement. Implementation is
+  // what closes the disk gap; until then the ceremony stands.
+  const store = seededStore()
+  const t = T0
+  proposeContract(store, { sessionId: 'sess-a', kind: 'type', name: 'CartItem', shape: '{ id: number; qty: number }', now: t, newId: idFactory('q') })
+  respondContract(store, { sessionId: 'sess-b', contractName: 'CartItem', response: 'accept', now: t + 1, newId: idFactory('r') })
+  // Agreement lands when the settling window lapses, not on the response itself.
+  settleSweep(store, t + DEFAULT_SETTLE_SECONDS * 1000 + 2000, idFactory('w'))
+  const agreed = Object.values(store.state.contracts).find((c) => c.name === 'CartItem')
+  assert.equal(agreed?.lifecycle, 'agreed')
+  const negotiated = agreed!.proposedShape
+
+  const again = proposeContract(store, {
+    sessionId: 'sess-b',
+    kind: 'type',
+    name: 'CartItem',
+    shape: '{ id: string; qty: number; note?: string }',
+    now: t + 2,
+    newId: idFactory('s'),
+  })
+  assert.equal(again.lifecycle, 'proposed', 'the ceremony runs — no auto-settle over an agreement')
+  const after = Object.values(store.state.contracts).find((c) => c.name === 'CartItem')
+  assert.notEqual(after?.lifecycle, 'agreed', 'the negotiation is visibly reopened, not silently kept')
+  assert.ok(negotiated, 'the agreed shape existed to protect')
+})
+
+test('additive: an explicit additive proposal settles in the moment it opens', () => {
+  const store = shapeStore()
+  const t1 = T0 + 60_000
+  const mark = noticeMark(store)
+  const c = proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'type',
+    name: 'CartItem',
+    shape: 'type CartItem = { productId: string; qty: number; giftNote?: string }',
+    now: t1,
+    newId: idFactory('p'),
+  })
+  assert.equal(c.lifecycle, 'agreed')
+  assert.equal(c.version, 2)
+  assert.deepEqual(announcedSince(store, mark), { proposed: [], changed: ['CartItem'] })
+  const bNotices = pendingFor(store.state, 'sess-b').filter((n) => n.contractName === 'CartItem')
+  assert.equal(bNotices.length, 1)
+  assert.match(bNotices[0]!.message, /auto-agreed as additive/)
+
+  // A proposal that reshapes an existing member still opens today's ceremony.
+  const c2 = proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'type',
+    name: 'CartItem',
+    shape: 'type CartItem = { productId: string; qty: string; giftNote?: string }',
+    now: t1 + 1000,
+    newId: idFactory('q'),
+  })
+  assert.equal(c2.lifecycle, 'proposed')
+  assert.equal(c2.version, 3)
 })

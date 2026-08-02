@@ -65,6 +65,59 @@ export function denialReason(args: {
   return parts.join(' ')
 }
 
+/**
+ * Advisory-mode escalated denial (the escalation ladder): the deny that needs evidence,
+ * and cites it. 'verdict' means the adjudicator judged this exact pair of intents
+ * incompatible; 'heat' means a merge onto the live branch conflicted on this path
+ * recently (HubState.pathHeat). Either way the message states the observed fact, never
+ * a policy — trials showed an evidence-free deny refused only work that merged cleanly.
+ */
+export function escalatedDenialReason(args: {
+  path: string
+  holder: Session
+  lease: ScopeLease
+  evidence: { kind: 'verdict' } | { kind: 'heat'; conflictAt: number; liveBranch: string }
+}): string {
+  const { path, holder, lease, evidence } = args
+  const parts = [`${path} is held by ${holder.humanName}'s session on ${holder.machine}.`]
+  parts.push(
+    evidence.kind === 'verdict'
+      ? `The recorded intents of the two sessions were adjudicated incompatible, so the path stays with the holder's session until that lease releases.`
+      : `A merge onto ${evidence.liveBranch} conflicted on ${path} at ${clock(evidence.conflictAt)}, so the path stays with the holder's session while that conflict is recent.`,
+  )
+  if (lease.intent) parts.push(`Recorded intent for that lease: ${lease.intent}.`)
+  parts.push(...ttlFacts(lease, path))
+  return parts.join(' ')
+}
+
+/** The dashboard flash line for the same denial (§24): one sentence, evidence named. */
+export function escalatedDenialLine(args: {
+  denied: Session
+  holder: Session
+  path: string
+  evidence: 'verdict' | 'heat'
+}): string {
+  const { denied, holder, path, evidence } = args
+  const why =
+    evidence === 'verdict'
+      ? 'the recorded intents were adjudicated incompatible'
+      : 'a recent merge conflict on the path is recorded'
+  return `Denied: ${denied.humanName}'s edit to ${path} — leased by ${holder.humanName}'s session; ${why}.`
+}
+
+/**
+ * Advisory mode's first-overlap notice, queued once to each party. The overlap is a
+ * fact, not a fault: separate clones are separate working trees, so nothing is being
+ * overwritten — the lease protects the MERGE, and the merge is build-gated.
+ */
+export function overlapAllowed(args: { editor: Session; holder: Session; path: string }): string {
+  const { editor, holder, path } = args
+  // Only facts that hold on EVERY hub: an ungated hub merges unverified (its banner says
+  // so), and provider 'none' never adjudicates — promising either here would state a
+  // guarantee this hub may not be providing.
+  return `${editor.humanName}'s and ${holder.humanName}'s sessions are both editing ${path}. Each session's work lands on its own branch; the merge is where the two meet.`
+}
+
 export function deferReason(args: {
   path: string
   holder: Session

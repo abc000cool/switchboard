@@ -282,8 +282,10 @@ async function start(): Promise<void> {
     repoTree: () => repoTree,
     liveTip: () => liveTip,
     enqueue: slowpath.enqueue,
-    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    onLeaseActivity: ({ lease, now: at }) =>
+      onDefinerLeaseGranted(store, { lease, now: at, newId, options: { autoAgreeAdditive: config.autoAgreeAdditive } }),
     identity: sessionIdentity,
+    leases: () => config.leases,
   })
 
   const mcp = createMcp({
@@ -301,7 +303,9 @@ async function start(): Promise<void> {
     performSync: doSync,
     performRevert: doRevert,
     resyncSummary,
-    onLeaseActivity: ({ lease, now: at }) => onDefinerLeaseGranted(store, { lease, now: at, newId }),
+    contractOptions: { autoAgreeAdditive: config.autoAgreeAdditive },
+    onLeaseActivity: ({ lease, now: at }) =>
+      onDefinerLeaseGranted(store, { lease, now: at, newId, options: { autoAgreeAdditive: config.autoAgreeAdditive } }),
     boardSnapshot: () => ({
       rev: store.state.rev,
       // Same redaction as the SSE stream: `repo.remote` is a push credential in the
@@ -380,6 +384,7 @@ async function start(): Promise<void> {
       // token. Whether the guarantee is on is the fact a reader needs.
       buildGate: { configured: gate.length > 0, commands: gate.length },
       model: { provider: providerLabel() === 'none' ? 'none' : providerLabel().startsWith('Anthropic') ? 'anthropic' : 'openai_compat', keyOk: modelKeyOk },
+      leases: config.leases,
       // Outcome counts, not session ids: 'nothing' is silent on the board by design, so
       // without a counter "the reaper checked and found nothing stranded" and "the reaper
       // never ran" read identically from outside — which is exactly how a correct reap
@@ -578,6 +583,13 @@ async function start(): Promise<void> {
         ? `[hub] build gate: ${gate.join(' && ')} — run in the hub clone at every sync point; a merge that fails it is held with its author`
         : `[hub] build gate: none — neither --build nor --test was given, so every merge lands on ${config.liveBranch} unverified and the build status reads unknown rather than passing`,
     )
+    // Same honesty discipline as the gate line: a guarantee that can silently evaporate
+    // must be stated, so the active lease mode is one factual line at every start.
+    console.log(
+      config.leases === 'strict'
+        ? '[hub] leases: strict — a cross-clone edit to a leased path is denied pre-emptively while the lease is held'
+        : '[hub] leases: advisory — a cross-clone overlap is allowed and adjudicated; an edit is denied only on recorded evidence (an incompatible verdict, or a merge conflict on the path within the last 30 minutes)',
+    )
     const joinHost = lanAddresses()[0] ?? '<this-host>'
     console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
     // The join key is not printed with the board URL on purpose: the board key is meant
@@ -724,7 +736,7 @@ if (cmd === 'start') {
   process.exit(joinKeyCommand(process.argv.slice(3)))
 } else {
   const self = selfInvocation()
-  console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--data-dir <dir>] [--no-legacy-upgrade]`)
+  console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`)
   console.log(`       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
   console.log(`       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`)
   process.exit(cmd ? 1 : 0)
