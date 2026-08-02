@@ -92,6 +92,13 @@ export type Reaper = {
   /** Test seam: resolves when no reap is in flight. Never rejects. */
   settled: () => Promise<void>
   outcomeOf: (sessionId: string) => ReapOutcome | undefined
+  /**
+   * Lifetime outcome tallies, for /healthz. 'nothing' is deliberately silent on the
+   * board — most sessions end clean — which left no way to tell "checked, nothing
+   * stranded" from "never ran" from outside the process, and a correct reap was
+   * misdiagnosed as the reaper failing on exactly that ambiguity.
+   */
+  counts: () => Record<ReapOutcome, number>
 }
 
 /** A gone session's stranded commits reached the live branch. */
@@ -108,6 +115,15 @@ function reapLanded(args: {
     `${session.humanName}'s session on ${session.machine} is gone with its scope never released, so the hub ran the sync it did not run for itself. ` +
     `The build gate was green on ${branch} and ${files.length} file${files.length === 1 ? '' : 's'} ` +
     `(${head}${files.length > 6 ? ', …' : ''}) are on ${liveBranch} at ${args.sha.slice(0, 8)}.`
+  )
+}
+
+/** The abandoned branch and live disagree about named files: nothing landed, nothing lost. */
+function reapHeldConflict(args: { session: Session; branch: string; liveBranch: string; files: string[] }): string {
+  const { session, branch, liveBranch, files } = args
+  return (
+    `${session.humanName}'s session on ${session.machine} is gone with commits on ${branch} that are not on ${liveBranch}, ` +
+    `and the two branches hold different changes to ${files.join(', ')}. Nothing landed: ${liveBranch} is unchanged and the work remains on ${branch}.`
   )
 }
 
@@ -164,6 +180,7 @@ export function createReaper(deps: ReapDeps): Reaper {
   // comes back 'noop' whether or not anything in this process remembers landing it.
   const attempts = new Map<string, { count: number; nextAt: number }>()
   const settledOutcome = new Map<string, ReapOutcome>()
+  const tallies: Record<ReapOutcome, number> = { landed: 0, held: 0, nothing: 0, unfinished: 0 }
   let inFlight: string | null = null
   let running: Promise<void> = Promise.resolve()
 
@@ -183,11 +200,13 @@ export function createReaper(deps: ReapDeps): Reaper {
       // state. A line here would put a departure notice on the board for every session
       // that finished cleanly, which is most of them.
       settledOutcome.set(session.id, 'nothing')
+      tallies.nothing += 1
       return
     }
 
     if (result.result === 'green') {
       settledOutcome.set(session.id, 'landed')
+      tallies.landed += 1
       const event = deps.store.state.syncLog.at(-1)
       const files = event && event.sha === result.sha ? event.files : []
       const message = reapLanded({ session, branch, liveBranch, sha: result.sha, files })
@@ -211,9 +230,16 @@ export function createReaper(deps: ReapDeps): Reaper {
       return
     }
 
-    if (result.result === 'red') {
+    if (result.result === 'red' || result.result === 'conflict') {
+      // Both are verdicts about the BRANCH — a failing gate, or history that disagrees
+      // with live — so both are terminal: re-running the merge cannot change either, and
+      // a retry loop against a dead branch is its own outage.
       settledOutcome.set(session.id, 'held')
-      const message = reapHeldRed({ session, branch, liveBranch, output: result.output ?? '' })
+      tallies.held += 1
+      const message =
+        result.result === 'conflict'
+          ? reapHeldConflict({ session, branch, liveBranch, files: result.files })
+          : reapHeldRed({ session, branch, liveBranch, output: result.output ?? '' })
       // Nobody is watching this branch — the author's session ended. Without a room
       // broadcast a red reap would be a silent decision not to merge someone's work,
       // which is the failure mode the whole plane is meant to make impossible.
@@ -254,6 +280,7 @@ export function createReaper(deps: ReapDeps): Reaper {
       return
     }
     settledOutcome.set(session.id, 'unfinished')
+    tallies.unfinished += 1
     const message = reapUnfinished({
       session,
       branch,
@@ -341,5 +368,6 @@ export function createReaper(deps: ReapDeps): Reaper {
     isReaping: (sessionId: string) => inFlight === sessionId,
     settled: () => running,
     outcomeOf: (sessionId: string) => settledOutcome.get(sessionId),
+    counts: () => ({ ...tallies }),
   }
 }

@@ -119,6 +119,16 @@ export function syncNoopLine(): string {
   return `The task-boundary sync found no new commits to merge.`
 }
 
+/**
+ * A conflict is a fact about the work, stated as one: which files, that nothing landed,
+ * and that the branch still holds everything. The remedy (resync, then release again) is
+ * in CLAUDE.md's standing guidance — this line's job is only to make the situation
+ * unmistakable, where the raw git text it replaced read as a hub failure.
+ */
+export function syncConflictLine(liveBranch: string, files: string[]): string {
+  return `The task-boundary sync did not merge: the session branch and ${liveBranch} hold different changes to ${files.join(', ')}. ${liveBranch} is unchanged; every commit remains on the session branch.`
+}
+
 export function syncErrorLine(reason: string): string {
   return `The task-boundary sync did not complete: ${reason}.`
 }

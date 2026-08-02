@@ -109,7 +109,7 @@ const revertCalls: { taskId: string; invoker: string; reason: string }[] = []
 let nextRevertOutcome: { result: string; reason?: string } | null = null
 // The fake honors the real engine contract: typed results, and on green the ENGINE
 // releases the lease and drains deferred edits (sync/engine.ts does this in prod).
-let nextSyncOutcome: 'green' | 'red' = 'green'
+let nextSyncOutcome: 'green' | 'red' | 'conflict' = 'green'
 const fakeBoard = {
   openTasks: [{ id: 'T-02', title: 'Cart UI' }],
   sessions: [{ human: 'Ansh', machine: 'mba', intent: 'cart api', status: 'active' }],
@@ -140,6 +140,7 @@ const deps: McpDeps = {
   performSync: async (args) => {
     syncCalls.push(args)
     if (nextSyncOutcome === 'red') return { result: 'red' }
+    if (nextSyncOutcome === 'conflict') return { result: 'conflict', files: ['src/api/pricing.ts'] }
     const lease = Object.values(store.state.leases).find(
       (l) => l.sessionId === args.sessionId && l.status === 'held',
     )
@@ -405,6 +406,65 @@ test('hub_release_scope with a red gate retains the lease and reports the held m
   const text = (result.content as { type: string; text: string }[]).map((c) => c.text).join('\n')
   assert.match(text, /remains held/)
   assert.doesNotMatch(text, /\byou\b/i)
+})
+
+test('hub_release_scope on a conflict keeps freedPaths empty and states the files, not a hub error', async () => {
+  // The trial's contradiction: released:false alongside four "freedPaths" and a raw-git
+  // 'error', which the agent burned its run reconciling. A conflict is a fact about the
+  // branch, the retained paths are not freed paths, and the reply must not disagree with
+  // itself.
+  const T_C = 'T-CONFLICT'
+  createTask(store, { id: T_C, title: 'Conflicting work', area: 'backend', suggestedPaths: [] }, clockNow)
+  store.mutate('task.update', { taskId: T_C, patch: { status: 'in_progress', claimedBy: SESS_A } }, clockNow)
+  store.mutate('session.task', { sessionId: SESS_A, taskId: T_C }, clockNow)
+  store.mutate(
+    'lease.create',
+    {
+      lease: {
+        id: 'lease-conflict',
+        sessionId: SESS_A,
+        humanId: 'ansh',
+        taskId: T_C,
+        paths: ['src/api/pricing.ts'],
+        status: 'held',
+        grantedAt: clockNow,
+        expiresAt: clockNow + 600_000,
+        intent: 'conflicting work',
+        editCount: 1,
+        deferredEdits: [],
+      },
+    },
+    clockNow,
+  )
+
+  nextSyncOutcome = 'conflict'
+  const result = await client.callTool({
+    name: 'hub_release_scope',
+    arguments: { taskDone: true, summary: 'attempt' },
+  })
+  nextSyncOutcome = 'green'
+
+  const structured = result.structuredContent as {
+    released: boolean
+    freedPaths: string[]
+    syncResult: string
+  }
+  assert.equal(structured.released, false)
+  assert.deepEqual(structured.freedPaths, [], 'paths a retained lease still holds are not freed paths')
+  assert.equal(structured.syncResult, 'conflict')
+  assert.equal(store.state.leases['lease-conflict']?.status, 'held')
+
+  const text = (result.content as { type: string; text: string }[]).map((c) => c.text).join('\n')
+  assert.match(text, /different changes to src\/api\/pricing\.ts/, 'the disagreeing file is named')
+  assert.match(text, /every commit remains on the session branch/i)
+  assert.doesNotMatch(text, /Auto-merging|CONFLICT \(/, 'no raw git text in an agent-facing reply')
+  assert.doesNotMatch(text, /\byou\b/i)
+
+  // This suite shares one store in order: put SESS_A back on T-RED with its lease, the
+  // exact state the claim-refusal test below starts from.
+  store.mutate('lease.status', { leaseId: 'lease-conflict', status: 'released' }, clockNow)
+  store.mutate('task.update', { taskId: T_C, patch: { status: 'done' } }, clockNow)
+  store.mutate('session.task', { sessionId: SESS_A, taskId: 'T-RED' }, clockNow)
 })
 
 test('hub_request_help routes to the holder of the lease the caller is deferred behind', async () => {
