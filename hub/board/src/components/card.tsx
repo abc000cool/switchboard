@@ -28,7 +28,17 @@ import {
   type BoardSnapshot,
 } from '../model.ts'
 import { CONTROL_HINT, type OperatorTier } from '../session.ts'
-import { denialsForSession, denialsOnPath } from '../readouts.ts'
+import {
+  denialsForSession,
+  denialsOnPath,
+  overlapStatement,
+  overlapVerdictStatement,
+  overlapsAsEditor,
+  overlapsForHolder,
+  overlapsOnLease,
+  type OverlapReadout,
+  type OverlapViewpoint,
+} from '../readouts.ts'
 import { placeCard } from '../labels.ts'
 
 /**
@@ -243,6 +253,41 @@ function DenialBlock({ snapshot, sessionId }: { snapshot: BoardSnapshot; session
 }
 
 /**
+ * One overlap ledger entry as a stated fact (readouts.ts builds the words): who else is
+ * editing, how much, and the adjudicator's verdict when one is recorded. An overlap
+ * with no verdict is stated as an overlap and nothing more — whether an adjudication
+ * ever arrives depends on this hub having a model, which the board does not know.
+ */
+function OverlapLine({ o, view, nowSrv }: { o: OverlapReadout; view: OverlapViewpoint; nowSrv: number }) {
+  const verdict = overlapVerdictStatement(o, view)
+  return (
+    <div className={`card-note${o.verdict === 'incompatible' ? ' bad' : ''}`}>
+      {overlapStatement(o, view)} ({o.editCount} edit{o.editCount === 1 ? '' : 's'}, last{' '}
+      {fmtAgo(nowSrv - o.lastAt)} ago)
+      {verdict !== null && <div>{verdict}</div>}
+    </div>
+  )
+}
+
+/** The overlap ledger from both ends: on leases this session holds, and on leases of
+ *  others this session is recorded as editing under (the advisory ladder). */
+function OverlapBlock({ snapshot, sessionId, nowSrv }: { snapshot: BoardSnapshot; sessionId: string; nowSrv: number }) {
+  const held = overlapsForHolder(snapshot, sessionId, nowSrv)
+  const editing = overlapsAsEditor(snapshot, sessionId, nowSrv)
+  if (held.length === 0 && editing.length === 0) return null
+  return (
+    <>
+      {held.map((o) => (
+        <OverlapLine key={`h:${o.leaseId}:${o.otherSessionId}`} o={o} view="holder" nowSrv={nowSrv} />
+      ))}
+      {editing.map((o) => (
+        <OverlapLine key={`e:${o.leaseId}:${o.otherSessionId}`} o={o} view="editor" nowSrv={nowSrv} />
+      ))}
+    </>
+  )
+}
+
+/**
  * The session's facts and per-session controls. Rendered in two places: the hover card
  * (interactive=false, facts only) and the session drawer (interactive=true) — the drawer
  * replaced the pinned session card when the conversation pane arrived (MULTIPLAYER §§1–3).
@@ -292,6 +337,7 @@ export function SessionBody({
         {!s.sync.lastPullOk && <div>the last safe-point pull failed</div>}
       </div>
       <DenialBlock snapshot={snapshot} sessionId={sessionId} />
+      <OverlapBlock snapshot={snapshot} sessionId={sessionId} nowSrv={nowSrv} />
       {!compact && s.lastPrompt !== '' && <div className="card-quote">“{truncate(s.lastPrompt, 180)}”</div>}
       {paths.length > 0 ? (
         <>
@@ -470,6 +516,9 @@ function PathBody({
               {lease.deferredEdits.length} edit(s) queued behind this lease.
             </div>
           )}
+          {overlapsOnLease(snapshot, lease).map((o) => (
+            <OverlapLine key={o.otherSessionId} o={o} view="path" nowSrv={nowSrv} />
+          ))}
         </>
       ) : (
         <Row k="held" v="free — nobody is editing it (no live lease)" />

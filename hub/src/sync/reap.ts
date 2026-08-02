@@ -62,6 +62,17 @@ export const MAX_REAP_ATTEMPTS = 3
 export const REAP_RETRY_BASE_MS = 30_000
 export const REAP_RETRY_MAX_MS = 4 * 60_000
 /**
+ * How long a SessionEnd nudge waits before the sweep may act on it. The successor guard
+ * in sessionsAwaitingReap reads current state, so at a sweep tick that lands between a
+ * SessionEnd and its successor's SessionStart it sees a clone with no live session — and
+ * a one-shot `claude -p` loop ends a session and registers the next one a few seconds
+ * apart, with the 5s tick free to fire inside that gap. Measured by test rather than
+ * assumed: with no grace, the successor-race test in sync.test.ts started the reap on
+ * exactly that tick. Two sweep ticks give the successor a full tick to register; a
+ * session with no successor still lands in seconds instead of after REAP_AFTER_MS.
+ */
+export const NUDGE_GRACE_MS = 10_000
+/**
  * How long an exhausted round waits before the next one starts. 'unfinished' is a report
  * of where the work stands, not a decision to leave it there: the commits are intact on a
  * branch nobody is coming back to, so as long as the row survives retention the hub keeps
@@ -87,6 +98,17 @@ export type ReapDeps = {
 export type Reaper = {
   /** Non-blocking: picks at most one candidate and lets it run in the background. */
   sweep: (now: number) => void
+  /**
+   * Marks one session immediately eligible, minus a short grace (NUDGE_GRACE_MS): a
+   * clean SessionEnd is the platform stating the session is over, so its unmerged work
+   * need not wait out the REAP_AFTER_MS silence window (http/hooks.ts calls this via
+   * index.ts when config.landOnSessionEnd is on). The nudge skips that wait and changes
+   * nothing else — the same sessionsAwaitingReap checks (a live successor in the same
+   * clone inherits instead), the same single-flight, gate, ledger and outcome reporting
+   * run at the next sweep, so a nudge for a session that is not 'gone', has a live
+   * same-clone successor, or already carries a settled verdict does nothing.
+   */
+  nudge: (sessionId: string, at: number) => void
   /** True while this session's branch is mid-reap — its row must survive until the merge settles. */
   isReaping: (sessionId: string) => boolean
   /** Test seam: resolves when no reap is in flight. Never rejects. */
@@ -180,6 +202,13 @@ export function createReaper(deps: ReapDeps): Reaper {
   // comes back 'noop' whether or not anything in this process remembers landing it.
   const attempts = new Map<string, { count: number; nextAt: number }>()
   const settledOutcome = new Map<string, ReapOutcome>()
+  /**
+   * SessionEnd nudges: sessionId → when its grace lapses. Process-local like the two
+   * ledgers above and for the same reason — it is scheduling, not a fact about the
+   * repo: a hub restarted mid-grace falls back to the timed window for that session,
+   * which is the behavior every session had before nudges existed.
+   */
+  const nudges = new Map<string, number>()
   const tallies: Record<ReapOutcome, number> = { landed: 0, held: 0, nothing: 0, unfinished: 0 }
   let inFlight: string | null = null
   let running: Promise<void> = Promise.resolve()
@@ -333,6 +362,13 @@ export function createReaper(deps: ReapDeps): Reaper {
         attempts.delete(id)
         settledOutcome.delete(id)
       }
+      // A nudge follows the same rule: a revived session is live again, and its NEXT
+      // departure earns no acceleration from an end that no longer describes it.
+      for (const id of [...nudges.keys()]) {
+        const session = state.sessions[id]
+        if (session && session.status === 'gone') continue
+        nudges.delete(id)
+      }
       // One reap at a time. They serialise behind the git lock regardless; queueing
       // every candidate on every 5s tick would just build an unbounded backlog of
       // 22s gate runs against the one clone.
@@ -342,7 +378,14 @@ export function createReaper(deps: ReapDeps): Reaper {
       // a 22s gate against a branch that cannot change would be its own outage. Only
       // 'unfinished' is about the hub's own luck reaching origin, so it expires — the
       // scheduled time is when the next round starts.
-      const target = sessionsAwaitingReap(state, now).find((s) => {
+      // A nudge past its grace stands in for the REAP_AFTER_MS wait and for nothing
+      // else: sessionsAwaitingReap still applies every other check, so a nudged session
+      // whose clone started a successor is skipped exactly like an un-nudged one.
+      const nudgeLapsed = (id: string): boolean => {
+        const readyAt = nudges.get(id)
+        return readyAt !== undefined && now >= readyAt
+      }
+      const target = sessionsAwaitingReap(state, now, nudgeLapsed).find((s) => {
         const outcome = settledOutcome.get(s.id)
         if (outcome && outcome !== 'unfinished') return false
         const entry = attempts.get(s.id)
@@ -364,6 +407,22 @@ export function createReaper(deps: ReapDeps): Reaper {
         .finally(() => {
           inFlight = null
         })
+    },
+    nudge(sessionId: string, at: number): void {
+      // Every nudge in the same CLONE re-graces too. One-shot `claude -p` loops reuse
+      // one branch across sessions, and a predecessor's nudge otherwise outlives its
+      // grace while the successor runs — the first sweep tick after the successor ends,
+      // before the NEXT prompt registers, then reaps the shared branch mid-loop,
+      // carrying half-done work to live and returning the task to the pool. Confirmed
+      // by repro against real git fixtures. A clone's grace is measured from its LATEST
+      // SessionEnd, which is the only clock that means "the loop may be over".
+      const cloneId = deps.store.state.sessions[sessionId]?.cloneId
+      if (cloneId !== undefined) {
+        for (const id of nudges.keys()) {
+          if (deps.store.state.sessions[id]?.cloneId === cloneId) nudges.set(id, at + NUDGE_GRACE_MS)
+        }
+      }
+      nudges.set(sessionId, at + NUDGE_GRACE_MS)
     },
     isReaping: (sessionId: string) => inFlight === sessionId,
     settled: () => running,

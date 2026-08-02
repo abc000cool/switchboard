@@ -286,6 +286,13 @@ async function start(): Promise<void> {
       onDefinerLeaseGranted(store, { lease, now: at, newId, options: { autoAgreeAdditive: config.autoAgreeAdditive } }),
     identity: sessionIdentity,
     leases: () => config.leases,
+    // A clean SessionEnd accelerates the reap of that session's unmerged branch — the
+    // same gated, git-locked, ledgered reap the timed window drives from the sweep
+    // below, minus the REAP_AFTER_MS wait (sync/reap.ts). Off, the timed window is the
+    // only trigger, which is also what a crash-shaped departure gets in both settings.
+    ...(config.landOnSessionEnd
+      ? { nudgeReap: (sessionId: string, at: number) => reaper.nudge(sessionId, at) }
+      : {}),
   })
 
   const mcp = createMcp({

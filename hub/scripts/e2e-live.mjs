@@ -463,6 +463,16 @@ async function main() {
       '--data-dir', path.join(workspace, 'hub-data'),
       '--build', '',
       '--test', TEST_CMD,
+      // Strict on purpose: proof point 4 and the L1 assertions below are the pre-emptive
+      // deny, i.e. the ladder's strict rung, proven live; the advisory rung (allow,
+      // record on the holder's lease, escalate on evidence) is proven offline by
+      // full-loop scenario 2 (test/integration/full-loop.test.ts).
+      '--leases', 'strict',
+      // SessionEnd landing off: this script's release phase asserts the EXPLICIT taskDone
+      // path (agent releases, task flips done). With the default on, session A's clean end
+      // reaps the branch first and the later release is a truthful noop — a different rung,
+      // covered by sync.test.ts. One rung per harness.
+      '--land-on-session-end', 'off',
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
@@ -648,15 +658,17 @@ async function main() {
   ok('B could not change the leased file', !/t_id|t_double/.test(utilB), `exit ${runB.code}`, `${runB.jsonlPath} — look for the Edit tool_result`)
 
   // The two tiers are distinguishable by their own wording: the hub knows the holder's
-  // machine and intent, the local snapshot says so in as many words.
-  const hubDenial = firstMatch(runB.raw, /src\/util\.js is leased by [^"\\\n]*'s session on [^"\\\n]* until \d{1,2}:\d{2}/)
+  // machine and intent, the local snapshot says so in as many words. The pattern tracks
+  // messages.ts denialReason, whose clock line reads "lapses at HH:MM if no further edit
+  // refreshes it" — the a8479a7 rewording — rather than the old "until HH:MM".
+  const hubDenial = firstMatch(runB.raw, /src\/util\.js is leased by [^"\\\n]*'s session on [^"\\\n]+\. Recorded intent for that lease:/)
   ok(
     'the hub fast path (L0) refused B with the §16 facts',
     hubDenial.length > 0,
     hubDenial.slice(0, 120),
     `hub/src/messages.ts denialReason; the verbatim hook response is in ${runB.jsonlPath}`,
   )
-  const liveL1 = firstMatch(runB.raw, /src\/util\.js is leased by [^"\\\n]* until [^"\\\n]*\(local lease snapshot\)/)
+  const liveL1 = firstMatch(runB.raw, /src\/util\.js is leased by [^"\\\n]*lapses at [^"\\\n]*\(local lease snapshot\)/)
   if (liveL1) note(`B's run also carried the L1 tier's own refusal: ${liveL1.slice(0, 100)}`)
   const reroute = firstMatch(runB.raw, /(Currently unleased in the same directory|Open and unassigned)[^"\\\n]*/)
   ok(

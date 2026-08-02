@@ -58,6 +58,12 @@ export const SESSION_RETENTION_MS = 30 * 60_000
  *
  * It must also stay well under SESSION_RETENTION_MS, or the row would be pruned before
  * its branch was ever offered to git (sync.test.ts asserts both relations).
+ *
+ * A clean SessionEnd is not silence, though: it is the platform stating the session is
+ * over, so on a hub with landOnSessionEnd on, the SessionEnd hook nudges the reaper past
+ * this wait (sync/reap.ts). The timed window remains the backstop for every departure
+ * that arrives without a SessionEnd — a crash, a lost network, a killed process — and
+ * the whole story under --land-on-session-end off.
  */
 export const REAP_AFTER_MS = LEASE_TTL_MS
 
@@ -449,8 +455,17 @@ export function windDownSession(store: Store, session: Session, now: number, new
  * Whether a branch actually holds anything unmerged is NOT decided here. Only git
  * knows that, the answer changes with every push, and reading it costs a fetch — so
  * the reaper asks the sync engine, which comes back 'noop' when there was nothing.
+ *
+ * `nudged` is the one carve-out a SessionEnd nudge buys (sync/reap.ts): it stands in
+ * for the REAP_AFTER_MS wait alone. Every other condition — gone, a recorded branch,
+ * no live session in the clone — applies to a nudged session unchanged, which is what
+ * lets a nudge for a session with a live successor fall through to inheritance.
  */
-export function sessionsAwaitingReap(state: HubState, now: number): Session[] {
+export function sessionsAwaitingReap(
+  state: HubState,
+  now: number,
+  nudged: (sessionId: string) => boolean = () => false,
+): Session[] {
   const clonesWithLiveSession = new Set<string>()
   for (const session of Object.values(state.sessions)) {
     if (session.status !== 'gone') clonesWithLiveSession.add(session.cloneId)
@@ -461,7 +476,7 @@ export function sessionsAwaitingReap(state: HubState, now: number): Session[] {
     // No branch recorded is a session that never reached the work-branch hook: there
     // is no ref to merge and no name to state one by.
     if (!session.sync.workBranch) continue
-    if (now - session.lastSeen < REAP_AFTER_MS) continue
+    if (now - session.lastSeen < REAP_AFTER_MS && !nudged(session.id)) continue
     if (clonesWithLiveSession.has(session.cloneId)) continue
     out.push(session)
   }

@@ -749,6 +749,17 @@ button {
   color: var(--ink-3);
 }
 
+/* The lease enforcement mode this hub reported (topbar.tsx). Quiet either way — the
+   mode is a fact about the hub, not an alarm; strict reads one step brighter only
+   because it is the non-default posture. */
+.chip.leases-advisory {
+  color: var(--ink-3);
+}
+
+.chip.leases-strict {
+  color: var(--ink-2);
+}
+
 /* Which credential this page runs on (MULTIPLAYER §1) — named operator, view link, or a
    rejected token. The rejected state carries a mark as well as a color. */
 .chip.tier-control {

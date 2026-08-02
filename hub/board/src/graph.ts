@@ -51,6 +51,13 @@ export type GraphNode = {
   dim: boolean
   /** Gone session: outline only. */
   ghost: boolean
+  /**
+   * Path nodes only: the holding lease carries overlap entries (the advisory ladder,
+   * hub/src/fastpath.ts) — a second session has been editing under it. Drawn as a
+   * dashed second outline, static: shape rather than color (§24), and no motion,
+   * because a recorded overlap is a state, not an event. Absent means false.
+   */
+  coEdited?: boolean
 }
 
 export type GraphEdge = {
@@ -250,8 +257,13 @@ export function buildGraph(snapshot: BoardSnapshot, nowSrv: number): Graph {
 
   for (const lease of heldLeases(snapshot, nowSrv)) {
     if (snapshot.sessions[lease.sessionId] === undefined) continue
+    // The ledger is per lease, so every path the lease holds carries the mark — the
+    // record does not say which of them the overlapper touched, and the card on the
+    // node says exactly that ("under the lease that holds this file").
+    const coEdited = (lease.overlaps?.length ?? 0) > 0
     for (const p of lease.paths) {
-      addPath(p, lease.sessionId)
+      const pathNode = addPath(p, lease.sessionId)
+      if (coEdited) pathNode.coEdited = true
       edges.push({
         id: `holds:${lease.id}:${p}`,
         kind: 'holds',

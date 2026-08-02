@@ -65,6 +65,15 @@ export type HookDeps = {
    * the configured mode, so the fallback is reachable only from tests that state none.
    */
   leases?: () => LeaseMode
+  /**
+   * The reaper's SessionEnd acceleration (sync/reap.ts `nudge`), wired in index.ts when
+   * config.landOnSessionEnd is on. A clean SessionEnd is the platform stating the
+   * session is over, so the reap that the timed REAP_AFTER_MS window would run anyway
+   * becomes eligible after a short grace instead — same successor-inheritance guard,
+   * same gate, same ledger. Absent (unit fixtures, or --land-on-session-end off), a
+   * departure waits out the timed window, the pre-nudge behavior.
+   */
+  nudgeReap?: (sessionId: string, at: number) => void
 }
 
 // Platform stdin JSON for native http hooks (fields we consume).
@@ -623,6 +632,12 @@ export function createHookHandlers(deps: HookDeps) {
           { entry: { at, text: `${session.humanName}'s session on ${session.machine} ended.`, sessionId: session.id, severity: 'info' } },
           at,
         )
+        // A SessionEnd with unmerged work no longer waits out REAP_AFTER_MS: the nudge
+        // marks this session eligible after a short grace, and everything above — gone,
+        // lease kept, task claimed — is untouched. A successor session in the same
+        // clone still wins: the reaper's eligibility check skips a clone with a live
+        // session, so inheritance proceeds exactly as before (sync/reap.ts).
+        deps.nudgeReap?.(session.id, at)
       }
       return {}
     },

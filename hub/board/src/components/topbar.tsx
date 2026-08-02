@@ -11,9 +11,10 @@
 // number that either proves or disproves it outranks every count beside it.
 
 import { metaKeyLabel, type BoardSnapshot } from '../model.ts'
+import type { LeaseMode } from '../../../src/types.ts'
 import type { Graph } from '../graph.ts'
 import type { OperatorTier } from '../session.ts'
-import { denialTally, fastPathReadout } from '../readouts.ts'
+import { denialTally, fastPathReadout, leaseModeTitle } from '../readouts.ts'
 
 export type PanelKey = 'feed' | 'notices' | 'contracts' | 'catchup' | 'legend'
 
@@ -66,6 +67,7 @@ export function TopBar({
   graph,
   open,
   tier,
+  leaseMode,
   onToggle,
   onAllOff,
   onOpenPalette,
@@ -74,6 +76,12 @@ export function TopBar({
   graph: Graph
   open: ReadonlySet<PanelKey>
   tier: OperatorTier
+  /**
+   * The enforcement mode this hub reported at /healthz, or null when it reported none
+   * (app.tsx fetches it per SSE connection). Null renders nothing: an unknown mode is
+   * not stated, the same discipline as the unmeasured fast path.
+   */
+  leaseMode: LeaseMode | null
   onToggle: (key: PanelKey) => void
   onAllOff: () => void
   /** The palette's shortcut is the fast way in; this is the way anyone finds out it exists. */
@@ -92,6 +100,13 @@ export function TopBar({
         <span className="repo mono prio-2">{snapshot.repo.name}</span>
         <span className="repo mono dimmed prio-3">{snapshot.repo.liveBranch}</span>
         <span className={`chip build-${snapshot.buildStatus}`}>build: {snapshot.buildStatus}</span>
+        {/* Same honesty discipline as the hub's own start banner: a guarantee that can
+            differ per hub is stated, not assumed. Absent until this hub states one. */}
+        {leaseMode !== null && (
+          <span className={`chip leases-${leaseMode} prio-2`} title={leaseModeTitle(leaseMode)}>
+            leases: {leaseMode}
+          </span>
+        )}
         {/* Calm by construction: a label, a number, no border, no color until it is slow. */}
         <span className={`metric${fast.measured ? '' : ' unmeasured'}`} title={fast.detail}>
           <span className="metric-k">fast path</span>
