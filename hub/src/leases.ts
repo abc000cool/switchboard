@@ -3,10 +3,10 @@
 // expired by the sweep, released via hub_release_scope. The lease registry is the
 // source of truth the fast path, sync engine, and board all read from.
 
-import type { HubState, ScopeLease, Session, Task } from './types.ts'
+import type { DeferredEdit, HubState, ScopeLease, Session, Task } from './types.ts'
 import type { Store } from './state.ts'
 import { toSession } from './routing.ts'
-import { leaseExpired, sequencingLeaseExpired } from './messages.ts'
+import { deniedPathFreed, leaseExpired, sequencingLeaseExpired } from './messages.ts'
 
 export const LEASE_TTL_MS = 10 * 60_000
 
@@ -84,15 +84,127 @@ export function ensureLease(
 }
 
 /**
- * Release a lease (early + voluntary, or as part of sync/revert). Returns the
- * drained deferred edits so the caller can turn them into sequencing notices.
+ * Sessions this lease DENIED on paths it has just stopped holding, each mapped to its
+ * own denied subset. A denial leaves no queue entry — only coupled work is deferred —
+ * so the denial log is the hub's sole record of who is waiting on a refused path.
+ *
+ * Scoped to this lease's tenure: the same holder can take the same path again later,
+ * and a denial recorded before `grantedAt` was answered by whichever lease raised it.
+ * Paths a third session picked up in the meantime are dropped — "unleased now" has to
+ * be true when it is read, and the lease's own status is already set when this runs.
+ */
+function deniedWaiters(state: HubState, lease: ScopeLease, now: number): Map<string, string[]> {
+  const freed = new Set(lease.paths)
+  const bySession = new Map<string, string[]>()
+  for (const record of state.denials) {
+    if (record.holderSessionId !== lease.sessionId) continue
+    if (record.deniedSessionId === lease.sessionId) continue
+    if (record.at < lease.grantedAt || record.at > now) continue
+    if (!freed.has(record.path)) continue
+    const denied = state.sessions[record.deniedSessionId]
+    if (!denied || denied.status === 'gone') continue // a gone session drains no notices (§22)
+    if (findBlockingLease(state, record.path, record.deniedSessionId, now)) continue
+    const paths = bySession.get(record.deniedSessionId) ?? []
+    if (!paths.includes(record.path)) paths.push(record.path)
+    bySession.set(record.deniedSessionId, paths)
+  }
+  return bySession
+}
+
+/**
+ * Tell every session this lease denied that its paths are free. Called from both ways a
+ * lease can stop holding, so no release path can forget it: hub_release_scope, the
+ * task-boundary sync, revert, operator force-release and the TTL sweep all reach it
+ * through releaseLease/expireLeases.
+ *
+ * Ids are derived from (lease, recipient) rather than drawn from a generator: a lease
+ * stops holding exactly once — both callers check `status === 'held'` first — so the
+ * pair is unique, and releaseLease then needs no newId of its own to thread through
+ * five call sites.
+ *
+ * Kind 'sequencing' shares §17's dedup key (kind, relatedSessionId) with the notice a
+ * DEFERRED edit gets from the same lease, which callers queue just after this returns.
+ * A session that was both denied and deferred by one lease therefore keeps only the
+ * deferred notice — the same wording it received before this existed.
+ */
+function notifyDeniedWaiters(
+  store: Store,
+  lease: ScopeLease,
+  ended: 'released' | 'expired',
+  endedAt: number,
+  now: number,
+): string[] {
+  const state = store.state
+  // The sweep calls this for every lapsing lease; most boards never deny at all.
+  if (state.denials.length === 0) return []
+  const holder = state.sessions[lease.sessionId] ?? null
+  const task = lease.taskId ? (state.tasks[lease.taskId] ?? null) : null
+  // Recipients, not notice ids: the caller's job is to count how many sessions this
+  // lease ending speaks to, and it must be able to union this population with the
+  // deferred one without double-counting a session that is in both.
+  const queued: string[] = []
+  for (const [sessionId, paths] of deniedWaiters(state, lease, now)) {
+    const id = `${lease.id}-freed-${sessionId}`
+    toSession(
+      store,
+      sessionId,
+      {
+        id,
+        kind: 'sequencing',
+        severity: 'info',
+        message: deniedPathFreed({ paths, holder, lease, task, ended, endedAt }),
+        relatedSessionId: lease.sessionId,
+        relatedPaths: paths,
+        at: now,
+      },
+      now,
+    )
+    queued.push(sessionId)
+  }
+  return queued
+}
+
+/**
+ * Release a lease (early + voluntary, or as part of sync/revert). Returns the drained
+ * deferred edits so the caller can turn them into sequencing notices, and the sessions
+ * this lease denied that were told here that their paths are free.
  */
 export function releaseLease(store: Store, leaseId: string, now: number) {
   const lease = store.state.leases[leaseId]
-  if (!lease || lease.status !== 'held') return { deferredEdits: [] as ScopeLease['deferredEdits'] }
+  if (!lease || lease.status !== 'held') {
+    return { deferredEdits: [] as ScopeLease['deferredEdits'], freedSessionIds: [] as string[] }
+  }
   const deferredEdits = [...lease.deferredEdits]
   store.mutate('lease.status', { leaseId, status: 'released' }, now)
-  return { deferredEdits }
+  // After the status flip: deniedWaiters re-checks each path against live leases, and
+  // this one must not count itself as the thing still holding them.
+  const freedSessionIds = notifyDeniedWaiters(store, lease, 'released', now, now)
+  return { deferredEdits, freedSessionIds }
+}
+
+/**
+ * How many sequencing notices one lease ending leaves queued: one per distinct recipient
+ * SESSION across both populations it owes — the sessions whose edits it deferred and the
+ * sessions it denied on a path it has now freed.
+ *
+ * Distinct sessions rather than a sum, because a session in both populations ends up
+ * holding ONE notice: both carry kind 'sequencing' with the holder as relatedSessionId,
+ * and §17 rule-3 dedup (notices.ts NEWEST_WINS) replaces the freed-path copy with the
+ * deferred one. Summing the two lists would report a notice that is not in any queue.
+ *
+ * The holder is excluded: it is filtered out of the denial population already, and its
+ * own deferred edits are never turned into a notice to itself.
+ */
+export function sequencingRecipients(args: {
+  holderSessionId: string
+  deferredEdits: DeferredEdit[]
+  freedSessionIds: string[]
+}): number {
+  const ids = new Set(args.freedSessionIds)
+  for (const edit of args.deferredEdits) {
+    if (edit.sessionId !== args.holderSessionId) ids.add(edit.sessionId)
+  }
+  return ids.size
 }
 
 /**
@@ -176,6 +288,9 @@ export function expireLeases(store: Store, now: number, newId: () => string): Sc
         now,
       )
     }
+    // A denial the lapsed lease raised is answered the same way a released one is: the
+    // path is unleased either way, and the denied session was told nothing else.
+    notifyDeniedWaiters(store, lease, 'expired', lease.expiresAt, now)
     if (lease.deferredEdits.length > 0) {
       emitExpiredDeferredNotices(store, newId, lease, holder, task, lease.expiresAt, now)
     }

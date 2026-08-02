@@ -15,7 +15,7 @@ import {
   noOpenProposal,
 } from './strings.ts'
 import { contractId } from './parser.ts'
-import { contractsTouchedBy } from './registry.ts'
+import { contractShape, contractsTouchedBy, markShapeStated, shapeMoved } from './registry.ts'
 
 export const DEFAULT_SETTLE_SECONDS = 90
 
@@ -485,19 +485,83 @@ export type DefinerLeaseArgs = {
   newId: () => string
 }
 
+// What each lease has already said about each contract, as the shape digest that was
+// true when it said it. Derived from the shape book, so like the book it is rebuilt
+// after a restart rather than replayed; the cost of losing it is one repeated notice
+// per lease, and the cost of not having it was the trial's 309 notices.
+const announcedByLease = new WeakMap<Store, Map<string, Map<string, string>>>()
+
+function announcementLedger(store: Store, leaseId: string): Map<string, string> {
+  let byLease = announcedByLease.get(store)
+  if (!byLease) {
+    byLease = new Map()
+    announcedByLease.set(store, byLease)
+  }
+  // A lease that is no longer held will never be consulted again; its row would
+  // otherwise sit in memory for the life of the hub.
+  for (const id of byLease.keys()) {
+    if (id !== leaseId && store.state.leases[id]?.status !== 'held') byLease.delete(id)
+  }
+  let ledger = byLease.get(leaseId)
+  if (!ledger) {
+    ledger = new Map()
+    byLease.set(leaseId, ledger)
+  }
+  return ledger
+}
+
+/**
+ * Whether this lease has something new to say about this contract (§12).
+ *
+ * A lease names a FILE. When the file defines one contract, the lease is unambiguous
+ * evidence about it. When it defines ten, the lease says nothing about which one is
+ * being reshaped, so the hub waits for a parse to show which shape actually moved —
+ * co-location is not evidence. Either way, repeating a statement whose shape has not
+ * moved since the lease last made it adds no fact, so it is not made twice.
+ *
+ * shapeMoved answers "is this contract's current shape still unstated", not "did the
+ * most recent parse touch it", so a lease arriving any number of syncs after the
+ * reshape still finds the change waiting for it.
+ */
+function announcementDue(
+  store: Store,
+  ledger: Map<string, string>,
+  contract: Contract,
+  contractsInDefiner: number,
+): boolean {
+  const said = ledger.get(contract.id)
+  if (said !== undefined) return said !== contractShape(store, contract.id)
+  return contractsInDefiner === 1 || shapeMoved(store, contract.id)
+}
+
 /**
  * Drift (§12): a lease newly covering a contract's defining file fires contract_changed
  * notices at every session holding or tasked with a consumer path — before any breaking
  * edit lands. If the contract was not already under proposal, an implicit proposal opens
  * (§12 fold-back): rogue changes re-enter the negotiation machinery instead of bypassing
  * it. Call when a lease is created or gains paths, not on every TTL refresh.
+ *
+ * Per contract, not per file: see announcementDue. A lease that grows a path re-enters
+ * here with its whole path list, so without that gate every earlier file's contracts
+ * were re-announced on every later grant.
  */
 export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): void {
   const { lease, now, newId } = args
   const touched = contractsTouchedBy(store.state, lease.paths)
   if (touched.length === 0) return
+  const perDefiner = new Map<string, number>()
+  for (const c of touched) perDefiner.set(c.definedIn, (perDefiner.get(c.definedIn) ?? 0) + 1)
+  const ledger = announcementLedger(store, lease.id)
   const editor = sessionRef(store.state, lease.sessionId)
   for (const contract of touched) {
+    if (!announcementDue(store, ledger, contract, perDefiner.get(contract.definedIn) ?? 1)) continue
+    // Recorded against the shape it was true of: the next statement about this
+    // contract under this lease waits for that shape to move.
+    ledger.set(contract.id, contractShape(store, contract.id))
+    // And recorded room-wide: this shape has now been stated, so the parse that found
+    // it stops counting as an unannounced change. Until this line runs the change is
+    // still owed to the room, which is why an unrelated re-parse cannot cancel it.
+    markShapeStated(store, contract.id)
     const consumers = sessionsTouchingPaths(store.state, contract.consumedBy).filter(
       (sid) => sid !== lease.sessionId,
     )

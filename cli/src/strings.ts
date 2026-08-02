@@ -8,15 +8,24 @@ export function clock(at: number): string {
   return `${hh}:${mm}`
 }
 
+/**
+ * "until HH:MM" was a deadline this tier could not promise. The clock on a lease is when it
+ * LAPSES if nothing refreshes it, and an edit refreshes it — so the real end is usually much
+ * earlier (a release) and occasionally much later. An agent that read it as an ETA planned
+ * against it: in the trial one armed a timer for the lapse and was gone two seconds before
+ * the path actually freed. The hub's own denial stopped saying it; this tier is exactly as
+ * agent-facing, and the two must not describe one lease differently.
+ */
 export function l1LeaseDenied(args: { path: string; holderName: string; expiresAt: number }): string {
-  return `${args.path} is leased by ${args.holderName}'s session until ${clock(args.expiresAt)} (local lease snapshot).`
+  return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`
 }
 
 export function commitBlockedByLeases(
   violations: { path: string; holderName: string; expiresAt: number }[],
 ): string {
   const lines = violations.map(
-    (v) => `${v.path} is leased by ${v.holderName}'s session until ${clock(v.expiresAt)} (local snapshot).`,
+    (v) =>
+      `${v.path} is leased by ${v.holderName}'s session; that lease lapses at ${clock(v.expiresAt)} if no further edit refreshes it (local snapshot).`,
   )
   lines.push('The commit was not created; the leased paths remain staged.')
   return lines.join('\n')

@@ -20,7 +20,14 @@ import {
   switchboardClaudeMdSection,
   upsertClaudeMdText,
 } from '../src/claudemd.ts'
-import { hasStagedChanges, headShaAndBranch, stagedFiles, stagedRenames, stagedSummary } from '../src/git.ts'
+import {
+  hasStagedChanges,
+  headShaAndBranch,
+  pushSessionBranch,
+  stagedFiles,
+  stagedRenames,
+  stagedSummary,
+} from '../src/git.ts'
 import { CLONE_ID_HEADER, CLONE_TOKEN_HEADER, hubPostRaw } from '../src/hub.ts'
 import { PROTOCOL_VERSION } from '../src/wire.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
@@ -631,7 +638,7 @@ describe('pre-l1 decision logic', () => {
   test('denies a fresh foreign lease with the factual local-snapshot reason', () => {
     const reason = decidePreL1({ relPath: 'src/app.ts', cache, now, ownSessionIds: ['sess-mine'] })
     assert.ok(reason !== null)
-    assert.equal(reason, `src/app.ts is leased by Maya's session until ${clock(now + 300_000)} (local lease snapshot).`)
+    assert.equal(reason, `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`)
   })
 
   test('stays silent for own lease, expired lease, unknown path, and no path', () => {
@@ -669,7 +676,7 @@ describe('pre-l1 decision logic', () => {
       },
     }
     const reason = decidePreL1({ relPath: 'src/app.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] })
-    assert.equal(reason, `src/app.ts is leased by Maya's session until ${clock(now + 300_000)} (local lease snapshot).`)
+    assert.equal(reason, `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`)
     assert.equal(decidePreL1({ relPath: 'src/mine.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] }), null)
     assert.deepEqual(
       stagedLeaseViolations({ staged: ['src/app.ts', 'src/mine.ts'], cache: redacted, now, ownSessionIds: ['sess-mine'] }),
@@ -3115,7 +3122,7 @@ describe('the merged authenticated PreToolUse hook', () => {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: `src/app.ts is leased by Maya's session until ${clock(expiresAt)} (local lease snapshot).`,
+        permissionDecisionReason: `src/app.ts is leased by Maya's session; that lease lapses at ${clock(expiresAt)} if no further edit refreshes it (local lease snapshot).`,
       },
     })
   })
@@ -4768,5 +4775,490 @@ describe('hub transport: fail-open contract on node:http', () => {
 
   test('a malformed hub URL is null rather than a thrown hook', async () => {
     assert.equal(await hubPostRaw('not-a-url', '/v1/hooks/pre-tool-use', {}, 500), null)
+  })
+})
+
+/* ------------------- session branch push: rebase then push ----------------- */
+
+/**
+ * The audited failure: a clone held nine session commits while origin's copy of
+ * its branch held three. The Stop hook rebases the session branch onto
+ * origin/<liveBranch>, which rewrites it, and the plain push bg-sync ran could
+ * no longer fast-forward — so every push after the first rebase was rejected,
+ * silently, and five commits never left the machine.
+ *
+ * These exercise pushSessionBranch against real bare origins, because the whole
+ * defect and the whole fix are in what git does with the refs.
+ */
+describe('pushSessionBranch after a rebase rewrites the branch', () => {
+  const scratch: string[] = []
+
+  function fixture(): { clone: string; origin: string; branch: string } {
+    const origin = mkdtempSync(path.join(os.tmpdir(), 'swb-pushorigin-'))
+    sh(origin, 'git', ['init', '--bare', '-b', 'main'])
+    const clone = makeRepo()
+    scratch.push(origin, clone)
+    gitOut(clone, 'remote', 'add', 'origin', origin)
+    gitOut(clone, 'push', 'origin', 'main:switchboard/live')
+    gitOut(clone, 'fetch', 'origin')
+    const branch = 'switchboard/bob00000'
+    gitOut(clone, 'checkout', '-b', branch)
+    return { clone, origin, branch }
+  }
+
+  function commit(repo: string, name: string): string {
+    writeFileSync(path.join(repo, `${name}.ts`), `export const ${name.replace(/\W/g, '_')} = 1\n`)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', name)
+    return gitOut(repo, 'rev-parse', 'HEAD')
+  }
+
+  /** Advance origin/switchboard/live the way a teammate's merged work does. */
+  function advanceLive(origin: string, from: string): void {
+    const worker = mkdtempSync(path.join(os.tmpdir(), 'swb-live-'))
+    scratch.push(worker)
+    gitOut(worker, 'clone', origin, '.')
+    gitOut(worker, 'config', 'user.name', 'Maya')
+    gitOut(worker, 'config', 'user.email', 'maya@example.com')
+    gitOut(worker, 'checkout', '-B', 'live', 'origin/switchboard/live')
+    commit(worker, `${from}-live-work`)
+    gitOut(worker, 'push', 'origin', 'live:switchboard/live')
+  }
+
+  after(() => {
+    for (const d of scratch) rmSync(d, { recursive: true, force: true })
+  })
+
+  test('a rebase followed by a push lands every commit on origin', () => {
+    const { clone, origin, branch } = fixture()
+    for (const n of ['one', 'two', 'three']) commit(clone, n)
+    assert.equal(pushSessionBranch(clone, branch).state, 'pushed')
+    assert.equal(gitOut(origin, 'rev-list', '--count', `switchboard/live..${branch}`), '3')
+
+    // …live moves under the session, the session commits three more, and the
+    // Stop hook's rebase rewrites the branch (hookmain.ts modeStop).
+    advanceLive(origin, 'a')
+    for (const n of ['four', 'five', 'six']) commit(clone, n)
+    gitOut(clone, 'fetch', 'origin', 'switchboard/live')
+    gitOut(clone, 'rebase', 'origin/switchboard/live')
+    for (const n of ['seven', 'eight', 'nine']) commit(clone, n)
+
+    // The old plain push is what stranded the work — assert it still cannot,
+    // so this test fails the day the fix is quietly reverted to it.
+    const plain = sh(clone, 'git', ['push', '--set-upstream', 'origin', branch])
+    assert.notEqual(plain.status, 0, 'a plain push after a rebase is rejected — the defect')
+    assert.match(plain.stderr, /\[rejected\]/)
+
+    assert.equal(pushSessionBranch(clone, branch).state, 'pushed')
+    const localTip = gitOut(clone, 'rev-parse', 'HEAD')
+    assert.equal(gitOut(origin, 'rev-parse', branch), localTip, "origin's copy is this clone's branch")
+    assert.equal(
+      gitOut(clone, 'rev-list', '--count', `refs/remotes/origin/${branch}..HEAD`),
+      '0',
+      'no commit is left on this machine only',
+    )
+    // All nine session commits, none dropped by the rewrite.
+    assert.equal(gitOut(origin, 'rev-list', '--count', `switchboard/live..${branch}`), '9')
+  })
+
+  test('a push that would discard commits the clone has not seen is refused rather than forced', () => {
+    const { clone, origin, branch } = fixture()
+    commit(clone, 'mine-one')
+    assert.equal(pushSessionBranch(clone, branch).state, 'pushed')
+
+    // Another checkout on the same session branch pushes work this clone has
+    // never had: a second machine, a restored backup, a resumed session elsewhere.
+    const peer = mkdtempSync(path.join(os.tmpdir(), 'swb-peer-'))
+    scratch.push(peer)
+    gitOut(peer, 'clone', origin, '.')
+    gitOut(peer, 'config', 'user.name', 'Carol')
+    gitOut(peer, 'config', 'user.email', 'carol@example.com')
+    gitOut(peer, 'checkout', '-B', branch, `origin/${branch}`)
+    const peerTip = commit(peer, 'carols-work')
+    gitOut(peer, 'push', 'origin', branch)
+
+    // This clone rebases and pushes, exactly as the Stop hook then bg-sync do.
+    advanceLive(origin, 'b')
+    gitOut(clone, 'fetch', 'origin', 'switchboard/live')
+    gitOut(clone, 'rebase', 'origin/switchboard/live')
+    commit(clone, 'mine-two')
+
+    const stale = pushSessionBranch(clone, branch)
+    assert.equal(stale.state, 'refused', "origin moved under this clone's lease")
+    assert.equal(gitOut(origin, 'rev-parse', branch), peerTip, "carol's commit is untouched on origin")
+
+    // bg-sync then fetches origin's copy so the divergence is statable. That is
+    // the moment a bare --force-with-lease would start succeeding — the lease
+    // now matches — so this is the case --force-if-includes has to catch.
+    gitOut(clone, 'fetch', 'origin', branch)
+    assert.equal(
+      gitOut(clone, 'rev-parse', `refs/remotes/origin/${branch}`),
+      peerTip,
+      'the lease value now equals the tip a force would delete',
+    )
+    const lease = sh(clone, 'git', ['push', '--dry-run', '--force-with-lease', 'origin', branch])
+    assert.equal(lease.status, 0, 'a bare --force-with-lease would happily discard it — why it is not enough')
+
+    const refused = pushSessionBranch(clone, branch)
+    assert.equal(refused.state, 'refused')
+    assert.equal(refused.enforcedIncludes, true, '--force-if-includes is what refused it')
+    assert.equal(gitOut(origin, 'rev-parse', branch), peerTip, "carol's commit survives the safe push")
+    assert.match(gitOut(clone, 'log', '-1', '--pretty=%s'), /mine-two/, "this clone's own work is untouched")
+  })
+
+  test('a branch this clone has never pushed goes as a plain push, and one already current is a no-op', () => {
+    const { clone, origin, branch } = fixture()
+    commit(clone, 'first')
+    const first = pushSessionBranch(clone, branch)
+    assert.equal(first.state, 'pushed')
+    assert.equal(first.enforcedIncludes, false, 'no lease is held on a branch never pushed from here')
+    assert.equal(gitOut(origin, 'rev-parse', branch), gitOut(clone, 'rev-parse', 'HEAD'))
+
+    assert.equal(pushSessionBranch(clone, branch).state, 'pushed', 'nothing to send is not a failure')
+  })
+
+  test('a push that never reaches a remote is unavailable, not refused — it heals on the next pass', () => {
+    const { clone, branch } = fixture()
+    commit(clone, 'only-one')
+    gitOut(clone, 'remote', 'set-url', 'origin', path.join(os.tmpdir(), 'swb-no-such-origin-XXXX'))
+    const r = pushSessionBranch(clone, branch)
+    assert.equal(r.state, 'unavailable', 'an unreachable remote is not a refusal')
+  })
+
+  /**
+   * Why git.ts carries no ahead/behind helper and hookmain.ts no divergence
+   * advisory. A previous round shipped one that read these counts and fired
+   * whenever `behind` was nonzero, on the stated reasoning that refs/remotes
+   * only moves on a fetch or a push, so `behind` could only mean origin had
+   * commits this clone lacked. This asserts the counts a rebase alone produces:
+   * a rewrite orphans origin's copy without refs/remotes moving at all, so the
+   * post-rebase state — the state the Stop hook is in every single time it pulls
+   * — is arithmetically identical to a real divergence.
+   *
+   * Anything that reads these two numbers and calls the result a divergence is
+   * wrong on the common path. This test is here so that reasoning is checkable
+   * rather than plausible.
+   */
+  test('a rebase alone makes the branch BEHIND origin, with no fetch — ahead/behind cannot detect divergence', () => {
+    const { clone, origin, branch } = fixture()
+    for (const n of ['one', 'two', 'three']) commit(clone, n)
+    assert.equal(pushSessionBranch(clone, branch).state, 'pushed')
+
+    const counts = (): { ahead: number; behind: number } => {
+      const [a, b] = gitOut(clone, 'rev-list', '--left-right', '--count', `refs/heads/${branch}...refs/remotes/origin/${branch}`)
+        .split(/\s+/)
+        .map(Number)
+      return { ahead: a as number, behind: b as number }
+    }
+    assert.deepEqual(counts(), { ahead: 0, behind: 0 }, 'in sync before the rebase')
+
+    // Exactly what modeStop does when the hub advises a pull, and nothing else.
+    advanceLive(origin, 'c')
+    gitOut(clone, 'fetch', 'origin', 'switchboard/live')
+    const before = gitOut(clone, 'rev-parse', `refs/remotes/origin/${branch}`)
+    gitOut(clone, 'rebase', 'origin/switchboard/live')
+
+    assert.equal(
+      gitOut(clone, 'rev-parse', `refs/remotes/origin/${branch}`),
+      before,
+      "origin's copy did not move — no fetch of the session branch happened",
+    )
+    const after = counts()
+    assert.equal(after.behind, 3, "the rewrite alone orphans origin's three commits")
+    assert.ok(after.ahead > 0)
+
+    // And the advice such a notice gave — `git rebase origin/<branch>` — rebases
+    // the branch back onto its own PRE-rewrite tip, undoing the pull the Stop
+    // hook just performed: live stops being an ancestor of the branch. That is
+    // why it was removed rather than reworded.
+    assert.equal(
+      sh(clone, 'git', ['merge-base', '--is-ancestor', 'origin/switchboard/live', 'HEAD']).status,
+      0,
+      'the pull put the branch on top of live',
+    )
+    gitOut(clone, 'rebase', `origin/${branch}`)
+    assert.notEqual(
+      sh(clone, 'git', ['merge-base', '--is-ancestor', 'origin/switchboard/live', 'HEAD']).status,
+      0,
+      'following the advice takes the branch back off live',
+    )
+  })
+})
+
+/* ------------- stop says nothing it cannot know about the remote ----------- */
+
+/**
+ * A removed feature, kept honest by tests.
+ *
+ * modeStop briefly carried a divergence advisory. Its two tests both left
+ * `pullAdvised` off the stop response, so neither ever ran the pull branch —
+ * and the pull branch is where the notice actually fired, on every pass, saying
+ * two false things: that the background push had been "refused rather than
+ * forced" (it had not run yet) and that `git rebase origin/<branch>` would
+ * reconcile the two (it duplicates the pre-rewrite commits).
+ *
+ * These tests run the path the old ones skipped. The first asserts silence in
+ * exactly the state the notice keyed on; the second records the case that is now
+ * uncovered, so the gap is visible rather than assumed handled.
+ */
+describe('a stop that pulls says nothing about divergence', () => {
+  let repo: string
+  let originDir: string
+  let hub: Awaited<ReturnType<typeof startMockHub>>
+  const responses = new Map<string, unknown>()
+  const SID = 'sess-strand-0001'
+  const branch = `switchboard/${SID.slice(0, 8)}`
+
+  before(async () => {
+    hub = await startMockHub(responses)
+    repo = makeRepo()
+    originDir = mkdtempSync(path.join(os.tmpdir(), 'swb-strand-origin-'))
+    sh(originDir, 'git', ['init', '--bare', '-b', 'main'])
+    gitOut(repo, 'remote', 'add', 'origin', originDir)
+    gitOut(repo, 'push', 'origin', 'main:switchboard/live')
+    gitOut(repo, 'fetch', 'origin')
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'switchboard init')
+    gitOut(repo, 'checkout', '-b', branch)
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    killServe(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(originDir, { recursive: true, force: true })
+  })
+
+  /** Counts the branch against this clone's copy of origin's ref, locally. */
+  function counts(): { ahead: number; behind: number } {
+    const [a, b] = gitOut(repo, 'rev-list', '--left-right', '--count', `refs/heads/${branch}...refs/remotes/origin/${branch}`)
+      .split(/\s+/)
+      .map(Number)
+    return { ahead: a as number, behind: b as number }
+  }
+
+  /** Advances origin/switchboard/live the way a teammate's merged work does. */
+  function advanceLive(name: string): void {
+    const worker = mkdtempSync(path.join(os.tmpdir(), 'swb-strand-live-'))
+    try {
+      gitOut(worker, 'clone', originDir, '.')
+      gitOut(worker, 'config', 'user.name', 'Maya')
+      gitOut(worker, 'config', 'user.email', 'maya@example.com')
+      gitOut(worker, 'checkout', '-B', 'live', 'origin/switchboard/live')
+      writeFileSync(path.join(worker, `${name}.ts`), `export const ${name} = 1\n`)
+      gitOut(worker, 'add', '-A')
+      gitOut(worker, 'commit', '--no-verify', '-m', name)
+      gitOut(worker, 'push', 'origin', 'live:switchboard/live')
+    } finally {
+      rmSync(worker, { recursive: true, force: true })
+    }
+  }
+
+  test('a stop that is merely ahead of origin says nothing about it', async () => {
+    responses.set('/v1/hooks/stop', {})
+    writeFileSync(path.join(repo, 'ahead.ts'), 'export const a = 1\n')
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'ahead of origin')
+    gitOut(repo, 'push', '--set-upstream', 'origin', branch)
+    writeFileSync(path.join(repo, 'ahead2.ts'), 'export const a2 = 1\n')
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'not pushed yet')
+
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, '', 'work the background push has simply not sent yet is not a divergence')
+  })
+
+  test('a pull-advised stop rebases the branch and still says only what the hub said', async () => {
+    // The state the old notice keyed on, reached the ordinary way: the branch is
+    // on origin, live moves, and the hub advises a pull. No fetch of the session
+    // branch happens anywhere in here.
+    assert.equal(counts().behind, 0, 'in sync with origin before the pull')
+    const originalTip = gitOut(repo, 'rev-parse', `refs/remotes/origin/${branch}`)
+    advanceLive('teammate-work')
+
+    responses.set('/v1/hooks/stop', { pullAdvised: true, context: 'T-01 is claimed by this session.' })
+    const mark = hub.requests.length
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+
+    // The pull ran and rewrote the branch — this is the common path, not a corner.
+    const stops = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/stop')
+    assert.equal(stops.length, 2)
+    assert.equal(stops[1]!.body.pullOk, true)
+    assert.ok(existsSync(path.join(repo, 'teammate-work.ts')), "live's commit is on the branch now")
+
+    // …and the rewrite alone put the branch BEHIND origin, without origin's copy
+    // moving. This is precisely what the removed notice read.
+    assert.equal(gitOut(repo, 'rev-parse', `refs/remotes/origin/${branch}`), originalTip, 'origin ref did not move')
+    assert.ok(counts().behind > 0, 'the rebase alone made it look diverged')
+
+    // The hook says what the hub said, and nothing about the remote.
+    const out = JSON.parse(r.stdout)
+    assert.deepEqual(out, {
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'T-01 is claimed by this session.' },
+    })
+
+    // And with an operator prompt, the block reason is the operator's words alone.
+    responses.set('/v1/hooks/stop', { stopBlockReason: 'Operator Ansh sent: the migration is next.' })
+    const blocked = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(blocked.status, 0, blocked.stderr)
+    assert.deepEqual(JSON.parse(blocked.stdout), {
+      decision: 'block',
+      reason: 'Operator Ansh sent: the migration is next.',
+    })
+  })
+
+  test('a genuinely diverged branch is also silent — the uncovered case, stated', async () => {
+    // Another checkout pushes to the same session branch and this clone fetches
+    // it, which is what bg-sync does after a refused push. Local ahead/behind now
+    // looks the same as it does after any rebase above, which is the whole reason
+    // a counts-based notice could not tell the two apart.
+    const peer = mkdtempSync(path.join(os.tmpdir(), 'swb-strand-peer-'))
+    try {
+      gitOut(peer, 'clone', originDir, '.')
+      gitOut(peer, 'config', 'user.name', 'Carol')
+      gitOut(peer, 'config', 'user.email', 'carol@example.com')
+      gitOut(peer, 'checkout', '-B', branch, `origin/${branch}`)
+      writeFileSync(path.join(peer, 'theirs.ts'), 'export const t = 1\n')
+      gitOut(peer, 'add', '-A')
+      gitOut(peer, 'commit', '--no-verify', '-m', 'work from another checkout')
+      gitOut(peer, 'push', 'origin', branch)
+    } finally {
+      rmSync(peer, { recursive: true, force: true })
+    }
+    gitOut(repo, 'fetch', 'origin', branch)
+    assert.ok(counts().behind > 0)
+
+    responses.set('/v1/hooks/stop', { context: 'T-01 is claimed by this session.' })
+    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop' })
+    assert.equal(r.status, 0, r.stderr)
+
+    // Silence. Telling this case apart from the rebase above needs the outcome of
+    // a push git actually refused, which only bg-sync sees; until a stop can read
+    // that, saying nothing is the only thing that is not a lie. A future round
+    // that plumbs the refusal through should replace this assertion, not delete it.
+    assert.deepEqual(JSON.parse(r.stdout), {
+      hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'T-01 is claimed by this session.' },
+    })
+  })
+})
+
+/* ------------- bg-sync single-flight must not swallow a request ------------ */
+
+/**
+ * bg-sync is one-at-a-time per clone. The Stop hook rebases the session branch —
+ * REWRITING it — and only then spawns bg-sync to push the result. A bg-sync that
+ * happened to start just before that rebase (from the last tool use) is pushing
+ * the PRE-rebase branch, so the Stop spawn finding it alive and exiting made the
+ * rewritten branch's push simply not happen: unpushed until the next tool use,
+ * and unpushed for good if the session ended at that stop.
+ */
+describe('bg-sync hands on a pass it cannot run itself', () => {
+  let repo: string
+  let originDir: string
+  let hub: Awaited<ReturnType<typeof startMockHub>>
+  const responses = new Map<string, unknown>()
+  const branch = 'switchboard/bgsync00'
+  const pidFile = (): string => path.join(repo, '.switchboard', 'bgsync.pid')
+  const rerunFile = (): string => path.join(repo, '.switchboard', 'bgsync-rerun.pid')
+
+  before(async () => {
+    hub = await startMockHub(responses)
+    repo = makeRepo()
+    originDir = mkdtempSync(path.join(os.tmpdir(), 'swb-bgsync-origin-'))
+    sh(originDir, 'git', ['init', '--bare', '-b', 'main'])
+    gitOut(repo, 'remote', 'add', 'origin', originDir)
+    gitOut(repo, 'push', 'origin', 'main:switchboard/live')
+    gitOut(repo, 'fetch', 'origin')
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'switchboard init')
+    gitOut(repo, 'checkout', '-b', branch)
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    killServe(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(originDir, { recursive: true, force: true })
+  })
+
+  test('the request file is covered by the .gitignore init writes', () => {
+    // An untracked file under .switchboard is swept into the next Bash
+    // micro-commit, so this is load-bearing, not tidiness.
+    writeFileSync(rerunFile(), '1\n')
+    const ignored = sh(repo, 'git', ['check-ignore', '-q', '.switchboard/bgsync-rerun.pid'])
+    assert.equal(ignored.status, 0, 'the bg-sync request file must be ignored')
+    rmSync(rerunFile(), { force: true })
+  })
+
+  test('a pass blocked by a live holder leaves a request instead of vanishing', async () => {
+    writeFileSync(path.join(repo, 'work.ts'), 'export const w = 1\n')
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'work the holder has not seen')
+
+    // This test process is a pid that is certainly alive and certainly not the
+    // hook's, which is exactly the situation a Stop-time spawn meets.
+    writeFileSync(pidFile(), String(process.pid) + '\n')
+    rmSync(rerunFile(), { force: true })
+
+    const r = await runHook(repo, 'bg-sync')
+    assert.equal(r.status, 0, r.stderr)
+
+    // It really did skip the work — so the request is the only thing carrying it.
+    assert.equal(sh(repo, 'git', ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`]).status, 1)
+    assert.ok(existsSync(rerunFile()), 'the skipped pass recorded a request')
+    const requester = Number(readFileSync(rerunFile(), 'utf8').trim())
+    assert.ok(Number.isInteger(requester) && requester > 0 && requester !== process.pid)
+
+    rmSync(pidFile(), { force: true })
+  })
+
+  test('a holder clears a standing request and does the pass it was asking for', async () => {
+    assert.ok(existsSync(rerunFile()), 'the previous test left the request standing')
+    const head = gitOut(repo, 'rev-parse', 'HEAD')
+
+    const r = await runHook(repo, 'bg-sync')
+    assert.equal(r.status, 0, r.stderr)
+
+    assert.equal(gitOut(originDir, 'rev-parse', branch), head, 'the requested branch state reached origin')
+    assert.ok(!existsSync(rerunFile()), 'a served request is cleared')
+    assert.ok(!existsSync(pidFile()), 'the holder released the pidfile')
+  })
+
+  test('a request arriving DURING a pass gets a further pass, not the next tool use', async () => {
+    // The request has to appear while the pass is mid-flight, which is the case
+    // the ordering exists for. origin's pre-receive hook fires inside the push,
+    // so it is the one place that can inject it at that instant. It arms once:
+    // the second pass has nothing to push and so never reaches it.
+    const counter = path.join(originDir, 'pre-receive-count')
+    writeFileSync(
+      path.join(originDir, 'hooks', 'pre-receive'),
+      `#!/bin/sh\nn=$(cat ${JSON.stringify(counter)} 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > ${JSON.stringify(counter)}\nif [ "$n" = "1" ]; then : > ${JSON.stringify(rerunFile())}; fi\nexit 0\n`,
+    )
+    chmodSync(path.join(originDir, 'hooks', 'pre-receive'), 0o755)
+
+    writeFileSync(path.join(repo, 'mid.ts'), 'export const m = 1\n')
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'pushed while a request lands')
+    const head = gitOut(repo, 'rev-parse', 'HEAD')
+
+    const r = await runHook(repo, 'bg-sync')
+    assert.equal(r.status, 0, r.stderr)
+
+    assert.equal(readFileSync(counter, 'utf8').trim(), '1', 'the injecting push ran exactly once')
+    assert.equal(gitOut(originDir, 'rev-parse', branch), head)
+    // The request landed after this pass had already cleared its own; only a
+    // further pass can have cleared it. Before the fix it would still be here.
+    assert.ok(!existsSync(rerunFile()), 'the mid-pass request was served, not left standing')
+    assert.ok(!existsSync(pidFile()))
+
+    rmSync(path.join(originDir, 'hooks', 'pre-receive'), { force: true })
   })
 })

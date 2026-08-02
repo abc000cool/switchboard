@@ -23,12 +23,15 @@ import {
   freeSiblings,
   LEASE_RETENTION_MS,
   LEASE_TTL_MS,
+  ownLease,
   pruneLeases,
   releaseLease,
+  sequencingRecipients,
 } from '../src/leases.ts'
 import { decidePreToolUse, tasksCoupled } from '../src/fastpath.ts'
+import { clock } from '../src/messages.ts'
 import { drainForSession, pendingFor, PUSH_BUDGET, queueNotice } from '../src/notices.ts'
-import { dependentSessionIds, toRoom } from '../src/routing.ts'
+import { dependentSessionIds, toRoom, toSession } from '../src/routing.ts'
 import { claimTask, createTask } from '../src/tasks.ts'
 import {
   GONE_AFTER_MS,
@@ -161,6 +164,174 @@ test('releaseLease drains deferred edits', () => {
   assert.equal(store.state.leases[leaseId]?.status, 'released')
 })
 
+// ---- a freed path reaches the sessions that were denied on it (trial defect 1) ----
+//
+// Before this, both overlap_denied notices went to 'dashboard' and nowhere else: a
+// denied agent learned of the refusal from the synchronous hook response and then
+// heard nothing ever again, including when the path it was blocked on came free.
+
+/** Carol holds two paths; Dev is denied on one, Eve on the other, Frank never collides. */
+function denialFixture() {
+  const store = freshStore()
+  addSession(store, 'sess-carol', 'Carol')
+  addSession(store, 'sess-dev', 'Dev')
+  addSession(store, 'sess-eve', 'Eve')
+  addSession(store, 'sess-frank', 'Frank')
+  const edit = (sessionId: string, path: string, now: number) =>
+    decidePreToolUse(store, [], { sessionId, toolName: 'Edit', paths: [path], now, newId })
+  edit('sess-carol', 'src/cart.ts', T0)
+  edit('sess-carol', 'src/checkout.ts', T0 + 1)
+  assert.equal(edit('sess-dev', 'src/cart.ts', T0 + 2).decision, 'deny')
+  assert.equal(edit('sess-eve', 'src/checkout.ts', T0 + 3).decision, 'deny')
+  assert.equal(edit('sess-frank', 'src/other.ts', T0 + 4).decision, 'allow')
+  const lease = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-carol')!
+  return { store, lease, edit }
+}
+
+const freedNoticesFor = (store: Store, sessionId: string) =>
+  pendingFor(store.state, sessionId).filter((n) => /was denied while/.test(n.message))
+
+test('a released path notifies exactly the sessions denied on it and nobody else', () => {
+  const { store, lease } = denialFixture()
+  const { freedSessionIds } = releaseLease(store, lease.id, T0 + 60_000)
+  assert.deepEqual(
+    [...freedSessionIds].sort(),
+    ['sess-dev', 'sess-eve'],
+    'recipients, one per denied session, not one per denial record',
+  )
+
+  const dev = freedNoticesFor(store, 'sess-dev')
+  assert.equal(dev.length, 1)
+  assert.match(dev[0]!.message, /src\/cart\.ts/)
+  assert.doesNotMatch(dev[0]!.message, /src\/checkout\.ts/, "Dev was never denied on Eve's path")
+  assert.match(dev[0]!.message, /unleased now/)
+  assert.equal(dev[0]!.kind, 'sequencing')
+  assert.equal(dev[0]!.relatedSessionId, 'sess-carol')
+
+  const eve = freedNoticesFor(store, 'sess-eve')
+  assert.equal(eve.length, 1)
+  assert.match(eve[0]!.message, /src\/checkout\.ts/)
+
+  assert.equal(freedNoticesFor(store, 'sess-frank').length, 0, 'a session that never collided hears nothing')
+  assert.equal(freedNoticesFor(store, 'sess-carol').length, 0, 'the releasing holder is not told about itself')
+  // The room's copies share §17's (kind, relatedSessionId) key — one released lease is
+  // one dashboard row, newest wins, exactly as the deferred-edit notices behave. The
+  // per-session copies above are the ones this fix is about.
+  assert.equal(freedNoticesFor(store, 'dashboard').length, 1)
+})
+
+test('one notice per denied session however many times it was denied on the same path', () => {
+  const { store, lease, edit } = denialFixture()
+  edit('sess-dev', 'src/cart.ts', T0 + 10)
+  edit('sess-dev', 'src/cart.ts', T0 + 11)
+  assert.ok(store.state.denials.filter((d) => d.deniedSessionId === 'sess-dev').length >= 3)
+  releaseLease(store, lease.id, T0 + 60_000)
+  assert.equal(freedNoticesFor(store, 'sess-dev').length, 1)
+})
+
+test('a path another session already holds is not announced as free', () => {
+  const store = freshStore()
+  const carol = addSession(store, 'sess-carol', 'Carol')
+  addSession(store, 'sess-dev', 'Dev')
+  addSession(store, 'sess-gus', 'Gus')
+  const leaseId = ensureLease(store, carol, ['src/cart.ts'], 'work', T0, newId())
+  assert.equal(
+    decidePreToolUse(store, [], { sessionId: 'sess-dev', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 1, newId })
+      .decision,
+    'deny',
+  )
+  // Carol's lease ends, but the path is not free: Gus holds it by the time the
+  // release lands, so "unleased now" would be a false statement of state.
+  const gus = store.state.sessions['sess-gus']!
+  store.mutate('lease.status', { leaseId, status: 'released' }, T0 + 2)
+  ensureLease(store, gus, ['src/cart.ts'], 'other work', T0 + 3, newId())
+  store.mutate('lease.status', { leaseId, status: 'held' }, T0 + 4)
+
+  releaseLease(store, leaseId, T0 + 5)
+  assert.equal(freedNoticesFor(store, 'sess-dev').length, 0)
+})
+
+test('a denied session that has gone is not queued a freed-path notice', () => {
+  const { store, lease } = denialFixture()
+  store.mutate('session.status', { sessionId: 'sess-dev', status: 'gone' }, T0 + 10)
+  releaseLease(store, lease.id, T0 + 60_000)
+  assert.equal(freedNoticesFor(store, 'sess-dev').length, 0)
+  assert.equal(freedNoticesFor(store, 'sess-eve').length, 1, 'a live peer still hears')
+})
+
+test('a lease that lapses on TTL tells the sessions it denied, worded as an expiry', () => {
+  const { store } = denialFixture()
+  expireLeases(store, T0 + LEASE_TTL_MS + 5, newId)
+  const dev = freedNoticesFor(store, 'sess-dev')
+  assert.equal(dev.length, 1)
+  assert.match(dev[0]!.message, /lapsed at \d{2}:\d{2} without a release/)
+  assert.doesNotMatch(dev[0]!.message, /was released/)
+})
+
+test('denials from a previous tenure of the same holder do not ride a later release', () => {
+  const { store, lease } = denialFixture()
+  releaseLease(store, lease.id, T0 + 60_000)
+  store.mutate('notice.delivered', { ids: store.state.notices.map((n) => n.id) }, T0 + 60_001)
+
+  // Carol takes src/cart.ts again and releases it without denying anyone this time.
+  const carol = store.state.sessions['sess-carol']!
+  const second = ensureLease(store, carol, ['src/cart.ts'], 'later work', T0 + 70_000, newId())
+  const { freedSessionIds } = releaseLease(store, second, T0 + 80_000)
+  assert.deepEqual(freedSessionIds, [], 'the old denial belongs to the lease that already answered it')
+  assert.equal(freedNoticesFor(store, 'sess-dev').length, 0)
+})
+
+// REGRESSION: sequencingQueuedLine says the notices went to the sessions the released
+// lease "deferred or denied", but every caller counted deferredEdits alone. A release
+// that denied two peers and deferred nobody reported "0 sequencing notices are queued"
+// with two notices sitting in two queues.
+test('the sequencing count covers both populations a released lease owes, each session once', () => {
+  const { store, lease } = denialFixture()
+  const { deferredEdits, freedSessionIds } = releaseLease(store, lease.id, T0 + 60_000)
+
+  assert.equal(deferredEdits.length, 0, 'this lease deferred nobody — it denied')
+  assert.equal(
+    sequencingRecipients({ holderSessionId: lease.sessionId, deferredEdits, freedSessionIds }),
+    2,
+    'the two denied sessions each hold a notice, so the count is 2 and not 0',
+  )
+  assert.equal(freedNoticesFor(store, 'sess-dev').length, 1)
+  assert.equal(freedNoticesFor(store, 'sess-eve').length, 1)
+})
+
+test('a session both denied and deferred by one lease is counted once, because it holds one notice', () => {
+  const { store, lease } = denialFixture()
+  // §17 rule-3 dedup keys sequencing notices on (kind, relatedSessionId), so the freed-path
+  // notice and the deferred notice from the SAME lease collapse into one for Dev. Summing
+  // the two populations would report a notice that is in nobody's queue.
+  store.mutate(
+    'lease.defer',
+    { leaseId: lease.id, edit: { sessionId: 'sess-dev', path: 'src/cart.ts', toolName: 'Edit', at: T0 + 5 } },
+    T0 + 5,
+  )
+  const { deferredEdits, freedSessionIds } = releaseLease(store, lease.id, T0 + 60_000)
+  assert.equal(deferredEdits.length, 1)
+  assert.equal(freedSessionIds.length, 2)
+  assert.equal(
+    sequencingRecipients({ holderSessionId: lease.sessionId, deferredEdits, freedSessionIds }),
+    2,
+    'Dev + Eve, not Dev + Eve + Dev',
+  )
+})
+
+test('the holder is never counted among the sessions its own release notifies', () => {
+  const store = freshStore()
+  const carol = addSession(store, 'sess-carol', 'Carol')
+  const leaseId = ensureLease(store, carol, ['src/cart.ts'], 'work', T0, newId())
+  store.mutate(
+    'lease.defer',
+    { leaseId, edit: { sessionId: 'sess-carol', path: 'src/cart.ts', toolName: 'Edit', at: T0 + 1 } },
+    T0 + 1,
+  )
+  const { deferredEdits, freedSessionIds } = releaseLease(store, leaseId, T0 + 2)
+  assert.equal(sequencingRecipients({ holderSessionId: 'sess-carol', deferredEdits, freedSessionIds }), 0)
+})
+
 test('freeSiblings lists same-directory unleased files only', () => {
   const store = freshStore()
   const session = addSession(store, 'sess-a', 'Maya')
@@ -195,11 +366,97 @@ test('fast path: independent overlap denies with the §16 facts', () => {
     newId,
   })
   assert.equal(r.decision, 'deny')
-  assert.match(r.reason!, /leased by Maya's session on Maya-mbp until/)
+  assert.match(r.reason!, /leased by Maya's session on Maya-mbp\./)
   assert.match(r.reason!, /src\/other\.ts/)
   assert.match(r.reason!, /T-09/)
   assert.doesNotMatch(r.reason!, /\byou\b/i)
   assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
+})
+
+// ---- the TTL is a lapse, never an ETA (trial defect 2) ----
+//
+// The trial's deny read "leased by carol's session ... until 19:27" — the full TTL
+// ceiling. The denied agent armed a timer against 19:27; carol released at 19:20:02.
+// The hub cannot know when work finishes, so no denial claims to.
+
+test('a denial states the TTL as a lapse-if-untouched, never as when the work will be done', () => {
+  const store = freshStore()
+  const maya = addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  ensureLease(store, maya, ['src/cart.ts'], 'Rewriting the cart totals', T0, newId())
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  const reason = r.reason!
+  // "until HH:MM" is the phrasing that produced the false ETA; the deadline word
+  // and the TTL clock must never sit next to each other again.
+  assert.doesNotMatch(reason, /until \d{2}:\d{2}/)
+  assert.match(reason, new RegExp(`lapses at ${clock(T0 + LEASE_TTL_MS)}`))
+  assert.match(reason, /no further edit refreshes it/)
+  assert.match(reason, /can free src\/cart\.ts before then/)
+  // What the hub does know about the holder's progress is stated as measured fact: both
+  // of these are stored lease fields, read back rather than derived.
+  assert.match(reason, new RegExp(`The lease was granted at ${clock(T0)} and 1 gated edit is recorded under it\\.`))
+  assert.match(reason, /Recorded intent for that lease: Rewriting the cart totals\./)
+  // REGRESSION: a most-recent-edit clock was derived as `expiresAt - LEASE_TTL_MS`, which
+  // is an edit time only when an edit last set expiresAt. No lease stores one, so no
+  // denial states one — not for a claim-time lease and not for this one either.
+  assert.doesNotMatch(reason, /most recent at/)
+})
+
+test('a defer states the same TTL fact and keeps its sequencing promise', () => {
+  const store = freshStore()
+  const maya = addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend' }, T0)
+  createTask(store, { id: 'T-02', title: 'Cart UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
+  claimTask(store, maya.id, 'T-01', T0, newId)
+  store.mutate('session.task', { sessionId: 'sess-b', taskId: 'T-02' }, T0)
+  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'defer')
+  assert.doesNotMatch(r.reason!, /until \d{2}:\d{2}/)
+  assert.match(r.reason!, /lapses at \d{2}:\d{2}/)
+  assert.match(r.reason!, /a sequencing notice reports when the paths free/)
+})
+
+// REGRESSION: claimTask pre-leases suggestedPaths at CLAIM time with editCount 0, and the
+// denial derived a most-recent-edit clock as `expiresAt - LEASE_TTL_MS` — which for this
+// lease is grantedAt, a moment at which nothing was edited. The shipped sentence read
+// "0 gated edits are recorded under that lease, the most recent at 20:32": a timestamp for
+// an edit the counter in the same sentence says never happened.
+test('a claim-time lease with zero edits names no edit time, because none exists', () => {
+  const store = freshStore()
+  const maya = addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  createTask(store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
+  claimTask(store, maya.id, 'T-01', T0, newId)
+  const lease = ownLease(store.state, maya.id, T0)!
+  assert.equal(lease.editCount, 0, 'the claim pre-leased the path without an edit')
+
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+  })
+  assert.equal(r.decision, 'deny')
+  assert.match(r.reason!, /0 gated edits are recorded under it/)
+  assert.doesNotMatch(r.reason!, /most recent at/)
+  assert.doesNotMatch(r.reason!, /until \d{2}:\d{2}/)
+  assert.match(r.reason!, new RegExp(`The lease was granted at ${clock(T0)}`))
 })
 
 /** The task ids a denial names, in the order it names them. */
@@ -454,6 +711,64 @@ test('drain fills by priority within the hard budget, drops whole, logs, and app
   assert.ok(pendingFor(store.state, 'sess-a').length >= 1)
 })
 
+/**
+ * The trial audit counted 327 notices queued, 288 replaced and 16 delivered and read
+ * it as starvation. It is not: 'dashboard' is a recipient nothing ever drains — the
+ * board reads those rows straight out of HubState (board/src/model.ts filters
+ * toSessionId === 'dashboard') — so a dashboard row is permanently undelivered and
+ * therefore permanently eligible for §17 rule-3 replacement. Every repeat of one key
+ * replaces its room copy, which is where the replace volume comes from, while the
+ * agent copies are delivered and never replaced. This test pins that reading so the
+ * ratio is not re-litigated as a delivery bug.
+ */
+test('notice accounting: replacement volume is the room copy; agent copies are delivered', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  addSession(store, 'sess-b', 'Dev')
+  for (let i = 0; i < 20; i += 1) {
+    toSession(
+      store,
+      'sess-a',
+      {
+        id: newId(),
+        kind: 'peer_disconnected',
+        severity: 'warn',
+        message: `Dev's session on Dev-mbp went stale ${i}s ago.`,
+        relatedSessionId: 'sess-b',
+        at: T0 + i,
+      },
+      T0 + i,
+    )
+    // Every notice is drained on the agent's next hook, as a live session's would be.
+    drainForSession(store, 'sess-a', T0 + i)
+  }
+  // Twenty deliveries to the agent, no replacement: a delivered notice is never a
+  // dedup candidate, so nothing an agent was told is ever destroyed behind it.
+  assert.equal(store.state.notices.filter((n) => n.toSessionId === 'sess-a' && n.delivered).length, 20)
+  assert.equal(pendingFor(store.state, 'sess-a').length, 0)
+  // One room row survives all twenty: 19 replacements, none of them a lost delivery.
+  const room = store.state.notices.filter((n) => n.toSessionId === 'dashboard')
+  assert.equal(room.length, 1)
+  assert.equal(room[0]!.delivered, false)
+  assert.match(room[0]!.message, /went stale 19s ago/, 'newest wins, per §17 rule 3')
+})
+
+test('a pile-up over the push budget defers whole notices and delivers them on the next drain', () => {
+  const store = freshStore()
+  addSession(store, 'sess-a', 'Maya')
+  const big = 'F'.repeat(1500) + '.'
+  for (const [i, kind] of (['progress', 'sync_event', 'semantic_conflict', 'overlap_denied'] as const).entries()) {
+    queueNotice(store, notice({ kind, message: `${kind} ${big}` }), T0 + i)
+  }
+  const first = drainForSession(store, 'sess-a', T0 + 10)
+  assert.ok(first.deliveredIds.length < 4, 'the budget holds some back')
+  const held = pendingFor(store.state, 'sess-a')
+  assert.ok(held.length > 0)
+  const second = drainForSession(store, 'sess-a', T0 + 11)
+  assert.equal(second.deliveredIds.length, held.length, 'the next hook delivers what the budget deferred')
+  assert.equal(pendingFor(store.state, 'sess-a').length, 0, 'the budget defers; it never discards')
+})
+
 // ---- routing ----
 
 test('room notices expand per live session plus a dashboard copy', () => {
@@ -638,37 +953,142 @@ test('requestResync marks the lane waiting_sync and sets the one-shot pull advis
 
 // ---- §16 tone lint ----
 
-test('agent-facing string modules contain no imperatives, no second person, no policy language', () => {
+const TONE_FORBIDDEN = [
+  /\byou must\b/i,
+  /\bdo not\b/i,
+  /\bdon['’]t\b/i,
+  /\bplease\b/i,
+  /\byou should\b/i,
+  /\byou need\b/i,
+  /\bclaim scope first\b/i,
+  /\btake task\b/i,
+  /\bwait for\b/i,
+]
+
+/**
+ * Every string literal in a file, with comments removed and `${…}` substitutions blanked.
+ *
+ * Scanning raw file text is what confined the old lint to three filenames: §16's phrases
+ * are ordinary English, and the prose in this codebase's comments is full of them
+ * ("do not block on a ghost"), so a whole-file scan of src/ fails on explanation rather
+ * than on product text. Literals are the product text, so literals are what is scanned —
+ * and then the lint no longer has to guess which file a room-facing builder lives in.
+ * `${…}` is blanked rather than kept because it holds identifiers, not prose, and a
+ * `waitFor(x)` call spliced against its neighbouring words invents phrases nobody wrote.
+ */
+function stringLiterals(src: string): string[] {
+  const out: string[] = []
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]
+    if (c === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i += 1
+      continue
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      i += 2
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1
+      i += 2
+      continue
+    }
+    if (c !== "'" && c !== '"' && c !== '`') {
+      i += 1
+      continue
+    }
+    const quote = c
+    let j = i + 1
+    let buf = ''
+    while (j < src.length) {
+      if (src[j] === '\\') {
+        buf += src[j + 1] ?? ''
+        j += 2
+        continue
+      }
+      if (src[j] === quote) break
+      if (quote === '`' && src[j] === '$' && src[j + 1] === '{') {
+        let depth = 1
+        j += 2
+        while (j < src.length && depth > 0) {
+          if (src[j] === '{') depth += 1
+          else if (src[j] === '}') depth -= 1
+          j += 1
+        }
+        buf += ' '
+        continue
+      }
+      buf += src[j]
+      j += 1
+    }
+    out.push(buf)
+    i = j + 1
+  }
+  return out
+}
+
+// REGRESSION: the lint walked src/ but only opened files NAMED messages.ts, strings.ts or
+// mcp-strings.ts, so §16 held only where someone had already decided to put strings. The
+// room-facing builders in sync/reap.ts (reapLanded, reapHeldRed, reapUnfinished) are as
+// agent-facing as anything in messages.ts and were checked by nothing. Every .ts under
+// src/ is scanned now, so where a builder lives stops being the thing that decides
+// whether its wording is checked.
+test('agent- and room-facing strings contain no imperatives, no second person, no policy language', () => {
   const srcDir = path.join(import.meta.dirname, '..', 'src')
-  const stringFiles: string[] = []
+  const sourceFiles: string[] = []
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) walk(full)
-      else if (entry.name === 'messages.ts' || entry.name === 'strings.ts' || entry.name === 'mcp-strings.ts') {
-        stringFiles.push(full)
-      }
+      else if (entry.name.endsWith('.ts')) sourceFiles.push(full)
     }
   }
   walk(srcDir)
-  assert.ok(stringFiles.length >= 1, 'expected at least messages.ts')
 
-  const forbidden = [
-    /\byou must\b/i,
-    /\bdo not\b/i,
-    /\bdon['’]t\b/i,
-    /\bplease\b/i,
-    /\byou should\b/i,
-    /\byou need\b/i,
-    /\bclaim scope first\b/i,
-    /\btake task\b/i,
-    /\bwait for\b/i,
-  ]
-  for (const file of stringFiles) {
-    const content = fs.readFileSync(file, 'utf8')
-    for (const pattern of forbidden) {
-      assert.doesNotMatch(content, pattern, `${path.basename(file)} violates §16: ${pattern}`)
+  const named = (name: string) => sourceFiles.some((f) => path.basename(f) === name)
+  assert.ok(named('messages.ts'), 'the walk reached messages.ts')
+  assert.ok(named('mcp-strings.ts'), 'the walk reached mcp-strings.ts')
+  assert.ok(
+    sourceFiles.some((f) => f.endsWith(path.join('sync', 'reap.ts'))),
+    'the walk reached sync/reap.ts — the module whose builders the filename-keyed lint missed',
+  )
+  assert.ok(sourceFiles.length > 20, `expected the whole of src/, walked ${sourceFiles.length} files`)
+
+  for (const file of sourceFiles) {
+    for (const literal of stringLiterals(fs.readFileSync(file, 'utf8'))) {
+      for (const pattern of TONE_FORBIDDEN) {
+        assert.doesNotMatch(
+          literal,
+          pattern,
+          `${path.relative(srcDir, file)} violates §16 (${pattern}): ${JSON.stringify(literal.slice(0, 120))}`,
+        )
+      }
     }
+  }
+})
+
+// The lint above is only worth having if it fires. These are the shapes it has to catch
+// wherever they live: a template literal broken across lines (how reap.ts builds every
+// one of its room lines), a plain quoted string, and an imperative that only appears
+// once the pieces of a concatenation are read one at a time.
+test('the §16 lint reads string literals, not filenames, and catches a violation in any module', () => {
+  const violations = [
+    ["`${a}'s session is gone. Please wait for the reaper. ` +\n  `${b} is unchanged.`", /\bplease\b/i],
+    ["const detail = 'You must claim scope first.'", /\byou must\b/i],
+    ['`The gate said no; ' + "don't retry.`", /\bdon['’]t\b/i],
+  ] as const
+  for (const [snippet, pattern] of violations) {
+    const literals = stringLiterals(snippet)
+    assert.ok(
+      literals.some((l) => pattern.test(l)),
+      `the extractor lost the violation in: ${snippet}`,
+    )
+    assert.ok(TONE_FORBIDDEN.some((p) => p.source === pattern.source), 'the pattern is one the lint enforces')
+  }
+
+  // …and it must not fire on the explanatory prose the codebase is full of, or the lint
+  // gets deleted the first time someone writes an honest comment.
+  const prose = '// do not block on a ghost; please see §5\nconst id = "lease.refresh"'
+  for (const literal of stringLiterals(prose)) {
+    for (const pattern of TONE_FORBIDDEN) assert.doesNotMatch(literal, pattern)
   }
 })
 

@@ -75,6 +75,96 @@ export function headContainedIn(root: string, sha: string): boolean {
   return git(root, 'merge-base', '--is-ancestor', head, sha).ok
 }
 
+/**
+ * The result of pushing a session branch. `refused` is separated from every other
+ * failure on purpose: it is the only one that does not heal on the next pass.
+ * A timeout or a dead network is retried by the very next bg-sync and lands;
+ * a refusal means origin holds commits this clone has never fetched, so the
+ * identical push is refused again forever and the work stays on one machine.
+ *
+ * `enforcedIncludes` records whether git actually ran the --force-if-includes
+ * check. On a git too old to know the option the lease alone decided, which is
+ * a strictly weaker guarantee, and callers that act on a refusal gate on it.
+ */
+export type PushOutcome = {
+  state: 'pushed' | 'refused' | 'unavailable'
+  enforcedIncludes: boolean
+  out: string
+}
+
+function classifyPush(r: GitResult, enforcedIncludes: boolean): PushOutcome {
+  if (r.ok) return { state: 'pushed', enforcedIncludes, out: r.out }
+  // git prints a per-ref `! [rejected]` line for every refusal it makes — stale
+  // info, non-fast-forward, "remote ref updated since checkout". The failures
+  // that are not refusals (no route to the host, no origin, a killed spawn)
+  // never produce that line, so this separates "the remote said no" from
+  // "the remote was not reached".
+  return { state: /\[rejected\]/.test(r.out) ? 'refused' : 'unavailable', enforcedIncludes, out: r.out }
+}
+
+/**
+ * Pushes a session branch to origin.
+ *
+ * The Stop hook rebases the session branch onto origin/<liveBranch>, which
+ * REWRITES it, and a plain push cannot fast-forward past a rewrite: it is
+ * rejected non-fast-forward, and every push after the first rebase fails. That
+ * is how a clone came to hold nine session commits while origin's copy held
+ * three — five turns of work that never left one machine.
+ *
+ * So the push has to be able to replace what is on the remote. The form is
+ * `--force-with-lease --force-if-includes`, and never a bare `--force`:
+ *
+ *  - `--force-with-lease` refuses unless origin's ref is still exactly where
+ *    this clone last saw it, so the push cannot land on a ref that moved since.
+ *  - `--force-if-includes` refuses unless the tip this clone last saw is itself
+ *    contained in the branch being pushed. This is not belt-and-braces. The
+ *    lease compares against refs/remotes, and anything that fetches — this
+ *    clone's own bg-sync, a human typing `git fetch` — moves refs/remotes onto
+ *    a teammate's commits and thereby makes the lease MATCH. From that moment
+ *    a bare `--force-with-lease` deletes their work off origin without a
+ *    murmur; the includes check is the only thing still refusing.
+ *
+ * A bare `--force` has neither check and overwrites whatever origin holds. This
+ * process sits in the write path of every edit every agent on the team makes,
+ * and taking a teammate's commits off the remote is the worst thing it could
+ * do; no gain in push reliability is worth buying at that price.
+ *
+ * A branch with no remote-tracking ref has never been pushed from this clone, so
+ * there is no lease to hold: it goes as a plain push, and git's ordinary
+ * non-fast-forward rule is what protects a branch of that name that already
+ * exists on origin.
+ */
+export function pushSessionBranch(root: string, branch: string): PushOutcome {
+  const upstream = ['--set-upstream', 'origin', branch]
+  if (!git(root, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`).ok) {
+    return classifyPush(git(root, 'push', ...upstream), false)
+  }
+  const guarded = git(root, 'push', '--force-with-lease', '--force-if-includes', ...upstream)
+  // git before 2.30 does not know --force-if-includes and fails on the option
+  // rather than on the push. Falling back to the lease alone keeps those clones
+  // pushing at all; the outcome carries the fact that the stronger check did not
+  // run, because what a caller may safely do with a refusal depends on it.
+  const unknownOption =
+    /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes('force-if-includes')
+  if (!guarded.ok && unknownOption) {
+    return classifyPush(git(root, 'push', '--force-with-lease', ...upstream), false)
+  }
+  return classifyPush(guarded, true)
+}
+
+// There is deliberately no ahead/behind helper here. A `rev-list --left-right
+// --count <branch>...origin/<branch>` cannot answer the question a caller would
+// want it for. Nonzero `behind` reads as "origin holds commits this clone
+// lacks", but the Stop hook REWRITES the session branch (rebase onto live, or a
+// hard reset onto it), and a rewrite orphans origin's pre-rewrite commits
+// without refs/remotes moving at all: measured on plain git, 0/0 before the
+// rebase and 4 ahead / 3 behind immediately after, with no fetch in between. So
+// the ordinary post-rebase state is indistinguishable from a real divergence,
+// and the counts alone cannot tell "this clone rewrote its own branch" from
+// "another clone pushed to it". The fact that IS decidable is the push outcome:
+// pushSessionBranch reports `refused` with enforcedIncludes, which is a refusal
+// git itself made against the real remote.
+
 export function gitUserName(root: string): string | null {
   const r = git(root, 'config', 'user.name')
   return r.ok && r.out.length > 0 ? r.out : null

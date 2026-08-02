@@ -27,6 +27,7 @@ import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
 import { runGate } from './sync/buildgate.ts'
 import { performSync } from './sync/engine.ts'
+import { createReaper } from './sync/reap.ts'
 import { performRevert } from './sync/revert.ts'
 import { createGitLock } from './sync/lock.ts'
 import { updateDivergence } from './sync/divergence.ts'
@@ -220,6 +221,13 @@ async function start(): Promise<void> {
       return result
     })
   }
+
+  // Work stranded by a session that never released is landed here, through doSync — so
+  // a reap holds the same git lock, runs the same gate and takes the same post-green
+  // contract refresh as a normal boundary. It is driven from the 5s sweep below and
+  // never awaited there: the gate ran ~22s in the trial, and a sweep that waited on it
+  // would stop expiring leases and walking liveness for the whole team meanwhile.
+  const reaper = createReaper({ store, sync: (args) => doSync(args), newId, now })
 
   async function doRevert(args: { taskId: string; invoker: string; reason: string }) {
     return withGitLock(async () => {
@@ -510,6 +518,10 @@ async function start(): Promise<void> {
         )
       }
       livenessSweep(store, at, newId)
+      // A session's work is not landed by its leases being freed. Without this call the
+      // 'gone' transition above is wired to nothing, and a session that ends mid-edit
+      // takes every commit it made with it (sync/reap.ts).
+      reaper.sweep(at)
       // A cancel whose clone stopped polling is resolved rather than left as an
       // intention: the daemon that owed the answer is gone, and §8's `cancelling` is not
       // a state a prompt may rest in (prompts.ts states what is and is not observed).
@@ -519,7 +531,7 @@ async function start(): Promise<void> {
       // forever. Tasks are kept on purpose — they are the board's memory.
       // A pruned session takes its transcript ring with it: the ring is keyed by a
       // session the hub no longer knows, so nothing else would ever free it.
-      for (const sessionId of pruneSessions(store, at)) {
+      for (const sessionId of pruneSessions(store, at, (id) => reaper.isReaping(id))) {
         transcripts.drop(sessionId)
         transcriptBudget.release(sessionId)
       }

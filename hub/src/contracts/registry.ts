@@ -4,7 +4,73 @@
 
 import type { Contract, HubState } from '../types.ts'
 import type { Store } from '../state.ts'
-import { parseContracts } from './parser.ts'
+import { parseContractsWithShapes } from './parser.ts'
+
+// Shape book: the digest of every contract's own declaration at the most recent parse,
+// alongside the digest the room was last TOLD about. It is derived from the repo, never
+// from the WAL — a hub that restarts re-derives it from the first parse, so the book is
+// not state the replay has to agree about.
+//
+// `stated` is deliberately not a per-parse delta. refreshContracts runs at startup and
+// after EVERY green sync, so a delta lives only until the next unrelated merge: a genuine
+// reshape parsed at 10:00 was erased by someone else's sync at 10:01 and the drift notice
+// for it was never sent. The memory a shape change needs is "has this been said yet",
+// which outlives any number of unrelated parses and ends only when it has been said.
+//
+// Keyed by Store rather than module-global: two hubs (or two tests) in one process each
+// read their own repo, and a digest from one must never answer for the other.
+type ShapeBook = {
+  /** contract id → digest at the most recent parse. */
+  shapes: Map<string, string>
+  /**
+   * contract id → the digest the room has heard: the shape at the baseline parse, or at
+   * the most recent announcement about this contract. Entries for contracts that have
+   * disappeared are kept: dropping them would make a contract that vanishes from one
+   * parse (an unreadable file, a raced delete) and returns unchanged look reshaped.
+   */
+  stated: Map<string, string>
+  /** False until the first parse: nothing can have moved before there was a baseline. */
+  baselined: boolean
+}
+
+const books = new WeakMap<Store, ShapeBook>()
+
+function bookOf(store: Store): ShapeBook {
+  let book = books.get(store)
+  if (!book) {
+    book = { shapes: new Map(), stated: new Map(), baselined: false }
+    books.set(store, book)
+  }
+  return book
+}
+
+/** The digest of this contract's own shape at the most recent parse; '' when unparsed. */
+export function contractShape(store: Store, contractId: string): string {
+  return bookOf(store).shapes.get(contractId) ?? ''
+}
+
+/**
+ * Whether this contract's own shape differs from the shape the room has been told
+ * about. False for everything at the first parse of a repo: a baseline is the shapes as
+ * they already are, not a repo's worth of new work. False again once the change has been
+ * announced — and true continuously until then, however many unrelated parses intervene.
+ */
+export function shapeMoved(store: Store, contractId: string): boolean {
+  const book = bookOf(store)
+  return (book.shapes.get(contractId) ?? '') !== (book.stated.get(contractId) ?? '')
+}
+
+/**
+ * Record that the room has now heard this contract's current shape, so the same change
+ * is not announced twice. Called at the point a drift notice or an implicit proposal is
+ * actually emitted (§12) — never on a bare parse, which tells nobody anything.
+ */
+export function markShapeStated(store: Store, contractId: string): void {
+  const book = bookOf(store)
+  const digest = book.shapes.get(contractId)
+  if (digest === undefined) book.stated.delete(contractId)
+  else book.stated.set(contractId, digest)
+}
 
 /**
  * Re-parse the repo and replace the registry, preserving lifecycle fields of every
@@ -14,7 +80,18 @@ import { parseContracts } from './parser.ts'
  * unless `proposed` — a proposal ahead of code is the handshake's whole point.
  */
 export function refreshContracts(store: Store, repoDir: string, tree: string[], now: number): Contract[] {
-  const parsed = parseContracts(repoDir, tree)
+  const { contracts: parsed, shapes } = parseContractsWithShapes(repoDir, tree)
+  const book = bookOf(store)
+  // The first parse is the baseline: every shape it finds counts as already heard,
+  // because the code around it was written against exactly those shapes. After that a
+  // parse only refreshes what IS — what has been SAID moves at announcement time, so a
+  // change parsed now survives every later parse until something states it. A contract
+  // absent from `stated` is a new declaration (including the second half of a rename,
+  // whose old id simply disappeared) and reads as moved.
+  if (!book.baselined) book.stated = new Map(shapes)
+  book.shapes = shapes
+  book.baselined = true
+
   const prev = store.state.contracts
   const next: Record<string, Contract> = {}
   for (const c of parsed) {

@@ -171,8 +171,15 @@ export function leaseRetained(paths: string[]): string {
     : `The task remains in progress.`
 }
 
+/**
+ * A released lease owes a sequencing notice to two populations: the sessions whose edits
+ * it DEFERRED, and — since leases.ts releaseLease started answering them — the sessions
+ * it DENIED on a path it has now freed. `count` names both, so it must be built from
+ * both: leases.ts `sequencingRecipients` unions them, and callers that counted only the
+ * deferred half said "0 sequencing notices are queued" with N sitting in N queues.
+ */
 export function sequencingQueuedLine(count: number): string {
-  return `${count} sequencing notice${plural(count)} ${count === 1 ? 'is' : 'are'} queued for edits deferred behind the released lease.`
+  return `${count} sequencing notice${plural(count)} ${count === 1 ? 'is' : 'are'} queued for the sessions whose edits the released lease deferred or denied.`
 }
 
 export function releasedActivity(humanName: string, paths: string[]): string {

@@ -157,17 +157,26 @@ test('2. first edit silently grants a lease; a cross-session overlap is denied w
   assert.ok(leaseA, 'A holds a lease after the silent grant')
   assert.deepEqual(leaseA.paths, ['api/routes.ts'])
 
-  // B on the same file: deny carrying holder name, machine, TTL expiry, intent,
+  // B on the same file: deny carrying holder name, machine, the lease clock, intent,
   // free siblings, and the open-task facts.
   const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
   assert.equal(denyB.status, 200)
   const out = denyB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny')
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /api\/routes\.ts is leased by Ansh's session on ansh-mbp until \d{2}:\d{2}\./)
+  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /Recorded intent for that lease: Building the cart API GET route/)
   assert.match(reason, /api\/types\.ts/) // unleased sibling in the same directory
   assert.match(reason, /T-01 \(Checkout flow polish\)/) // open and unassigned
+  // The clock facts, and only the ones the hub can stand behind. "until HH:MM" read as a
+  // deadline for the holder's WORK and armed timers against it; the lapse is a lapse, and
+  // the sentence that says so is the only place a clock sits next to the holder's name.
+  assert.doesNotMatch(reason, /until \d{2}:\d{2}/)
+  assert.match(reason, /The lease was granted at \d{2}:\d{2} and 1 gated edit is recorded under it\./)
+  assert.match(
+    reason,
+    /It states no end time for the work: it lapses at \d{2}:\d{2} if no further edit refreshes it, and a release can free api\/routes\.ts before then\./,
+  )
   assert.equal(heldLease(agentA)?.deferredEdits.length, 0, 'a plain deny records no deferred edit')
 
   // B on a different file: silent grant.
@@ -223,9 +232,18 @@ test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a re
   const out = deferB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny') // spec-defer ships as deny (ARCHITECTURE §3b)
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /api\/routes\.ts is leased by Ansh's session on ansh-mbp until \d{2}:\d{2}\./)
+  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /T-03 depends on T-02, which is in progress\./)
   assert.match(reason, /queued behind that lease; a sequencing notice reports when the paths free/)
+  assert.doesNotMatch(reason, /until \d{2}:\d{2}/)
+  // A's lease here came from the CLAIM, which pre-leases suggestedPaths before any edit.
+  // The count says zero and nothing states an edit time, because there was no edit: this
+  // reason previously read "0 gated edits are recorded under that lease, the most recent
+  // at 20:32", a clock for an event the same sentence denies happened.
+  assert.equal(heldLease(agentA)?.editCount, 0)
+  assert.match(reason, /The lease was granted at \d{2}:\d{2} and 0 gated edits are recorded under it\./)
+  assert.doesNotMatch(reason, /most recent at/)
+  assert.match(reason, /it lapses at \d{2}:\d{2} if no further edit refreshes it/)
 
   const leaseA = heldLease(agentA)
   assert.ok(leaseA)

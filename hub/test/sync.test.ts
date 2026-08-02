@@ -17,8 +17,19 @@ import { createTask, claimTask } from '../src/tasks.ts'
 import { DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
 import { runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
+import { createReaper, MAX_REAP_ATTEMPTS, type Reaper } from '../src/sync/reap.ts'
+import { LEASE_TTL_MS } from '../src/leases.ts'
+import { createGitLock } from '../src/sync/lock.ts'
 import { performRevert } from '../src/sync/revert.ts'
 import { updateDivergence } from '../src/sync/divergence.ts'
+import {
+  GONE_AFTER_MS,
+  REAP_AFTER_MS,
+  pruneSessions,
+  sessionsAwaitingReap,
+  windDownSession,
+  SESSION_RETENTION_MS,
+} from '../src/sessions.ts'
 
 const T0 = 1_700_000_000_000
 
@@ -985,4 +996,561 @@ test('shellArg quotes what a shell would otherwise split or interpret', () => {
   assert.equal(shellArg('/home/ansh/.switchboard-hub/repo-1a2b'), '/home/ansh/.switchboard-hub/repo-1a2b')
   assert.equal(shellArg('/Users/a b/data'), `'/Users/a b/data'`)
   assert.equal(shellArg("/tmp/it's"), `'/tmp/it'\\''s'`)
+})
+
+// ---- reaping a departed session's branch ----
+//
+// The trial's largest work loss: an agent committed nine times, hit error_max_turns
+// mid-edit and never called hub_release_scope. The hub wrote session.status 'gone' and
+// freed the leases — and landed nothing, so every commit stayed on a branch nobody
+// merged, while the uncoordinated control agent that hit the same wall lost nothing
+// because a human merged her branch by hand.
+
+/** The livenessSweep gone path, at the moment a session passes GONE_AFTER_MS. */
+function vanish(store: Store, sessionId: string, at: number): void {
+  const session = store.state.sessions[sessionId]!
+  windDownSession(store, session, at, () => `wd-${sessionId}`)
+}
+
+type ReapHarness = { reaper: Reaper; calls: { sessionId: string; taskId: string | null; trigger: string }[] }
+
+/** A reaper over the same one-clone git lock production wires it through (index.ts). */
+function makeReaper(store: Store, deps: SyncDeps): ReapHarness {
+  const lock = createGitLock()
+  const calls: { sessionId: string; taskId: string | null; trigger: string }[] = []
+  let n = 0
+  const reaper = createReaper({
+    store,
+    sync: (args) =>
+      lock(() => {
+        calls.push({ ...args })
+        return performSync(deps, args)
+      }),
+    newId: () => `reap-id-${++n}`,
+    now: deps.now,
+  })
+  return { reaper, calls }
+}
+
+test('a session that vanished mid-edit has its branch reaped: the work lands, and no task is called done', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  // error_max_turns: two micro-commits pushed, no hub_release_scope, five quiet minutes.
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+  assert.equal(store.state.sessions['sessA']!.status, 'gone')
+  assert.equal(store.state.leases['lease-1']!.status, 'expired', 'leases already free before this fix')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), fx.mainSha, 'and nothing had landed')
+
+  const jobs: { kind: string; payload: unknown }[] = []
+  const deps = makeDeps(store, fx.repo, 'exit 0', jobs)
+  const { reaper, calls } = makeReaper(store, deps)
+  reaper.sweep(goneAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(reaper.outcomeOf('sessA'), 'landed')
+  assert.deepEqual(calls, [{ sessionId: 'sessA', taskId: null, trigger: 'reap' }])
+
+  // The nine commits' worth of work is on the live branch, gated.
+  git(fx.seed, 'fetch', 'origin')
+  const liveTip = git(fx.seed, 'rev-parse', 'origin/switchboard/live')
+  assert.notEqual(liveTip, fx.mainSha)
+  assert.deepEqual((await fx.repo.changedFiles(fx.mainSha, liveTip)).sort(), ['src/a.ts', 'src/b.ts'])
+  assert.equal(store.state.syncLog.at(-1)!.buildResult, 'green')
+  assert.equal(store.state.buildStatus, 'passing')
+
+  // The code landed; the task did not become finished work. The agent stopped mid-edit,
+  // and windDownSession had already returned T-01 to the pool for someone to pick up.
+  assert.equal(store.state.tasks['T-01']!.status, 'open')
+  assert.equal(store.state.tasks['T-01']!.claimedBy, null)
+
+  // Stated once, in the feed and to the live peer, as what it was.
+  const line = store.state.activity.find((e) => /never released/.test(e.text))
+  assert.ok(line, 'the feed records that a gone session had its scope landed for it')
+  assert.match(line!.text, /Ansh/)
+  assert.match(line!.text, new RegExp(fx.sessionBranch.replace(/\//g, '\\/')))
+  assert.match(line!.text, /src\/a\.ts/)
+  const peer = store.state.notices.find((n) => n.toSessionId === 'sessB' && /never released/.test(n.message))
+  assert.ok(peer, 'the live peer learns that files moved under it')
+  // No task-boundary narration: nothing was released and no task was completed.
+  assert.equal(store.state.activity.filter((e) => /T-01 \(add a and b\) from/.test(e.text)).length, 0)
+})
+
+test('a red gate on a reaped branch holds the merge, tells the room, and does not blame the live build', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+
+  const deps = makeDeps(store, fx.repo, 'echo boom && exit 1', [])
+  const { reaper } = makeReaper(store, deps)
+  reaper.sweep(goneAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(reaper.outcomeOf('sessA'), 'held')
+
+  // Going gone is not evidence the work is good: the merge does not land.
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), fx.mainSha)
+  assert.equal(git(fx.repo.dir, 'rev-parse', 'HEAD'), fx.mainSha, 'the shared clone is left clean')
+  assert.equal(git(fx.repo.dir, 'status', '--porcelain'), '')
+  assert.equal(store.state.syncLog.length, 0)
+
+  // With no human watching, the room is how anyone finds out.
+  const notice = store.state.notices.find((n) => n.toSessionId === 'sessB' && n.severity === 'block')
+  assert.ok(notice, 'the live peer hears that an abandoned branch failed the gate')
+  assert.match(notice!.message, /boom/)
+  assert.match(notice!.message, new RegExp(fx.sessionBranch.replace(/\//g, '\\/')))
+  assert.match(notice!.message, /unchanged/)
+  const line = store.state.activity.find((e) => e.severity === 'block')
+  assert.ok(line)
+  assert.match(line!.text, /nothing landed/)
+
+  // The candidate was discarded before it reached live, so the branch everyone else is
+  // working from is exactly what it was — a dead agent's red branch is not the team's
+  // build going red, and it must not paint the projector red until someone clears it.
+  assert.equal(store.state.buildStatus, 'unknown')
+  assert.notEqual(store.state.buildStatus, 'failing')
+  // Nor is a gone session's lane put back into an erroring live state.
+  assert.equal(store.state.sessions['sessA']!.health.state, 'working')
+})
+
+test('a session that ended with its work already merged is not reaped and is not called abandoned', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  // The clean shape: release → green sync → the session ends.
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'release' })).result, 'green')
+  const landed = git(fx.repo.dir, 'rev-parse', 'HEAD')
+  const endedAt = T0 + 60_000
+  // A clean SessionEnd writes status 'gone' directly (http/hooks.ts) — no wind-down.
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+
+  const activityBefore = store.state.activity.length
+  const noticesBefore = store.state.notices.length
+  const revBefore = store.state.rev
+
+  const { reaper, calls } = makeReaper(store, deps)
+  reaper.sweep(endedAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(calls.length, 1, 'the branch is still checked — the hub cannot know without git')
+  assert.equal(reaper.outcomeOf('sessA'), 'nothing', 'and there was nothing on it live did not have')
+  // Nothing outstanding means nothing to say. No departure line, no notice, no rev bump.
+  assert.equal(store.state.activity.length, activityBefore)
+  assert.equal(store.state.notices.length, noticesBefore)
+  assert.equal(store.state.rev, revBefore)
+  assert.equal(store.state.tasks['T-01']!.status, 'done', 'the completed task is left alone')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), landed)
+})
+
+test('reaping twice is harmless: the ledger stops the second attempt, and git makes it a no-op anyway', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const first = makeReaper(store, deps)
+  const at = goneAt + REAP_AFTER_MS
+  first.reaper.sweep(at)
+  await first.reaper.settled()
+  assert.equal(first.reaper.outcomeOf('sessA'), 'landed')
+
+  git(fx.seed, 'fetch', 'origin')
+  const liveAfterFirst = git(fx.seed, 'rev-parse', 'origin/switchboard/live')
+  assert.notEqual(liveAfterFirst, fx.mainSha)
+  const reapLines = () => store.state.activity.filter((e) => /never released/.test(e.text)).length
+  const linesAfterFirst = reapLines()
+  const syncsAfterFirst = store.state.syncLog.length
+
+  // Same reaper, more ticks: a settled verdict is not re-run, so a dead branch cannot
+  // put the one clone through a 22s gate every 5s forever.
+  for (let i = 0; i < 4; i += 1) first.reaper.sweep(at + i * 5_000)
+  await first.reaper.settled()
+  assert.equal(first.calls.length, 1)
+
+  // A fresh reaper is a restarted hub: the process-local ledger is gone, so the reap
+  // genuinely runs again — and comes back silent. Not because the branch became an
+  // ancestor of live (a squash merge makes it an ancestor of nothing) but because the
+  // durable sync log names the live commit that already carries this tip's tree
+  // (engine.ts alreadyLandedByHub). The ledger only saves the gate run.
+  const second = makeReaper(store, deps)
+  second.reaper.sweep(at + 60_000)
+  await second.reaper.settled()
+  assert.equal(second.calls.length, 1)
+  assert.equal(second.reaper.outcomeOf('sessA'), 'nothing')
+  assert.equal(reapLines(), linesAfterFirst, 'no second departure line')
+  assert.equal(store.state.syncLog.length, syncsAfterFirst, 'no second merge on the record')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), liveAfterFirst)
+})
+
+test('the sweep never waits on a reap, starts only one at a time, and the row survives until it settles', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+
+  // Standing in for the trial's ~22s gate against a 5s tick.
+  const deps = makeDeps(store, fx.repo, 'sleep 1', [])
+  const { reaper, calls } = makeReaper(store, deps)
+  const at = goneAt + REAP_AFTER_MS
+
+  const startedAt = Date.now()
+  for (let i = 0; i < 5; i += 1) reaper.sweep(at + i * 5_000)
+  const sweepCost = Date.now() - startedAt
+  assert.ok(sweepCost < 250, `the sweep returned in ${sweepCost}ms rather than waiting on the gate`)
+
+  // The reap resolves the branch and the human name from the session row, so the prune
+  // that runs later in the same tick must not delete it out from under the merge.
+  assert.equal(reaper.isReaping('sessA'), true)
+  const wayPastRetention = at + SESSION_RETENTION_MS + 1
+  assert.deepEqual(pruneSessions(store, wayPastRetention, (id) => reaper.isReaping(id)), [])
+
+  await reaper.settled()
+  assert.equal(calls.length, 1, 'four more ticks during the gate started no second merge of the same branch')
+  assert.equal(reaper.outcomeOf('sessA'), 'landed')
+  assert.equal(reaper.isReaping('sessA'), false)
+  // Unguarded the row was already past retention, so without the guard the merge would
+  // have resolved its branch and its author out of a session that no longer existed.
+  assert.deepEqual(pruneSessions(store, wayPastRetention), ['sessA'])
+})
+
+test('reap eligibility: a grace window, a live successor in the same clone, and a branchless session', () => {
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  const endedAt = T0 + 10_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  // A one-shot `claude -p` run ends after every prompt and `claude --resume` revives a
+  // session from its own clone: reaping the instant a session goes gone would squash
+  // half a turn's work on every one of them.
+  assert.deepEqual(sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS - 1), [])
+  assert.deepEqual(
+    sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS).map((s) => s.id),
+    ['sessA'],
+  )
+
+  // A successor in the same clone inherited the leases and works the same tree from a
+  // branch cut off this one's tip; its own release lands both, and reaping under it
+  // would merge a fraction of what is still being written.
+  const successor: Session = { ...store.state.sessions['sessA']!, id: 'sessA2', status: 'active' }
+  store.mutate('session.register', { session: successor }, endedAt)
+  assert.deepEqual(sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS), [])
+  store.mutate('session.status', { sessionId: 'sessA2', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA2', at: endedAt + 1 }, endedAt)
+  assert.deepEqual(
+    sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS + 1).map((s) => s.id),
+    ['sessA2', 'sessA'],
+    'newest departure first, so the branch cut last usually makes the others no-ops',
+  )
+
+  // A session that never reached the work-branch hook has no ref to merge.
+  addSession(store, 'sessC', 'Priya', '', fx.mainSha)
+  store.mutate('session.status', { sessionId: 'sessC', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessC', at: endedAt }, endedAt)
+  assert.equal(
+    sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS + 1).some((s) => s.id === 'sessC'),
+    false,
+  )
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a reap lands what origin has even when the last reported micro-commit never got pushed', async () => {
+  // The freshness guard exists so a task boundary cannot flip done with commits missing.
+  // On a reap it would invert into the defect itself: no further push is coming from a
+  // session that is gone, so blocking on one unpushed sha strands every commit that did
+  // reach origin — exactly the loss being repaired.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  store.mutate(
+    'lease.commitRange',
+    { leaseId: 'lease-1', commitRange: { from: fx.mainSha, to: 'f'.repeat(40) } },
+    T0,
+  )
+  const endedAt = T0 + 60_000
+  // A clean SessionEnd leaves the lease held at its natural TTL (http/hooks.ts).
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  assert.equal(store.state.leases['lease-1']!.status, 'held')
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const { reaper } = makeReaper(store, deps)
+  reaper.sweep(endedAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(reaper.outcomeOf('sessA'), 'landed')
+  git(fx.seed, 'fetch', 'origin')
+  assert.deepEqual(
+    (await fx.repo.changedFiles(fx.mainSha, git(fx.seed, 'rev-parse', 'origin/switchboard/live'))).sort(),
+    ['src/a.ts', 'src/b.ts'],
+  )
+  // Landing it frees the paths the departed session was still holding, and the peers
+  // queued behind them hear about it on the same pass.
+  assert.equal(store.state.leases['lease-1']!.status, 'released')
+})
+
+// ---- the four defects the first round of reaping shipped ----
+
+test('a reap of a SessionEnd departure returns its task to the pool and lets the row be pruned', async () => {
+  // F1. sessionEnd (http/hooks.ts) writes status 'gone' and deliberately keeps the lease
+  // held and the task claimed — it never goes through windDownSession. performSync then
+  // RELEASES that lease as part of landing the merge, so the one mechanism that returns a
+  // task claimed by a dead session (expireLeases, over a held lease) has nothing left to
+  // act on. Without the reap winding the row down, T-01 stays in_progress claimedBy a
+  // session that ended, forever — and pruneSessions skips rows holding an in_progress
+  // task, so the row leaks with it.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const endedAt = T0 + 60_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+  assert.equal(store.state.leases['lease-1']!.status, 'held', 'SessionEnd keeps the lease')
+  assert.equal(store.state.tasks['T-01']!.status, 'in_progress')
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const { reaper } = makeReaper(store, deps)
+  reaper.sweep(endedAt + REAP_AFTER_MS)
+  await reaper.settled()
+  assert.equal(reaper.outcomeOf('sessA'), 'landed')
+
+  // The code landed and the task is claimable again. Landing is not finishing: the agent
+  // stopped mid-edit, so the task returns open rather than done.
+  assert.equal(store.state.tasks['T-01']!.status, 'open')
+  assert.equal(store.state.tasks['T-01']!.claimedBy, null)
+  assert.equal(store.state.sessions['sessA']!.currentTaskId, null)
+  assert.equal(store.state.leases['lease-1']!.status, 'released')
+  // Holding nothing, the row is ordinary bookkeeping again and retention can drop it.
+  assert.deepEqual(pruneSessions(store, endedAt + SESSION_RETENTION_MS + 1), ['sessA'])
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a red reap frees the departed scope too: nothing landed is still nobody coming back', async () => {
+  // The same F1 leak, on the path where the gate says no. The merge is correctly held on
+  // the branch — but the task and the lease belong to a session that ended either way.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const endedAt = T0 + 60_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  const deps = makeDeps(store, fx.repo, 'echo boom && exit 1', [])
+  const { reaper } = makeReaper(store, deps)
+  reaper.sweep(endedAt + REAP_AFTER_MS)
+  await reaper.settled()
+
+  assert.equal(reaper.outcomeOf('sessA'), 'held')
+  assert.equal(store.state.tasks['T-01']!.status, 'open', 'the work is on the branch; the task is claimable')
+  assert.equal(store.state.tasks['T-01']!.claimedBy, null)
+  assert.equal(store.state.leases['lease-1']!.status, 'expired')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('reap eligibility outlasts a human turn gap, and the scope it lands has already lapsed', () => {
+  // F2. session-end kills the heartbeat daemon, so lastSeen FREEZES the moment a one-shot
+  // `claude -p` run ends. A human reading the output and typing the next prompt is
+  // indistinguishable, to the hub, from a human who walked away — only the LENGTH of the
+  // gap separates them, and a minute is shorter than a turn gap.
+  assert.ok(
+    REAP_AFTER_MS >= LEASE_TTL_MS,
+    `a departed session's declared scope must have lapsed on its own clock before the hub acts on its branch (${REAP_AFTER_MS} < ${LEASE_TTL_MS})`,
+  )
+  assert.ok(
+    REAP_AFTER_MS * 2 < SESSION_RETENTION_MS,
+    'and the window must leave retention room for the reap itself to run and retry',
+  )
+
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  const endedAt = T0 + 10_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  // Sixty-one seconds of think-time is not evidence of anything.
+  assert.deepEqual(sessionsAwaitingReap(store.state, endedAt + 61_000), [])
+  assert.deepEqual(sessionsAwaitingReap(store.state, endedAt + 5 * 60_000), [])
+  assert.deepEqual(
+    sessionsAwaitingReap(store.state, endedAt + REAP_AFTER_MS).map((s) => s.id),
+    ['sessA'],
+  )
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a restarted hub does not re-land work a human reverted on live', async () => {
+  // F5. squashMergeToLive uses `merge --squash`, so a landed branch is NEVER an ancestor
+  // of live: the only thing that made a second reap a no-op was content equality
+  // (NO_CHANGES from `git diff --cached --quiet`), and that stops guarding the moment live
+  // moves away from that content. Revert on live, restart the hub so the process-local
+  // ledger is gone, and the reap merges the revert straight back out.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const first = makeReaper(store, deps)
+  first.reaper.sweep(goneAt + REAP_AFTER_MS)
+  await first.reaper.settled()
+  assert.equal(first.reaper.outcomeOf('sessA'), 'landed')
+
+  // A human looks at what landed and takes it back out on the live branch.
+  git(fx.seed, 'fetch', 'origin')
+  const landed = git(fx.seed, 'rev-parse', 'origin/switchboard/live')
+  git(fx.seed, 'checkout', '-B', 'live-work', 'origin/switchboard/live')
+  git(fx.seed, 'revert', '--no-edit', landed)
+  git(fx.seed, 'push', 'origin', 'live-work:switchboard/live')
+  const reverted = git(fx.seed, 'rev-parse', 'live-work')
+  assert.deepEqual(await fx.repo.changedFiles(fx.mainSha, reverted), [], 'the revert took the files back off live')
+
+  // A fresh reaper is a restarted hub: the ledger is process-local and gone. The session
+  // row, the branch and the sync log are what survived, and they are what has to answer.
+  const second = makeReaper(store, deps)
+  second.reaper.sweep(goneAt + REAP_AFTER_MS + 60_000)
+  await second.reaper.settled()
+
+  assert.equal(second.reaper.outcomeOf('sessA'), 'nothing')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(
+    git(fx.seed, 'rev-parse', 'origin/switchboard/live'),
+    reverted,
+    'the revert stands: a reap does not undo a decision made on live after it landed',
+  )
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a peer landing work on live first does not blind the guard to a repeat reap', async () => {
+  // The verifier's finding on the first attempt at F5: the guard compared the merge commit's
+  // WHOLE live tree against the branch tip's, which is equal only when live carried nothing
+  // the branch lacked at merge time. On a shared live branch — the normal state of a board
+  // with several sessions — a single peer commit made the guard miss, and a restarted hub
+  // merged a reverted change straight back out. The recorded sourceTip does not care what
+  // live has done since.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  // A peer lands something of its own on live BEFORE the abandoned branch is reaped.
+  git(fx.seed, 'fetch', 'origin')
+  git(fx.seed, 'checkout', '-B', 'peer-work', 'origin/switchboard/live')
+  fs.writeFileSync(path.join(fx.seed, 'peer.ts'), 'export const peer = 1\n')
+  git(fx.seed, 'add', '-A')
+  git(fx.seed, 'commit', '-qm', 'peer: unrelated work already on live')
+  git(fx.seed, 'push', '-q', 'origin', 'peer-work:switchboard/live')
+
+  const goneAt = T0 + GONE_AFTER_MS + 1
+  vanish(store, 'sessA', goneAt)
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const first = makeReaper(store, deps)
+  first.reaper.sweep(goneAt + REAP_AFTER_MS)
+  await first.reaper.settled()
+  assert.equal(first.reaper.outcomeOf('sessA'), 'landed')
+
+  const landedEvent = store.state.syncLog.at(-1)
+  assert.equal(landedEvent?.kind, 'merge')
+  assert.ok(landedEvent?.sourceTip, 'the merge records the branch commit it squashed')
+
+  git(fx.seed, 'fetch', 'origin')
+  const landed = git(fx.seed, 'rev-parse', 'origin/switchboard/live')
+  git(fx.seed, 'checkout', '-B', 'live-undo', 'origin/switchboard/live')
+  git(fx.seed, 'revert', '--no-edit', landed)
+  git(fx.seed, 'push', '-q', 'origin', 'live-undo:switchboard/live')
+  const reverted = git(fx.seed, 'rev-parse', 'live-undo')
+  assert.ok(
+    git(fx.seed, 'ls-tree', '-r', '--name-only', 'live-undo').split('\n').includes('peer.ts'),
+    "the peer's work is still on live, so no tree here equals the branch tip's",
+  )
+
+  const second = makeReaper(store, deps)
+  second.reaper.sweep(goneAt + REAP_AFTER_MS + 60_000)
+  await second.reaper.settled()
+  assert.equal(second.reaper.outcomeOf('sessA'), 'nothing')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(
+    git(fx.seed, 'rev-parse', 'origin/switchboard/live'),
+    reverted,
+    'the revert stands even though live carries work the branch never had',
+  )
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a reap that cannot reach origin backs off, records every attempt, and recovers later', async () => {
+  // F9. Three attempts on three consecutive 5s ticks burns the whole budget in ~15
+  // seconds against a blip, and the exhausted state then lasted the life of the process:
+  // one warn line, and work abandoned on a branch until someone restarted the hub.
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  const endedAt = T0 + 10_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  let clock = endedAt + REAP_AFTER_MS
+  const calls: number[] = []
+  const reaper = createReaper({
+    store,
+    sync: async () => {
+      calls.push(clock)
+      return { result: 'error', reason: 'fetch failed' }
+    },
+    newId: () => 'reap-id',
+    now: () => clock,
+  })
+
+  // Fifteen seconds of 5s ticks against an origin that is down.
+  for (let i = 0; i < 4; i += 1) {
+    reaper.sweep(clock)
+    await reaper.settled()
+    clock += 5_000
+  }
+  assert.equal(calls.length, 1, 'a 5s tick is not an attempt; the retry is on its own clock')
+  assert.equal(reaper.outcomeOf('sessA'), undefined, 'and the budget is not spent yet')
+
+  // Ticks until the attempts are exhausted. Each one is on the record, not just the last.
+  for (let i = 0; i < 400 && reaper.outcomeOf('sessA') === undefined; i += 1) {
+    reaper.sweep(clock)
+    await reaper.settled()
+    clock += 5_000
+  }
+  assert.equal(reaper.outcomeOf('sessA'), 'unfinished')
+  assert.equal(calls.length, MAX_REAP_ATTEMPTS)
+  const spread = calls[calls.length - 1]! - calls[0]!
+  assert.ok(spread > 60_000, `the attempts spanned ${spread}ms rather than three consecutive ticks`)
+  const trace = store.state.activity.filter((e) => e.sessionId === 'sessA' && /did not complete/.test(e.text))
+  assert.equal(trace.length, MAX_REAP_ATTEMPTS, 'every attempt that reached no verdict is in the feed')
+
+  // Recoverable: origin comes back and the branch is still worth landing.
+  const before = calls.length
+  for (let i = 0; i < 400 && calls.length === before; i += 1) {
+    reaper.sweep(clock)
+    await reaper.settled()
+    clock += 5_000
+  }
+  assert.equal(calls.length, before + 1, 'the exhausted state is a pause, not the end of the work')
+  fs.rmSync(fx.root, { recursive: true, force: true })
 })
