@@ -1,6 +1,6 @@
 # Switchboard
 
-**Several people. Several coding agents. One repo. No collisions.**
+**Several people. Several coding agents. One repo. Full speed by default — a deny needs evidence.**
 
 Every parallel-agent tool today runs N agents on one machine for one person.
 Switchboard runs N agents across M people's machines, on one repo, keeps them
@@ -25,11 +25,23 @@ at the end.
 
 ## How it works
 
-- **Scope leases.** The first edit to a file silently grants that session an
-  exclusive, TTL'd lease. A colliding edit from another machine is refused
-  *before it lands*, with a factual reason: who holds it, until when, what they
-  are doing, and which paths and tasks are free. Coupled work is *deferred*
-  instead — queued behind the lease and released as an ordered handoff.
+- **Scope leases — an evidence ladder, not a lock.** The first edit to a file
+  silently grants that session a TTL'd lease. What a colliding edit from another
+  machine meets depends on the hub's `--leases` mode (default `advisory`,
+  `hub/src/fastpath.ts`): the edit is **allowed** — each session works on its own
+  branch, so nothing is overwritten — recorded on the holder's lease as an
+  overlap, each party told the facts once, and the pair queued for model
+  adjudication (with no model key the overlap stays recorded and no verdict ever
+  arrives). A refusal needs recorded evidence: an `incompatible` verdict on that
+  pair, a real merge conflict on the path within the last 30 minutes, or a hub
+  run with `--leases strict`, which preserves the pre-emptive deny — refused
+  *before it lands*, with a factual reason naming who holds it, until when, what
+  they are doing, and which paths and tasks are free. An evidence-backed refusal
+  cites its evidence. Coupled work is *deferred* in both modes — queued behind
+  the lease and released as an ordered handoff. The measured basis (three
+  controlled trials, small scale): every pre-emptively denied edit merged
+  cleanly under git, and strict-style blocking cost ~4x in wall-clock and
+  dollars.
 - **Two speeds.** The blocking decision is dumb and instant (in-memory, no model).
   Everything intelligent — collision adjudication, semantic conflict detection
   ("different files, same interaction — these two intents will fight"),
@@ -37,14 +49,23 @@ at the end.
 - **Hybrid sync.** Agents learn about relevant changes in real time; they receive
   the actual code only at task boundaries — squash-merged to `switchboard/live`,
   **build-gated so the live branch is green by construction**, and pulled
-  automatically at safe points. Leases guarantee every merge touches disjoint
-  files, so automated merging is always clean. The gate is the hub's `--build` and
-  `--test` commands: start it without them and there is no gate, merges land
-  unverified, and the board reads `build: unknown` instead of claiming a check
-  nobody ran.
+  automatically at safe points. Leases keep most merges over disjoint files; when
+  concurrent branches genuinely disagree, the merge lands nothing — the live
+  branch is unchanged and every commit stays on the session branch — and the
+  conflict is recorded per path (`pathHeat`, `hub/src/sync/engine.ts`), which is
+  the evidence that denies the next cross-clone overlap on those paths for 30
+  minutes. Abandoned work is not lost either: the hub reaps a departed session's
+  branch through the same gate and git lock a voluntary release uses
+  (`hub/src/sync/reap.ts`) — landed on green, held and stated to the room on red.
+  The gate is the hub's `--build` and `--test` commands: start it without them and
+  there is no gate, merges land unverified, and the board reads `build: unknown`
+  instead of claiming a check nobody ran.
 - **Contract negotiation.** Agents agree on interfaces *before* the code exists:
   propose a shape, consumers push back inside a settling window, silence is
-  consent, late joiners inherit settled contracts as facts.
+  consent, late joiners inherit settled contracts as facts. A proposal whose only
+  change is added *optional* members settles the moment it opens, with one notice
+  to consumers (`--auto-agree`, default `on`; `off` gives every proposal the full
+  window).
 - **Everything is visible.** The board is a live force-directed **graph** of the
   hub's state: sessions, tasks, contracts and leased files as nodes, and the
   couplings as edges — who claims what, which task depends on which, who holds
@@ -55,6 +76,9 @@ at the end.
   conflicts, and the measured fast-path p95 in the top rail. Legible on a
   projector from twenty feet; state is carried by shape and a badge word, never
   by color alone. No login; the key rides the URL.
+- A session that ends cleanly with unmerged pushed work has it landed through the same
+  gate within seconds (`--land-on-session-end`, default `on`), rather than waiting out
+  the ten-minute abandonment window; `off` restores the timed window alone.
 
 Claude Code sessions need zero configuration: hooks and the MCP registration ship
 in the repo, a session registers itself on start, and enforcement works even under
@@ -138,6 +162,20 @@ npx tsx src/index.ts start --repo git@github.com:you/your-repo.git \
 without them merges every task without checking it — legitimate for a repo that
 has no build, and stated on the banner and as `build: unknown` on the board rather
 than passed off as green.
+
+Two more flags set the coordination posture, and the banner and `GET /healthz`
+state both resolved values:
+
+- `--leases advisory|strict` (env `SWITCHBOARD_LEASES`, default `advisory`) — the
+  escalation ladder above. `advisory`: a cross-clone overlap is allowed, recorded
+  and adjudicated, and a deny needs evidence. `strict`: every cross-clone edit to
+  a held path is denied pre-emptively, the pre-ladder behavior. Only the literal
+  value `strict` opts in; anything else resolves to `advisory`
+  (`hub/src/config.ts loadConfig`).
+- `--auto-agree on|off` (env `SWITCHBOARD_AUTO_AGREE`, default `on`) — whether a
+  contract proposal that only adds optional members settles immediately
+  (`hub/src/contracts/lifecycle.ts`); `off` restores the full negotiation for
+  every shape change.
 
 It refuses to start if it cannot clone the repo or establish `switchboard/live`,
 then prints the board URL on localhost **and on every LAN address**, the resolved

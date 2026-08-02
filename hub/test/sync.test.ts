@@ -10,14 +10,15 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { Store, emptyState } from '../src/state.ts'
-import { gateCommands, selfInvocation, shellArg } from '../src/config.ts'
+import { gateCommands, loadConfig, selfInvocation, shellArg } from '../src/config.ts'
 import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { conflictFilesOf, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
 import { runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
-import { createReaper, MAX_REAP_ATTEMPTS, type Reaper } from '../src/sync/reap.ts'
+import { createReaper, MAX_REAP_ATTEMPTS, NUDGE_GRACE_MS, type Reaper } from '../src/sync/reap.ts'
+import { createHookHandlers } from '../src/http/hooks.ts'
 import { LEASE_TTL_MS } from '../src/leases.ts'
 import { createGitLock } from '../src/sync/lock.ts'
 import { performRevert } from '../src/sync/revert.ts'
@@ -1606,6 +1607,141 @@ test('a peer landing work on live first does not blind the guard to a repeat rea
   fs.rmSync(fx.root, { recursive: true, force: true })
 })
 
+// Lifted from the adversarial verifier's executed repro: prompt 1 ends (nudge), prompt 2
+// registers, works the SAME branch (ensureWorkBranch reuses it), and ends — the sweep tick
+// inside prompt 2's grace, before prompt 3 registers, must NOT reap on the strength of
+// prompt 1's stale nudge. A clone's grace is measured from its latest SessionEnd.
+test('a one-shot loop sharing a branch is never reaped between prompts (stale-nudge regression)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-nudge-race-'))
+  const origin = path.join(root, 'origin.git')
+  fs.mkdirSync(origin)
+  git(origin, 'init', '--bare', '--initial-branch=main')
+  const seed = path.join(root, 'seed')
+  fs.mkdirSync(seed)
+  git(seed, 'init', '--initial-branch=main')
+  git(seed, 'config', 'user.name', 'Test')
+  git(seed, 'config', 'user.email', 'test@example.invalid')
+  git(seed, 'config', 'commit.gpgsign', 'false')
+  fs.writeFileSync(path.join(seed, 'README.md'), 'hello\n')
+  git(seed, 'add', '.')
+  git(seed, 'commit', '-m', 'init')
+  git(seed, 'remote', 'add', 'origin', origin)
+  git(seed, 'push', '-u', 'origin', 'main')
+  const mainSha = git(seed, 'rev-parse', 'HEAD')
+
+  // Prompt 1 (session sessA) commits + pushes on the clone's switchboard branch.
+  const sessionBranch = 'switchboard/sessA000'
+  git(seed, 'checkout', '-b', sessionBranch)
+  fs.mkdirSync(path.join(seed, 'src'), { recursive: true })
+  fs.writeFileSync(path.join(seed, 'src', 'a.ts'), 'export const a = 1\n')
+  git(seed, 'add', '.')
+  git(seed, 'commit', '-m', '[switchboard] session=sessA task=T-01 add a')
+  git(seed, 'push', '-u', 'origin', sessionBranch)
+
+  const repo = new HubRepo({
+    remote: origin,
+    dataDir: path.join(root, 'hub'),
+    baseBranch: 'main',
+    liveBranch: 'switchboard/live',
+  })
+  assert.equal((await repo.ensureClone()).ok, true)
+  assert.equal((await repo.ensureLiveBranch()).ok, true)
+
+  const store = new Store(
+    emptyState({ name: 'fixture', remote: 'local', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    null,
+  )
+  const mkSession = (id: string, lastSeen: number): Session => ({
+    id,
+    humanId: 'ansh',
+    humanName: 'Ansh',
+    machine: 'ansh-mbp',
+    cloneId: 'clone-1', // SAME clone: one-shot loop
+    agentKind: 'claude-code',
+    status: 'active',
+    lastSeen,
+    lastPrompt: '',
+    currentTaskId: null,
+    color: '#ffffff',
+    sync: { workBranch: sessionBranch, baseSha: mainSha, behindLive: 0, lastPullAt: lastSeen, lastPullOk: true },
+    health: { state: 'working' },
+  })
+  store.mutate('session.register', { session: mkSession('sessA', T0) }, T0)
+  createTask(store, { id: 'T-01', title: 't', area: 'backend', suggestedPaths: ['src/a.ts'] }, T0)
+  assert.equal(claimTask(store, 'sessA', 'T-01', T0, () => 'lease-1').ok, true)
+
+  let clock = T0
+  const deps: SyncDeps = {
+    store,
+    repo,
+    gate: runGate,
+    config: { testCmd: 'exit 0', gateTimeoutMs: 30_000 },
+    enqueue: () => {},
+    newId: (() => { let n = 0; return () => `id-${++n}` })(),
+    now: () => clock,
+  }
+  const lock = createGitLock()
+  const calls: unknown[] = []
+  const reaper = createReaper({
+    store,
+    sync: (args) => lock(() => { calls.push({ ...args }); return performSync(deps, args) }),
+    newId: () => 'reap-id',
+    now: () => clock,
+  })
+
+  // Prompt 1 ends cleanly: SessionEnd -> gone + nudge (http/hooks.ts).
+  const endedAt = T0 + 60_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+  reaper.nudge('sessA', endedAt)
+
+  // Gap 1: the grace holds, as designed.
+  clock = endedAt + 4_000
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 0, 'grace held gap 1')
+
+  // Prompt 2 (sessA2) registers in the same clone, SAME work branch
+  // (ensureWorkBranch reuses the existing switchboard/* branch).
+  store.mutate('session.register', { session: mkSession('sessA2', endedAt + 6_000) }, endedAt + 6_000)
+
+  // Sweeps during prompt 2's life: live-successor guard holds, sessA nudge is KEPT
+  // (reap.ts sweep only drops nudges for sessions that are no longer 'gone').
+  for (const off of [10_001, 20_000, 25_000]) {
+    clock = endedAt + off
+    reaper.sweep(clock)
+    await reaper.settled()
+  }
+  assert.equal(calls.length, 0, 'successor guard held while prompt 2 ran')
+
+  // Prompt 2 pushes more work on the SAME branch.
+  fs.writeFileSync(path.join(seed, 'src', 'b.ts'), 'export const b = 2\n')
+  git(seed, 'add', '.')
+  git(seed, 'commit', '-m', '[switchboard] session=sessA2 task=T-01 add b')
+  git(seed, 'push', 'origin', sessionBranch)
+
+  // Prompt 2 ends cleanly. Its own nudge grace should cover gap 2 until prompt 3
+  // registers a few seconds later.
+  const end2 = endedAt + 30_000
+  store.mutate('session.status', { sessionId: 'sessA2', status: 'gone' }, end2)
+  store.mutate('session.touch', { sessionId: 'sessA2', at: end2 }, end2)
+  reaper.nudge('sessA2', end2)
+
+  // Gap 2, tick INSIDE sessA2's grace (4s after its end — prompt 3 registers at +6s).
+  clock = end2 + 4_000
+  assert.ok(clock < end2 + NUDGE_GRACE_MS, 'this tick is inside the successor grace for sessA2')
+  reaper.sweep(clock)
+  await reaper.settled()
+
+  // EXPECTED (the grace contract): nothing reaped inside the grace.
+  // ACTUAL: sessA's stale nudge (lapsed 24s ago) makes the shared branch eligible NOW.
+  git(seed, 'fetch', 'origin')
+  const liveTip = git(seed, 'rev-parse', 'origin/switchboard/live')
+  assert.equal(calls.length, 0, `a reap fired inside gap 2 via the stale sessA nudge: calls=${JSON.stringify(calls)}`)
+  assert.equal(liveTip, mainSha, 'live moved mid-loop: the shared branch (incl. sessA2 work) was squash-merged')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
 test('a reap that cannot reach origin backs off, records every attempt, and recovers later', async () => {
   // F9. Three attempts on three consecutive 5s ticks burns the whole budget in ~15
   // seconds against a blip, and the exhausted state then lasted the life of the process:
@@ -1659,5 +1795,244 @@ test('a reap that cannot reach origin backs off, records every attempt, and reco
     clock += 5_000
   }
   assert.equal(calls.length, before + 1, 'the exhausted state is a pause, not the end of the work')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+// ---- landing at SessionEnd instead of waiting out the reap window ----
+//
+// REAP_AFTER_MS exists because silence is ambiguous: lastSeen freezes when a session
+// ends, and only the length of the gap separates a human thinking from a human gone.
+// A SessionEnd is not silence — it is the platform stating the session is over — so a
+// clean end with unmerged work nudges the reaper past the wait. In the trial that
+// turned a 10-minute wait into seconds. Everything else about the reap is unchanged.
+
+test('a SessionEnd nudge lands unmerged pushed work at the first sweep tick after the grace, not after REAP_AFTER_MS', async () => {
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+
+  // The SessionEnd shape (http/hooks.ts): status 'gone', lease kept, task claimed.
+  const endedAt = T0 + 60_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+  assert.equal(store.state.leases['lease-1']!.status, 'held')
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const { reaper, calls } = makeReaper(store, deps)
+  reaper.nudge('sessA', endedAt)
+
+  // Inside the grace the sweep starts nothing: that window belongs to a possible
+  // one-shot successor that has not registered yet.
+  reaper.sweep(endedAt + 5_000)
+  await reaper.settled()
+  assert.equal(calls.length, 0)
+
+  // The first tick past the grace lands the branch. This is seconds after the end;
+  // the timed window is minutes away, and that gap is the whole point.
+  const tick = endedAt + NUDGE_GRACE_MS + 5_000
+  assert.ok(tick < endedAt + REAP_AFTER_MS, 'the nudged tick is well inside the timed window it skips')
+  reaper.sweep(tick)
+  await reaper.settled()
+  assert.equal(reaper.outcomeOf('sessA'), 'landed')
+  assert.deepEqual(calls, [{ sessionId: 'sessA', taskId: null, trigger: 'reap' }])
+
+  git(fx.seed, 'fetch', 'origin')
+  const liveTip = git(fx.seed, 'rev-parse', 'origin/switchboard/live')
+  assert.notEqual(liveTip, fx.mainSha)
+  assert.deepEqual((await fx.repo.changedFiles(fx.mainSha, liveTip)).sort(), ['src/a.ts', 'src/b.ts'])
+
+  // The nudge accelerated the reap; it did not change it. windDownSession still ran
+  // inside the attempt: lease released by the merge, task back in the pool, not done.
+  assert.equal(store.state.leases['lease-1']!.status, 'released')
+  assert.equal(store.state.tasks['T-01']!.status, 'open')
+  assert.equal(store.state.tasks['T-01']!.claimedBy, null)
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('a nudge does not reap under a one-shot successor: the grace covers the register gap, then inheritance wins', async () => {
+  // The deciding test for the grace. The successor guard in sessionsAwaitingReap reads
+  // CURRENT state, so a sweep tick that fires between a SessionEnd and its successor's
+  // SessionStart sees a clone with no live session — and a `claude -p` loop puts a few
+  // seconds between exactly those two events. Run against a nudge with no grace
+  // (NUDGE_GRACE_MS = 0), the first sweep below started the reap before the successor
+  // existed: the guard alone is racy, which is why the grace exists.
+  const fx = makeFixture()
+  await readyRepo(fx)
+  const store = makeStore()
+  seedBoard(store, fx)
+  const endedAt = T0 + 60_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  const deps = makeDeps(store, fx.repo, 'exit 0', [])
+  const { reaper, calls } = makeReaper(store, deps)
+  reaper.nudge('sessA', endedAt)
+
+  // The racy tick: after the end, before the successor. The grace holds the reap.
+  reaper.sweep(endedAt + 4_000)
+  await reaper.settled()
+  assert.equal(calls.length, 0, 'a sweep tick inside the successor gap started a reap')
+
+  // The successor registers a few seconds after the end — same clone, new session id —
+  // and inherits the tree (registerSession's inheritCloneLeases path).
+  const successor: Session = {
+    ...store.state.sessions['sessA']!,
+    id: 'sessA2',
+    status: 'active',
+    lastSeen: endedAt + 6_000,
+  }
+  store.mutate('session.register', { session: successor }, endedAt + 6_000)
+
+  // Past the grace, and long past it, the successor guard holds: inheritance wins.
+  for (const offset of [NUDGE_GRACE_MS + 1_000, NUDGE_GRACE_MS + 60_000, REAP_AFTER_MS + 60_000]) {
+    reaper.sweep(endedAt + offset)
+    await reaper.settled()
+  }
+  assert.equal(calls.length, 0, 'the ended session was reaped under its live successor')
+  git(fx.seed, 'fetch', 'origin')
+  assert.equal(git(fx.seed, 'rev-parse', 'origin/switchboard/live'), fx.mainSha, 'live is untouched')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('landOnSessionEnd resolves like the other flags, and a hub without the nudge keeps the timed window', async () => {
+  // Config resolution follows the leases/autoAgreeAdditive idiom: flag > env > default
+  // on, and only 'off' opts out.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-land-cfg-'))
+  const base = ['--repo', 'file:///tmp/example.git', '--data-dir', dir]
+  assert.equal(loadConfig(base).landOnSessionEnd, true, 'on by default')
+  assert.equal(loadConfig([...base, '--land-on-session-end', 'off']).landOnSessionEnd, false)
+  assert.equal(loadConfig([...base, '--land-on-session-end', 'on']).landOnSessionEnd, true)
+  const previous = process.env.SWITCHBOARD_LAND_ON_SESSION_END
+  try {
+    process.env.SWITCHBOARD_LAND_ON_SESSION_END = 'off'
+    assert.equal(loadConfig(base).landOnSessionEnd, false)
+    assert.equal(loadConfig([...base, '--land-on-session-end', 'on']).landOnSessionEnd, true, 'the flag outranks the env')
+  } finally {
+    if (previous === undefined) delete process.env.SWITCHBOARD_LAND_ON_SESSION_END
+    else process.env.SWITCHBOARD_LAND_ON_SESSION_END = previous
+  }
+
+  // Off means index.ts wires no nudgeReap dep, so the reaper simply never hears a
+  // nudge — and an un-nudged departure is the pre-nudge behavior byte-for-byte: the
+  // sweep starts nothing until REAP_AFTER_MS has passed.
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  const endedAt = T0 + 10_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  const calls: number[] = []
+  let clock = endedAt
+  const reaper = createReaper({
+    store,
+    sync: async () => {
+      calls.push(clock)
+      return { result: 'noop' }
+    },
+    newId: () => 'timed-id',
+    now: () => clock,
+  })
+  clock = endedAt + NUDGE_GRACE_MS + 5_000
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 0, 'without a nudge, seconds after the end is still inside the timed window')
+  clock = endedAt + REAP_AFTER_MS
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 1, 'the timed window itself is unchanged')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a nudge is inert for a settled reap and for a session that is not gone', async () => {
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  addSession(store, 'sessB', 'Maya', 'switchboard/sessB000', fx.mainSha)
+  const endedAt = T0 + 10_000
+  store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
+  store.mutate('session.touch', { sessionId: 'sessA', at: endedAt }, endedAt)
+
+  const calls: number[] = []
+  let clock = endedAt
+  const reaper = createReaper({
+    store,
+    sync: async () => {
+      calls.push(clock)
+      return { result: 'noop' }
+    },
+    newId: () => 'inert-id',
+    now: () => clock,
+  })
+
+  // First nudge runs the reap once and it settles ('nothing': live already had it all).
+  reaper.nudge('sessA', endedAt)
+  clock = endedAt + NUDGE_GRACE_MS + 5_000
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 1)
+  assert.equal(reaper.outcomeOf('sessA'), 'nothing')
+
+  // A second nudge for the settled session re-runs nothing: the verdict ledger is the
+  // same one the timed path consults, and a nudge does not outrank it.
+  reaper.nudge('sessA', clock)
+  clock += NUDGE_GRACE_MS + 5_000
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 1, 'a nudge re-ran a reap that had already settled')
+
+  // A nudge for a live session names nothing reapable: sessB is active, so the sweep
+  // passes it over entirely.
+  reaper.nudge('sessB', clock)
+  clock += NUDGE_GRACE_MS + 5_000
+  reaper.sweep(clock)
+  await reaper.settled()
+  assert.equal(calls.length, 1, 'a nudge for a session that is not gone started a reap')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test('the SessionEnd handler nudges through the dep and changes nothing else about a clean end', () => {
+  const fx = makeFixture()
+  const store = makeStore()
+  addSession(store, 'sessA', 'Ansh', fx.sessionBranch, fx.mainSha)
+  createTask(store, { id: 'T-01', title: 'add a and b', area: 'backend', suggestedPaths: ['src/a.ts'] }, T0)
+  assert.equal(claimTask(store, 'sessA', 'T-01', T0, () => 'lease-1').ok, true)
+
+  const nudged: { sessionId: string; at: number }[] = []
+  let clock = T0 + 60_000
+  const handlers = createHookHandlers({
+    store,
+    newId: () => 'hook-id',
+    now: () => clock,
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+    nudgeReap: (sessionId, at) => nudged.push({ sessionId, at }),
+  })
+
+  handlers.sessionEnd({ sessionId: 'sessA' })
+  assert.deepEqual(nudged, [{ sessionId: 'sessA', at: clock }], 'the end reached the reaper as a nudge')
+  // SessionEnd's own contract is untouched: gone, lease at its natural TTL, task
+  // claimed — a successor in the same clone can still inherit all of it.
+  assert.equal(store.state.sessions['sessA']!.status, 'gone')
+  assert.equal(store.state.leases['lease-1']!.status, 'held')
+  assert.equal(store.state.tasks['T-01']!.status, 'in_progress')
+
+  // Absent the dep (unit fixtures, --land-on-session-end off), the handler is the
+  // pre-nudge one: same end, no acceleration.
+  const bare = createHookHandlers({
+    store,
+    newId: () => 'hook-id-2',
+    now: () => (clock += 1_000),
+    repoTree: () => [],
+    liveTip: () => null,
+    enqueue: () => {},
+  })
+  store.mutate('session.status', { sessionId: 'sessA', status: 'active' }, clock)
+  bare.sessionEnd({ sessionId: 'sessA' })
+  assert.equal(store.state.sessions['sessA']!.status, 'gone')
+  assert.equal(nudged.length, 1, 'no dep, no nudge')
   fs.rmSync(fx.root, { recursive: true, force: true })
 })

@@ -233,6 +233,24 @@ function NodeGlyph({ node }: { node: GraphNode }) {
     <>
       <rect x={-w / 2} y={-h / 2} width={w} height={h} rx={5} {...common} />
       {node.state === 'held' && <rect x={-r * 0.5} y={-r * 0.18} width={r} height={r * 0.36} fill="#0d0d11" />}
+      {/* A second session is editing under this path's lease (graph.ts coEdited): a
+          dashed second outline, like the stale session ring — shape, not color, and
+          static, because a recorded overlap is a state rather than an event. The card
+          on this node carries the words. */}
+      {node.coEdited === true && (
+        <rect
+          x={-w / 2 - 5}
+          y={-h / 2 - 5}
+          width={w + 10}
+          height={h + 10}
+          rx={8}
+          fill="none"
+          stroke={node.color}
+          strokeWidth={1.6}
+          vectorEffect="non-scaling-stroke"
+          strokeDasharray="5 6"
+        />
+      )}
     </>
   )
 }

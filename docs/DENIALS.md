@@ -15,6 +15,12 @@ rather than describing whatever happened to occur.
 `hub/scripts/contention-lab.mjs` is that generator. This document is the first
 measurement it produced, what the numbers imply, and what they do not support.
 
+> **Standing note (2026-08):** the measurement below was taken against pre-emptive
+> file-level denial, which is no longer the hub's default. §§1–8 stand intact as
+> the **strict-mode record** (`--leases strict` preserves that behavior
+> byte-for-byte); §9 states what changed, why, and what this instrument means
+> under the advisory default.
+
 ---
 
 ## 1. The instrument
@@ -287,3 +293,67 @@ The scratch tree, hub data dir and WAL are removed at the end unless `--keep` is
 `--keep` prints the paths, and `node scripts/denial-report.mjs <dir>/hub-data/wal.jsonl`
 reads the same run offline. With no model key the run reports everything except the
 adjudicated split and says so, rather than leaving a blank column to be misread as zero.
+
+Since the escalation ladder landed, the hub the lab spawns defaults to advisory
+leases, under which pre-emptive denials do not occur; reproducing the strict-mode
+numbers above therefore needs the mode set explicitly. The lab does not forward a
+`--leases` flag, but the hub reads the environment (`config.ts`):
+
+```
+SWITCHBOARD_LEASES=strict node scripts/contention-lab.mjs --mode hot --sessions 6 --duration 120 --seed 1
+```
+
+---
+
+## 9. Addendum: what this instrument means under the advisory ladder
+
+Since commit `8163948` the hub defaults to `--leases advisory`. A cross-clone
+overlap on a held lease is **allowed**: it lands on the editor's own session
+branch, is recorded on the holder's lease (the overlaps ledger), and the pair is
+queued for the same adjudication a denial used to trigger. A deny needs recorded
+evidence — an `incompatible` verdict on that pair, or a real merge conflict on
+the path within the last 30 minutes — and cites it (`hub/src/fastpath.ts`).
+`--leases strict` preserves the behavior every number above measures.
+
+### The motivation, from the live trials
+
+The lab (§§1–8) established the rate in simulation. What converted the finding
+into the default was three live trials with real Claude Code agents:
+
+- **Every pre-emptively denied edit in the trials merged cleanly under git.**
+  The denials refused only work that would have integrated — the lab's 94–100%
+  co-located finding, observed live rather than simulated.
+- **Strict-style blocking measured ~4x in wall-clock and dollars** at the
+  trials' small (three-agent) scale. The cost was not the refusal itself but
+  what followed it: re-planning around the refused path and waiting out the
+  holder's lease.
+- **Trial 2's audit also found the adjudicator had silently run on its
+  deterministic fallback the whole run** — a dead key behind a confident banner
+  (the reason `/healthz` now carries `model.keyOk`) — so no live verdict data
+  existed until it was fixed. The one live adjudication run after that fix
+  discriminated a docs collision (`co_located`) from contradictory rewrites
+  (`incompatible`) correctly on its first outing.
+
+Three trials at three-agent scale are cited as what they are: enough to show the
+strict posture refusing only safe work at real cost, not a measurement of the
+advisory posture's own failure modes.
+
+### What the interesting rates become
+
+Under advisory, the false-denial rate stops being the headline number — a denial
+now carries its evidence by construction, so the rate this document measures
+applies to strict-mode hubs. The quantities worth watching instead, all derivable
+from state the hub already records:
+
+- **Overlap volume** — entries on the leases' overlaps ledger: how often
+  cross-clone pairs actually meet in a file at all. This is the denominator the
+  denial rate used to hide.
+- **The verdict split over adjudicated overlap pairs** — `co_located` vs
+  `incompatible` on pairs that were *allowed* to proceed: how often an allowed
+  overlap was genuinely contradictory work. The lab's control (§5) shows the
+  judge can produce both answers.
+- **Wasted-edit cost on incompatible pairs** — edits a session landed on its own
+  branch between its first recorded overlap and the `incompatible` verdict that
+  escalated it: the work advisory mode pays for and strict mode would have
+  refused up front. This is the honest price of the ladder, and it is unmeasured;
+  instrumenting it is the natural successor to this document.

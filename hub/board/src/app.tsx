@@ -10,9 +10,10 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import type { Notice, NoticeSeverity } from '../../src/types.ts'
+import type { LeaseMode, Notice, NoticeSeverity } from '../../src/types.ts'
 import {
   boardKey,
+  fetchLeaseMode,
   fetchWhoami,
   fmtClock,
   hubClockOffset,
@@ -158,6 +159,10 @@ function App() {
   // MULTIPLAYER §1: the op token in the hash decides the tier. `checking` until the hub
   // answers whoami, so the drawer never claims control it has not proven.
   const [tier, setTier] = useState<OperatorTier>(() => (opToken() === null ? { kind: 'view' } : { kind: 'checking' }))
+  // The lease enforcement mode, from /healthz — config, not state, so the snapshot does
+  // not carry it (readouts.ts readLeaseMode). Null until the hub states it; the rail
+  // then shows the chip, and an older hub that never states a mode shows none.
+  const [leaseMode, setLeaseMode] = useState<LeaseMode | null>(null)
 
   useEffect(() => {
     if (tier.kind !== 'checking') return
@@ -256,7 +261,16 @@ function App() {
     // connection with a full snapshot, so a won reconnect clears the banner by itself
     // and only a hub that stays away keeps it up.
     const es = new EventSource(`/v1/board/stream?k=${encodeURIComponent(boardKey())}`)
-    es.onopen = () => setUnreachableSince(null)
+    let closed = false
+    es.onopen = () => {
+      setUnreachableSince(null)
+      // The mode is fixed for a hub's lifetime (config.ts), and a restart — the only
+      // thing that can change it — drops this stream. So each won (re)connection is
+      // exactly when to ask, and no timer ever re-asks a hub that has not restarted.
+      void fetchLeaseMode().then((mode) => {
+        if (!closed) setLeaseMode(mode)
+      })
+    }
     es.addEventListener('snapshot', (ev) => {
       const next = JSON.parse((ev as MessageEvent<string>).data) as SnapshotFrame
       setUnreachableSince(null)
@@ -278,7 +292,10 @@ function App() {
       }
     })
     es.onerror = () => setUnreachableSince((cur) => cur ?? Date.now())
-    return () => es.close()
+    return () => {
+      closed = true
+      es.close()
+    }
   }, [])
 
   const currentFlashId = flashes.queue[0]?.id
@@ -382,6 +399,7 @@ function App() {
         graph={graph}
         open={panels}
         tier={tier}
+        leaseMode={leaseMode}
         onToggle={togglePanel}
         onAllOff={() => setPanels(new Set())}
         onOpenPalette={() => setPalette(true)}

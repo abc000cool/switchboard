@@ -4,7 +4,8 @@
 
 import { useEffect, useState } from 'react'
 import type { BoardSnapshot, SnapshotFrame } from '../../src/http/board.ts'
-import type { Notice, ScopeLease, Session } from '../../src/types.ts'
+import type { LeaseMode, Notice, ScopeLease, Session } from '../../src/types.ts'
+import { readLeaseMode } from './readouts.ts'
 import { parseHashParams, readOperatorName, readTurns, type TranscriptTurn } from './session.ts'
 
 export type { BoardSnapshot, SnapshotFrame }
@@ -81,6 +82,22 @@ export async function fetchWhoami(): Promise<string | null> {
     const res = await fetch(`/v1/ops/whoami?op=${encodeURIComponent(op)}`)
     if (!res.ok) return null
     return readOperatorName(await res.json())
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The lease enforcement mode, from /healthz — the one fact the board states that the
+ * snapshot does not carry (it is config, not HubState; see readouts.ts readLeaseMode).
+ * Same origin, view tier, no credential. Null when the hub is unreachable or predates
+ * the ladder and does not state a mode; the caller shows nothing rather than a guess.
+ */
+export async function fetchLeaseMode(): Promise<LeaseMode | null> {
+  try {
+    const res = await fetch('/healthz')
+    if (!res.ok) return null
+    return readLeaseMode(await res.json())
   } catch {
     return null
   }

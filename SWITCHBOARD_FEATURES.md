@@ -1,6 +1,6 @@
 # Switchboard — Full Feature Specification (v2)
 
-**Pitch:** Switchboard lets several people run coding agents against one codebase at the same time — across different machines. It sees every edit before it lands, prevents collisions, negotiates interfaces between agents before code is written, continuously merges completed work across machines, and keeps every agent's context fresh as the codebase changes underneath it.
+**Pitch:** Switchboard lets several people run coding agents against one codebase at the same time — across different machines. It sees every edit before it lands, records and adjudicates collisions (refusing only on evidence, or pre-emptively under `--leases strict`), negotiates interfaces between agents before code is written, continuously merges completed work across machines, and keeps every agent's context fresh as the codebase changes underneath it.
 
 **The sentence:** Every parallel-agent tool today runs N agents on one machine for one person. Switchboard runs N agents across M people's machines, on one repo, keeps them continuously in sync, and the work fits together *while it's being built* — not at the end.
 
@@ -16,7 +16,7 @@
 
 A **scope lease** is an exclusive, time-limited, hub-granted right for one session to modify a set of paths.
 
-**How it functions:** Leases are created without being requested. An agent edits `CartItem.tsx`; the `PreToolUse` hook fires before the edit lands; the hub either creates a lease and stays silent, or refuses and explains. The agent experiences coordination as a property of the repo rather than a protocol it must follow — enforcement never depends on the agent cooperating, knowing about Switchboard, or even being a well-behaved model.
+**How it functions:** Leases are created without being requested. An agent edits `CartItem.tsx`; the `PreToolUse` hook fires before the edit lands; the hub creates a lease and stays silent, records a cross-clone overlap on the holder's lease and lets the edit proceed, or — on recorded evidence, or under `--leases strict` — refuses and explains (§3 Tier 1). The agent experiences coordination as a property of the repo rather than a protocol it must follow — enforcement never depends on the agent cooperating, knowing about Switchboard, or even being a well-behaved model.
 
 **Lease lifecycle:**
 - **Created** implicitly on first edit to an unclaimed path, or explicitly when a task is claimed (the task's `suggestedPaths` are pre-leased).
@@ -24,10 +24,11 @@ A **scope lease** is an exclusive, time-limited, hub-granted right for one sessi
 - **Expired** when the TTL lapses with no activity — the paths free automatically and any claimed task returns to the open pool.
 - **Released** early and voluntarily via the `hub_release_scope` MCP tool.
 - **Deferred** when the hub queues an edit behind a blocking lease instead of denying it outright (see §3, Tier 2).
+- **Overlapped** (advisory mode) when a cross-clone edit on a held path is allowed to proceed: the editing session is recorded on the holder's lease (the overlaps ledger, refreshed per edit) and the pair's first overlap enqueues adjudication (see §3, Tier 1).
 
 **Design rule carried over from v1:** if a feature can't be expressed as a lease operation or a query over the lease registry, question whether it belongs in the product. The lease registry is the source of truth everything else reads from.
 
-**Why leases matter more in v2:** the hybrid sync layer (Part II) performs automated merging. Automated merging is normally dangerous because of conflicts — but leases guarantee that no two sessions ever hold the same file simultaneously, which means every automated merge is over *disjoint file sets* and is therefore always clean. The lock system is what makes continuous sync mathematically safe.
+**Why leases matter more in v2:** the hybrid sync layer (Part II) performs automated merging. Automated merging is normally dangerous because of conflicts — and leases keep the merge sets disjoint wherever no overlap was allowed, which under `strict` is everywhere. Where advisory mode allowed an overlap, the merge itself is the protection: separate clones are separate working trees, so a concurrent edit overwrites nothing before merge time, every merge is build-gated, and a squash-merge that genuinely conflicts lands *nothing* — the live branch is unchanged, the work stays on the session branch, and the conflict is recorded per path as the evidence that denies the next overlap there for 30 minutes (§3 Tier 1).
 
 ## 2. Two-speed architecture
 
@@ -42,7 +43,7 @@ Runs inside `PreToolUse`, synchronously, before the edit is allowed. Pure in-mem
 3. No overlap → create lease, return `200` with an empty body (silent grant).
 4. Overlap, same session → refresh TTL, return `200` empty.
 5. Overlap, different session, coupled work (dependency exists) → `permissionDecision: "defer"`.
-6. Overlap, different session, independent work → `permissionDecision: "deny"` with a factual reason string.
+6. Overlap, different session, independent work → the escalation ladder (`--leases`, default `advisory`). With recorded evidence — an `incompatible` verdict on this pair, or a merge conflict on the path within the last 30 minutes — or under `strict`: `permissionDecision: "deny"` with a factual reason (an escalated denial cites its evidence; a strict denial states the lease facts). Otherwise the edit is allowed, the overlap is recorded on the holder's lease, both parties are told once, and the pair's first overlap enqueues adjudication.
 7. Attach any queued notices for this session as `additionalContext`, within the notice budget (§17).
 
 ### Slow path — async, never blocks an edit
@@ -62,9 +63,11 @@ Runs on the hub after the hook response is already sent. Results are delivered o
 
 ## 3. Conflict handling — three tiers
 
-### Tier 1 — Prevention (deterministic)
+### Tier 1 — Prevention, escalated on evidence (deterministic)
 
-Overlap on a held lease → deny, with a factual denial string that tells the denied agent everything it needs to re-plan on its own: who holds the path, on which machine, until when, what their recorded intent is, which sibling paths are currently free, and which tasks are open and unassigned. The denied agent picks up alternative work without human intervention. Fast path only; in-memory; no model.
+Overlap on a held lease → the escalation ladder (`hub/src/fastpath.ts`; mode set by `--leases`, default `advisory`). In advisory mode the overlap is **allowed** — each clone works its own branch, so nothing is overwritten before merge time — recorded on the holder's lease, stated once to each party, and adjudicated (§2 slow path; a hub with no model provider records the overlap but produces no verdict, so its only advisory-mode denials are conflict-backed). A deny needs recorded evidence: an `incompatible` verdict on this exact pair, or a real merge conflict on the path within the last 30 minutes; a `co_located` verdict blocks nothing, ever. Under `strict`, every cross-clone overlap is denied pre-emptively, the pre-ladder behavior. Either kind of denial is a factual string that tells the denied agent everything it needs to re-plan on its own — who holds the path, on which machine, until when, what their recorded intent is, and (strict) which sibling paths are currently free and which tasks are open and unassigned; an escalated denial cites its evidence instead. The denied agent picks up alternative work without human intervention. Fast path only; in-memory; no model — the verdicts the ladder consumes were produced earlier, asynchronously.
+
+The measured basis for advisory-by-default: three controlled trials in which every pre-emptively denied edit merged cleanly under git while strict-style blocking cost ~4x in wall-clock and dollars at small scale (`docs/DENIALS.md`, which also holds the simulated strict-mode record).
 
 ### Tier 2 — Coupling and sequencing
 
@@ -115,10 +118,10 @@ Deliberately **not** built: per-edit real-time code sync. Pulling half-finished 
 5. **Auto-pull** — each other machine's hook wrapper pulls/rebases `switchboard/live` under its own work branch at the next safe point (between tool calls, never mid-edit). Because pulled paths are disjoint from locally held paths, the rebase cannot conflict.
 6. **Context refresh** — on the next hook that fires for each session, the agent receives the sync notice plus any handoff packet (§14) or stale-context flag (§13) the slow path produced.
 
-**The invariant that makes this safe:** at any moment, the set of paths a session has locally modified is exactly its held lease set, and lease sets are mutually exclusive. Therefore any merge between a session branch and `live` touches disjoint files. Automated merging without a merge engine — the lock system does the work.
+**What makes this safe:** under `strict` leases, the set of paths a session has locally modified is exactly its held lease set, lease sets are mutually exclusive, and therefore any merge between a session branch and `live` touches disjoint files — automated merging without a merge engine. Under `advisory` leases (the default), an allowed overlap can put the same path on two session branches, so the invariant is enforced at the merge instead of before it: the squash-merge is build-gated, a genuine conflict lands nothing (`live` unchanged, every commit retained on the session branch, the disagreeing files named to the author), and the conflict is recorded per path as the ladder's escalation evidence (§3 Tier 1).
 
 **Edge handling:**
-- A session mid-task when a sync lands keeps working; the pull only brings paths it doesn't hold.
+- A session mid-task when a sync lands keeps working; under strict leases the pull only brings paths it doesn't hold; under advisory an overlapped path can arrive too, and the conflict-heat/verdict ladder is the guard.
 - If a pull somehow fails (dirty state outside leased paths, network), the session's lane flips to a degraded sync badge and the human is notified; the agent keeps working on its held paths, which remain safe by construction.
 - Deleted/renamed files are treated as edits to both old and new paths for lease purposes, so renames can't slip around the disjointness invariant.
 
@@ -176,7 +179,7 @@ Also fired automatically by the hub when stale-context detection (§13) scores a
 1. **Proposal.** An agent about to define a contract declares it — explicitly via `hub_propose_contract`, or implicitly when the hub sees a lease granted over a path that defines a contract touched by other sessions' tasks. The declaration carries the proposed shape: "POST /api/cart/items, payload `{ productId: string, variantId: string, qty: number }`."
 2. **Broadcast.** The hub marks the contract `proposed` (with a version bump if it already existed) and routes notices to every session whose claimed task consumes or co-defines it — as facts, per the communication protocol: "Contract POST /api/cart/items v1 proposed by Ansh's session: <shape>. Settling window closes in 90 seconds."
 3. **Response.** Consumer agents may start building against the proposed shape immediately, or push back via `hub_respond_contract` / `hub_send_note`: "T-02 also requires a `quantity` field on the response." Pushback re-broadcasts to all parties; the proposer amends or the adjudicator weighs in async if the parties disagree.
-4. **Settling.** The proposal flips to `agreed` when the settling window closes or when every currently-active session whose task touches the contract has had a hook fire since the proposal — whichever comes first. Silence is consent; nobody is ever parked waiting on a session that isn't engaging.
+4. **Settling.** The proposal flips to `agreed` when the settling window closes or when every currently-active session whose task touches the contract has had a hook fire since the proposal — whichever comes first. Silence is consent; nobody is ever parked waiting on a session that isn't engaging. A change proposal whose only difference from the settled shape is added **optional** members settles the moment it opens, with one notice to consumers and no window (`--auto-agree`, default `on`; `off` restores the window for every proposal) — required additions, retypes, removals, and any shape the member parser cannot split with confidence always get the full negotiation.
 5. **Implementation.** When the defining code lands through a build-gated sync, the contract flips to `implemented` and its `version` is pinned to that sync.
 
 **Contract lifecycle:** `proposed → agreed → implemented → changed` (a change re-enters at `proposed` with a version bump).
@@ -304,7 +307,7 @@ HTTP hooks fail open by platform design — if the hub is unreachable, the edit 
 | Tier | Mechanism | Active when | Guarantee |
 | --- | --- | --- | --- |
 | **L0** | HTTP hook to live hub | Normal | Authoritative: real-time leases, notices, adjudication, sync |
-| **L1** | Local lease-snapshot cache + fallback command hook | Hub unreachable | Blocks edits to paths known held within the last 90 seconds; never grants, only denies or stays silent |
+| **L1** | Local lease-snapshot cache + fallback command hook | Hub unreachable | Blocks edits to paths the hub's snapshot reported enforceable within the last 90 seconds (every held path under `strict`; only verdict- or conflict-escalated paths under `advisory` — the tiers hold no policy of their own); never grants, only denies or stays silent |
 | **L2** | Git pre-commit hook | Always | Refuses a commit containing changes to paths another session leased |
 | **L3** | Recorded demo video | Presentations | The demo runs regardless |
 
@@ -503,7 +506,7 @@ All in memory; `rev` increments on every mutation and the board re-renders on ch
 
 1. **Contention thrash.** Many agents on a small, dense codebase produce a denial storm — refused, re-planning, colliding again. Defer-over-deny and the handshake reduce it; they don't eliminate it. Believed answers, in confidence order: defer as the universal default; finer-than-file lease granularity (symbol/export level); contention-aware dispatch (the hub assigns work to minimize predicted overlap — it already has the graph); backpressure above a contention threshold. Until then, Switchboard is more valuable on a large codebase with wide separation than a small one with dense coupling.
 2. **Enforcement is advisory.** The layered fallback narrows the window; it is not a hard guarantee. Hard enforcement via permission rules is a roadmap item, opt-in.
-3. **False-denial rate is unmeasured.** File-level leases refuse some work that would have been safe. Instrumenting that rate is the first post-v2 measurement, because it decides whether granularity is the next priority.
+3. **False-denial rate — measured, and answered by the ladder.** File-level leases refuse some work that would have been safe. The rate was instrumented and measured (`docs/DENIALS.md`): 94–100% of pre-emptive denials were co-located in the lab runs, and in three live trials every pre-emptively denied edit merged cleanly under git while strict-style blocking measured ~4x in wall-clock and dollars. The escalation ladder (`--leases advisory`, now the default — §3 Tier 1) is the response; pre-emptive denial survives as `strict`. What replaces the rate as the open measurement is the advisory posture's own cost: wasted edits on pairs later judged `incompatible`.
 4. **Revert can't erase memory.** A session that read since-reverted code retains it; the stale-context flag mitigates but cannot fully cure.
 
 ## Roadmap (do not build yet)

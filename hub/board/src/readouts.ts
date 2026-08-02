@@ -8,11 +8,14 @@ import type { BoardSnapshot } from '../../src/http/board.ts'
 import { ACTIVITY_CAP, DENIAL_CAP, NOTICE_CAP, PROMPT_CAP, SYNC_LOG_CAP } from '../../src/state.ts'
 import type {
   ActivityEntry,
+  AdjudicationVerdict,
   DenialRecord,
   FastPathLatency,
+  LeaseMode,
   Notice,
   NoticeKind,
   NoticeSeverity,
+  ScopeLease,
   SessionStatus,
 } from '../../src/types.ts'
 
@@ -95,6 +98,144 @@ export function denialTally(snapshot: BoardSnapshot): { total: number; coLocated
   let coLocated = 0
   for (const d of snapshot.denials) if (d.adjudicationVerdict === 'co_located') coLocated += 1
   return { total: snapshot.denials.length, coLocated }
+}
+
+// ---- the overlap ledger (the escalation ladder, hub/src/fastpath.ts) ----
+//
+// Under advisory leases a cross-clone overlap is allowed and recorded on the HOLDER's
+// lease: one LeaseOverlap entry per (lease, session) pair, refreshed per edit, with the
+// adjudicator's verdict attached when one arrives. The ledger is per LEASE, not per
+// path — a lease holding three files records only "that session edited under this
+// lease" — so every sentence built here is phrased against the lease's paths and never
+// names a file the record does not name. Pure, so the wording is pinned by tests
+// rather than read off a browser.
+
+/** One overlap entry, resolved against the snapshot's sessions for display. */
+export type OverlapReadout = {
+  leaseId: string
+  holderSessionId: string
+  holderName: string
+  /** The session recorded as also editing under the lease. */
+  otherSessionId: string
+  otherName: string
+  /** Every path the lease holds; the ledger does not say which of them was edited. */
+  paths: string[]
+  editCount: number
+  firstAt: number
+  lastAt: number
+  verdict: AdjudicationVerdict | undefined
+}
+
+/** The surface an overlap sentence is read on; it decides how the file is referred to. */
+export type OverlapViewpoint = 'path' | 'holder' | 'editor'
+
+/** The ledger of one lease as readouts, most recent edit first. */
+export function overlapsOnLease(snapshot: BoardSnapshot, lease: ScopeLease): OverlapReadout[] {
+  const holderName = snapshot.sessions[lease.sessionId]?.humanName ?? lease.humanId
+  return (lease.overlaps ?? [])
+    .map((o) => ({
+      leaseId: lease.id,
+      holderSessionId: lease.sessionId,
+      holderName,
+      otherSessionId: o.sessionId,
+      otherName: snapshot.sessions[o.sessionId]?.humanName ?? o.humanId,
+      paths: lease.paths,
+      editCount: o.editCount,
+      firstAt: o.firstAt,
+      lastAt: o.lastAt,
+      verdict: o.verdict,
+    }))
+    .sort((a, b) => b.lastAt - a.lastAt)
+}
+
+/** Live leases only — the same notion of live the rest of the board uses. */
+function liveLeases(snapshot: BoardSnapshot, nowSrv: number): ScopeLease[] {
+  return Object.keys(snapshot.leases)
+    .sort()
+    .map((id) => snapshot.leases[id])
+    .filter((l): l is ScopeLease => l !== undefined && l.status === 'held' && l.expiresAt > nowSrv)
+}
+
+/** Overlaps recorded on the live leases `sessionId` holds, most recent edit first. */
+export function overlapsForHolder(snapshot: BoardSnapshot, sessionId: string, nowSrv: number): OverlapReadout[] {
+  return liveLeases(snapshot, nowSrv)
+    .filter((l) => l.sessionId === sessionId)
+    .flatMap((l) => overlapsOnLease(snapshot, l))
+    .sort((a, b) => b.lastAt - a.lastAt)
+}
+
+/** Live leases of OTHER sessions on which `sessionId` is the recorded overlapper. */
+export function overlapsAsEditor(snapshot: BoardSnapshot, sessionId: string, nowSrv: number): OverlapReadout[] {
+  return liveLeases(snapshot, nowSrv)
+    .filter((l) => l.sessionId !== sessionId)
+    .flatMap((l) => overlapsOnLease(snapshot, l))
+    .filter((o) => o.otherSessionId === sessionId)
+    .sort((a, b) => b.lastAt - a.lastAt)
+}
+
+/**
+ * The overlap as one factual sentence. Single-path leases can honestly say "this
+ * file"; a multi-path lease's ledger only supports "under this lease", and that is
+ * what gets said.
+ */
+export function overlapStatement(o: OverlapReadout, view: OverlapViewpoint): string {
+  const only = o.paths.length === 1 ? o.paths[0] : undefined
+  if (view === 'path') {
+    return only !== undefined
+      ? `${o.otherName}'s session is also editing this file.`
+      : `${o.otherName}'s session is also editing under the lease that holds this file.`
+  }
+  if (view === 'holder') {
+    return only !== undefined
+      ? `${o.otherName}'s session is also editing ${only}.`
+      : `${o.otherName}'s session is also editing under this session's lease on ${o.paths.length} files.`
+  }
+  return only !== undefined
+    ? `This session is also editing ${only}, held by ${o.holderName}'s session.`
+    : `This session is also editing under ${o.holderName}'s lease on ${o.paths.length} files.`
+}
+
+/**
+ * The verdict, when one is recorded; null says only that no verdict is on the ledger —
+ * a hub with no model never writes one. "Next edit is refused" is a fact about a live
+ * lease carrying an incompatible verdict in either mode: advisory denies on exactly
+ * that evidence (fastpath.ts), and strict denies the cross-clone edit regardless.
+ */
+export function overlapVerdictStatement(o: OverlapReadout, view: OverlapViewpoint): string | null {
+  if (o.verdict === undefined) return null
+  if (o.verdict === 'co_located') return 'adjudicated: co-located.'
+  const only = o.paths.length === 1 ? o.paths[0] : undefined
+  if (view === 'path') return `adjudicated: incompatible — ${o.otherName}'s next edit here is refused.`
+  if (view === 'holder') {
+    return only !== undefined
+      ? `adjudicated: incompatible — ${o.otherName}'s next edit to ${only} is refused.`
+      : `adjudicated: incompatible — ${o.otherName}'s next edit under this lease is refused.`
+  }
+  return only !== undefined
+    ? `adjudicated: incompatible — this session's next edit to ${only} is refused.`
+    : `adjudicated: incompatible — this session's next edit under ${o.holderName}'s lease is refused.`
+}
+
+// ---- the lease mode ----
+//
+// The mode is config, not state: it is absent from HubState and therefore from the
+// snapshot, and /healthz is where the hub states it (hub/src/http/server.ts HubHealth).
+// The board reads it from there — same origin, no credential — and shows nothing when
+// the answer does not carry it, because an older hub that never said its mode is not a
+// hub whose mode this board knows.
+
+/** /healthz's `leases` member, or null when the body does not state one. */
+export function readLeaseMode(body: unknown): LeaseMode | null {
+  if (body === null || typeof body !== 'object') return null
+  const v = (body as { leases?: unknown }).leases
+  return v === 'advisory' || v === 'strict' ? v : null
+}
+
+/** The chip's hover text: what the reported mode means, in the hub banner's own terms. */
+export function leaseModeTitle(mode: LeaseMode): string {
+  return mode === 'strict'
+    ? 'This hub reports strict leases at /healthz: a cross-clone edit to a leased path is denied pre-emptively while the lease is held.'
+    : "This hub reports advisory leases at /healthz: a cross-clone overlap is allowed and recorded on the holder's lease, and an edit is denied only on recorded evidence — an incompatible adjudication verdict for the pair, or a recent merge conflict on the path."
 }
 
 /**

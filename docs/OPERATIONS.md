@@ -57,7 +57,52 @@ the answer is ambiguous rather than guessing which team's keys to print.
 | `--port` | `SWITCHBOARD_PORT` | `7420` | HTTP port (hooks, MCP, board, ops) |
 | `--build` / `--test` | `SWITCHBOARD_BUILD_CMD` / `SWITCHBOARD_TEST_CMD` | none | Build-gate commands run in the hub's clone at every sync. **Both default to none, which is a hub with no gate** — see below |
 | `--gate-timeout-ms` | — | `300000` | Per-gate timeout; one automatic retry on a red exit **or** a timeout, then red |
+| `--leases` | `SWITCHBOARD_LEASES` | `advisory` | Lease enforcement mode — the escalation ladder, see below. Only the literal value `strict` opts in; anything else (a typo included) resolves to `advisory` (`config.ts loadConfig`), and the banner states the resolved mode |
+| `--auto-agree` | `SWITCHBOARD_AUTO_AGREE` | `on` | `on`: a contract proposal whose only change is added **optional** members settles the moment it opens, with one notice to consumers (`contracts/lifecycle.ts`). Required additions, retypes, removals, and anything the member parser cannot split with confidence keep the full settling window either way. `off`: every proposal gets the window |
+| `--land-on-session-end` | `SWITCHBOARD_LAND_ON_SESSION_END` | `on` | `on`: a clean SessionEnd with unmerged pushed work triggers the reaper's gated landing after a short grace (~15s with the 5s sweep) instead of the 10-minute timed window; a successor session registering in the same clone inherits instead, and the clone's grace is measured from its latest SessionEnd (`sync/reap.ts`). `off`: only the timed window lands abandoned work |
 | `--data-dir` | `SWITCHBOARD_DATA_DIR` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
+
+### The lease escalation ladder (`--leases`)
+
+**`advisory` (the default) changes what a collision means.** A cross-clone edit
+to a path another session holds is *allowed*: it lands on the editor's own
+session branch, the editor is recorded on the holder's lease (the overlaps
+ledger), each party is told the facts once in one line, and the first overlap of
+each (lease, session) pair enqueues the same slow-path adjudication job a denial
+does (`fastpath.ts decidePreToolUse`). A deny then needs recorded evidence, and
+the denial message cites it (`messages.ts escalatedDenialReason`):
+
+- an `incompatible` adjudication verdict on this exact pair, or
+- a real merge conflict on the path within the last 30 minutes (`HEAT_TTL_MS`;
+  `sync/engine.ts` records the conflict time per file as `pathHeat` when a
+  squash-merge onto the live branch conflicts — the merge itself lands nothing
+  and the work stays on the session branch).
+
+A `co_located` verdict blocks nothing, ever. On a hub with **no model provider**,
+no verdict ever arrives — the adjudication job degrades to its deterministic
+fallback — so the only advisory-mode denials such a hub can produce are
+merge-conflict-backed ones.
+
+**`strict` preserves the pre-ladder behavior:** every cross-clone edit to a held
+path is denied pre-emptively with the §16 facts, whether or not any evidence
+exists. Bash-driven writes, which are attributed after the fact rather than
+pre-gated, feed the same overlaps ledger via the retro-grant path, so a pair
+that only ever collides through Bash sweeps can still be adjudicated.
+
+The startup banner states the resolved mode at every start, and `GET /healthz`
+carries it as `leases: "advisory" | "strict"` — a reader has no other way to
+tell an allow-and-adjudicate hub from one still denying every overlap.
+
+**What the offline tiers see.** The lease snapshot that rides every hook
+response — the map the L1 cache tier and L2 pre-commit tier deny from — ships
+only *enforceable* paths (`http/hooks.ts leaseSnapshot`). Under `strict` that is
+every active-lease path, as before. Under `advisory` it is only paths the ladder
+has already escalated **against this viewer**: a lease carrying an
+`incompatible` verdict naming the viewing session, or a path inside the
+conflict-heat window. An unescalated lease is advisory data the offline tiers
+never see, so with the hub unreachable they deny nothing the hub itself would
+have allowed. The tiers stay dumb on purpose: they compare a path against the
+map and hold no policy of their own — enforcement policy lives hub-side alone.
 
 **A hub started with neither `--build` nor `--test` has no build gate.** Merges
 still land — a repo with no build command is a real configuration, and refusing
@@ -104,13 +149,20 @@ files that get committed, so a `localhost` URL there is a broken install for eve
 machine but one.
 
 `GET /healthz` is open and answers readiness, not just liveness:
-`{ok, clone, liveBranch, sessions, rev, fastPath, buildGate}` — `ok` is true only
-once the clone and live branch are both established. `fastPath` carries the
-measured hub-side decision latency (see below). `buildGate` is
-`{configured, commands}`: whether this hub gates merges at all, and how many
-commands it runs. The command **strings** are deliberately not published here —
-`/healthz` is the one unauthenticated route and a gate command is arbitrary
-operator shell. It never shells out to git, so it is safe to poll.
+`{ok, clone, liveBranch, sessions, rev, fastPath, buildGate, model, reap, leases}`
+(`http/server.ts HubHealth`) — `ok` is true only once the clone and live branch
+are both established. `fastPath` carries the measured hub-side decision latency
+(see below). `buildGate` is `{configured, commands}`: whether this hub gates
+merges at all, and how many commands it runs. The command **strings** are
+deliberately not published here — `/healthz` is the one unauthenticated route and
+a gate command is arbitrary operator shell. `model` is
+`{provider, keyOk}` — configured and *working* are different facts, and a dead
+key behind a confident banner once ran a whole trial on silent fallbacks. `reap`
+tallies abandoned-branch outcomes since boot (`{landed, held, nothing,
+unfinished}`); "checked and found nothing stranded" and "never ran" would
+otherwise read identically from outside. `leases` is the enforcement mode
+(`advisory` or `strict`, see the ladder section above). It never shells out to
+git, so it is safe to poll.
 
 ## Model provider (slow path only)
 
@@ -166,7 +218,11 @@ that is the claim failing, not the network.
 
 File-level leases refuse some work that would have been safe. The spec (Part VIII,
 open problem 3) makes that rate the first post-v2 measurement, because it decides
-whether finer-grained leases are the next investment. It is now instrumented:
+whether finer-grained leases are the next investment. That measurement is what
+produced the advisory default: under `--leases advisory` every denial is already
+evidence-backed, so denials are rare and the report below mostly describes
+`strict`-mode hubs — the full record and what replaces the rate under advisory
+are in `docs/DENIALS.md`. The instrumentation itself is unchanged:
 every Tier-1 denial is WAL-logged with both sides' intents, tasks and the path,
 and the slow-path adjudicator's verdict for that pair (`incompatible` or
 `co_located`) is attached to the record when it lands. `co_located` means the two
@@ -200,8 +256,12 @@ denial refused work which would have been safe.
 | Tier | Mechanism | Active when | Guarantee |
 | --- | --- | --- | --- |
 | L0 | `http` hook → hub | normal | authoritative leases, notices, sync |
-| L1 | `command` hook → `.switchboard/cache.json` | hub unreachable | denies edits to paths known-held in the last 90 s; never grants; stale cache fails open |
-| L2 | git pre-commit guard | always | refuses commits touching another session's leased paths (fresh cache only) |
+| L1 | `command` hook → `.switchboard/cache.json` | hub unreachable | denies edits to paths the snapshot reported enforceable in the last 90 s; never grants; stale cache fails open |
+| L2 | git pre-commit guard | always | refuses commits touching another session's enforceable-path set (fresh cache only) |
+
+Both tiers deny from the hub's lease snapshot, which under `--leases advisory`
+carries only paths already escalated against this viewer — see "The lease
+escalation ladder" above. Under `strict` it carries every active-lease path.
 
 L0 and L1 run in parallel on every PreToolUse; platform precedence
 (deny > defer > ask > allow) means either can block. Hub down mid-task: sessions

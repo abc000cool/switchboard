@@ -89,6 +89,16 @@ export type HubConfig = {
    * full negotiation for teams that want every shape change windowed.
    */
   autoAgreeAdditive: boolean
+  /**
+   * Land a departed session's unmerged branch at its clean SessionEnd (sync/reap.ts
+   * nudge) instead of only after the timed REAP_AFTER_MS window. On by default: a
+   * SessionEnd is the platform stating the session is over, not silence to be measured,
+   * and in the trial the timed window held stranded work for ten minutes that the same
+   * gated, ledgered reap lands in seconds. `--land-on-session-end off` /
+   * SWITCHBOARD_LAND_ON_SESSION_END=off restores the timed window as the only trigger;
+   * crash-shaped departures (no SessionEnd) use the timed window either way.
+   */
+  landOnSessionEnd: boolean
 }
 
 /** The gate commands in run order — empty means neither --build nor --test was given. */
@@ -265,5 +275,7 @@ export function loadConfig(argv: string[]): HubConfig {
     // mode at every start, which is where a mistyped flag becomes visible.
     leases: (flagValue(argv, '--leases') ?? process.env.SWITCHBOARD_LEASES) === 'strict' ? 'strict' : 'advisory',
     autoAgreeAdditive: (flagValue(argv, '--auto-agree') ?? process.env.SWITCHBOARD_AUTO_AGREE ?? 'on') !== 'off',
+    landOnSessionEnd:
+      (flagValue(argv, '--land-on-session-end') ?? process.env.SWITCHBOARD_LAND_ON_SESSION_END ?? 'on') !== 'off',
   }
 }
