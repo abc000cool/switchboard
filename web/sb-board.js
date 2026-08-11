@@ -51,7 +51,7 @@
       { id: 'c_refund', sig: 'RefundEvent v2', state: 'settled', settledAt: t0 - 14 * 60000, proposer: 'sb_7f3a', consumers: ['sb_9d21'], x: -150, y: 185, defines: 'src/payments/refunds.ts' },
     ];
     return {
-      repo: 'demo/checkout', hub: 'wss://hub.example:7423',
+      repo: 'demo/checkout', hub: 'http://hub.example:7420',
       sessions, ghost, tasks, files, contracts,
       build: { state: 'green', sha: 'a41f0c2', checks: 96 },
       p95: 8.4, lastEventAt: t0 - 2000, denialAt: 0, feed: [], transcripts: {},
@@ -287,7 +287,7 @@
       const r = this.room; const t = now();
       r.transcripts = JSON.parse(JSON.stringify(TRANSCRIPTS));
       const past = [
-        [16, 'hub', 'hub live on :7423 · 3 machines enrolled · fails open'],
+        [16, 'hub', 'hub live on :7420 · 3 machines enrolled · fails open'],
         [15, 'lease', 'lease granted · src/payments/refunds.ts → sb_7f3a (first edit, silent)'],
         [14, 'contract', 'contract settled · RefundEvent v2 · late joiners inherit it as fact'],
         [12, 'reap', 'reaped sb_e0b7 · branch squash-merged through the gate · green · unattended'],
