@@ -1433,6 +1433,44 @@ test('a blank board.key is treated as absent and regenerated, so no key is ever 
   assert.notEqual(first.boardKey, first.sessionSecret)
 })
 
+test('--public-url is normalized, optional, refuses junk loudly, and flags outrank env', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-pubu-'))
+  const base = ['--repo', 'file:///tmp/example.git', '--data-dir', dir]
+
+  // Optional: the LAN-only hub carries no public URL at all.
+  assert.equal(loadConfig(base).publicUrl, undefined)
+
+  // Normalized: the trailing slash goes, so `${publicUrl}/board` never doubles one.
+  assert.equal(
+    loadConfig([...base, '--public-url', 'https://hub.example.com/']).publicUrl,
+    'https://hub.example.com',
+  )
+  assert.equal(
+    loadConfig([...base, '--public-url', 'http://hub.tail1234.ts.net:7420']).publicUrl,
+    'http://hub.tail1234.ts.net:7420',
+  )
+
+  // A value that is not a full http(s) base fails the START, not every printed URL
+  // and every clone that would have baked it in via `switchboard init --hub`.
+  assert.throws(() => loadConfig([...base, '--public-url', 'hub.example.com']), /--public-url/)
+
+  const saved = { ...process.env }
+  try {
+    process.env.SWITCHBOARD_PUBLIC_URL = 'https://env.example.com'
+    assert.equal(loadConfig(base).publicUrl, 'https://env.example.com')
+    assert.equal(
+      loadConfig([...base, '--public-url', 'https://flag.example.com']).publicUrl,
+      'https://flag.example.com',
+      'flags outrank env, as everywhere else in this config',
+    )
+    // A blank env var is unset, not a printed empty base.
+    process.env.SWITCHBOARD_PUBLIC_URL = '  '
+    assert.equal(loadConfig(base).publicUrl, undefined)
+  } finally {
+    process.env = saved
+  }
+})
+
 // REGRESSION: the git ceilings were unreachable configuration — HubRepoConfig exposed
 // them, nothing in production set them, and the single 20s default covered the clone
 // (fatal at startup) and the live-branch push (every sync 'error', lease retained).

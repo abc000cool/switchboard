@@ -58,6 +58,14 @@ export type HubConfig = {
   gitMergeTimeoutMs: number
   repoKey: string
   dataDir: string
+  /**
+   * The address teammates actually reach this hub at, when the LAN guess is wrong —
+   * a Tailscale MagicDNS name, a reverse proxy, a tunnel (docs/OPERATIONS.md
+   * §Remote teams). Only PRINTING changes: the board link and the join line state
+   * this base instead of a LAN address the reader may not be on. The hub still
+   * binds config.port on every interface; nothing routes differently.
+   */
+  publicUrl?: string
   /** Legacy JSONL WAL: the runtime-too-old fallback and the one-time import source (storage.ts). */
   walPath: string
   /** The SQLite event log + snapshots — the production store (SAAS_UPGRADE §1). */
@@ -223,6 +231,23 @@ function msValue(argv: string[], flag: string, envName: string, fallback: number
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
+/**
+ * Normalize a --public-url value, or refuse it loudly. A mistyped scheme would not
+ * fail anything at startup — it would print unreachable board links and bake a dead
+ * URL into every clone that runs `switchboard init --hub <it>`, which is a far more
+ * confusing failure than this error. Undefined stays undefined: the flag is optional.
+ */
+export function normalizePublicUrl(raw: string | undefined): string | undefined {
+  const value = raw?.trim()
+  if (value === undefined || value === '') return undefined
+  if (!/^https?:\/\/[^\s/]+/.test(value)) {
+    throw new Error(
+      `--public-url must be a full http(s) base URL teammates can reach, e.g. https://hub.example.com or http://hub.tailnet-name.ts.net:7420 (got "${raw}")`,
+    )
+  }
+  return value.replace(/\/+$/, '')
+}
+
 export function loadConfig(argv: string[]): HubConfig {
   const remote = flagValue(argv, '--repo') ?? process.env.SWITCHBOARD_REPO
   if (!remote) {
@@ -263,6 +288,7 @@ export function loadConfig(argv: string[]): HubConfig {
     ),
     repoKey,
     dataDir,
+    publicUrl: normalizePublicUrl(flagValue(argv, '--public-url') ?? process.env.SWITCHBOARD_PUBLIC_URL),
     walPath: path.join(dataDir, 'wal.jsonl'),
     dbPath: path.join(dataDir, HUB_DB_FILE),
     clonePath: path.join(dataDir, 'repo'),

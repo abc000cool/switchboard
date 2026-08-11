@@ -610,12 +610,20 @@ async function start(): Promise<void> {
   server.listen(config.port, () => {
     console.log(`[hub] switchboard-hub listening on :${config.port}`)
     console.log(`[hub] repo: ${config.remote} (base ${config.baseBranch} → ${config.liveBranch})`)
-    console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
     // Teammates on other machines cannot reach localhost, and the hub URL is baked
     // into files `switchboard init` commits — so the reachable address is printed
-    // here rather than left for someone to work out mid-demo.
-    for (const addr of lanAddresses()) {
-      console.log(`[hub]   from another machine: http://${addr}:${config.port}/board#k=${config.boardKey}`)
+    // here rather than left for someone to work out mid-demo. When the operator
+    // stated where this hub is actually reachable (--public-url: a Tailscale name,
+    // a reverse proxy), that address IS the answer and the LAN guesses would only
+    // compete with it — a remote teammate is on none of these interfaces.
+    if (config.publicUrl !== undefined) {
+      console.log(`[hub] board: ${config.publicUrl}/board#k=${config.boardKey}`)
+      console.log(`[hub]   on this machine: http://localhost:${config.port}/board#k=${config.boardKey}`)
+    } else {
+      console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
+      for (const addr of lanAddresses()) {
+        console.log(`[hub]   from another machine: http://${addr}:${config.port}/board#k=${config.boardKey}`)
+      }
     }
     // Stated at every start, in both shapes: a hub with no gate merges exactly as
     // readily as a gated one, and the only place that difference is visible before the
@@ -632,8 +640,8 @@ async function start(): Promise<void> {
         ? '[hub] leases: strict — a cross-clone edit to a leased path is denied pre-emptively while the lease is held'
         : '[hub] leases: advisory — a cross-clone overlap is allowed and adjudicated; an edit is denied only on recorded evidence (an incompatible verdict, or a merge conflict on the path within the last 30 minutes)',
     )
-    const joinHost = lanAddresses()[0] ?? '<this-host>'
-    console.log(`[hub] agents join with: switchboard init --hub http://${joinHost}:${config.port}`)
+    const joinBase = config.publicUrl ?? `http://${lanAddresses()[0] ?? '<this-host>'}:${config.port}`
+    console.log(`[hub] agents join with: switchboard init --hub ${joinBase}`)
     // The join key is not printed with the board URL on purpose: the board key is meant
     // to be shown on a wall, and this one buys write access to the lease registry.
     console.log(

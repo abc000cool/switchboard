@@ -61,6 +61,7 @@ the answer is ambiguous rather than guessing which team's keys to print.
 | `--auto-agree` | `SWITCHBOARD_AUTO_AGREE` | `on` | `on`: a contract proposal whose only change is added **optional** members settles the moment it opens, with one notice to consumers (`contracts/lifecycle.ts`). Required additions, retypes, removals, and anything the member parser cannot split with confidence keep the full settling window either way. `off`: every proposal gets the window |
 | `--land-on-session-end` | `SWITCHBOARD_LAND_ON_SESSION_END` | `on` | `on`: a clean SessionEnd with unmerged pushed work triggers the reaper's gated landing after a short grace (~15s with the 5s sweep) instead of the 10-minute timed window; a successor session registering in the same clone inherits instead, and the clone's grace is measured from its latest SessionEnd (`sync/reap.ts`). `off`: only the timed window lands abandoned work |
 | `--data-dir` | `SWITCHBOARD_DATA_DIR` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
+| `--public-url` | `SWITCHBOARD_PUBLIC_URL` | none | The full http(s) base teammates actually reach this hub at — a Tailscale MagicDNS name, a reverse proxy, a tunnel. Changes what the banner **prints** (the board link and the `switchboard init --hub` line state this base instead of a LAN guess); nothing about binding or routing changes. See [Remote teams](#remote-teams-beyond-the-lan) |
 
 ### The lease escalation ladder (`--leases`)
 
@@ -132,6 +133,58 @@ GitHub-App shape). Every git call the hub makes is bounded by a 20-second timeou
 and runs non-interactively, so a credential prompt or an unreachable remote fails
 that one operation instead of hanging the queue behind it.
 
+## Remote teams (beyond the LAN)
+
+The hub serves plain HTTP on one port and prints LAN addresses — the right shape
+for a room, and not enough the day a teammate works from somewhere else. Every
+surface (hooks, MCP, board SSE, `/v1/*`) rides ordinary HTTP on that one port, so
+reaching the hub remotely is a transport problem, not a hub problem. Two honest
+ways to solve it:
+
+**Tailscale — the recommended path, zero hub configuration.** Put the hub machine
+and every teammate's machine on one tailnet; the hub is then reachable at its
+MagicDNS name from anywhere:
+
+```bash
+# hub machine and each teammate: install tailscale, log into the same tailnet
+npx tsx src/index.ts start --repo <...> --public-url http://<hub-machine>.<tailnet>.ts.net:7420
+# teammates: switchboard init --hub http://<hub-machine>.<tailnet>.ts.net:7420
+```
+
+This works with the hub exactly as it is because the trust math holds:
+everything between tailnet peers is WireGuard-encrypted end to end, so the board
+key in the URL fragment, the clone tokens in Authorization headers and the
+transcript stream cross networks the same way they cross a LAN — inside an
+encrypted tunnel, visible to nobody in between. Access is bounded by tailnet
+membership on top of the hub's own credentials. `--public-url` is only there so
+the printed board link and join line say the address teammates can actually use.
+
+**A reverse proxy with TLS — when the hub must be reachable without a VPN.**
+Terminate TLS in front and forward everything to the hub's port. Caddy makes
+this two lines, certificates included:
+
+```
+hub.example.com {
+    reverse_proxy 127.0.0.1:7420 {
+        flush_interval -1   # the board stream is SSE — do not buffer it
+    }
+}
+```
+
+Start the hub with `--public-url https://hub.example.com`, have teammates join
+with that URL, and keep port 7420 itself firewalled to localhost. The one rule
+with no exception: **never expose the bare port over the public internet.** The
+hub speaks plain HTTP; outside an encrypted tunnel every request would carry the
+board key or a clone token in the clear, and the enrolment endpoint would face
+the whole internet with only the join key in the way. TLS in front (or a tailnet
+around) is the price of leaving the building, and it is the whole price — the
+hub itself needs nothing else.
+
+The board key still rides the URL fragment (`#k=`) by design — projector links
+have no login. A fragment never reaches the proxy logs (browsers do not send it),
+so the posture survives the proxy; treat the full link like the key it carries
+when pasting it anywhere that keeps history.
+
 ### What startup prints, and when it refuses
 
 The hub **exits non-zero** if it cannot clone `--repo` or cannot establish the
@@ -148,7 +201,9 @@ than the bin name, so it runs whether or not anything was linked; and the resolv
 model provider (naming the env file the key came from) or a line stating that
 every model path is on its deterministic fallback.
 
-Use the LAN address, not `localhost`. `switchboard init` bakes the hub URL into
+Use an address every teammate's machine can reach, not `localhost` — the LAN
+address for a room, the `--public-url` base for a [remote
+team](#remote-teams-beyond-the-lan). `switchboard init` bakes the hub URL into
 files that get committed, so a `localhost` URL there is a broken install for every
 machine but one.
 
