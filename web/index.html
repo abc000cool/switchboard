@@ -3,944 +3,479 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Switchboard — parallel agents, across machines, on one repo</title>
-<meta name="description" content="Switchboard runs N coding agents across M people's machines, on one repo, at full speed by default — a deny needs evidence, and merges land build-gated on a continuously green branch.">
+<title>Switchboard · several people, several coding agents, one repo</title>
+<meta name="description" content="Switchboard runs N coding agents across M people's machines on one repo and keeps it coherent while it's being built. Full speed by default, and a deny needs evidence.">
+<meta property="og:title" content="Switchboard">
+<meta property="og:description" content="Several people. Several coding agents. One repo. Full speed by default, and a deny needs evidence.">
+<meta property="og:image" content="/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0A0A'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2335F096' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2335F096'/%3E%3Cg stroke='%2335F096' stroke-width='3'%3E%3Cline x1='43' y1='21' x2='49' y2='15'/%3E%3Cline x1='21' y1='43' x2='15' y2='49'/%3E%3Cline x1='43' y1='43' x2='49' y2='49'/%3E%3C/g%3E%3Cg fill='%2335F096'%3E%3Ccircle cx='51' cy='13' r='3.4'/%3E%3Ccircle cx='13' cy='51' r='3.4'/%3E%3Ccircle cx='51' cy='51' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:ital,wght@0,400..900;1,400..900&family=JetBrains+Mono:ital,wght@0,400..800;1,400..800&family=Unbounded:wght@500;800&display=swap" rel="stylesheet">
 <style>
-  :root{
-    --bg:#0b0e14; --bg2:#10141d; --panel:#131826; --line:#232b3d;
-    --ink:#e8ecf4; --dim:#9aa5bb; --faint:#5d6880;
-    --accent:#5eead4; --accent2:#818cf8; --glow:rgba(94,234,212,.14);
+  html { scroll-padding-top: 52px; }
+  html, body { margin: 0; padding: 0; background: #0A0A0A; }
+  body { font-family: "Schibsted Grotesk", system-ui, sans-serif; color: #EDEDED; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  a { color: #35F096; text-decoration: none; }
+  a:hover { color: #8CF7C4; }
+  ::selection { background: rgba(53,240,150,.25); }
+  ::-webkit-scrollbar { width: 9px; }
+  ::-webkit-scrollbar-track { background: #0A0A0A; }
+  ::-webkit-scrollbar-thumb { background: #1F1F1F; }
+  /* The design's `notMobile` state, as a media query: the runtime toggled these on
+     innerWidth < 900 at runtime; CSS says the same thing without a resize listener. */
+  main { margin-left: 52px; }
+  @media (max-width: 899px) {
+    .nm { display: none !important; }
+    main { margin-left: 0; }
   }
-  *{margin:0;padding:0;box-sizing:border-box}
-  /* Smooth scrolling is enabled by JS after load: a deep link into the details
-     view must land instantly, not glide across four thousand pixels. */
-  html.smooth{scroll-behavior:smooth}
-  body{
-    background:var(--bg); color:var(--ink);
-    font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
-    -webkit-font-smoothing:antialiased;
-    background-image:
-      radial-gradient(1100px 520px at 70% -10%, rgba(129,140,248,.12), transparent 60%),
-      radial-gradient(900px 480px at 10% 0%, var(--glow), transparent 55%);
-    background-repeat:no-repeat;
-  }
-  .wrap{max-width:880px;margin:0 auto;padding:0 24px}
-  header{display:flex;align-items:center;justify-content:space-between;padding:28px 0}
-  .wordmark{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;letter-spacing:.2px}
-  .mark{width:26px;height:26px;flex:none}
-  nav.gh a{color:var(--dim);text-decoration:none;font-size:14px;border:1px solid var(--line);
-    padding:7px 14px;border-radius:8px;transition:color .15s,border-color .15s}
-  nav.gh a:hover{color:var(--ink);border-color:var(--faint)}
-
-  /* ---- tabs ---- */
-  .tabs-row{position:sticky;top:0;z-index:20;margin:0 -24px;padding:10px 24px;
-    background:rgba(11,14,20,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-  .tabs{display:inline-flex;gap:4px;border:1px solid var(--line);border-radius:10px;
-    padding:4px;background:var(--bg2)}
-  .tabs a{color:var(--dim);text-decoration:none;font-size:14px;font-weight:600;
-    padding:7px 18px;border-radius:7px;transition:color .15s,background .15s}
-  .tabs a:hover{color:var(--ink)}
-  .tabs a.active{color:var(--ink);background:var(--panel);box-shadow:inset 0 0 0 1px var(--line)}
-  .js .view{display:none}
-  .js .view.active{display:block}
-  /* without JS the two views stack; give the second a visible seam */
-  html:not(.js) #details{border-top:1px solid var(--line);margin-top:72px}
-
-  .hero{padding:56px 0 20px}
-  .kicker{color:var(--accent);font-size:13px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;margin-bottom:18px}
-  h1{font-size:clamp(30px,5.4vw,46px);line-height:1.14;font-weight:750;letter-spacing:-.02em;max-width:20ch}
-  h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2));
-    -webkit-background-clip:text;background-clip:text;color:transparent}
-  .pitch{margin-top:22px;font-size:18px;color:var(--dim);max-width:62ch}
-  .pitch strong{color:var(--ink);font-weight:600}
-  .cta-row{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
-  .btn{display:inline-block;text-decoration:none;font-weight:600;font-size:15px;
-    padding:11px 20px;border-radius:10px;transition:transform .12s,box-shadow .12s}
-  .btn-primary{background:linear-gradient(135deg,var(--accent),#38bdf8);color:#06231e}
-  .btn-primary:hover{transform:translateY(-1px);box-shadow:0 6px 24px rgba(94,234,212,.25)}
-  .btn-ghost{color:var(--ink);border:1px solid var(--line)}
-  .btn-ghost:hover{border-color:var(--faint)}
-  .how{margin:64px 0 0}
-  h2{font-size:14px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:16px}
-  .board{margin:58px 0 0}
-  .board figure{margin:0}
-  .board img{display:block;width:100%;height:auto;border:1px solid var(--line);
-    border-radius:12px;background:#0a0d13;box-shadow:0 18px 50px rgba(0,0,0,.45)}
-  .board figcaption{margin:14px auto 0;font-size:14px;color:var(--dim);max-width:74ch}
-  .board figcaption b{color:var(--ink);font-weight:600}
-  /* Break the shot out of the 832px text column where there is room: a node graph
-     read from across a room is the point, so give it the pixels. */
-  @media (min-width:1000px){
-    .board figure{width:min(1120px,calc(100vw - 48px));
-      margin-left:calc((832px - min(1120px,calc(100vw - 48px))) / 2)}
-  }
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:20px 0 56px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 18px 16px}
-  .card h3{font-size:15px;font-weight:650;margin-bottom:6px}
-  .card p{font-size:14px;color:var(--dim)}
-  .quick{background:var(--bg2);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:64px}
-  .quick-bar{display:flex;align-items:center;justify-content:space-between;
-    padding:10px 16px;border-bottom:1px solid var(--line)}
-  .quick-bar span{font-size:13px;color:var(--faint);font-weight:600;letter-spacing:.06em}
-  .quick-note{padding:14px 22px 16px;border-top:1px solid var(--line);
-    font-size:13.5px;line-height:1.6;color:var(--dim)}
-  .quick-note code{font:12.5px/1 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink)}
-  .copy{background:none;border:1px solid var(--line);color:var(--dim);font:12px/1 inherit;
-    padding:6px 12px;border-radius:7px;cursor:pointer;transition:color .15s,border-color .15s}
-  .copy:hover{color:var(--ink);border-color:var(--faint)}
-  pre{padding:20px 22px;overflow-x:auto;
-    font:13.5px/2 ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
-  pre .c{color:var(--faint)}
-  pre .p{color:var(--accent)}
-  pre b{color:var(--ink);font-weight:600}
-  footer{border-top:1px solid var(--line);padding:26px 0 40px;display:flex;
-    justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--faint);font-size:13.5px}
-  footer a{color:var(--dim);text-decoration:none}
-  footer a:hover{color:var(--ink)}
-
-  /* ---- details view ---- */
-  .d-head{padding:52px 0 8px}
-  .d-head h1{max-width:26ch}
-  .d-head .pitch{font-size:17px}
-  .toc{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px;margin:30px 0 8px}
-  .toc a{display:flex;gap:10px;align-items:baseline;padding:10px 12px;border:1px solid var(--line);
-    border-radius:10px;color:var(--dim);text-decoration:none;font-size:13.5px;line-height:1.4;
-    transition:color .15s,border-color .15s}
-  .toc a b{color:var(--accent);font:600 12px ui-monospace,"SF Mono",Menlo,Consolas,monospace;flex:none}
-  .toc a:hover{color:var(--ink);border-color:var(--faint)}
-  .d-sec{margin:72px 0 0;scroll-margin-top:72px}
-  .d-sec .kicker{font-size:12px;margin-bottom:10px}
-  .d-sec h3{font-size:clamp(21px,3vw,25px);font-weight:700;letter-spacing:-.015em;margin-bottom:14px;line-height:1.25}
-  .d-sec h4{font-size:16px;font-weight:650;margin:26px 0 8px}
-  .d-sec p{color:var(--dim);margin:0 0 14px;max-width:76ch}
-  .d-sec p strong,.d-sec li strong{color:var(--ink);font-weight:600}
-  .d-sec ul,.d-sec ol{margin:0 0 14px 20px;color:var(--dim);max-width:74ch}
-  .d-sec li{margin:6px 0}
-  .d-sec code,.fact code{font:.86em ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
-    color:var(--ink);background:rgba(255,255,255,.045);border:1px solid var(--line);
-    padding:1px 6px;border-radius:6px;white-space:nowrap}
-  .fact{border-left:2px solid var(--accent);background:var(--bg2);border-radius:0 10px 10px 0;
-    padding:12px 16px;margin:0 0 14px;color:var(--dim);font-size:14px;max-width:72ch;font-style:italic}
-  .fact code{font-style:normal}
-  .tbl{overflow-x:auto;border:1px solid var(--line);border-radius:12px;margin:4px 0 16px;background:var(--bg2)}
-  .tbl table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:600px}
-  .tbl th{text-align:left;color:var(--faint);font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;
-    padding:10px 14px;border-bottom:1px solid var(--line)}
-  .tbl td{padding:9px 14px;border-bottom:1px solid var(--line);color:var(--dim);vertical-align:top;line-height:1.5}
-  .tbl tr:last-child td{border-bottom:none}
-  .tbl td b{color:var(--ink);font-weight:600}
-  .tbl td code{font:.92em ui-monospace,"SF Mono",Menlo,Consolas,monospace;color:var(--ink);
-    background:rgba(255,255,255,.045);border:1px solid var(--line);padding:1px 5px;border-radius:5px;white-space:nowrap}
-  .d-end{margin:72px 0 64px;display:flex;gap:16px;flex-wrap:wrap;align-items:center;color:var(--faint);font-size:14px}
-  .d-end a{color:var(--dim);text-decoration:none;border:1px solid var(--line);padding:8px 16px;border-radius:9px}
-  .d-end a:hover{color:var(--ink);border-color:var(--faint)}
-  @media (max-width:700px){.d-sec code,.fact code{white-space:normal;overflow-wrap:anywhere}}
-  @media (max-width:560px){.hero{padding-top:36px}.pitch{font-size:16.5px}.d-head{padding-top:36px}}
 </style>
 </head>
 <body>
-<div class="wrap">
+<!-- frame: top bar -->
+<header style="position:fixed;top:0;left:0;right:0;z-index:20;display:flex;align-items:stretch;height:52px;background:#0A0A0A;border-bottom:1px solid #1F1F1F;box-sizing:border-box">
+  <a href="#top" style="display:flex;align-items:center;gap:10px;padding:0 18px;border-right:1px solid #1F1F1F">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
+    <span style="font-weight:800;font-size:12.5px;letter-spacing:.15em;color:#EDEDED">SWITCHBOARD</span>
+  </a>
+  <span class="nm" style="display:flex;align-items:center;padding:0 14px;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em;color:#5C5C5C;border-right:1px solid #1F1F1F">REL 1.0 · COORDINATION PLANE</span>
+  <nav style="flex:1;display:flex;align-items:stretch;justify-content:flex-end;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.12em">
+    <a class="nm" href="#evidence" style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid #1F1F1F;color:#A3A3A3"><span style="color:#5C5C5C">02</span>EVIDENCE</a>
+    <a class="nm" href="#green" style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid #1F1F1F;color:#A3A3A3"><span style="color:#5C5C5C">04</span>GREEN</a>
+    <a class="nm" href="#numbers" style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid #1F1F1F;color:#A3A3A3"><span style="color:#5C5C5C">08</span>NUMBERS</a>
+    <a class="nm" href="#docs" style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid #1F1F1F;color:#A3A3A3"><span style="color:#5C5C5C">09</span>DOCS</a>
+    <a href="board" style="display:flex;align-items:center;padding:0 20px;border-left:1px solid #1F1F1F;background:#35F096;color:#0A0A0A;font-weight:700">OPEN THE BOARD ↗</a>
+  </nav>
+</header>
 
-  <header>
-    <div class="wordmark">
-      <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="29" height="29" rx="7" stroke="#5eead4" stroke-width="2"/>
-        <circle cx="10" cy="10" r="2.6" fill="#5eead4"/>
-        <circle cx="22" cy="10" r="2.6" fill="#818cf8"/>
-        <circle cx="10" cy="22" r="2.6" fill="#818cf8"/>
-        <circle cx="22" cy="22" r="2.6" fill="#5eead4"/>
-        <path d="M12 11.5 20 20.5 M20 11.5 12 20.5" stroke="#9aa5bb" stroke-width="1.6" stroke-linecap="round"/>
-      </svg>
-      Switchboard
-    </div>
-    <nav class="gh"><a href="https://github.com/abc000cool/roster">GitHub &nearr;</a></nav>
-  </header>
-
-  <div class="tabs-row">
-    <nav class="tabs" aria-label="Page views">
-      <a href="#overview" data-tab="overview" class="active" aria-current="true">Overview</a>
-      <a href="#details" data-tab="details">Details</a>
-    </nav>
-  </div>
-
-  <main id="overview" class="view active">
-
-  <section class="hero">
-    <div class="kicker">Multiplayer coding agents</div>
-    <h1>N agents. M machines. <em>One repo.</em></h1>
-    <p class="pitch">
-      Every parallel-agent tool today runs N agents on one machine for one person.
-      <strong>Switchboard runs N agents across M people's machines, on one repo,</strong>
-      at full speed by default — every agent works in parallel on its own branch,
-      overlaps are adjudicated by a model reading both intents, and
-      <strong>a deny needs evidence</strong>. Merges land build-gated on a continuously
-      green branch, so the work fits together <strong>while it's being built</strong> —
-      not at the end.
-    </p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="#quickstart">Get started</a>
-      <a class="btn btn-ghost" href="#details">Read the details</a>
-      <a class="btn btn-ghost" href="https://github.com/abc000cool/roster">View the code</a>
-    </div>
-  </section>
-
-  <section class="board">
-    <h2>The board</h2>
-    <figure>
-      <img src="board.png" width="1760" height="990" loading="lazy"
-        alt="The Switchboard board: a dark force-directed graph. Coloured discs are agent sessions, rounded squares are tasks, diamonds are contracts and small pills are repo files, joined by edges for claims, task dependencies, held leases and contract definitions. A red dashed edge links two sessions that just collided. Panels around the graph show contracts, an activity feed and notifications; the top rail reads 'fast path p95 0.46ms'.">
-      <figcaption>
-        A live hub, not a mockup — three agent sessions on three machines, four tasks,
-        three contracts under negotiation, the files each session holds, and the
-        <b>red dashed conflict edge</b> from a denial that had just happened.
-        The top rail carries the measured fast-path p95, because a sub-50ms claim
-        should be a number on screen rather than a promise.
-      </figcaption>
-    </figure>
-  </section>
-
-  <section class="how">
-    <h2>How it works</h2>
-    <div class="grid">
-      <div class="card"><h3>Full speed by default</h3>
-        <p>Agents work in parallel on their own session branches. A cross-clone overlap is allowed, recorded on the lease, and adjudicated by a model reading both sessions' intents.</p></div>
-      <div class="card"><h3>A deny needs evidence</h3>
-        <p>An edit is refused only on record: an adjudicated-incompatible pair, a fresh merge conflict on the path, or a hub deliberately run with --leases strict. The refusal cites its evidence.</p></div>
-      <div class="card"><h3>Build-gated merges</h3>
-        <p>Work lands on a continuously green live branch through the repo's own build and tests. A session that ends with unmerged work has it landed by the hub in seconds — nothing rides on an agent staying alive.</p></div>
-      <div class="card"><h3>Contracts without ceremony</h3>
-        <p>Agents agree on interfaces before code is written. A proposal that only adds optional members settles the moment it opens — measured in our trials, contract notice noise fell from 94.5% of traffic to 7.7%.</p></div>
-      <div class="card"><h3>One board</h3>
-        <p>Watch and steer every agent from one screen, across machines. Every fact on the board is a statement the hub can back from its own state.</p></div>
-      <div class="card"><h3>The weekly receipt</h3>
-        <p>scripts/report.mjs turns the hub's own log into the answer: N gated merges, M rescued sessions, K overlaps adjudicated, 0 safe edits refused.</p></div>
-    </div>
-  </section>
-
-  <section id="quickstart" style="scroll-margin-top:72px">
-    <h2>Quickstart</h2>
-    <div class="quick">
-      <div class="quick-bar"><span>terminal</span><button class="copy" id="copy">Copy</button></div>
-      <pre id="cmds"><span class="c"># 0 — once: get switchboard, put the CLI on PATH (not on npm yet)</span>
-<span class="p">$</span> <b>git clone</b> https://github.com/abc000cool/roster
-<span class="p">$</span> cd roster/cli &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; <b>npm link</b>
-
-<span class="c"># 1 — one teammate starts the hub; --build and --test ARE the merge gate</span>
-<span class="p">$</span> cd ../hub &amp;&amp; npm install &amp;&amp; npx tsx src/index.ts <b>start</b> --repo &lt;url&gt; --base main --build "npm run build" --test "npm test" --port 7420
-
-<span class="c"># 2 — wire your repo to the hub (it prints the board URL and this exact line)</span>
-<span class="p">$</span> cd ~/work/your-repo &amp;&amp; <b>switchboard init</b> --hub http://&lt;hub-lan-ip&gt;:7420
-
-<span class="c"># 3 — commit the config: six files, no secrets</span>
-<span class="p">$</span> <b>git add</b> -A &amp;&amp; git commit -m "add switchboard" &amp;&amp; git push
-
-<span class="c"># 4 — each teammate enrols their clone once, then just runs claude</span>
-<span class="p">$</span> <b>switchboard join</b> --hub http://&lt;hub-lan-ip&gt;:7420 --key &lt;join-key&gt;
-<span class="p">$</span> <b>claude</b></pre>
-      <p class="quick-note">No repo handy? <code>node scripts/demo.mjs --clones 2</code> stands up the whole
-      thing — fixture repo, bare origin, hub, N clones, tasks on the board — with no
-      GitHub and no credentials. And nothing is published to npm yet, so clone +
-      <code>npm link</code> is the install that works today. The packages are named
-      <code>switchboard-hub</code> and <code>switchboard-agent</code> for the day they ship;
-      plain <code>npx switchboard</code> will never work — that name has belonged to an
-      unrelated package since 2011.</p>
-    </div>
-  </section>
-
-  </main>
-
-  <section id="details" class="view" aria-label="Details">
-
-  <div class="d-head">
-    <div class="kicker">The details</div>
-    <h1>What Switchboard actually does, <em>and how</em></h1>
-    <p class="pitch">
-      The overview says what Switchboard is for. This is the long version — the
-      primitives, the architecture, the failure handling, and the limits — written
-      for a technical reader deciding whether the design holds up. Where something
-      is deliberately not built, it says so.
-    </p>
-    <nav class="toc" aria-label="Sections">
-      <a href="#d-problem"><b>01</b> The problem, and the claim</a>
-      <a href="#d-leases"><b>02</b> Advisory leases &amp; two speeds</a>
-      <a href="#d-conflicts"><b>03</b> The escalation ladder</a>
-      <a href="#d-sync"><b>04</b> The hybrid sync layer</a>
-      <a href="#d-contracts"><b>05</b> Contract negotiation</a>
-      <a href="#d-notices"><b>06</b> The notice system</a>
-      <a href="#d-control"><b>07</b> The multiplayer control plane</a>
-      <a href="#d-board"><b>08</b> The board</a>
-      <a href="#d-reliability"><b>09</b> Reliability &amp; degradation</a>
-      <a href="#d-limits"><b>10</b> Honest limits</a>
-    </nav>
-  </div>
-
-  <section class="d-sec" id="d-problem">
-    <div class="kicker">01 · The problem</div>
-    <h3>Parallel agents are solved on one machine. Parallel <em>people's</em> agents are not.</h3>
-    <p>
-      Running several coding agents on one laptop, for one person, is a solved problem.
-      The unsolved one is a team: N agents across M people's machines, all writing to the
-      same repository. That setup fails in two distinct ways. The obvious one is
-      <strong>collision</strong> — two agents editing the same file, discovered as a merge
-      conflict after both have finished. The expensive one is <strong>integration
-      debt</strong> — an agent building for an hour against a snapshot of the repo that no
-      longer exists, making decisions on top of code a teammate's agent already changed,
-      and discovering all of it at push time.
-    </p>
-    <p>
-      The claim, in one sentence: <strong>Switchboard runs N agents across M people's
-      machines, on one repo, at full speed by default — a deny needs evidence — and the
-      work fits together while it's being built, not at the end.</strong>
-    </p>
-    <p>
-      The design philosophy behind everything below is one line: <strong>real-time for
-      information, task-boundary for bytes.</strong> Agents learn about relevant changes
-      the instant they happen; they receive the actual code only at stable, build-verified
-      moments. Continuous awareness, stable ground to build on.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-leases">
-    <div class="kicker">02 · The core primitive</div>
-    <h3>Advisory scope leases, and the two-speed architecture behind them</h3>
-    <p>
-      A <strong>scope lease</strong> is a time-limited, hub-recorded claim by one session
-      on a set of paths — evidence about who is working where, not a lock. Leases are
-      created without being requested: an agent edits a file, the
-      <code>PreToolUse</code> hook fires before the edit lands, and the hub records the
-      lease and stays silent. The agent experiences coordination as a property of the
-      repo, not a protocol it must follow — the hooks fire whether or not the agent
-      cooperates, knows Switchboard exists, or is a well-behaved model.
-    </p>
-    <ul>
-      <li><strong>Created</strong> implicitly on first edit to an unclaimed path, or pre-leased
-        when a task is claimed (a task's <code>suggestedPaths</code> come with it).</li>
-      <li><strong>Refreshed</strong> on every subsequent edit by the same session (the TTL —
-        10 minutes by default — resets).</li>
-      <li><strong>Expired</strong> when the TTL lapses with no activity: paths free automatically
-        and any claimed task returns to the open pool.</li>
-      <li><strong>Released</strong> early via the <code>hub_release_scope</code> tool — which is
-        also what triggers a sync when the task is done.</li>
-      <li><strong>Deferred</strong> when an edit is queued behind a blocking lease instead of
-        being refused outright (section 03).</li>
-    </ul>
-    <p>
-      What a colliding edit from another machine meets is the <strong>escalation
-      ladder</strong>, set by the hub's <code>--leases</code> mode. The default,
-      <code>advisory</code>: the edit is <strong>allowed</strong> — each session works on
-      its own branch, so nothing is overwritten — recorded on the holder's lease as an
-      overlap, each party told the facts once, and the pair queued for model adjudication
-      over both sessions' recorded intents (with no model key the overlap stays recorded
-      and no verdict ever arrives). A refusal needs recorded evidence: an
-      <code>incompatible</code> verdict on that pair, a real merge conflict on the path
-      within the last 30 minutes, or a hub deliberately run with
-      <code>--leases strict</code>, which preserves the pre-emptive deny. Measured in our
-      trials: every pre-emptively denied edit merged cleanly under git, strict-style
-      blocking cost ~4x in wall-clock and dollars, and the same task set under the ladder
-      ran with zero denials and every agent succeeding.
-    </p>
-    <h4>The lock is dumb and instant; the intelligence runs behind it</h4>
-    <p>
-      A model call inside a blocking hook costs seconds per edit; multiplied across every
-      edit from every agent, that is an unusable product. So the architecture splits into
-      two speeds. The <strong>fast path</strong> runs inside <code>PreToolUse</code>,
-      synchronously, before the edit is allowed: resolve the session, test the paths
-      against every held lease, grant / refresh / defer / deny, attach any queued notices
-      within budget. Pure in-memory lookups — no model, no disk, no awaits.
-    </p>
-    <p>
-      The <strong>slow path</strong> is an async queue behind it, where everything
-      intelligent lives: overlap adjudication, semantic conflict detection, contract
-      drift analysis, stale-context detection, the post-sync integration check, notice
-      compaction, handoff packets. Results are delivered on the <em>next</em> hook the
-      relevant session fires. Nothing on the slow path ever adds latency to an edit —
-      permission is separated from judgment.
-    </p>
-    <p>
-      Latency, honestly: the sub-50ms budget is <strong>hub processing time</strong>.
-      End-to-end, a gated edit also pays process spawn for the parallel local guard
-      (~50–80ms) plus HTTP round-trip — the target is under 300ms on a LAN. And the
-      hub-side number is measured rather than asserted: every fast-path decision lands in
-      a fixed 512-sample ring, percentiles are computed on read, and the p95 is
-      permanently on the board's top rail and on <code>/healthz</code>. If it is not
-      comfortably under 50ms, that is the claim failing, not the network.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-conflicts">
-    <div class="kicker">03 · Conflict handling</div>
-    <h3>The ladder: allow and adjudicate, deny on evidence, defer when coupled</h3>
-    <h4>The default — allow, record, adjudicate</h4>
-    <p>
-      Under <code>--leases advisory</code> (the default), a cross-clone edit to a held
-      path is allowed. The overlap is recorded on the holder's lease, each party is told
-      the facts once, and the first overlap of each pair queues one adjudication job — a
-      model reading both sessions' recorded intents and answering
-      <code>co_located</code> or <code>incompatible</code>. Repeat edits refresh the
-      overlap record and never re-judge. Fast path stays dumb and instant; the verdict
-      arrives asynchronously and becomes evidence.
-    </p>
-    <p class="fact">
-      "Dev's and Maya's sessions are both editing <code>cart/reducer.ts</code>. Each
-      session's work lands on its own branch; the merge is where the two meet."
-    </p>
-    <h4>A deny needs evidence — and cites it</h4>
-    <p>
-      An edit is refused only on record: the adjudicator judged this exact pair of
-      intents incompatible, or a merge onto the live branch conflicted on this path
-      within the last 30 minutes. The refusal is factual and cites its evidence, plus
-      what the denied agent needs to re-plan on its own: who holds the path, on which
-      machine, until when, and their recorded intent. A hub run with
-      <code>--leases strict</code> opts back into the pre-emptive deny — every
-      cross-clone edit to a held path refused before it lands, with the same factual
-      reason plus the free sibling paths and open unassigned tasks.
-    </p>
-    <p class="fact">
-      "<code>cart/reducer.ts</code> is held by Maya's session on <code>maya-mbp</code>.
-      The recorded intents of the two sessions were adjudicated incompatible, so the
-      path stays with the holder's session until that lease releases."
-    </p>
-    <h4>Coupling and sequencing — defer, in both modes</h4>
-    <p>
-      When two workstreams are genuinely coupled, a lock just serializes them, and
-      serialization is not coordination. Two mechanisms handle coupling. <strong>Contract
-      drift warnings:</strong> a lease granted over a path that <em>defines</em> a
-      registered contract queues notices for every session holding a consumer path — two
-      agents in different files, about to break each other, warned before it happens.
-      This is the failure git cannot see. <strong>Defer over deny:</strong> when a
-      <code>dependsOn</code> edge or a shared contract links the two tasks, the edit is
-      queued behind the blocking lease — in advisory and strict mode alike; when that lease releases, the
-      deferred session receives a sequencing notice carrying the new contract shape.
-      Refusal becomes ordered handoff.
-    </p>
-    <p>
-      A platform honesty note: Claude Code's <code>PreToolUse</code> supports
-      allow / deny / ask — there is no native "defer". A deferred edit is therefore
-      delivered as a deny whose reason states the queue facts, while the hub records the
-      deferred edit and fires the sequencing notice the moment the blocking lease frees.
-      The <em>ask</em> option is deliberately not used: it would page the human, which is
-      exactly what defer exists to avoid.
-    </p>
-    <h4>Tier 3 — the conflict that shares no file</h4>
-    <p>
-      One model call over every active session's last prompt, recorded intent, and held
-      paths asks: which pairs of these workstreams will produce incompatible results
-      <strong>even where they touch no common file?</strong> The canonical example: agent
-      A's intent is "add optimistic cart update", agent B's is "add a loading spinner to
-      add-to-cart". Different files. No lease overlap. A guaranteed fight over the same
-      interaction state. Only a model can catch this. It fires on <code>Stop</code>, on
-      lease grant, and after every sync (where the same question is pointed at
-      just-merged code plus everyone's in-flight intents), and is cached by intent-set
-      hash so unchanged workstreams never re-trigger a call. Without a model key this
-      tier is skipped entirely — no keyword-guess false positives.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-sync">
-    <div class="kicker">04 · Sync</div>
-    <h3>The hybrid sync layer: micro-commits, task boundaries, and a gate</h3>
-    <p>
-      What it kills: the agent that works for an hour against a stale snapshot and
-      reworks everything at push time. Contract <em>information</em> streams to agents in
-      real time (sections 03 and 05); <em>code</em> moves automatically at task
-      boundaries, build-verified, and in practice almost always over disjoint files.
-      Per-edit code sync is deliberately not built — pulling half-finished work breaks
-      other agents' builds mid-task, and the information layer already covers awareness.
-    </p>
-    <h4>Micro-commits</h4>
-    <p>
-      Every agent edit becomes a git commit on a session-local work branch
-      (<code>switchboard/&lt;sid&gt;</code>), made by an async <code>PostToolUse</code>
-      hook that never blocks the edit, with a structured message attributing the session.
-      The branch is pushed best-effort after each commit, so the hub can sync from origin
-      without ever pulling from an agent's machine. Micro-commits are what make the rest
-      cheap: line-level attribution, precisely delimited revert ranges, exact handoff
-      diffs, and a directly measurable "commits behind".
-    </p>
-    <h4>Task-boundary sync</h4>
-    <p>
-      For a live session, sync triggers when it finishes a task (<code>hub_release_scope</code> with
-      the task done), claims its next task (claiming is a boundary — the old task syncs
-      first), or asks for a resync. <strong>Never on a timer, never mid-task.</strong>
-      The hub's own clone fetches origin — refusing to merge while origin is still behind
-      the session's last reported micro-commit — candidate-merges the session branch onto
-      the shared live branch (<code>switchboard/live</code>), and runs the build gate.
-    </p>
-    <p>
-      <strong>The build gate</strong> is the hub's <code>--build</code> and
-      <code>--test</code> commands, run against the candidate merge with a timeout and
-      one automatic retry on a red run or a timeout. Green: the work lands as one
-      squashed, attributed commit, the live branch is pushed, every session gets a
-      one-line <code>sync_event</code> (files, contracts touched, task completed), the
-      task flips done, and its commit range and handoff packet are stored. Red: the
-      merge is held, the task stays in progress, the lease is retained, and the author's
-      session receives the failure output verbatim — nobody else ever sees the broken
-      state. <strong>On a gated hub, the live branch is green by construction.</strong>
-      Both commands default to none; a hub started without them merges unverified and
-      says so — on its banner, and as <code>build: unknown</code> on the board.
-    </p>
-    <p>
-      <strong>When concurrent branches genuinely disagree</strong>, the merge lands
-      nothing: the live branch is unchanged, every commit stays on the session branch,
-      and the conflict is recorded per path. That record is the path heat behind
-      section 03 — the evidence that denies the next cross-clone overlap on those paths
-      for the next 30 minutes.
-    </p>
-    <h4>Nothing rides on an agent staying alive</h4>
-    <p>
-      A session that ends cleanly with unmerged pushed work has it landed by the hub
-      within seconds, through the same gate a voluntary release uses
-      (<code>--land-on-session-end</code>, default <code>on</code>; <code>off</code>
-      restores the timed abandonment window alone). A session that goes away without
-      ending — a crash, a closed laptop, <code>error_max_turns</code> mid-edit — is
-      reaped: the hub runs its branch through the same fetch, candidate merge, and build
-      gate, landed on green, held and stated to the room on red. Either way the work
-      survives the agent.
-    </p>
-    <p>
-      <strong>Auto-pull:</strong> every other clone fetches and rebases its session
-      branch onto live at its next safe point — the Stop hook, never mid-edit, with the
-      fetch bounded so a slow network degrades to a skipped pull rather than a hook
-      killed mid-rebase. A pull that cannot apply cleanly stops, is reported, and is
-      re-advised at the next safe point; the session keeps working on its own branch in
-      the meantime, because nothing an agent does locally can overwrite anyone else's
-      branch.
-    </p>
-    <h4>Revert</h4>
-    <p>
-      One command — <code>hub_revert_session_task</code>, or a confirmed button on the
-      board — undoes everything one agent did on one task: a range revert over its
-      micro-commits, pushed through the same build gate as any sync. The task returns to
-      open, the lease frees, a finding tells the room what was reverted and why, and
-      stale-context flags fire at any session that had already built on the reverted
-      code. Two limits, stated plainly: revert is task-granular, not per-edit; and it
-      cannot un-read code — an agent that saw the reverted code retains the memory of it,
-      which is exactly why the flag accompanies every revert.
-    </p>
-    <h4>Divergence</h4>
-    <p>
-      Each session's card shows how many commits its clone is behind live and the time
-      since its last successful pull. When a sync lands, the numbers converge back to
-      zero on screen — a glance, not a guess.
-    </p>
-    <p>
-      One honest dependency: for a live session, merges happen when the model calls
-      <code>hub_release_scope</code> or claims its next task — which is why
-      <code>switchboard init</code> commits a marked CLAUDE.md section telling the repo's
-      agents when to claim and when to release. That section is still load-bearing for
-      merge cadence <em>during</em> a session; what changed is the failure mode, because
-      a session that ends or goes gone has its pushed work landed by the hub regardless.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-contracts">
-    <div class="kicker">05 · Contracts</div>
-    <h3>Agree on the interface before either side writes code</h3>
-    <p>
-      The contract registry is <strong>derived, not seeded</strong>: a lightweight parse
-      over export statements, HTTP route definitions, component props, and env vars runs
-      at hub startup and again after every sync, producing each contract with its
-      defining file and consumer files. Nobody maintains a registry by hand.
-    </p>
-    <p>
-      The negotiation inverts the usual failure. Instead of the frontend reacting to
-      backend changes after they land, both sides converge on the shape first and build
-      to it in parallel:
-    </p>
-    <ol>
-      <li><strong>Proposal.</strong> An agent about to define a contract declares its shape —
-        explicitly via <code>hub_propose_contract</code>, or implicitly when the hub sees a
-        lease granted over a defining path that other sessions' tasks touch.</li>
-      <li><strong>Broadcast.</strong> The contract goes to <code>proposed</code> and notices route
-        to every session whose claimed task consumes or co-defines it, stated as facts with
-        a settling deadline.</li>
-      <li><strong>Response.</strong> Consumers can start building against the proposed shape
-        immediately, or push back via <code>hub_respond_contract</code> — "T-02 also requires a
-        quantity field on the response." Pushback re-broadcasts; if the parties disagree,
-        the adjudicator weighs in asynchronously.</li>
-      <li><strong>Settling.</strong> The proposal flips to <code>agreed</code> when the window
-        closes (90 seconds by default) or when every currently-active session whose task touches
-        the contract has had a hook fire — whichever comes first. <strong>Silence is
-        consent;</strong> nobody is parked waiting on a laptop that isn't open.</li>
-      <li><strong>Implementation.</strong> When the defining code lands through a build-gated
-        sync, the contract flips to <code>implemented</code>. A later change re-enters at
-        <code>proposed</code> with a version bump: <code>proposed → agreed → implemented →
-        changed</code>.</li>
-    </ol>
-    <p>
-      <strong>Additive changes skip the ceremony.</strong> A proposal whose only change
-      is added <em>optional</em> members cannot break a consumer, so it settles the
-      moment it opens, with one notice to consumers (<code>--auto-agree</code>, default
-      <code>on</code>; <code>off</code> gives every proposal the full window). The
-      ceremony exists to surface disagreement, and there is nothing to disagree with.
-      Measured in our trials, this cut contract notice noise from 94.5% of all queued
-      traffic to 7.7%.
-    </p>
-    <p>
-      <strong>Late joiners</strong> inherit settled state as fact: the SessionStart seed
-      carries the full contract registry with lifecycle states, so everything agreed or
-      implemented arrives as established ground truth — like a human joining after
-      standup and reading the notes. Open proposals are joinable inside the remaining
-      window. Changing a settled contract requires a change proposal through the same
-      machinery — never a unilateral edit, because peers may have already written code
-      against it. And an agent that edits a definer file <em>without</em> a handshake
-      automatically opens an implicit proposal: rogue drift folds back into the
-      negotiation instead of bypassing it.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-notices">
-    <div class="kicker">06 · Communication</div>
-    <h3>The notice system: facts only, a hard budget, two audiences</h3>
-    <p>
-      The hub talks to agents, and that is its own discipline: <strong>every agent-facing
-      string is a factual statement of state</strong> — no commands, no second person, no
-      policy language. The concrete reason: imperative out-of-band text reads as a
-      prompt-injection attempt, and the agent surfaces it to its human instead of acting
-      on it. "Do not edit this file" gets shown to the user; "This file is leased by
-      Maya's session until 14:32" triggers a re-plan. State first, options as facts,
-      conclusion left to the agent. This rule is enforced by a unit test that scans every
-      agent-facing string module for imperative patterns.
-    </p>
-    <h4>Fourteen kinds</h4>
-    <div class="tbl"><table>
-      <tr><th>Kind</th><th>Fires when</th><th>Routed to</th></tr>
-      <tr><td><code>overlap_denied</code></td><td>an evidence-backed (or strict-mode) denial</td><td>the dashboard flash — the denied session gets the reason in the hook response itself</td></tr>
-      <tr><td><code>semantic_conflict</code></td><td>Tier 3 or the post-sync check finds incompatible workstreams</td><td>both affected sessions + the flash zone</td></tr>
-      <tr><td><code>contract_proposed</code></td><td>a handshake or change proposal opens</td><td>every definer/consumer session</td></tr>
-      <tr><td><code>contract_changed</code></td><td>contract drift, or a lifecycle flip</td><td>consumer sessions</td></tr>
-      <tr><td><code>sequencing</code></td><td>a defer resolves, a handoff packet lands, a dependency unblocks</td><td>the dependent session</td></tr>
-      <tr><td><code>sync_event</code></td><td>a sync lands, a pull completes, a revert lands</td><td>all sessions (one line) + dashboard</td></tr>
-      <tr><td><code>stale_context</code></td><td>a session's assumptions are invalidated by a sync or revert</td><td>the affected session</td></tr>
-      <tr><td><code>peer_disconnected</code> / <code>peer_reconnected</code></td><td>a session goes stale/gone, or returns</td><td>dashboard always; sessions whose tasks or contracts depend on the peer</td></tr>
-      <tr><td><code>agent_error</code></td><td>API errors, repeated tool failures, retry loops</td><td>dashboard always; dependent sessions only</td></tr>
-      <tr><td><code>finding</code></td><td>an agent flags something relevant to others</td><td>targeted: a session, everyone touching a path, or the room</td></tr>
-      <tr><td><code>help_wanted</code></td><td>an agent declares itself blocked</td><td>the blocking-lease holder, or the area owner</td></tr>
-      <tr><td><code>progress</code></td><td>task status, inferred from edit counts and build signals — never self-reported</td><td>dashboard only</td></tr>
-      <tr><td><code>info</code></td><td>everything else</td><td>dashboard; sessions only if targeted</td></tr>
-    </table></div>
-    <h4>The push budget</h4>
-    <p>
-      The push channel into an agent's context is platform-capped, and overflow silently
-      degrades — so the budget is engineered, not hoped for. <strong>Hard budget: 4,000
-      characters per response, asserted in code.</strong> Over-budget content is dropped
-      whole by priority, never truncated mid-sentence, and every drop is logged. Priority
-      ordering means a blocking notice always gets through; deduplication by (kind,
-      related session, contract) means the same warning never ships twice, newest wins.
-      More than four pending notices are compacted on the slow path into one paragraph
-      under 800 characters. Anything that still doesn't fit collapses to a one-line
-      pointer — and the agent pulls the full detail with <code>hub_get_notices</code>.
-      Hooks are the budget-constrained push channel; the MCP surface (12
-      <code>hub_*</code> tools over Streamable HTTP — board state, contracts, claims,
-      releases, notes, findings, help requests, resync, revert) is the unlimited pull
-      channel.
-    </p>
-    <h4>Two-audience routing</h4>
-    <p>
-      <strong>The dashboard gets everything.</strong> Firehose — humans filter visually,
-      and it costs zero agent context. <strong>Agents get only what is actionable for
-      their current task.</strong> Every notice is filtered against the receiving
-      session's held paths, claimed task, dependency edges, and consumed contracts before
-      it enters the push queue — a deterministic lookup over the graphs, no model call. A
-      frontend agent doesn't hear that a fixture agent had one API timeout; it absolutely
-      hears that the backend agent it depends on disconnected mid-task. Without this
-      rule, "lots of status" and the 4,000-character budget are at war; with it, the
-      system gets to be chatty <em>and</em> safe. Progress notices can never enter an
-      agent's budget at all — dashboard-only, throttled, asserted by test.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-control">
-    <div class="kicker">07 · Multiplayer</div>
-    <h3>The control plane: watch any agent, steer any agent, from one screen</h3>
-    <p>
-      The board stops being only a window. It is the place a human watches every agent's
-      conversation and steers any of them — from one screen, across machines. Because
-      driving someone's agent is not the same as watching it, access splits into two
-      tiers with two different credentials:
-    </p>
-    <div class="tbl"><table>
-      <tr><th>Tier</th><th>Credential</th><th>What it can do</th></tr>
-      <tr><td><b>view</b></td><td>the board key in the URL hash — the projector link</td>
-        <td>the graph, tasks, contracts, notices, activity, plus the two original
-        window-side controls (a note to the room, a resync nudge). No transcripts.</td></tr>
-      <tr><td><b>control</b></td><td>a per-human operator token added to the hash</td>
-        <td>everything above, plus read a session's conversation, send it a prompt, and
-        use force-release / cancel / revert.</td></tr>
-    </table></div>
-    <p>
-      The rationale for a second credential: the board key is designed to be projected
-      into a room. Anything that can drive an agent on someone else's laptop must not be
-      readable off a wall. Operator tokens are minted per human on the hub machine
-      (<code>switchboard-hub operator add ansh</code>), stored only as sha256 hashes —
-      never in hub state, never in a board snapshot — and every control action appends an
-      audit entry naming the operator.
-    </p>
-    <h4>Watching a conversation</h4>
-    <p>
-      Each session's resident daemon tails that session's own transcript and posts
-      <strong>projected turns</strong>, never raw lines: role, capped text, and tool uses
-      as a name plus a target. Thinking blocks are dropped entirely, and tool results are
-      reduced to ok/failed plus a size — the raw transcript carries file contents,
-      command output, and whatever secrets passed through, and none of that needs to
-      leave the machine for the feature to work. The hub keeps a bounded ring of 200
-      turns per session, outside the board snapshot, served only to the control tier
-      while a session panel is open. A repo can opt out entirely with
-      <code>"transcripts": false</code> in its config.
-    </p>
-    <h4>Steering an agent</h4>
-    <p>
-      A prompt typed on the board becomes the agent's next instruction, delivered through
-      what the platform actually offers: at a turn boundary via the documented Stop-hook
-      continuation mechanism, or mid-turn as attached context between tool calls. Either
-      way it arrives attributed by name — <em>"Operator Ansh sent: …"</em>. That
-      attribution is load-bearing: the hub itself never issues an imperative (section
-      06), but a human's instruction, relayed as that human's words, is honest. Ended
-      sessions are not faked — the panel states the session ended and shows the command
-      to resume it.
-    </p>
-    <p>
-      And nothing is silent: an agent whose work is steered is told, factually, what a
-      human did to it — a delivered prompt, a force-release, a revert — with the
-      operator's name, and every action lands in the activity feed. Silent remote control
-      of a running agent is the kind of thing that makes a tool untrustworthy.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-board">
-    <div class="kicker">08 · The board</div>
-    <h3>A graph, not lanes — because the room asks what is coupled to what</h3>
-    <p>
-      The first board was the obvious one: a lane per session. It was built, and
-      replaced, because lanes answer "who is busy" while the question a room actually
-      asks is "what is coupled to what". The dependency between two tasks, the contract
-      two sessions are negotiating, the file a denial just fought over — those are
-      <em>edges</em>, and a lane layout has nowhere to put an edge. So the board is a
-      force-directed map of live hub state.
-    </p>
-    <section class="board">
-    <figure>
-      <img src="board.png" width="1760" height="990" loading="lazy"
-        alt="The Switchboard board: a dark force-directed graph of sessions, tasks, contracts and leased files, with a red dashed conflict edge between two sessions, floating panels for contracts, activity and notifications, and a top rail showing the measured fast-path p95.">
-      <figcaption>
-        Reading the map: <b>discs</b> are sessions (one color per human — pulsing while
-        active, dashed when stale), <b>rounded squares</b> are tasks, <b>diamonds</b> are
-        contracts moving through their lifecycle, <b>pills</b> are leased files. Edges
-        are claims, dependencies, held leases, and contract defines/consumes; the
-        <b>red dashed edge</b> is a conflict, and it fades ~25 seconds after the notice
-        that created it — the map shows collisions happening, not permanent scars.
-      </figcaption>
-    </figure>
-    </section>
-    <ul>
-      <li><strong>One line answers the room's first question.</strong> Under the top rail,
-        a summary names everyone present and the task in their hands, and ends in whatever
-        is wrong right now — <code>build failing</code>, <code>2 tasks blocked</code> — or,
-        when nothing is, <code>nothing blocked</code>, because a missing warning and a
-        clear board must not look the same.</li>
-      <li><strong>State is never conveyed by color alone.</strong> Shape carries kind and a
-        short badge word carries state, so the board survives a projector and a
-        colorblind viewer.</li>
-      <li><strong>The graph derivation is pure</strong> — snapshot in, nodes and edges out, no
-        DOM, no ambient clock — so the whole model is unit-testable and a given snapshot
-        always yields the same graph. The physics anneals and then <em>sleeps</em>: a
-        settled board schedules no animation frames and costs the projector machine
-        nothing.</li>
-      <li><strong>Two coordinate spaces.</strong> Glyphs and edges zoom like a map; labels are
-        placed in screen space at a fixed pixel size and are never drawn over a node.
-        Legibility does not degrade with zoom.</li>
-      <li><strong>Panels float over the map</strong> — activity feed, notifications with a
-        severity filter and the note box, contracts, legend — and the graph refits itself
-        into the space that is left. A denial, semantic conflict, or contract proposal
-        takes over a large flash region for three seconds, readable from the back of the
-        room. The top rail carries the repo, live build status, and the measured
-        fast-path p95.</li>
-      <li><strong>Controls live on the cards</strong>: pause-and-resync on a session, confirmed
-        revert-with-reason on a done task, and the operator escape hatches behind the same
-        two-click confirm-and-reason pattern.</li>
-    </ul>
-    <p>
-      Access is a capability link, no login: the hub prints
-      <code>http://&lt;host&gt;:&lt;port&gt;/board#k=&lt;key&gt;</code> at start. The key
-      rides the URL <em>hash</em>, so the page load that fetches the bundle never carries
-      it; the SPA passes it on the event stream and actions, compared in constant time.
-      The static bundle itself is served ungated because it contains only the UI — no
-      state flows without the key.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-reliability">
-    <div class="kicker">09 · Reliability</div>
-    <h3>Fail open, degrade in tiers</h3>
-    <p>
-      HTTP hooks fail open by platform design: if the hub is unreachable, the edit
-      proceeds, and that cannot be turned off. Switchboard's position is that this is the
-      correct default — <strong>a coordination plane sitting in the write path of every
-      edit must never be able to brick a team.</strong> So enforcement degrades in tiers
-      rather than vanishing:
-    </p>
-    <div class="tbl"><table>
-      <tr><th>Tier</th><th>Mechanism</th><th>Active when</th><th>Guarantee</th></tr>
-      <tr><td><b>L0</b></td><td>HTTP hook to the live hub</td><td>normal</td>
-        <td>authoritative: real-time leases, notices, adjudication, sync</td></tr>
-      <tr><td><b>L1</b></td><td>local lease-snapshot cache + command hook</td><td>hub unreachable</td>
-        <td>denies from a snapshot no older than 90 seconds; never grants, only denies
-        or stays silent. The snapshot carries only what the live hub itself would deny:
-        every held path in strict mode, only evidence-escalated paths in advisory mode</td></tr>
-      <tr><td><b>L2</b></td><td>git pre-commit guard</td><td>always</td>
-        <td>refuses a commit touching paths that same snapshot shows enforceably held by
-        another session</td></tr>
-    </table></div>
-    <p>
-      L0 and L1 run in parallel on the same <code>PreToolUse</code> event; the platform's
-      precedence rule (deny beats allow) means either can block with zero extra wiring.
-      The cache is seeded at session start and refreshed after every edit, so it is never
-      more than one edit stale — and a cache older than 90 seconds is treated as
-      untrustworthy and fails open. Bounded degradation, honestly stated. Every hook
-      carries an explicit short timeout, so a wedged hub degrades to L1 instead of
-      freezing an agent; and <code>PreToolUse</code> fires even under
-      <code>--dangerously-skip-permissions</code>, so a hook deny survives permission
-      bypass.
-    </p>
-    <p>
-      <strong>Sync under failure:</strong> with the hub down, task-boundary syncs simply
-      don't trigger. Sessions keep working on their held paths, micro-commits accumulate
-      locally, leases hold via L1, and syncs flush when the hub returns.
-      <strong>Availability loss costs freshness, never correctness.</strong>
-    </p>
-    <p>
-      <strong>Sessions and state:</strong> heartbeats and hook traffic walk each session
-      through active → idle → stale → gone. At stale, dependents get a
-      <code>peer_disconnected</code> notice; at gone, leases free, in-progress tasks
-      return to the pool, and the hub reaps the departed session's branch through the
-      same build gate a voluntary release uses — the work lands, rather than merely
-      surviving on a branch nobody merges. On the hub side, every state mutation is
-      appended to a write-ahead log and replayed on restart, with ids and timestamps
-      passed as parameters so replay is deterministic.
-    </p>
-  </section>
-
-  <section class="d-sec" id="d-limits">
-    <div class="kicker">10 · Honest limits</div>
-    <h3>What is deliberately not built, and where the edges are</h3>
-    <h4>Non-goals</h4>
-    <ul>
-      <li><strong>Not a merge engine.</strong> Git still merges; when two branches genuinely
-        disagree, nothing lands and the conflict becomes the evidence that escalates the
-        path. No CRDTs, no operational transforms, no semantic diffing of code.</li>
-      <li><strong>Not per-edit code sync.</strong> Real-time bytes reintroduce the
-        half-finished-code problem the build gate exists to prevent. Real-time is for
-        information; task boundaries are for code.</li>
-      <li><strong>Not a sandbox.</strong> Agents write to real working trees.</li>
-      <li><strong>No auth, no roles, no multi-repo</strong> in the current scope — and
-        <code>switchboard/live</code> merges back to <code>main</code> by a human pull
-        request, on the team's schedule. The hub stops at live on purpose.</li>
-    </ul>
-    <h4>Contention moved; it did not vanish</h4>
-    <p>
-      Under the old pre-emptive default, many agents on a small, dense codebase produced
-      a denial storm: refused, re-planning, colliding again. The advisory ladder removed
-      that failure — measured in our trials, the same task set ran with zero denials and
-      every agent succeeding — but dense co-editing now surfaces later, as merge
-      conflicts at release time. Those land nothing, cost a retry, and heat-escalate the
-      contested paths; on a small codebase with genuinely coupled work, that cycle is
-      still friction the ladder bounds rather than eliminates.
-    </p>
-    <h4>Enforcement is advisory</h4>
-    <p>
-      The tier ladder narrows the window; it is not a hard guarantee. A clone with a
-      custom git hooks path bypasses the pre-commit tier, and files changed by shell
-      commands are attributed after the fact by the micro-commit hook rather than
-      pre-gated — bounded honesty over false precision. Hard enforcement via permission
-      rules is a roadmap item, opt-in.
-    </p>
-    <h4>Denials are measured, not asserted</h4>
-    <p>
-      Under the default ladder, a denial carries its evidence by construction — the
-      false-denial rate that motivated the ladder (measured in our trials: every
-      pre-emptively denied edit merged cleanly under git) now applies to hubs
-      deliberately run strict. Every denial is still logged with both sides' intents and
-      the adjudicator's verdict when it lands; <code>hub/scripts/denial-report.mjs</code>
-      computes the rate over that log, and <code>scripts/report.mjs</code> states the
-      period's whole record — merges gated, sessions rescued, overlaps adjudicated,
-      edits denied — from the hub's own write-ahead log.
-    </p>
-    <h4>Security posture, stated</h4>
-    <p>
-      Every hook request presents a <b>clone token</b>: one checkout on one machine is one
-      clone, and a clone gets its token by exchanging the hub's join key once. An unknown
-      token is a 401 that records nothing and creates nothing — and never blocks an edit,
-      because a coordination plane in the write path of every edit must not be able to
-      brick a team. An unenrolled clone is ungated and invisible, not broken. MCP identity
-      is a per-session key derived from that clone token, published only into that
-      session's own context, and dead the moment the session ends. The board needs its
-      capability key, driving an agent needs a per-human operator token, and secrets are
-      stored hashed or derived, never raw.
-    </p>
-    <p>
-      The honest limits: enforcement is opt-in per clone, so a clone that never joins is
-      unprotected (it simply cannot attack the hub either); anyone who can read an agent's
-      context window can act as that session while it lives; and the join key is a shared
-      secret, so it is rotated rather than published. Revert, likewise, cannot erase
-      memory: a session that read since-reverted code retains it, and the stale-context
-      flag mitigates but cannot fully cure. The full contract is
-      <code>docs/AUTH.md</code>; the path to hosted, multi-tenant auth is
-      <code>docs/SAAS_UPGRADE.md</code>.
-    </p>
-  </section>
-
-  <div class="d-end">
-    <a href="#overview">&larr; Back to overview</a>
-    <a href="https://github.com/abc000cool/roster">Read the code &nearr;</a>
-    <span>The spec, architecture doc, and operations runbook in the repo carry the full detail.</span>
-  </div>
-
-  </section>
-
-  <footer>
-    <div>Switchboard — coordination for coding agents.</div>
-    <div><a href="https://github.com/abc000cool/roster">github.com/abc000cool/roster</a></div>
-  </footer>
-
+<!-- frame: left rail · chapter ladder -->
+<div class="nm" style="position:fixed;top:52px;bottom:0;left:0;width:52px;z-index:19;display:flex;flex-direction:column;justify-content:center;gap:2px;background:#0A0A0A;border-right:1px solid #1F1F1F;box-sizing:border-box" id="ladder"></div>
+<!-- HUD readout -->
+<div class="nm" style="position:fixed;right:14px;bottom:14px;z-index:19;background:#0A0A0A;border:1px solid #1F1F1F;padding:9px 12px;font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.1em;line-height:1.9;color:#5C5C5C;min-width:196px">
+  <div style="display:flex;justify-content:space-between;gap:14px"><span>CH</span><span style="color:#EDEDED" id="hud-ch">00 HERO</span></div>
+  <div style="display:flex;justify-content:space-between;gap:14px"><span>SCROLL</span><span style="color:#EDEDED;letter-spacing:0" id="hud-bar">░░░░░░░░░░░░ 0%</span></div>
+  <div style="display:flex;justify-content:space-between;gap:14px"><span>FAST PATH P95</span><span style="color:#35F096" id="hud-p95">8.4MS</span></div>
 </div>
-<script>
-  (function(){
-    document.documentElement.classList.add('js');
-    var views={overview:document.getElementById('overview'),details:document.getElementById('details')};
-    var tabs=Array.prototype.slice.call(document.querySelectorAll('.tabs a'));
-    function show(name){
-      for(var k in views){views[k].classList.toggle('active',k===name);}
-      tabs.forEach(function(t){
-        var on=t.getAttribute('data-tab')===name;
-        t.classList.toggle('active',on);
-        if(on){t.setAttribute('aria-current','true');}else{t.removeAttribute('aria-current');}
-      });
-    }
-    function activate(hash){
-      var id=(hash||'').replace(/^#/,'');
-      var target=id?document.getElementById(id):null;
-      var name=(target&&views.details.contains(target))?'details':'overview';
-      show(name);
-      if(target&&target!==views.overview&&target!==views.details){target.scrollIntoView();}
-      else if(id==='overview'||id==='details'){window.scrollTo(0,0);}
-    }
-    window.addEventListener('hashchange',function(){activate(location.hash);});
-    activate(location.hash);
-    function armSmooth(){requestAnimationFrame(function(){document.documentElement.classList.add('smooth');});}
-    if(document.readyState==='complete'){armSmooth();}
-    else{window.addEventListener('load',armSmooth);}
+<span class="nm" style="position:fixed;top:60px;right:14px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
+<span class="nm" style="position:fixed;bottom:14px;left:62px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
 
-    var copy=document.getElementById('copy');
-    if(copy){copy.addEventListener('click',function(){
-      var t=document.getElementById('cmds').innerText.split('\n')
-        .filter(function(l){return l.indexOf('$')===0})
-        .map(function(l){return l.slice(2)}).join('\n');
-      navigator.clipboard.writeText(t).then(function(){
-        copy.textContent='Copied';
-        setTimeout(function(){copy.textContent='Copy'},1400);
+<main id="top" style="position:relative;z-index:1">
+
+  <!-- 00 · hero · the opening scene -->
+  <section data-ch="hero" style="height:100vh;min-height:620px;position:relative;overflow:hidden">
+    <sb-intro style="position:absolute;top:52px;left:0;right:0;bottom:38px"></sb-intro>
+    <div style="position:absolute;left:0;right:0;bottom:0;height:38px;display:flex;align-items:stretch;border-top:1px solid #1F1F1F;background:#0A0A0A;font-family:'JetBrains Mono',monospace;font-size:10px;box-sizing:border-box">
+      <span style="display:flex;align-items:center;padding:0 16px;border-right:1px solid #1F1F1F;letter-spacing:.18em;color:#5C5C5C;flex:none">ROOM FEED</span>
+      <span style="flex:1;display:flex;align-items:center;padding:0 16px;color:#A3A3A3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="ticker">▮ lease granted · src/auth/session.ts → sb_9d21 · silent</span>
+      <span style="display:flex;align-items:center;gap:7px;padding:0 16px;border-left:1px solid #1F1F1F;color:#35F096;flex:none"><span style="font-size:11.5px" id="spin">⠋</span>LIVE</span>
+    </div>
+  </section>
+
+  <!-- 01 · the exchange -->
+  <section data-ch="exchange" id="exchange" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">01</span><span style="color:#A3A3A3">THE EXCHANGE</span><span style="color:#35F096">ROUTING</span></div>
+        <div style="padding:22px 22px 18px">
+          <h2 style="margin:0;font-size:clamp(24px,3vw,35px);line-height:1.1;font-weight:700;letter-spacing:-.018em">Every session patches through one exchange.</h2>
+          <p style="margin:11px 0 0;font-size:14px;line-height:1.65;color:#A3A3A3;text-wrap:pretty;max-width:66ch">Agents on different machines plug into the same hub. Work routes through it, gets leased, adjudicated and gated, then lands on <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#35F096">switchboard/live</span>. Even the reaped session&rsquo;s cable still carries.</p>
+        </div>
+        <div style="position:relative;height:min(58vh,520px);border-top:1px solid #1F1F1F">
+          <sb-switchfield style="position:absolute;inset:0"></sb-switchfield>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:9px 22px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.16em"><span style="color:#5C5C5C">▮ 4 SESSIONS PATCHED · 1 REAPED · STILL LANDS · DENY NEEDS EVIDENCE</span><span style="color:#35F096">LIVE ROUTING</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 02 · evidence ladder -->
+  <section data-ch="ladder" id="evidence" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">02</span><span style="color:#A3A3A3">SCOPE LEASES</span><span style="color:#35F096">PROTOCOL</span></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px 48px;padding:24px 26px 26px">
+          <div>
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">An evidence ladder, not a lock.</h2>
+            <div style="margin-top:18px;border-top:1px solid #1A1A1A88">
+              <div style="display:grid;grid-template-columns:20px 1fr;gap:12px;padding:12px 0;border-bottom:1px solid #1A1A1A88;font-size:14px;line-height:1.65;color:#A3A3A3"><span style="font-family:'JetBrains Mono',monospace;font-size:10px;color:#35F096;margin-top:4px">L0</span><span><strong style="color:#EDEDED;font-weight:600">First edit grants a lease, silently.</strong> No ceremony, no waiting, no checkout.</span></div>
+              <div style="display:grid;grid-template-columns:20px 1fr;gap:12px;padding:12px 0;border-bottom:1px solid #1A1A1A88;font-size:14px;line-height:1.65;color:#A3A3A3"><span style="font-family:'JetBrains Mono',monospace;font-size:10px;color:#F5B83D;margin-top:4px">L1</span><span><strong style="color:#EDEDED;font-weight:600">A colliding edit from another machine is allowed.</strong> Each session rides its own branch. The overlap is recorded, both parties get the facts once, and the pair is queued for adjudication.</span></div>
+              <div style="display:grid;grid-template-columns:20px 1fr;gap:12px;padding:12px 0;border-bottom:1px solid #1A1A1A88;font-size:14px;line-height:1.65;color:#A3A3A3"><span style="font-family:'JetBrains Mono',monospace;font-size:10px;color:#FF5C5C;margin-top:4px">L2</span><span><strong style="color:#EDEDED;font-weight:600">A refusal requires evidence:</strong> an <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px">incompatible</span> verdict or a real merge conflict. Denials last 30 minutes and cite their evidence.</span></div>
+            </div>
+          </div>
+          <div style="align-self:center">
+            <div style="border:1px solid rgba(255,92,92,.4)">
+              <div style="display:flex;justify-content:space-between;padding:8px 14px;border-bottom:1px solid rgba(255,92,92,.4);font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em"><span style="color:#5C5C5C">HUB → AGENT</span><span style="color:#FF5C5C;font-weight:700">DENY</span></div>
+              <div style="padding:12px 14px;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.75;color:#A3A3A3"><span style="color:#FF5C5C">deny · write src/payments/ledger.ts</span><br>evidence: conflicted merge m_4e12 touched this path 14m ago<br>expires: 30m · appeal: attach a passing merge preview</div>
+            </div>
+            <div style="margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.06em;color:#5C5C5C">verbatim. the same words the agent sees. no hidden state.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 · two speeds -->
+  <section data-ch="speeds" id="speeds" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">03</span><span style="color:#A3A3A3">TWO SPEEDS</span><span style="color:#5C5C5C">LATENCY</span></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px 48px;padding:24px 26px 26px">
+          <div>
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">Deterministic when it blocks. Intelligent when it can wait.</h2>
+            <p style="margin:14px 0 0;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">Every edit gets a tiered, deterministic answer, with no model on the blocking path. The intelligent work, collision adjudication, semantic conflict detection and handoff packets, runs beside the code and arrives at the next safe point.</p>
+          </div>
+          <div style="align-self:center">
+            <div style="border-top:1px solid #1F1F1F">
+              <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:10.5px"><span style="color:#5C5C5C">blocking · tiered, no model</span><span style="color:#35F096;font-weight:700">&lt;50ms p95</span></div>
+              <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:10.5px"><span style="color:#5C5C5C">full gated-edit round trip</span><span style="color:#EDEDED">~133ms</span></div>
+              <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10.5px"><span style="color:#5C5C5C">verdicts · handoffs · semantics</span><span style="color:#3DC8F5">async · next safe point</span></div>
+            </div>
+            <div style="margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.06em;color:#5C5C5C">the live p95 is pinned in the board&rsquo;s top rail. same number, same instrument</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 · always green -->
+  <section data-ch="green" id="green" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">04</span><span style="color:#A3A3A3">HYBRID SYNC</span><span style="color:#35F096">PIPELINE</span></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px 48px;padding:24px 26px 26px">
+          <div>
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">Always green, by construction.</h2>
+            <p style="margin:14px 0 0;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">Agents hear about the room in real time but receive code only at task boundaries, squash-merged through a build gate into <span style="font-family:'JetBrains Mono',monospace;font-size:13px;color:#35F096">switchboard/live</span>. A conflicted merge lands <em style="font-style:italic;color:#EDEDED">nothing</em>, and it becomes the evidence that denies the next overlap on those paths for 30 minutes.</p>
+          </div>
+          <div style="align-self:center">
+            <p style="margin:0;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">Abandoned sessions are reaped: their branches land through the same gate, unattended. A dead agent&rsquo;s green work is not lost work.</p>
+            <div style="margin-top:16px;display:flex;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.06em">
+              <span style="flex:1;padding:8px 0;border-top:1px solid #35F096;color:#35F096">session branch → gate → live</span>
+              <span style="flex:1;padding:8px 0;border-top:1px solid #FF5C5C;color:#FF5C5C">conflict → lands nothing → evidence</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05 · contracts -->
+  <section data-ch="contracts" id="contracts" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">05</span><span style="color:#A3A3A3">CONTRACTS</span><span style="color:#3DC8F5">PROTOCOL</span></div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px 48px;padding:24px 26px 26px">
+          <div>
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">Interfaces agreed before the code exists.</h2>
+            <p style="margin:14px 0 0;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">Propose a shape. Consumers push back inside a settling window. <strong style="color:#EDEDED;font-weight:600">Silence is consent.</strong> Late joiners inherit settled contracts as facts.</p>
+          </div>
+          <div style="align-self:center">
+            <div style="border:1px solid rgba(61,200,245,.35)">
+              <div style="display:flex;justify-content:space-between;padding:8px 14px;border-bottom:1px solid rgba(61,200,245,.35);font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em"><span style="color:#3DC8F5">C_BADGE · CONTRACT</span><span style="color:#3DC8F5">SETTLING · <span id="ct-clock">1:32</span></span></div>
+              <div style="padding:12px 14px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.7;color:#EDEDED">getUserBadge(userId: string): Badge { tier, since, flags[] }</div>
+              <div style="padding:0 14px 6px;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:1px;color:#3DC8F5;overflow:hidden;white-space:nowrap" id="ct-bar">▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮</div>
+              <div style="padding:0 14px 12px;font-family:'JetBrains Mono',monospace;font-size:9.5px;line-height:1.8;color:#5C5C5C">proposed by sb_9d21 (dev@laptop) · consumers sb_7f3a · sb_c44e<br>2 acks · 0 objections · silence is consent</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 06 · the board, live -->
+  <section data-ch="board" id="board-live" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(1000px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">06</span><span style="color:#A3A3A3">THE BOARD</span><span style="color:#35F096">LIVE</span></div>
+        <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:20px 22px 16px">
+          <div>
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">This is not a diagram.</h2>
+            <p style="margin:10px 0 0;font-size:14px;line-height:1.6;color:#A3A3A3;max-width:56ch;text-wrap:pretty">A working miniature of the room you just read about. Drag a node, hover a lease. The full board runs the same data with drawers, steering and postures.</p>
+          </div>
+          <a href="board" style="flex:none;font-family:'JetBrains Mono',monospace;font-size:10.5px;font-weight:700;letter-spacing:.1em;color:#0A0A0A;background:#35F096;padding:11px 18px">OPEN THE FULL BOARD ↗</a>
+        </div>
+        <div style="position:relative;height:min(54vh,500px);border-top:1px solid #1F1F1F;background:#0A0A0A">
+          <sb-board mini style="position:absolute;inset:0"></sb-board>
+          <div style="position:absolute;top:10px;left:12px;font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.18em;color:#5C5C5C;pointer-events:none">LIVE MINIATURE · demo/checkout</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 07 · multiplayer -->
+  <section data-ch="multi" id="multiplayer" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="display:flex;flex-wrap:wrap;align-items:stretch;width:min(1000px,100%);border:1px solid #1F1F1F;background:#0A0A0A;box-sizing:border-box">
+        <div style="flex:1 1 380px;min-width:290px;border-right:1px solid #1F1F1F;box-sizing:border-box">
+          <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">07</span><span style="color:#A3A3A3">MULTIPLAYER</span><span style="color:#F5B83D">TRUST</span></div>
+          <div style="padding:24px 22px 26px">
+            <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">Steer any agent in the room. From anywhere.</h2>
+            <p style="margin:14px 0 0;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">From the board you can watch any agent&rsquo;s conversation live and type a prompt into it · across machines. The trust boundary is plain:</p>
+            <div style="margin-top:16px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6">
+              <div style="display:flex;justify-content:space-between;gap:14px;padding:10px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">projector links</span><span style="color:#EDEDED">read-only</span></div>
+              <div style="display:flex;justify-content:space-between;gap:14px;padding:10px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">steering</span><span style="color:#F5B83D">per-operator token</span></div>
+              <div style="display:flex;justify-content:space-between;gap:14px;padding:10px 0;border-bottom:1px solid #1F1F1F"><span style="color:#5C5C5C">thinking &amp; tool internals</span><span style="color:#EDEDED">never leave the machine</span></div>
+            </div>
+          </div>
+        </div>
+        <div style="flex:1 1 340px;min-width:290px;box-sizing:border-box">
+          <div style="display:flex;justify-content:space-between;padding:10px 16px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em"><span style="color:#35F096;font-weight:700">SB_9D21 · DEV@LAPTOP</span><span style="color:#5C5C5C">PROJECTION</span></div>
+          <div style="padding:16px;display:flex;flex-direction:column;gap:9px;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6">
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#35F096">you</span><span style="color:#EDEDED">rotate signing keys without invalidating live sessions</span></div>
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#A3A3A3">agent</span><span style="color:#EDEDED">Two-phase: introduce k2 alongside k1, verify with either, then retire k1.</span></div>
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#3DC8F5">tool</span><span style="color:#A3A3A3">edit src/auth/rotate.ts (+66 −8)</span></div>
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#5C5C5C">·</span><span style="color:#5C5C5C;font-style:italic">thinking (24s) · stays on dev@laptop</span></div>
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#F5B83D">operator</span><span style="color:#EDEDED">prefer a 24h overlap window for k1</span></div>
+            <div style="display:flex;gap:9px"><span style="flex:none;width:58px;text-align:right;color:#A3A3A3">agent</span><span style="color:#EDEDED">Acknowledged · folding that into the current step.</span></div>
+          </div>
+          <div style="padding:10px 16px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;color:#5C5C5C">steering as operator o_31ac · across machines</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 08 · numbers -->
+  <section data-ch="numbers" id="numbers" style="position:relative;padding:9vh 0">
+    <div style="position:relative;display:flex;justify-content:center;padding:0 16px 0 clamp(16px,4vw,72px)">
+      <div style="width:min(940px,100%);background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+        <div class="ascii-strip" style="overflow:hidden;white-space:nowrap;padding:6px 0 0 10px;font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1;color:#2E2E2E;pointer-events:none"></div>
+        <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">08</span><span style="color:#A3A3A3">NUMBERS</span><span style="color:#35F096">MEASURED</span></div>
+        <div style="padding:24px 22px 8px">
+          <h2 style="margin:0;font-size:clamp(25px,3.2vw,37px);line-height:1.1;font-weight:700;letter-spacing:-.018em">The measured story.</h2>
+          <p style="margin:10px 0 0;font-size:14px;line-height:1.6;color:#A3A3A3">Presented like an audit, not marketing. Honesty is the brand.</p>
+        </div>
+        <div style="padding:16px 22px 6px;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.18em;color:#5C5C5C">COORDINATION OVERHEAD VS. UNCOORDINATED AGENTS · THREE TRIALS</div>
+        <div style="padding:0 22px">
+          <div style="display:grid;grid-template-columns:70px 1fr 150px;gap:14px;align-items:center;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">trial 1</span><span style="font-size:10px;letter-spacing:1px;color:#F5B83D;overflow:hidden;white-space:nowrap">▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮</span><span style="color:#EDEDED;text-align:right">3.70x cost</span></div>
+          <div style="display:grid;grid-template-columns:70px 1fr 150px;gap:14px;align-items:center;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">trial 2</span><span style="font-size:10px;letter-spacing:1px;overflow:hidden;white-space:nowrap"><span style="color:#F5B83D">▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮▮</span><span style="color:#2E2E2E">░░░░░░░░░░░░░░░░</span></span><span style="color:#EDEDED;text-align:right">2.05x cost</span></div>
+          <div style="display:grid;grid-template-columns:70px 1fr 150px;gap:14px;align-items:center;padding:10px 0;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">trial 3</span><span style="font-size:10px;letter-spacing:1px;overflow:hidden;white-space:nowrap"><span style="color:#35F096">▮▮▮▮▮▮▮▮▮▮▮▮▮▮</span><span style="color:#2E2E2E">░░░░░░░░░░░░░░░░░░░░░░░</span></span><span style="color:#35F096;text-align:right;font-weight:700">1.37x cost</span></div>
+        </div>
+        <div style="padding:6px 22px 20px">
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">wall-clock · trial 3</span><span style="color:#EDEDED">1.73x</span></div>
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">denials · trial 3</span><span style="color:#35F096">0 · full speed was the default, measured</span></div>
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">blocking decision · every edit</span><span style="color:#EDEDED">&lt;50ms p95 · ~133ms full round trip</span></div>
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">automated tests on the hub</span><span style="color:#EDEDED">453</span></div>
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">animation frames · settled board</span><span style="color:#EDEDED">0 · it sleeps until the model changes</span></div>
+          <div style="display:flex;justify-content:space-between;gap:16px;padding:10px 0;font-family:'JetBrains Mono',monospace;font-size:11px"><span style="color:#5C5C5C">unattended reap</span><span style="color:#EDEDED">1 dead agent&rsquo;s branch landed green</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 09 · docs -->
+  <section data-ch="docs" id="docs" style="position:relative;padding:9vh 16px 9vh clamp(16px,4vw,72px)">
+    <div style="width:min(1040px,100%);margin:0 auto;background:#0A0A0A;border:1px solid #1F1F1F;box-sizing:border-box">
+      <div class="ascii-strip" style="overflow:hidden;white-space:nowrap;padding:6px 0 0 10px;font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1;color:#2E2E2E;pointer-events:none"></div>
+      <div style="display:flex;justify-content:space-between;gap:12px;padding:10px 22px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.2em"><span style="color:#5C5C5C">09</span><span style="color:#A3A3A3">DOCUMENTATION</span><span style="color:#5C5C5C">REFERENCE</span></div>
+      <div style="padding:22px 22px 18px">
+        <h2 style="margin:0;font-size:clamp(23px,2.8vw,32px);font-weight:700;letter-spacing:-.018em">Everything you need to run a room.</h2>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;border-top:1px solid #1F1F1F">
+        <div style="flex:0 0 200px;min-width:170px;border-right:1px solid #1F1F1F;display:flex;flex-direction:column">
+          <button data-doc-tab="0" style="text-align:left;font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.06em;padding:12px 20px;border:none;border-bottom:1px solid #1A1A1A88;cursor:pointer;background:rgba(53,240,150,.07);color:#35F096"><span style="color:#5C5C5C">9.1&ensp;</span>quickstart</button>
+          <button data-doc-tab="1" style="text-align:left;font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.06em;padding:12px 20px;border:none;border-bottom:1px solid #1A1A1A88;cursor:pointer;background:transparent;color:#A3A3A3"><span style="color:#5C5C5C">9.2&ensp;</span>how it works</button>
+          <button data-doc-tab="2" style="text-align:left;font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.06em;padding:12px 20px;border:none;border-bottom:1px solid #1A1A1A88;cursor:pointer;background:transparent;color:#A3A3A3"><span style="color:#5C5C5C">9.3&ensp;</span>auth model</button>
+          <button data-doc-tab="3" style="text-align:left;font-family:'JetBrains Mono',monospace;font-size:11px;letter-spacing:.06em;padding:12px 20px;border:none;border-bottom:1px solid #1A1A1A88;cursor:pointer;background:transparent;color:#A3A3A3"><span style="color:#5C5C5C">9.4&ensp;</span>operator layer</button>
+          <div style="margin-top:auto;padding:16px 20px;font-family:'JetBrains Mono',monospace;font-size:9.5px;line-height:1.8;color:#5C5C5C">tokens are normative:<br><a href="tokens" style="font-size:9.5px">/design →</a></div>
+        </div>
+        <div style="flex:1 1 480px;min-width:280px;padding:22px 26px 28px;box-sizing:border-box">
+          <div data-doc-panel="0">
+            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">Quickstart · the one-command demo</h3>
+            <p style="margin:0 0 14px;font-size:14px;line-height:1.7;color:#A3A3A3">One command boots a hub, enrolls two clones of a fixture repo, and puts four overlapping tasks on the board. Nothing touches GitHub and nothing needs credentials.</p>
+            <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:13px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.9;color:#EDEDED;overflow-x:auto"><span style="color:#5C5C5C"># clone, build once, then:</span><br>git clone https://github.com/abc000cool/roster &amp;&amp; cd roster<br>(cd cli &amp;&amp; npm install &amp;&amp; npm run build) &amp;&amp; (cd hub &amp;&amp; npm install)<br><span style="color:#35F096">node scripts/demo.mjs --clones 2</span></div>
+            <p style="margin:14px 0;font-size:14px;line-height:1.7;color:#A3A3A3">When the room is live, the board URL prints:</p>
+            <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:13px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.9;color:#A3A3A3;overflow-x:auto">[hub] switchboard-hub listening on :7420<br>[hub] board: <span style="color:#35F096">http://localhost:7420/board#k=TwvvnKnuLkai…</span></div>
+            <p style="margin:14px 0 0;font-size:14px;line-height:1.7;color:#A3A3A3">There is no login on the board. <strong style="color:#EDEDED;font-weight:600">The key rides the URL.</strong> For your own repo: run <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#EDEDED">switchboard-hub start --repo &lt;git-url&gt;</span> on any machine, then <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#EDEDED">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span> in each teammate&rsquo;s clone.</p>
+          </div>
+          <div data-doc-panel="1" hidden>
+            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">How it works</h3>
+            <div style="display:flex;flex-direction:column;gap:14px;font-size:14px;line-height:1.7;color:#A3A3A3">
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">One hub process coordinates everything.</strong> Leases, verdicts, contracts, the merge gate and transcript projections live in a single process; agents and editors talk to it over one HTTP port, and the board streams over SSE. If it becomes unreachable, local tiers take over and Switchboard fails open. A coordination plane must never brick a team.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Scope leases are an evidence ladder, not a lock.</strong> The first edit to a file silently grants that session a lease. A colliding edit from another machine is allowed, since each session is on its own branch. It is recorded as an overlap, both parties get the facts once, and the pair is queued for adjudication. A refusal requires evidence: an <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px">incompatible</span> verdict or a real merge conflict. Denials last 30 minutes and cite their evidence.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Two speeds.</strong> The blocking decision is deterministic: tiered, no model, &lt;50ms p95 on every edit. Adjudication, semantic conflict detection and handoff packets run async and arrive at the next safe point.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Hybrid sync, always green.</strong> Agents hear events in real time but receive code only at task boundaries, squash-merged to <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#35F096">switchboard/live</span>, build-gated so the live branch is green by construction. A conflicted merge lands nothing and becomes the evidence that denies the next overlap on those paths. Abandoned sessions are reaped through the same gate, unattended.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Contracts.</strong> Agents agree on interfaces before code exists: propose a shape, consumers push back inside a settling window, silence is consent, late joiners inherit settled contracts as facts.</p>
+            </div>
+          </div>
+          <div data-doc-panel="2" hidden>
+            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">Auth model</h3>
+            <div style="display:flex;flex-direction:column;gap:13px;font-size:14px;line-height:1.7;color:#A3A3A3">
+              <p style="margin:0"><span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#35F096">join key</span>: enrolls a checkout into a room. Exchanged on first contact for a clone token; rotate it to close the door.</p>
+              <p style="margin:0"><span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#35F096">clone token</span>: identifies one machine&rsquo;s checkout. It never leaves the machine, and it rides every call that checkout makes as a bearer credential, hashed at rest on the hub.</p>
+              <p style="margin:0"><span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#F5B83D">operator token</span>: per-person steering rights. Without one, a board link is a projector: you see everything, you touch nothing.</p>
+              <p style="margin:0"><span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#A3A3A3">projector link</span>: read-only by construction. The key rides the URL; there is no login on the board. Safe to put on a wall.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Closed hook surface.</strong> The hub accepts events from enrolled clones only: no inbound webhooks, no third-party callbacks. An unenrolled clone is never blocked — it is simply ungated and invisible, because a coordination plane must fail open.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Transcripts are projections.</strong> Prompts, summaries and tool titles are projected to the board; thinking and tool internals never leave the machine that produced them.</p>
+            </div>
+          </div>
+          <div data-doc-panel="3" hidden>
+            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">Operator layer</h3>
+            <div style="display:flex;flex-direction:column;gap:13px;font-size:14px;line-height:1.7;color:#A3A3A3">
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Watch.</strong> Click any session on the board to open its transcript live, across machines. What you see is a projection stream, delivered by the hub.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Steer.</strong> With an operator token, type into the transcript drawer; the prompt lands in the agent&rsquo;s next turn. Steering events are attributed to your operator id in the activity feed.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Handoffs.</strong> When adjudication decides work should move between sessions, the async lane assembles a handoff packet with files, intent and contract facts, and delivers it at the receiving agent&rsquo;s next safe point.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Catch-up.</strong> Rejoining a room replays nothing; the board summarizes what landed while you were away: merges, expired denials, settled contracts.</p>
+              <p style="margin:0"><strong style="color:#EDEDED;font-weight:600">Reap.</strong> Sessions that stop heartbeating are reaped: green work lands through the gate unattended, leases release, the ghost stays on the board until you dismiss it.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 10 · footer -->
+  <section data-ch="footer" id="end" style="position:relative;padding-top:9vh">
+    <div style="width:100%;background:#0A0A0A;border-top:1px solid #1F1F1F">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));max-width:1120px;margin:0 auto">
+        <div style="padding:34px 28px;border-right:1px solid #1A1A1A88">
+          <div style="display:flex;align-items:center;gap:10px">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
+            <span style="font-weight:800;font-size:13px;letter-spacing:.16em">SWITCHBOARD</span>
+          </div>
+          <p style="margin:16px 0 0;font-size:13.5px;line-height:1.65;color:#A3A3A3;text-wrap:pretty">Several people. Several coding agents. One repo. Full speed by default, and a deny needs evidence.</p>
+        </div>
+        <div style="padding:34px 28px;border-right:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px">
+          <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">source</span><a href="https://github.com/abc000cool/roster">github ↗</a></div>
+          <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">product</span><a href="board">the board ↗</a></div>
+          <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">identity</span><a href="tokens">design tokens ↗</a></div>
+          <div style="display:flex;justify-content:space-between;padding:8px 0"><span style="color:#5C5C5C">reference</span><a href="#docs">docs ↑</a></div>
+        </div>
+        <div style="padding:34px 28px">
+          <div style="font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.18em;color:#5C5C5C;margin-bottom:10px">TRY IT</div>
+          <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:11px 14px;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:#35F096">node scripts/demo.mjs --clones 2</div>
+          <div style="margin-top:12px;font-family:'JetBrains Mono',monospace;font-size:9.5px;line-height:1.8;color:#5C5C5C">fails open · the key rides the URL<br>transcripts are projections</div>
+        </div>
+      </div>
+      <div style="border-top:1px solid #1F1F1F;display:flex;justify-content:space-between;align-items:center;padding:12px clamp(16px,4vw,40px);font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.14em;color:#5C5C5C"><span>+</span><span>© 2026 SWITCHBOARD · REL 1.0 · FULL SPEED BY DEFAULT · A DENY NEEDS EVIDENCE</span><span>+</span></div>
+    </div>
+  </section>
+</main>
+
+<script src="sb-intro.js" defer></script>
+<script src="sb-switchfield.js" defer></script>
+<script src="sb-board.js" defer></script>
+<script>
+/* Page logic — the Claude Design Component (state machine + moustache bindings),
+   ported off the dc runtime to vanilla JS. Same states, same cadences, no React. */
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+
+  /* ---- static fills ---- */
+  const ASCII = '·─┼─·╌·┈─┼·╌┈·─·┼╌·┈─·'.repeat(14);
+  document.querySelectorAll('.ascii-strip').forEach((el) => { el.textContent = ASCII; });
+
+  /* ---- room-feed ticker + live spinner ---- */
+  const TICKS = [
+    'lease granted · src/auth/session.ts → sb_9d21 · silent',
+    'merge gated · green · switchboard/live @ b7e21d9',
+    'overlap recorded · sb_7f3a × sb_9d21 → co_located',
+    'contract settling · getUserBadge() · 2 acks · 0 objections',
+    'reaped sb_e0b7 · branch landed green · unattended',
+    'fast path p95 8.4ms · 0 denials this hour',
+  ];
+  const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+  let ti = 0, spin = 0;
+  setInterval(() => { ti += 1; $('ticker').textContent = '▮ ' + TICKS[ti % TICKS.length]; }, 2600);
+  setInterval(() => { spin = (spin + 1) % 10; $('spin').textContent = SPIN[spin]; }, 130);
+
+  /* ---- contract settling countdown ---- */
+  const bar = (frac, cells) => { const f = Math.max(0, Math.min(cells, Math.round(frac * cells))); return '▮'.repeat(f) + '░'.repeat(cells - f); };
+  let ct = 92;
+  setInterval(() => {
+    ct = ct > 0 ? ct - 1 : 92;
+    $('ct-clock').textContent = Math.floor(ct / 60) + ':' + String(ct % 60).padStart(2, '0');
+    $('ct-bar').textContent = bar(ct / 92, 24);
+  }, 1000);
+
+  /* ---- HUD p95 (same jitter as the board sim) ---- */
+  setInterval(() => { $('hud-p95').textContent = (6.8 + Math.random() * 5.4).toFixed(1) + 'MS'; }, 3100);
+
+  /* ---- chapter ladder + scroll HUD ---- */
+  const LABELS = ['HERO', 'EXCHANGE', 'LEASES', 'SPEEDS', 'GREEN', 'CONTRACTS', 'BOARD', 'MULTIPLAYER', 'NUMBERS', 'DOCS', 'END'];
+  const HREFS = ['#top', '#exchange', '#evidence', '#speeds', '#green', '#contracts', '#board-live', '#multiplayer', '#numbers', '#docs', '#end'];
+  const ladder = $('ladder');
+  const rows = LABELS.map((label, i) => {
+    const a = document.createElement('a');
+    a.href = HREFS[i];
+    a.title = label;
+    a.style.cssText = "display:flex;align-items:center;gap:5px;padding:5px 0 5px 10px;font-family:'JetBrains Mono',monospace;font-size:9px;color:#5C5C5C;font-weight:400";
+    const mark = document.createElement('span');
+    mark.style.cssText = 'width:10px;height:1px;background:transparent';
+    a.appendChild(mark);
+    a.appendChild(document.createTextNode(String(i).padStart(2, '0')));
+    ladder.appendChild(a);
+    return { a, mark };
+  });
+  let ch = -1, prog = -1, sRaf = 0;
+  const onScroll = () => {
+    if (sRaf) return;
+    sRaf = requestAnimationFrame(() => {
+      sRaf = 0;
+      const secs = [...document.querySelectorAll('[data-ch]')];
+      if (!secs.length) return;
+      const y = scrollY + innerHeight * .5;
+      let c = 0;
+      secs.forEach((el, i) => { if (y >= el.offsetTop) c = i; });
+      const doc = document.documentElement;
+      const p = Math.max(0, Math.min(100, Math.round(scrollY / (doc.scrollHeight - innerHeight) * 100)));
+      if (c === ch && p === prog) return;
+      if (c !== ch) {
+        rows.forEach(({ a, mark }, i) => {
+          a.style.color = i === c ? '#35F096' : '#5C5C5C';
+          a.style.fontWeight = i === c ? '700' : '400';
+          mark.style.background = i === c ? '#35F096' : 'transparent';
+        });
+        $('hud-ch').textContent = String(c).padStart(2, '0') + ' ' + LABELS[c];
+      }
+      if (p !== prog) $('hud-bar').textContent = bar(p / 100, 12) + ' ' + p + '%';
+      ch = c; prog = p;
+    });
+  };
+  addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+
+  /* ---- docs tabs ---- */
+  const tabs = [...document.querySelectorAll('[data-doc-tab]')];
+  const panels = [...document.querySelectorAll('[data-doc-panel]')];
+  tabs.forEach((btn) => btn.addEventListener('click', () => {
+    const i = btn.getAttribute('data-doc-tab');
+    tabs.forEach((b) => {
+      const on = b === btn;
+      b.style.background = on ? 'rgba(53,240,150,.07)' : 'transparent';
+      b.style.color = on ? '#35F096' : '#A3A3A3';
+    });
+    panels.forEach((p) => { p.hidden = p.getAttribute('data-doc-panel') !== i; });
+  }));
+
+  /* ---- no scrolling until the intro has fully played (or is skipped) ---- */
+  document.documentElement.style.overflow = 'hidden';
+  let unlocked = false;
+  const unlock = () => { if (unlocked) return; unlocked = true; document.documentElement.style.overflow = ''; };
+  addEventListener('sb-intro-done', unlock);
+  setTimeout(() => { if (!customElements.get('sb-intro')) unlock(); }, 6000);
+
+  /* ---- reveal-on-scroll for the section cards ---- */
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const io = new IntersectionObserver((es) => {
+      es.forEach((e) => {
+        if (!e.isIntersecting) return;
+        io.unobserve(e.target);
+        e.target.style.opacity = '';
+        try { e.target.animate([{ opacity: 0, transform: 'translateY(28px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 640, easing: 'cubic-bezier(.2,0,.1,1)', fill: 'backwards' }); } catch (err) { }
       });
-    });}
-  })();
+    }, { threshold: .12 });
+    setTimeout(() => {
+      document.querySelectorAll('main section:not([data-ch="hero"]) > div').forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.top < innerHeight && r.bottom > 0) return;
+        el.style.opacity = '0';
+        io.observe(el);
+      });
+    }, 500);
+  }
+})();
 </script>
 </body>
 </html>
