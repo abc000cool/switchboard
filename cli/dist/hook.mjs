@@ -1486,10 +1486,10 @@ function ensureMcpRegistered(root, config, local) {
   if (projectMcpDeclaresHub(root, config.hubUrl)) return "project";
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
-  const url = `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`;
+  const credential = local.cloneToken ? ["--header", `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)] : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`];
   const r = spawnSync3(
     "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", MCP_SERVER_NAME, url],
+    ["mcp", "add", "--transport", "http", "--scope", "local", ...credential],
     { cwd: root, timeout: 8e3, stdio: "ignore" }
   );
   if (!r.error && r.status === 0) {

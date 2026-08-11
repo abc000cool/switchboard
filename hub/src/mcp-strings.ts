@@ -8,7 +8,7 @@ function plural(n: number): string {
 }
 
 export function noTokenPresented(): string {
-  return 'No clone token is present in the t query parameter. An enrolled clone token identifies the calling checkout and its active session.'
+  return 'No clone token is present in the Authorization header or the t query parameter. An enrolled clone token identifies the calling checkout and its active session.'
 }
 
 export function unknownMachineToken(): string {

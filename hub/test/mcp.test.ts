@@ -744,6 +744,80 @@ test('a token-less or unknown-token connection still serves the tool list (proje
   }
 })
 
+test('an Authorization bearer binds identity like ?t=, outranks the query, and ignores the sessionId argument', async () => {
+  // The committed .mcp.json's header template (cli mcpjson.ts) lands here: the
+  // clone token arrives as `Authorization: Bearer` instead of riding the URL.
+  const viaHeader = new Client({ name: 'mcp-test-header', version: '1.0.0' })
+  await viaHeader.connect(
+    new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`), {
+      requestInit: { headers: { Authorization: 'Bearer tok-a' } },
+    }),
+  )
+  try {
+    // Bound outright: no sessionId argument, no sessionKey, the call proceeds.
+    const board = await viaHeader.callTool({ name: 'hub_get_board', arguments: {} })
+    assert.equal(board.isError, undefined)
+    assert.deepEqual(board.structuredContent, fakeBoard)
+
+    // The binding wins over the argument pair: a bound caller naming a PEER's
+    // session still acts as itself — the impersonation shape four earlier vulns
+    // shared (identity from the request body instead of the credential) stays shut
+    // on the header path.
+    const before = noticesFor(SESS_B).length
+    const note = await viaHeader.callTool({
+      name: 'hub_send_note',
+      arguments: { text: 'header-path attribution check', toSessionId: SESS_B, sessionId: SESS_B },
+    })
+    assert.equal(note.isError, undefined)
+    const delivered = noticesFor(SESS_B).slice(before)
+    assert.ok(delivered.some((n) => /header-path attribution check/.test(n.message)))
+    assert.ok(
+      delivered.every((n) => !/Maya/.test(n.message)),
+      'the note is attributed to the token holder (Ansh), never to the session the argument named',
+    )
+  } finally {
+    await viaHeader.close()
+  }
+
+  // Precedence: a presented bearer outranks whatever the URL carries. A stale
+  // local-scope ?t= registration under a rotated token cannot demote a caller
+  // whose header names the live credential.
+  const headerOverQuery = new Client({ name: 'mcp-test-precedence', version: '1.0.0' })
+  await headerOverQuery.connect(
+    new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp?t=bogus`), {
+      requestInit: { headers: { Authorization: 'Bearer tok-a' } },
+    }),
+  )
+  try {
+    const board = await headerOverQuery.callTool({ name: 'hub_get_board', arguments: {} })
+    assert.equal(board.isError, undefined)
+  } finally {
+    await headerOverQuery.close()
+  }
+
+  // An un-joined clone's expanded template is `Bearer ` with nothing after it
+  // (`${SWITCHBOARD_CLONE_TOKEN:-}`): that reads as NO token — the token-less
+  // path with its factual refusal — never as a bearer named "".
+  const emptyBearer = await fetch(`${baseUrl}/v1/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: 'Bearer ',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      params: { name: 'hub_get_board', arguments: {} },
+      id: 1,
+    }),
+  })
+  assert.equal(emptyBearer.status, 200)
+  const emptyBody = (await emptyBearer.json()) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(emptyBody.result.isError, true)
+  assert.match(String(emptyBody.result.content[0]?.text), /No clone token is present/)
+})
+
 test('a token-less call resolves identity from the sessionId + sessionKey pair, and refuses factually without one', async () => {
   const tokenless = new Client({ name: 'mcp-test-tokenless', version: '1.0.0' })
   await tokenless.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/v1/mcp`)))

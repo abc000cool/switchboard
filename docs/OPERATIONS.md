@@ -341,14 +341,18 @@ and that session is precisely the one that claims a task and calls
 
 The committed project-scope `.mcp.json` closes this: Claude Code reads it at
 startup, the workspace trust dialog already covers it, and the tools are present
-in the **first** session. The reason this took a change on the hub side is
-identity: a committed file cannot carry the per-clone machine token the hub used
-as its only MCP binding. So every `hub_*` tool now also accepts an optional
-`sessionId` **and `sessionKey`**, and the hub falls back to the pair when no valid
-token is presented; the SessionStart seed states the session's own id, and states
-its key only when the POST that registered it carried that clone's machine token.
-A valid `?t=<token>` still wins outright, so clones initialised before `.mcp.json`
-existed keep working — and for those, and only those, SessionStart still runs the
+in the **first** session. A committed file cannot carry a per-clone secret, but it
+carries a template: the entry declares an `Authorization: Bearer
+${SWITCHBOARD_CLONE_TOKEN:-}` header, `switchboard join` writes that env var into
+the gitignored `.claude/settings.local.json`, and Claude Code expands it at
+connection time — so an enrolled clone's sessions, first included, present the
+clone token itself (docs/AUTH.md §MCP). For a clone that has not joined, the
+template expands to an empty bearer and every `hub_*` tool falls back to the
+optional `sessionId` **and `sessionKey`** arguments; the SessionStart seed states
+the session's own id, and states its key only when the POST that registered it
+carried that clone's token. A valid clone token — bearer first, else the legacy
+`?t=` query — still wins outright, so clones initialised before `.mcp.json`
+existed keep working: for those, and only those, SessionStart still runs the
 local-scope `claude mcp add` and tells that session plainly that the tools arrive
 next session.
 

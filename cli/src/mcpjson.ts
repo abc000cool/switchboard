@@ -10,9 +10,21 @@
 // §3b): no extra step for teammates.
 //
 // It holds NO secret, which is exactly why it can be committed: the per-clone
-// machine token lives in the gitignored .switchboard/local.json and is not in
-// this URL. Identity for a token-less connection comes from the `sessionId`
-// argument every hub_* tool accepts (hub/src/mcp.ts identity note).
+// clone token lives in the gitignored .switchboard/local.json, and this file
+// carries only a `${SWITCHBOARD_CLONE_TOKEN:-}` header TEMPLATE. Claude Code
+// expands it per machine from the env var `switchboard join` writes into the
+// gitignored .claude/settings.local.json, so an enrolled clone's connection
+// presents its own token as an Authorization bearer — the strong identity path
+// (hub/src/mcp.ts) — from the very first session.
+//
+// The `:-` default is load-bearing (verified against a live session, 2026-08-11):
+// `${VAR}` with the var unset makes Claude Code SKIP the server with a warning —
+// a teammate who pulled this file but has not joined yet would lose the hub_*
+// tools entirely. `${VAR:-}` expands to an empty value instead; the hub reads
+// "Bearer " with nothing after it as no token at all (http/clone-gate.ts
+// bearerFrom) and the connection degrades to the token-less path, where identity
+// comes from the `sessionId` + `sessionKey` arguments every hub_* tool accepts
+// (hub/src/mcp.ts identity note) — exactly the pre-header behavior.
 
 import path from 'node:path'
 
@@ -20,8 +32,12 @@ import { readJsonFile } from './files.ts'
 
 export const MCP_SERVER_NAME = 'switchboard'
 
+/** The env var the committed header template references; `switchboard join` writes
+ *  it into .claude/settings.local.json (settings.ts mergeLocalSettings). */
+export const CLONE_TOKEN_ENV = 'SWITCHBOARD_CLONE_TOKEN'
+
 /** One entry in the `mcpServers` map, in Claude Code's project-config shape. */
-export type McpServerEntry = { type: 'http'; url: string }
+export type McpServerEntry = { type: 'http'; url: string; headers: Record<string, string> }
 export type McpJson = Record<string, unknown> & { mcpServers?: Record<string, unknown> }
 
 export function mcpJsonPath(root: string): string {
@@ -33,7 +49,11 @@ export function mcpEndpoint(hubUrl: string): string {
 }
 
 export function switchboardMcpServer(hubUrl: string): McpServerEntry {
-  return { type: 'http', url: mcpEndpoint(hubUrl) }
+  return {
+    type: 'http',
+    url: mcpEndpoint(hubUrl),
+    headers: { Authorization: `Bearer \${${CLONE_TOKEN_ENV}:-}` },
+  }
 }
 
 /**

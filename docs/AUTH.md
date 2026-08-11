@@ -95,6 +95,37 @@ fewer process.
 
 `UserPromptSubmit` moves from `http` to `command` for the same reason.
 
+## The MCP surface presents the same credential (2026-08-11)
+
+MCP connections now authenticate with the clone token as an `Authorization:
+Bearer` header, the same shape as every hook call. The committed project-scope
+`.mcp.json` still carries no secret: its header is the template
+`Bearer ${SWITCHBOARD_CLONE_TOKEN:-}`, and `switchboard join` writes the real
+token as that env var into `.claude/settings.local.json` (gitignored alongside
+`local.json` — it carries the same secret). Claude Code expands the template at
+connection time, so an enrolled clone's **first** session presents the strong
+credential — before this, the first connection was always token-less.
+
+Header interpolation was rejected for hooks above ("an env var we cannot
+guarantee"), and that reasoning still holds there; it is acceptable here because
+the failure mode differs. A hook without its credential has nothing to fall back
+to but ungated invisibility. An MCP connection whose env var is missing expands
+to an empty bearer — deliberately `${VAR:-}`, because a bare `${VAR}` makes
+Claude Code skip the server outright with a warning, which would take the
+`hub_*` tools away from exactly the un-joined teammate who still needs them —
+and the hub reads an empty bearer as no token at all, landing on the
+`sessionId` + `sessionKey` pair, which is a real possession check
+(`identity.ts`), not an open door. Verified against a live session 2026-08-11:
+the settings `env` map feeds the expansion, and the unset case degrades exactly
+this way.
+
+Precedence on the hub (`mcp.ts`): a presented bearer outranks the legacy `?t=`
+query; the query is still read when no bearer arrives, because clones
+initialised before the header template registered a local-scope URL that way
+(those now re-register with a `--header` flag when their SessionStart falls back
+to `claude mcp add`). The sessionId fallback and `?t=` both retire only once
+every clone in a fleet has re-joined — SAAS_UPGRADE §3 tracks that.
+
 ## Wire
 
 ```
@@ -104,6 +135,11 @@ POST /v1/enroll            { joinKey, machine, cloneHint? }
 
 every /v1/hooks/*          Authorization: Bearer <cloneToken>
      → 401 { ok:false, error } when absent/unknown; the CLI treats it as fail-open
+
+ALL  /v1/mcp               Authorization: Bearer <cloneToken>   (expanded from the
+     committed .mcp.json template; legacy ?t=<token> read when no bearer presents)
+     → never 401: an absent/unknown token falls to the sessionId+sessionKey path,
+       whose refusals arrive as readable tool results
 
 POST /v1/tasks             Authorization: Bearer <cloneToken>
 POST /v1/profile           Authorization: Bearer <cloneToken>

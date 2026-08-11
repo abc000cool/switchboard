@@ -32,7 +32,7 @@ import { CLONE_ID_HEADER, CLONE_TOKEN_HEADER, hubPostRaw } from '../src/hub.ts'
 import { PROTOCOL_VERSION } from '../src/wire.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
 import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
-import { mergeSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
+import { mergeLocalSettings, mergeSettings, stripLocalSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
 import {
   checkJob,
   clampPollMs,
@@ -383,6 +383,30 @@ describe('settings.json generation', () => {
   })
 })
 
+/* ----------------------- .claude/settings.local.json ----------------------- */
+
+describe('local settings clone-token env var', () => {
+  test('merge writes the var, preserves everything else, and re-join overwrites it', () => {
+    assert.deepEqual(mergeLocalSettings(null, 'tok-1'), { env: { SWITCHBOARD_CLONE_TOKEN: 'tok-1' } })
+
+    const existing = { env: { FOO: 'bar' }, permissions: { allow: ['Bash(ls:*)'] } }
+    const merged = mergeLocalSettings(existing as any, 'tok-1')
+    assert.deepEqual(merged.env, { FOO: 'bar', SWITCHBOARD_CLONE_TOKEN: 'tok-1' })
+    assert.deepEqual(merged.permissions, { allow: ['Bash(ls:*)'] })
+
+    // Re-enrolment (a rotated join key, a revoked clone) replaces the value.
+    assert.equal(mergeLocalSettings(merged, 'tok-2').env?.SWITCHBOARD_CLONE_TOKEN, 'tok-2')
+  })
+
+  test('strip removes only our var, and reports a file that was only ours as deletable', () => {
+    assert.equal(stripLocalSettings(mergeLocalSettings(null, 'tok-1')), null)
+    assert.equal(stripLocalSettings(null), null)
+
+    const shared = mergeLocalSettings({ env: { FOO: 'bar' }, model: 'opus' } as any, 'tok-1')
+    assert.deepEqual(stripLocalSettings(shared), { env: { FOO: 'bar' }, model: 'opus' })
+  })
+})
+
 /* ------------------------------- .mcp.json -------------------------------- */
 
 describe('project-scope .mcp.json', () => {
@@ -391,9 +415,19 @@ describe('project-scope .mcp.json', () => {
   test('merge adds our http server, preserves foreign servers, and is idempotent', () => {
     const fresh = mergeMcpJson(null, hub)
     assert.deepEqual(fresh, {
-      mcpServers: { switchboard: { type: 'http', url: 'http://hub.local:7420/v1/mcp' } },
+      mcpServers: {
+        switchboard: {
+          type: 'http',
+          url: 'http://hub.local:7420/v1/mcp',
+          // The template, verbatim: the `:-` default is what keeps an un-joined
+          // clone's server alive (expanding to an empty bearer, the token-less
+          // path) instead of skipped with a missing-env-var warning.
+          headers: { Authorization: 'Bearer ${SWITCHBOARD_CLONE_TOKEN:-}' },
+        },
+      },
     })
-    // No token in the URL: this file is committed, so it can carry no secret.
+    // No token in the URL or the header: this file is committed, so it can carry
+    // no secret — only the env-var template each clone expands locally.
     assert.doesNotMatch(JSON.stringify(fresh), /\?t=|machineToken/)
 
     const existing = { mcpServers: { linear: { type: 'sse', url: 'https://mcp.linear.app/sse' } }, note: 'ours' }
@@ -782,7 +816,13 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(r.status, 0, r.stderr)
     assert.equal(projectMcpUrl(repo), `${hub.url}/v1/mcp`)
     assert.deepEqual(readJson(path.join(repo, '.mcp.json')), {
-      mcpServers: { switchboard: { type: 'http', url: `${hub.url}/v1/mcp` } },
+      mcpServers: {
+        switchboard: {
+          type: 'http',
+          url: `${hub.url}/v1/mcp`,
+          headers: { Authorization: 'Bearer ${SWITCHBOARD_CLONE_TOKEN:-}' },
+        },
+      },
     })
     assert.match(r.stdout, /\.mcp\.json/)
     // git agrees the file is committable — the fix is worthless if it is ignored.
@@ -2929,6 +2969,14 @@ describe('switchboard join (clone enrolment)', () => {
     const mode = statSync(path.join(repo, '.switchboard', 'local.json')).mode & 0o777
     assert.equal(mode, 0o600, `local.json is mode ${mode.toString(8)}`)
     assert.match(readFileSync(path.join(repo, '.gitignore'), 'utf8'), /\.switchboard\/local\.json/)
+
+    // Its second copy — the env var the committed .mcp.json header template
+    // expands — gets the same posture: written, 0600, gitignored.
+    const localSettings = path.join(repo, '.claude', 'settings.local.json')
+    assert.deepEqual(JSON.parse(readFileSync(localSettings, 'utf8')).env, { SWITCHBOARD_CLONE_TOKEN: 'tok-1' })
+    const settingsMode = statSync(localSettings).mode & 0o777
+    assert.equal(settingsMode, 0o600, `settings.local.json is mode ${settingsMode.toString(8)}`)
+    assert.match(readFileSync(path.join(repo, '.gitignore'), 'utf8'), /\.claude\/settings\.local\.json/)
 
     // Idempotent: re-running states the fact and sends nothing. A second clone
     // identity for the same checkout would double-count it on the board.
