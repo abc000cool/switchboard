@@ -30,11 +30,32 @@
     .nm { display: none !important; }
     main { margin-left: 0; }
   }
+  /* The frame chrome — top bar, chapter rail, HUD, corner marks, the room-feed
+     strip — stays out of the intro's way and enters only once the intro has fully
+     played (or been skipped): unlock() adds .chrome-in to <html> on the same
+     sb-intro-done event that releases the scroll lock. Each piece slides in from
+     its own edge, staggered, so the frame assembles rather than pops. */
+  .chrome { opacity: 0; visibility: hidden; }
+  header.chrome { transform: translateY(-100%); }
+  .chrome-rail { transform: translateX(-100%); }
+  .chrome-up { transform: translateY(16px); }
+  .chrome-feed { transform: translateY(100%); }
+  html.chrome-in .chrome {
+    opacity: 1; visibility: visible; transform: none;
+    transition: opacity .55s ease, transform .65s cubic-bezier(.2,0,.1,1);
+  }
+  html.chrome-in header.chrome { transition-delay: 60ms; }
+  html.chrome-in .chrome-feed { transition-delay: 200ms; }
+  html.chrome-in .chrome-rail { transition-delay: 320ms; }
+  html.chrome-in .chrome-up { transition-delay: 440ms; }
+  @media (prefers-reduced-motion: reduce) {
+    html.chrome-in .chrome { transition: none; }
+  }
 </style>
 </head>
 <body>
 <!-- frame: top bar -->
-<header style="position:fixed;top:0;left:0;right:0;z-index:20;display:flex;align-items:stretch;height:52px;background:#0A0A0A;border-bottom:1px solid #1F1F1F;box-sizing:border-box">
+<header class="chrome" style="position:fixed;top:0;left:0;right:0;z-index:20;display:flex;align-items:stretch;height:52px;background:#0A0A0A;border-bottom:1px solid #1F1F1F;box-sizing:border-box">
   <a href="#top" style="display:flex;align-items:center;gap:10px;padding:0 18px;border-right:1px solid #1F1F1F">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
     <span style="font-weight:800;font-size:12.5px;letter-spacing:.15em;color:#EDEDED">SWITCHBOARD</span>
@@ -50,22 +71,27 @@
 </header>
 
 <!-- frame: left rail · chapter ladder -->
-<div class="nm" style="position:fixed;top:52px;bottom:0;left:0;width:52px;z-index:19;display:flex;flex-direction:column;justify-content:center;gap:2px;background:#0A0A0A;border-right:1px solid #1F1F1F;box-sizing:border-box" id="ladder"></div>
+<div class="nm chrome chrome-rail" style="position:fixed;top:52px;bottom:0;left:0;width:52px;z-index:19;display:flex;flex-direction:column;justify-content:center;gap:2px;background:#0A0A0A;border-right:1px solid #1F1F1F;box-sizing:border-box" id="ladder"></div>
 <!-- HUD readout -->
-<div class="nm" style="position:fixed;right:14px;bottom:14px;z-index:19;background:#0A0A0A;border:1px solid #1F1F1F;padding:9px 12px;font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.1em;line-height:1.9;color:#5C5C5C;min-width:196px">
+<div class="nm chrome chrome-up" style="position:fixed;right:14px;bottom:14px;z-index:19;background:#0A0A0A;border:1px solid #1F1F1F;padding:9px 12px;font-family:'JetBrains Mono',monospace;font-size:9px;letter-spacing:.1em;line-height:1.9;color:#5C5C5C;min-width:196px">
   <div style="display:flex;justify-content:space-between;gap:14px"><span>CH</span><span style="color:#EDEDED" id="hud-ch">00 HERO</span></div>
   <div style="display:flex;justify-content:space-between;gap:14px"><span>SCROLL</span><span style="color:#EDEDED;letter-spacing:0" id="hud-bar">░░░░░░░░░░░░ 0%</span></div>
   <div style="display:flex;justify-content:space-between;gap:14px"><span>FAST PATH P95</span><span style="color:#35F096" id="hud-p95">8.4MS</span></div>
 </div>
-<span class="nm" style="position:fixed;top:60px;right:14px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
-<span class="nm" style="position:fixed;bottom:14px;left:62px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
+<span class="nm chrome" style="position:fixed;top:60px;right:14px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
+<span class="nm chrome" style="position:fixed;bottom:14px;left:62px;z-index:19;font-family:'JetBrains Mono',monospace;font-size:11px;color:#2E2E2E;pointer-events:none">+</span>
 
 <main id="top" style="position:relative;z-index:1">
 
   <!-- 00 · hero · the opening scene -->
   <section data-ch="hero" style="height:100vh;min-height:620px;position:relative;overflow:hidden">
-    <sb-intro style="position:absolute;top:52px;left:0;right:0;bottom:38px"></sb-intro>
-    <div style="position:absolute;left:0;right:0;bottom:0;height:38px;display:flex;align-items:stretch;border-top:1px solid #1F1F1F;background:#0A0A0A;font-family:'JetBrains Mono',monospace;font-size:10px;box-sizing:border-box">
+    <!-- sb-intro replaces its own style with inset:0 at connect, so the hero
+         offsets live on this wrapper (the dc runtime's x-import did the same) —
+         without it the intro's final frame covers the room-feed strip below. -->
+    <div style="position:absolute;top:52px;left:0;right:0;bottom:38px">
+      <sb-intro></sb-intro>
+    </div>
+    <div class="chrome chrome-feed" style="position:absolute;left:0;right:0;bottom:0;height:38px;display:flex;align-items:stretch;border-top:1px solid #1F1F1F;background:#0A0A0A;font-family:'JetBrains Mono',monospace;font-size:10px;box-sizing:border-box">
       <span style="display:flex;align-items:center;padding:0 16px;border-right:1px solid #1F1F1F;letter-spacing:.18em;color:#5C5C5C;flex:none">ROOM FEED</span>
       <span style="flex:1;display:flex;align-items:center;padding:0 16px;color:#A3A3A3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="ticker">▮ lease granted · src/auth/session.ts → sb_9d21 · silent</span>
       <span style="display:flex;align-items:center;gap:7px;padding:0 16px;border-left:1px solid #1F1F1F;color:#35F096;flex:none"><span style="font-size:11.5px" id="spin">⠋</span>LIVE</span>
@@ -449,10 +475,18 @@
     panels.forEach((p) => { p.hidden = p.getAttribute('data-doc-panel') !== i; });
   }));
 
-  /* ---- no scrolling until the intro has fully played (or is skipped) ---- */
+  /* ---- no scrolling, and no frame chrome, until the intro has fully played (or
+     is skipped). One unlock: the scroll lock releases and .chrome-in starts the
+     staggered slide-in of the top bar, rail, HUD and room-feed strip (see the
+     .chrome styles) — the intro owns the whole screen until its last frame. ---- */
   document.documentElement.style.overflow = 'hidden';
   let unlocked = false;
-  const unlock = () => { if (unlocked) return; unlocked = true; document.documentElement.style.overflow = ''; };
+  const unlock = () => {
+    if (unlocked) return;
+    unlocked = true;
+    document.documentElement.style.overflow = '';
+    document.documentElement.classList.add('chrome-in');
+  };
   addEventListener('sb-intro-done', unlock);
   setTimeout(() => { if (!customElements.get('sb-intro')) unlock(); }, 6000);
 
