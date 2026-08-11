@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { emptyState, Store } from '../src/state.ts'
+import { emptyState, NOTICE_CAP, Store } from '../src/state.ts'
 import { loadConfig, loadEnvFile } from '../src/config.ts'
 import {
   DEFAULT_GIT_MERGE_TIMEOUT_MS,
@@ -107,6 +107,41 @@ test('volatile kinds mutate state but stay out of the WAL', () => {
   assert.equal(after, before)
   assert.equal(store.state.sessions['sess-a']?.lastSeen, T0 + 5)
   wal.close()
+})
+
+test('the delivered-first trims record a drop watermark, and replay lands on the same one', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-wal3-'))
+  const walPath = path.join(dir, 'wal.jsonl')
+  const wal = new Wal(walPath)
+  const store = new Store(emptyState({ ...REPO }), wal)
+  const mkNotice = (id: string, at: number, delivered: boolean) => ({
+    id,
+    toSessionId: 'dashboard',
+    kind: 'info' as const,
+    severity: 'info' as const,
+    message: 'fixture',
+    at,
+    delivered,
+  })
+
+  // One old UNDELIVERED notice pins log[0] forever — precisely the shape that made
+  // log[0].at a lie about what the log still holds.
+  store.mutate('notice.queue', { notice: mkNotice('pinned', T0, false) }, T0)
+  for (let i = 0; i < NOTICE_CAP + 5; i += 1) {
+    store.mutate('notice.queue', { notice: mkNotice(`n${i}`, T0 + 1 + i, true) }, T0 + 1 + i)
+  }
+
+  // 806 queued into an 800 cap: six delivered entries dropped (n0..n5), newest at T0+6.
+  assert.equal(store.state.notices.length, NOTICE_CAP)
+  assert.equal(store.state.notices[0]?.id, 'pinned', 'the undelivered entry survives every trim')
+  assert.equal(store.state.dropped.notices, T0 + 6, 'the watermark is the newest dropped moment')
+  assert.equal(store.state.dropped.prompts, 0, 'the other log recorded nothing')
+  wal.close()
+
+  // Replay computes the same watermark from the same mutations — no clock, no drift.
+  const replayed = new Store(emptyState({ ...REPO }), null)
+  await replayWal(walPath, (e) => replayed.applyReplay(e))
+  assert.equal(replayed.state.dropped.notices, T0 + 6)
 })
 
 // ---- leases ----

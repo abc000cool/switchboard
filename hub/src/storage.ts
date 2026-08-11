@@ -215,6 +215,9 @@ export function restoreSnapshotState(raw: unknown, repo: HubState['repo']): HubS
   state.repo = repo
   if (typeof state.hubHealth !== 'object' || state.hubHealth === null) return null
   state.hubHealth.fastPath = { ...EMPTY_FAST_PATH_LATENCY }
+  // Fields younger than the snapshot's writer get their empty-state value, the same
+  // as an old-WAL replay into a fresh emptyState() would give them.
+  state.dropped ??= { notices: 0, prompts: 0 }
   for (const session of Object.values(state.sessions)) {
     if (session.sync?.pullRequested !== undefined) delete session.sync.pullRequested
   }

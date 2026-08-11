@@ -121,14 +121,34 @@ describe('catch-up: coverage is only claimed short when the record actually roll
     assert.equal(c.complete, true, 'it rolled over, but not into the window asked for')
   })
 
-  test('every capped log is checked against its own cap, not one shared number', () => {
-    // NOTICE_CAP is 800 where the others are 500/200: a shared constant would make a
-    // 500-entry notice stream look rolled over when it has dropped nothing.
-    const notices = Array.from({ length: 500 }, (_, i) => notice({ id: `n${i}`, at: SINCE + 1000 + i }))
-    assert.ok(500 < NOTICE_CAP && 500 >= SYNC_LOG_CAP)
-    assert.equal(catchUp(snap({ notices }), SINCE).coversFrom, null)
+  test('notice and prompt coverage comes from the hub-recorded drop watermark, not the cap', () => {
+    // These two logs trim the oldest DELIVERED entry, never the oldest
+    // (hub/src/state.ts): an old undelivered entry pins log[0] in the past while
+    // entries vanish from the middle, so neither the cap nor log[0] can bound what a
+    // count is missing. The hub records the newest dropped `at` (HubState.dropped);
+    // that watermark is the only honest floor.
     const atCap = Array.from({ length: NOTICE_CAP }, (_, i) => notice({ id: `n${i}`, at: SINCE + 1000 + i }))
-    assert.equal(catchUp(snap({ notices: atCap }), SINCE).coversFrom, SINCE + 1000)
+    const noWatermark = catchUp(snap({ notices: atCap }), SINCE)
+    assert.equal(noWatermark.coversFrom, null, 'at cap but nothing recorded dropped: nothing was lost')
+    assert.equal(noWatermark.complete, true)
+
+    // A mid-window drop marks every count since the mark as a lower bound…
+    const midWindow = catchUp(snap({ dropped: { notices: SINCE + 60_000, prompts: 0 } }), SINCE)
+    assert.equal(midWindow.coversFrom, SINCE + 60_000, 'the newest dropped moment is the floor')
+    assert.equal(midWindow.complete, false)
+
+    // …and a drop older than the mark constrains nothing the reader asked about.
+    const beforeMark = catchUp(snap({ dropped: { notices: SINCE - 1, prompts: 0 } }), SINCE)
+    assert.equal(beforeMark.complete, true)
+
+    // The prompt watermark is its own floor, same rules.
+    const prompts = catchUp(snap({ dropped: { notices: 0, prompts: SINCE + 5_000 } }), SINCE)
+    assert.equal(prompts.coversFrom, SINCE + 5_000)
+    assert.equal(prompts.complete, false)
+
+    // A snapshot from a hub older than the field claims nothing either way.
+    const absent = catchUp(snap({ dropped: undefined }), SINCE)
+    assert.equal(absent.coversFrom, null)
   })
 
   test('an empty hub claims no coverage gap', () => {
@@ -151,7 +171,7 @@ describe('catch-up: a window holding only a room note is not silence', () => {
     const c = catchUp(
       snap({
         notices: [
-          notice({ id: 'a', severity: 'block', kind: 'overlap_denied' }),
+          notice({ id: 'a', severity: 'block', kind: 'semantic_conflict' }),
           notice({ id: 'b', severity: 'warn', kind: 'sync_event' }),
           notice({ id: 'c', severity: 'info' }),
         ],
@@ -167,5 +187,57 @@ describe('catch-up: a window holding only a room note is not silence', () => {
     const c = catchUp(snap({ notices: [notice({ at: SINCE - 1 })] }), SINCE)
     assert.equal(c.notes, 0)
     assert.equal(c.quiet, true)
+  })
+})
+
+describe('catch-up: one denial is one claim on the counts line', () => {
+  test('the dashboard flash notice a denial also writes is not a second blocking notice', () => {
+    // The regression: every fast-path deny records a DenialRecord AND queues one
+    // block-severity overlap_denied notice for the flash zone (hub/src/fastpath.ts).
+    // Counting both said "3 refusals · 3 blocking notices" about three events.
+    const c = catchUp(
+      snap({
+        denials: [{ id: 'd1', at: T0 - 60_000 }],
+        notices: [notice({ id: 'n1', severity: 'block', kind: 'overlap_denied', at: T0 - 60_000 })],
+      }),
+      SINCE,
+    )
+    assert.equal(c.denials, 1)
+    assert.equal(c.blocks, 0, 'the flash notice is the same event, already counted as a refusal')
+    assert.equal(c.quiet, false)
+  })
+
+  test('a real blocking notice beside a denial still counts', () => {
+    const c = catchUp(
+      snap({
+        denials: [{ id: 'd1', at: T0 - 60_000 }],
+        notices: [notice({ id: 'n1', severity: 'block', kind: 'semantic_conflict', at: T0 - 50_000 })],
+      }),
+      SINCE,
+    )
+    assert.equal(c.denials, 1)
+    assert.equal(c.blocks, 1)
+  })
+})
+
+describe('catch-up: the window boundary is exclusive everywhere', () => {
+  const session = (over: Record<string, unknown>) => ({
+    humanName: 'Maya',
+    status: 'stale',
+    lastSeen: T0,
+    ...over,
+  })
+
+  test('a session last heard from exactly at the mark was seen before the reader looked away', () => {
+    // Every other count reads `at > since`; droppedOut used `>=`, so an event landing
+    // exactly at the mark was "missed" here and already-seen everywhere else.
+    const c = catchUp(snap({ sessions: { a: session({ lastSeen: SINCE }) } }), SINCE)
+    assert.deepEqual(c.droppedOut, [])
+  })
+
+  test('a session heard from after the mark and out of contact now is reported', () => {
+    const c = catchUp(snap({ sessions: { a: session({ lastSeen: SINCE + 1 }) } }), SINCE)
+    assert.deepEqual(c.droppedOut, ['Maya'])
+    assert.equal(c.quiet, false)
   })
 })

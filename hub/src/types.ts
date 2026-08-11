@@ -337,6 +337,16 @@ export type HubState = {
   activity: ActivityEntry[]
   /** Operator prompt queue, newest last, capped (docs/MULTIPLAYER.md §3). */
   prompts: OperatorPrompt[]
+  /**
+   * Newest `at` each delivered-first-trimmed log has ever dropped (0 = nothing yet).
+   * `notices` and `prompts` trim the oldest DELIVERED entry, never the oldest — so an
+   * old undelivered entry can pin log[0] while entries vanish from the middle, and no
+   * reading of the surviving log can tell what a count is missing. The watermark is
+   * that missing fact: the board's catch-up panel claims complete counts only for
+   * windows that start after it (board/src/readouts.ts). The pure rings (activity,
+   * denials, syncLog) need no watermark — their log[0] is an exact floor.
+   */
+  dropped: { notices: number; prompts: number }
   buildStatus: 'unknown' | 'passing' | 'failing'
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[]; fastPath: FastPathLatency }
   /** Tier-1 denial log, newest last, capped (spec Part VIII open problem 3). */

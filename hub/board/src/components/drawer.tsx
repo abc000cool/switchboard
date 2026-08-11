@@ -253,14 +253,6 @@ function Conversation({
     if (el && stuckRef.current) el.scrollTop = el.scrollHeight
   }, [scrollKey, phase])
 
-  if (phase === 'failed') {
-    return (
-      <div className="convo">
-        <div className="convo-note">{loadError}</div>
-      </div>
-    )
-  }
-
   return (
     <div className="convo">
       <div
@@ -273,6 +265,11 @@ function Conversation({
         }}
       >
         {phase === 'loading' && <div className="convo-note">loading the conversation…</div>}
+        {/* A failed transcript load loses the TURNS, nothing else. The prompt rows below
+            come from the snapshot and from this browser's own sends — an early return
+            here used to hide every one of them, including a failed send whose retry and
+            discard buttons were the only way to act on it. */}
+        {phase === 'failed' && <div className="convo-note">{loadError}</div>}
         {phase === 'ready' && turns.length === 0 && prompts.length === 0 && pending.length === 0 && (
           <div className="convo-note">
             No turns reported yet. They arrive as {humanName}'s session runs; a repo can also turn transcripts off

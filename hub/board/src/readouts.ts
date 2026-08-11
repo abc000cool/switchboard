@@ -5,7 +5,7 @@
 // it asserts graph.ts.
 
 import type { BoardSnapshot } from '../../src/http/board.ts'
-import { ACTIVITY_CAP, DENIAL_CAP, NOTICE_CAP, PROMPT_CAP, SYNC_LOG_CAP } from '../../src/state.ts'
+import { ACTIVITY_CAP, DENIAL_CAP, SYNC_LOG_CAP } from '../../src/state.ts'
 import type {
   ActivityEntry,
   AdjudicationVerdict,
@@ -342,7 +342,8 @@ export type CatchUp = {
 const SEVERITY_RANK: Record<NoticeSeverity, number> = { block: 0, warn: 1, info: 2 }
 
 /**
- * The oldest moment a newest-last log still holds, or null when it constrains no window.
+ * The oldest moment a newest-last pure ring still holds, or null when it constrains no
+ * window.
  *
  * A log only constrains one once it has actually dropped something, which is to say once
  * it is at its cap. Treating any non-empty log as a floor made the youngest log on the hub
@@ -350,14 +351,21 @@ const SEVERITY_RANK: Record<NoticeSeverity, number> = { block: 0, warn: 1, info:
  * record starts 30 seconds ago" and disowned counts that were in fact complete — on a
  * fresh hub, permanently, and it is the one sentence this panel exists to get right.
  *
- * `prompts` and `notices` are not pure rings: they trim the oldest DELIVERED entry and
- * never an undelivered one (hub/src/state.ts), so one old undelivered entry can pin
- * `log[0]` in the past while entries inside the window are dropped from the middle. Being
- * at the cap is therefore the honest signal for them too — the floor it yields is a lower
- * bound on what was lost, not a promise about it.
+ * Pure rings only: `prompts` and `notices` trim the oldest DELIVERED entry and never an
+ * undelivered one (hub/src/state.ts), so one old undelivered entry can pin `log[0]` in
+ * the past while entries inside the window vanish from the middle — no reading of the
+ * surviving log bounds what was lost. Their floor is the hub-recorded drop watermark
+ * instead (`snapshot.dropped`, dropWatermark below).
  */
 function oldestAt(log: readonly { at: number }[], cap: number): number | null {
   return log.length < cap ? null : ((log[0] as { at: number }).at ?? null)
+}
+
+/** The newest moment a delivered-first-trimmed log dropped, or null while it has dropped
+ *  nothing. `?? 0` covers a snapshot from a hub older than the field: no watermark means
+ *  no floor, which is the pre-watermark reading, not a new claim. */
+function dropWatermark(at: number | undefined): number | null {
+  return at !== undefined && at > 0 ? at : null
 }
 
 export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
@@ -394,6 +402,11 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
   let notes = 0
   for (const n of snapshot.notices) {
     if (n.at <= since || isAmbient(n)) continue
+    // A denial is one event with two records: the DenialRecord counted above, and the
+    // dashboard flash notice fastpath.ts queues for the same refusal. Counting the
+    // notice again said "3 refusals · 3 blocking notices" about three denials — six
+    // claims about three events, on the one line that exists to be arithmetic.
+    if (n.kind === 'overlap_denied') continue
     if (n.severity === 'block') blocks += 1
     else if (n.severity === 'warn') warns += 1
     // Info-severity notices were counted by nothing, so a window holding only these was
@@ -408,8 +421,10 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
   for (const id of Object.keys(snapshot.sessions).sort()) {
     const s = snapshot.sessions[id]
     // Heard from after the mark and out of contact now: in contact when they looked away,
-    // not in contact when they looked back.
-    if (s !== undefined && (s.status === 'stale' || s.status === 'gone') && s.lastSeen >= since) {
+    // not in contact when they looked back. Strictly after — every other count in this
+    // panel reads `at > since`, and one inclusive boundary meant an event landing exactly
+    // at the mark was "missed" here and already-seen everywhere else.
+    if (s !== undefined && (s.status === 'stale' || s.status === 'gone') && s.lastSeen > since) {
       droppedOut.push(s.humanName)
     }
   }
@@ -420,8 +435,8 @@ export function catchUp(snapshot: BoardSnapshot, since: number): CatchUp {
     oldestAt(snapshot.activity, ACTIVITY_CAP),
     oldestAt(snapshot.denials, DENIAL_CAP),
     oldestAt(snapshot.syncLog, SYNC_LOG_CAP),
-    oldestAt(snapshot.notices, NOTICE_CAP),
-    oldestAt(snapshot.prompts, PROMPT_CAP),
+    dropWatermark(snapshot.dropped?.notices),
+    dropWatermark(snapshot.dropped?.prompts),
   ].filter((f): f is number => f !== null)
   const coversFrom = floors.length === 0 ? null : Math.max(...floors)
 

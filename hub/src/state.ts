@@ -52,6 +52,7 @@ export function emptyState(repo: HubState['repo']): HubState {
     prompts: [],
     buildStatus: 'unknown',
     hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
+    dropped: { notices: 0, prompts: 0 },
     denials: [],
     pathHeat: {},
     machineTokens: {},
@@ -253,8 +254,16 @@ const mutators = {
       // Never drop undelivered notices; trim oldest delivered first.
       const delivered = s.notices.filter((n) => n.delivered)
       const excess = s.notices.length - NOTICE_CAP
-      const dropIds = new Set(delivered.slice(0, excess).map((n) => n.id))
+      const droppedEntries = delivered.slice(0, excess)
+      const dropIds = new Set(droppedEntries.map((n) => n.id))
       s.notices = s.notices.filter((n) => !dropIds.has(n.id))
+      // Record the newest moment this log has trimmed away (HubState.dropped): a
+      // delivered-first trim removes from the MIDDLE, so the surviving log alone
+      // cannot say what a windowed count is missing. Deterministic — computed from
+      // the entries being dropped, no clock — so replay lands on the same value.
+      // The ??= covers state restored from a snapshot written before the field.
+      s.dropped ??= { notices: 0, prompts: 0 }
+      for (const n of droppedEntries) if (n.at > s.dropped.notices) s.dropped.notices = n.at
     }
   },
   'notice.delivered': (s: HubState, p: { ids: string[] }) => {
@@ -293,8 +302,12 @@ const mutators = {
     s.prompts.push(p.prompt)
     if (s.prompts.length > PROMPT_CAP) {
       const excess = s.prompts.length - PROMPT_CAP
-      const dropIds = new Set(s.prompts.filter((x) => x.delivered).slice(0, excess).map((x) => x.id))
+      const droppedEntries = s.prompts.filter((x) => x.delivered).slice(0, excess)
+      const dropIds = new Set(droppedEntries.map((x) => x.id))
       s.prompts = s.prompts.filter((x) => !dropIds.has(x.id))
+      // Same watermark as notice.queue, same reasons (HubState.dropped).
+      s.dropped ??= { notices: 0, prompts: 0 }
+      for (const x of droppedEntries) if (x.at > s.dropped.prompts) s.dropped.prompts = x.at
     }
   },
   'prompt.delivered': (
