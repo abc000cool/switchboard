@@ -39,7 +39,7 @@
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.32.0",

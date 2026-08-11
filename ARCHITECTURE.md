@@ -142,10 +142,13 @@ One hub process per team+repo (multi-tenancy is SaaS-grade, out of scope — see
 SAAS_UPGRADE.md). The hub owns:
 
 - **HubState in memory** — authoritative, `rev` bumped on every mutation.
-- **WAL** — every mutation appended to `~/.switchboard-hub/<repoKey>/wal.jsonl` as
-  `{rev, at, kind, payload}`. On start the hub replays the WAL, then walks reality checks
-  (expired leases, gone sessions). Restart persistence comes free; the log is also the
-  product's long-term record (spec Part VII: "no longer optional").
+- **WAL** — every mutation recorded as `{rev, at, kind, payload}`, durably in
+  `~/.switchboard-hub/<repoKey>/hub.db` (SQLite `events` + `snapshots` tables,
+  `hub/src/storage.ts`; a pre-SQLite `wal.jsonl` imports on first boot, and remains the
+  fallback format on a runtime without `node:sqlite`). On start the hub restores the
+  newest snapshot, replays the tail, then walks reality checks (expired leases, gone
+  sessions). Restart persistence comes free; the log is also the product's long-term
+  record (spec Part VII: "no longer optional").
 - **A hub-side clone** of the target repo at `~/.switchboard-hub/<repoKey>/repo/` used for
   merges, build gates, reverts, and contract parsing. Never a working tree humans touch.
   `repoKey` is `<repo-name>-<8 hex of sha256(remote)>`, so two remotes that end in the
@@ -617,9 +620,9 @@ slow-path adjudicator already answers `incompatible | co_located` for the same p
 that verdict is attached to the record when it lands (`denial.verdict`). `co_located` over
 adjudicated is the measured false-denial rate. Defers record nothing — only refusals
 count. In-state the log is capped at the newest 500 records; the WAL keeps all of them, and
-`node scripts/denial-report.mjs [wal.jsonl] [--top N] [--json]` replays it offline (newest
-WAL under `~/.switchboard-hub/` by default) into totals, adjudication coverage, the rate,
-the top contended paths and the top colliding intent pairs.
+`node scripts/denial-report.mjs [hub.db | wal.jsonl | data dir] [--top N] [--json]` replays
+it offline (newest event log under `~/.switchboard-hub/` by default) into totals,
+adjudication coverage, the rate, the top contended paths and the top colliding intent pairs.
 
 **Progress notices (`progress.ts`).** Spec §18's `progress` kind, inferred rather than
 self-reported: the source is the claiming session's own lease (edit count, paths, grant

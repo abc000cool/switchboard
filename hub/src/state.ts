@@ -24,7 +24,7 @@ import type {
 } from './types.ts'
 import { HEAT_TTL_MS } from './types.ts'
 import type { SessionKeyBinding } from './identity.ts'
-import type { Wal } from './wal.ts'
+import type { EventSink } from './wal.ts'
 
 export const ACTIVITY_CAP = 500
 export const NOTICE_CAP = 800
@@ -406,10 +406,10 @@ export const REPLAY_ONLY_KINDS: readonly string[] = Object.keys(replayOnlyMutato
 
 export class Store {
   state: HubState
-  private wal: Wal | null
+  private wal: EventSink | null
   private subscribers = new Set<(rev: number) => void>()
 
-  constructor(initial: HubState, wal: Wal | null) {
+  constructor(initial: HubState, wal: EventSink | null) {
     this.state = initial
     this.wal = wal
   }
