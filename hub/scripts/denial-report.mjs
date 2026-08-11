@@ -10,13 +10,15 @@
 // count over the adjudicated count is the false-denial rate.
 //
 // Usage:
-//   node scripts/denial-report.mjs [path/to/wal.jsonl] [--top 10] [--json]
-// With no path, the newest wal.jsonl under ~/.switchboard-hub/ is used.
+//   node scripts/denial-report.mjs [path/to/hub.db | wal.jsonl | data dir] [--top 10] [--json]
+// With no path, the newest event log under ~/.switchboard-hub/ is used — hub.db
+// (the SQLite store, SAAS_UPGRADE §1) or a pre-SQLite wal.jsonl, via readwal.mjs.
 
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import readline from 'node:readline'
+
+import { resolveWalSource, walEntries } from './lib/readwal.mjs'
 
 function parseArgs(argv) {
   const args = { wal: null, top: 10, json: false }
@@ -32,7 +34,7 @@ function parseArgs(argv) {
   return args
 }
 
-function defaultWalPath() {
+function defaultWalSource() {
   const root = path.join(os.homedir(), '.switchboard-hub')
   let newest = null
   let newestAt = -1
@@ -44,37 +46,29 @@ function defaultWalPath() {
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
-    const candidate = path.join(root, entry.name, 'wal.jsonl')
-    let stat
-    try {
-      stat = fs.statSync(candidate)
-    } catch {
-      continue
-    }
-    if (stat.mtimeMs > newestAt) {
-      newestAt = stat.mtimeMs
-      newest = candidate
+    // Either storage format counts (readwal.mjs); the newest data dir wins.
+    for (const name of ['hub.db', 'wal.jsonl']) {
+      const candidate = path.join(root, entry.name, name)
+      let stat
+      try {
+        stat = fs.statSync(candidate)
+      } catch {
+        continue
+      }
+      if (stat.mtimeMs > newestAt) {
+        newestAt = stat.mtimeMs
+        newest = path.join(root, entry.name)
+      }
     }
   }
-  return newest
+  return newest === null ? null : resolveWalSource(newest)
 }
 
-async function readDenials(walPath) {
+async function readDenials(source) {
   const byId = new Map()
-  const rl = readline.createInterface({
-    input: fs.createReadStream(walPath, 'utf8'),
-    crlfDelay: Infinity,
-  })
   let lines = 0
-  for await (const line of rl) {
-    if (!line.trim()) continue
+  for await (const entry of walEntries(source)) {
     lines += 1
-    let entry
-    try {
-      entry = JSON.parse(line)
-    } catch {
-      continue // a torn final line after a crash is expected
-    }
     if (entry.kind === 'denial.record') {
       const record = entry.payload?.record
       if (record?.id) byId.set(record.id, { ...record })
@@ -131,24 +125,24 @@ function stamp(at) {
 }
 
 const args = parseArgs(process.argv.slice(2))
-const walPath = args.wal ?? defaultWalPath()
+const source = args.wal ? resolveWalSource(args.wal) : defaultWalSource()
 
-if (!walPath || !fs.existsSync(walPath)) {
+if (source === null) {
   console.error(
-    `No WAL found${walPath ? ` at ${walPath}` : ' under ~/.switchboard-hub'}. Usage: node scripts/denial-report.mjs [path/to/wal.jsonl] [--top 10] [--json]`,
+    `No event log found${args.wal ? ` at ${args.wal}` : ' under ~/.switchboard-hub'}. Usage: node scripts/denial-report.mjs [path/to/hub.db | wal.jsonl | data dir] [--top 10] [--json]`,
   )
   process.exit(1)
 }
 
-const { records, lines } = await readDenials(walPath)
+const { records, lines } = await readDenials(source)
 const summary = summarize(records, args.top)
 
 if (args.json) {
-  console.log(JSON.stringify({ wal: walPath, walLines: lines, ...summary }, null, 2))
+  console.log(JSON.stringify({ wal: source.file, walLines: lines, ...summary }, null, 2))
 } else {
   const out = []
   out.push(`Switchboard false-denial report`)
-  out.push(`WAL: ${walPath} (${lines} entries)`)
+  out.push(`WAL: ${source.file} (${lines} entries)`)
   out.push(`Window: ${stamp(summary.firstAt)} → ${stamp(summary.lastAt)}`)
   out.push('')
   out.push(`Tier-1 denials:          ${summary.total}`)

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_GIT_MERGE_TIMEOUT_MS, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS } from './sync/git.ts'
+import { HUB_DB_FILE } from './storage.ts'
 import type { LeaseMode } from './types.ts'
 
 /**
@@ -57,7 +58,10 @@ export type HubConfig = {
   gitMergeTimeoutMs: number
   repoKey: string
   dataDir: string
+  /** Legacy JSONL WAL: the runtime-too-old fallback and the one-time import source (storage.ts). */
   walPath: string
+  /** The SQLite event log + snapshots — the production store (SAAS_UPGRADE §1). */
+  dbPath: string
   /** Path to the enrolment secret, created at startup so init can find it. */
   joinKeyFile: string
   clonePath: string
@@ -260,6 +264,7 @@ export function loadConfig(argv: string[]): HubConfig {
     repoKey,
     dataDir,
     walPath: path.join(dataDir, 'wal.jsonl'),
+    dbPath: path.join(dataDir, HUB_DB_FILE),
     clonePath: path.join(dataDir, 'repo'),
     boardKey: loadOrCreateSecret(dataDir, 'board.key'),
     sessionSecret: loadOrCreateSecret(dataDir, 'session.key'),

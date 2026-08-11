@@ -9,18 +9,20 @@ they are sequenced so nothing has to be rebuilt twice.
 
 ## 1. Durable, partitioned state
 
-Today: one `HubState` in memory, rebuilt from `~/.switchboard-hub/<repoKey>/wal.jsonl`
-(`hub/src/state.ts`, `hub/src/wal.ts`).
+**DONE at SQLite grade (2026-08-11, `hub/src/storage.ts`).** The hub writes
+`<data-dir>/hub.db`: an `events` table (`tenant_id, rev, at, kind, payload`, PK
+`(tenant_id, rev)` — the schema below, verbatim, with `tenant_id` already on every
+row so §2 is a data migration no-op) plus a `snapshots` table. Snapshots land
+every 1000 revs and at graceful shutdown, so a cold start replays `latest
+snapshot + tail` instead of the full log; a first boot against a pre-SQLite data
+dir imports `wal.jsonl` in one transaction and renames it `.imported`. The
+in-memory `Store` is untouched — the database is durability, never the read path —
+and the JSONL WAL remains as the fallback for a runtime without `node:sqlite`
+(engines floor: Node >=22.13) and as the format the replay-semantics tests pin.
+The report scripts read either format (`hub/scripts/lib/readwal.mjs`).
 
-- Move the WAL to a database an operator can't lose: one `events` table
-  (`tenant_id, rev, at, kind, payload jsonb`, PK `(tenant_id, rev)`) — the mutation
-  design already treats every state change as a replayable `{kind, payload}` entry,
-  so this is a storage swap, not a redesign. SQLite/Litestream is a fine first hop;
-  Postgres when multi-node.
-- Add periodic snapshots (`tenant_id, rev, state jsonb`) so cold starts replay from
-  the last snapshot instead of the full log.
-- Keep the in-memory `Store` exactly as-is per tenant: it is the fast path's <50ms
-  guarantee. The database is durability, never the read path.
+Remaining at SaaS grade: Litestream-style replication for offsite durability at
+the operator's option, and Postgres when multi-node.
 
 ## 2. Multi-tenancy
 

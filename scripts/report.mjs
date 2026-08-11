@@ -13,6 +13,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { resolveWalSource, walEntries } from '../hub/scripts/lib/readwal.mjs'
+
 const arg = (name, dflt) => {
   const i = process.argv.indexOf(`--${name}`)
   return i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : dflt
@@ -22,9 +24,9 @@ if (!dataDir) {
   console.error('usage: node scripts/report.mjs --data-dir <hub data dir> [--since 7d] [--json]')
   process.exit(1)
 }
-const walPath = path.join(path.resolve(dataDir), 'wal.jsonl')
-if (!fs.existsSync(walPath)) {
-  console.error(`no WAL at ${walPath}`)
+const walSource = resolveWalSource(dataDir)
+if (walSource === null) {
+  console.error(`no event log (hub.db or wal.jsonl) under ${path.resolve(dataDir)}`)
   process.exit(1)
 }
 
@@ -39,14 +41,8 @@ if (!Number.isFinite(sinceMs)) {
 
 // ---------------------------------------------------------------- read the record
 const entries = []
-for (const line of fs.readFileSync(walPath, 'utf8').split('\n')) {
-  if (!line.trim()) continue
-  try {
-    const e = JSON.parse(line)
-    if (typeof e.at === 'number' && e.at >= sinceMs) entries.push(e)
-  } catch {
-    // a torn tail line is a crash artifact, not data
-  }
+for await (const e of walEntries(walSource)) {
+  if (typeof e.at === 'number' && e.at >= sinceMs) entries.push(e)
 }
 
 const sessions = new Map() // id -> { humanName, registeredAt, endedAt? }

@@ -117,8 +117,12 @@ Flags outrank environment variables. `repoKey` is `<repo-name>-<8 hex of the
 remote's sha256>`, so two remotes ending in the same name never share a data dir —
 which is why the real directory looks like `~/.switchboard-hub/your-repo-1a2b3c4d/`.
 
-State lives in `<data-dir>/wal.jsonl` (every mutation, replayed on restart) and
-`<data-dir>/repo/` (the hub's own clone — never a human working tree). The board
+State lives in `<data-dir>/hub.db` (SQLite: every mutation as an `events` row,
+plus snapshots so a restart replays only the tail — `hub/src/storage.ts`) and
+`<data-dir>/repo/` (the hub's own clone — never a human working tree). A data dir
+from a pre-SQLite hub is imported on first boot: its `wal.jsonl` becomes rows and
+is renamed `wal.jsonl.imported`; a runtime without `node:sqlite` (engines floor is
+Node >=22.13) falls back to writing `wal.jsonl` and says so at startup. The board
 key persists in `<data-dir>/board.key` (mode 0600), so the projector URL survives
 restarts. Deleting the data dir is a full factory reset.
 
@@ -230,8 +234,8 @@ workstreams were merely in the same file — the denial refused safe work.
 
 ```bash
 cd hub
-node scripts/denial-report.mjs                       # newest WAL under ~/.switchboard-hub
-node scripts/denial-report.mjs <data-dir>/wal.jsonl --top 20
+node scripts/denial-report.mjs                       # newest event log under ~/.switchboard-hub
+node scripts/denial-report.mjs <data-dir> --top 20   # hub.db, or a pre-SQLite wal.jsonl
 node scripts/denial-report.mjs --json                # same numbers, machine-readable
 ```
 

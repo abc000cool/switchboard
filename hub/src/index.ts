@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { gateCommands, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
+import type { EventSink } from './wal.ts'
+import { openStorage, restoreSnapshotState, SNAPSHOT_EVERY } from './storage.ts'
 import { createHookHandlers } from './http/hooks.ts'
 import { createServer } from './http/server.ts'
 import { expireLeases, pruneLeases } from './leases.ts'
@@ -71,18 +73,51 @@ async function start(): Promise<void> {
   const newId = () => crypto.randomUUID()
   const now = () => Date.now()
 
-  const wal = new Wal(config.walPath)
-  const store = new Store(
-    emptyState({
-      name: config.repoKey,
-      remote: config.remote,
-      baseBranch: config.baseBranch,
-      liveBranch: config.liveBranch,
-    }),
-    wal,
-  )
-  const replayed = await replayWal(config.walPath, (e) => store.applyReplay(e))
-  if (replayed > 0) console.log(`[hub] replayed ${replayed} WAL entries (rev ${store.state.rev})`)
+  const repoConfig = {
+    name: config.repoKey,
+    remote: config.remote,
+    baseBranch: config.baseBranch,
+    liveBranch: config.liveBranch,
+  }
+  // SQLite event log + snapshots (storage.ts, SAAS_UPGRADE §1). A runtime without
+  // node:sqlite falls back to the JSONL Wal so an ignored engines floor degrades
+  // the durability story instead of refusing to start.
+  const storage = await openStorage({ dbPath: config.dbPath, legacyWalPath: config.walPath, tenantId: config.repoKey })
+  let wal: EventSink & { close(): void }
+  let store: Store
+  if (storage) {
+    wal = storage
+    const restored = storage.snapshot ? restoreSnapshotState(storage.snapshot.state, repoConfig) : null
+    store = new Store(restored ?? emptyState(repoConfig), storage)
+    if (restored && storage.snapshot) store.state.rev = storage.snapshot.rev
+    const sinceRev = restored && storage.snapshot ? storage.snapshot.rev : 0
+    const replayed = storage.replay((e) => store.applyReplay(e), sinceRev)
+    if (storage.imported > 0) {
+      console.log(`[hub] imported ${storage.imported} wal.jsonl entries into ${config.dbPath} (wal.jsonl.imported keeps the original)`)
+    }
+    if (storage.legacyIgnored) {
+      console.log(`[hub] a wal.jsonl sits next to a non-empty ${config.dbPath} and was ignored — its entries are already rows`)
+    }
+    if (replayed > 0 || sinceRev > 0) {
+      console.log(`[hub] restored rev ${store.state.rev} (snapshot ${sinceRev > 0 ? `at rev ${sinceRev}` : 'none'} + ${replayed} events)`)
+    }
+    // Snapshot cadence: one per SNAPSHOT_EVERY revs, written synchronously inside
+    // the mutation that crossed the line (~100KB of JSON — noise next to a git
+    // fork). Replay never triggers this: applyReplay does not notify subscribers.
+    let lastSnapshotRev = store.state.rev
+    store.subscribe((rev) => {
+      if (rev - lastSnapshotRev < SNAPSHOT_EVERY) return
+      storage.writeSnapshot(rev, now(), store.state)
+      lastSnapshotRev = rev
+    })
+  } else {
+    console.log('[hub] node:sqlite is unavailable in this runtime (engines say >=22.13) — falling back to the JSONL WAL; snapshots and the queryable audit log are off')
+    const jsonlWal = new Wal(config.walPath)
+    wal = jsonlWal
+    store = new Store(emptyState(repoConfig), jsonlWal)
+    const replayed = await replayWal(config.walPath, (e) => store.applyReplay(e))
+    if (replayed > 0) console.log(`[hub] replayed ${replayed} WAL entries (rev ${store.state.rev})`)
+  }
   // session.touch is volatile (never WAL-logged), so replay leaves lastSeen at
   // registration time. Clamp liveness to boot BEFORE any timer fires, or the first
   // sweep tick would walk every live session straight to gone (leases freed, tasks
@@ -632,6 +667,10 @@ async function start(): Promise<void> {
     console.log('[hub] shutting down')
     server.close()
     slowpath.stop()
+    // A parting snapshot makes the next cold start a ~zero-event replay. Crash
+    // shutdowns skip it and replay the tail since the last cadence snapshot —
+    // that is the whole design.
+    if (storage) storage.writeSnapshot(store.state.rev, now(), store.state)
     wal.close()
     process.exit(0)
   }

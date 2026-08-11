@@ -426,7 +426,6 @@ async function bootHub({ dir, bare, port, model, envFile, quiet }) {
     logPath,
     provider,
     baseUrl: `http://127.0.0.1:${port}`,
-    walPath: path.join(dataDir, 'wal.jsonl'),
     stop: () => {
       try {
         child.kill('SIGTERM')
@@ -662,8 +661,8 @@ async function runSession({ session, wire, rng, tree, mode, args, deadline, reco
 
 // --------------------------------------------------------------- WAL analysis
 
-async function readWal(walPath, since) {
-  const readline = await import('node:readline')
+async function readWal(dataDir, since) {
+  const { resolveWalSource, walEntries } = await import('./lib/readwal.mjs')
   const denials = new Map()
   const defers = []
   const leases = { created: 0, released: 0, expired: 0 }
@@ -671,18 +670,11 @@ async function readWal(walPath, since) {
   // between the same two workstreams cost ONE model judgment and then replay it. The
   // cache writes are therefore the count of independent judgments behind the verdicts.
   const judgments = new Map()
-  if (!fs.existsSync(walPath)) return { denials: [], defers, leases, judgments: [], lines: 0 }
-  const rl = readline.createInterface({ input: fs.createReadStream(walPath, 'utf8'), crlfDelay: Infinity })
+  const source = resolveWalSource(dataDir)
+  if (source === null) return { denials: [], defers, leases, judgments: [], lines: 0 }
   let lines = 0
-  for await (const line of rl) {
-    if (!line.trim()) continue
+  for await (const entry of walEntries(source)) {
     lines += 1
-    let entry
-    try {
-      entry = JSON.parse(line)
-    } catch {
-      continue // a torn final line after a kill is expected
-    }
     if (entry.at < since) continue
     switch (entry.kind) {
       case 'denial.record': {
@@ -939,7 +931,7 @@ async function main() {
 
     // --- let the slow path finish. Adjudication is what turns a denial record into
     // a verdict; with no provider it never lands one, so there is nothing to wait for.
-    const denialCount = () => readWal(hub.walPath, runStartedAt).then((w) => w.denials)
+    const denialCount = () => readWal(hub.dataDir, runStartedAt).then((w) => w.denials)
     if (hub.provider !== 'none') {
       say(`  waiting for adjudication verdicts (up to ${args.drainTimeout}s) …`)
       const until = Date.now() + args.drainTimeout * 1000
@@ -965,7 +957,7 @@ async function main() {
     }
 
     // --- read the hub's own record of what happened
-    const wal = await readWal(hub.walPath, runStartedAt)
+    const wal = await readWal(hub.dataDir, runStartedAt)
     const health = await fetch(`${hub.baseUrl}/healthz`).then((r) => r.json()).catch(() => null)
 
     const gated = sessions.reduce((n, s) => n + s.gated, 0)
