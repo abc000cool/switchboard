@@ -11,11 +11,14 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { LocalState } from './files.ts'
-import { readConfig, readLocal, writeLocal } from './files.ts'
+import { localSettingsPath, readConfig, readJsonFile, readLocal, writeLocal, writeLocalSettings } from './files.ts'
 import { gitUserName } from './git.ts'
 import { hubPostRaw } from './hub.ts'
 import { hubDataDirCandidates, readKeyFile } from './hubdir.ts'
 import { appendGitignore } from './init.ts'
+import { CLONE_TOKEN_ENV } from './mcpjson.ts'
+import { mergeLocalSettings } from './settings.ts'
+import type { SettingsJson } from './settings.ts'
 import type { EnrollBody, EnrollResponse } from './wire.ts'
 
 const ENROLL_TIMEOUT_MS = 8000
@@ -86,8 +89,15 @@ export async function enrollWithHub(args: {
 /**
  * Store the enrolment. Everything else in local.json survives (the last session
  * id, the transcript tail), and a machineToken is minted if this clone joined
- * before it ever ran a session — the MCP fallback URL and the transcript POSTs
- * still key on it. writeLocal is what makes the file 0600.
+ * before it ever ran a session — the transcript POSTs still key on it.
+ * writeLocal is what makes the file 0600.
+ *
+ * The token is recorded twice, deliberately: local.json is what every hook call
+ * reads, and .claude/settings.local.json carries it as the env var the committed
+ * .mcp.json's Authorization header template expands (mcpjson.ts CLONE_TOKEN_ENV) —
+ * that second copy is what binds MCP identity from the FIRST session in this
+ * clone, where before it the first connection was token-less. Both files are
+ * gitignored; appendGitignore ran before this in every caller.
  */
 export function storeEnrolment(root: string, enrolled: { cloneId: string; cloneToken: string }): LocalState {
   const existing = readLocal(root)
@@ -98,6 +108,8 @@ export function storeEnrolment(root: string, enrolled: { cloneId: string; cloneT
     machineToken: existing?.machineToken ?? randomBytes(16).toString('hex'),
   }
   writeLocal(root, local)
+  const settingsFile = localSettingsPath(root)
+  writeLocalSettings(root, mergeLocalSettings(readJsonFile<SettingsJson>(settingsFile), enrolled.cloneToken))
   return local
 }
 
@@ -181,7 +193,9 @@ export async function runJoin(args: {
   appendGitignore(root)
   storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken })
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`)
-  console.log('The clone token is stored in .switchboard/local.json, mode 0600, gitignored.')
+  console.log('The clone token is stored in .switchboard/local.json (mode 0600) and as the')
+  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json — both gitignored.`)
+  console.log('MCP connections from this clone now authenticate with an Authorization header.')
   if (args.quiet !== true) {
     console.log('Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.')
   }

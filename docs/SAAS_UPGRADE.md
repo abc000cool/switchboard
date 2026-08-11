@@ -40,31 +40,31 @@ Today: one process = one team+repo (`hub/src/config.ts`).
 
 ## 3. Real authentication
 
-Today: hook endpoints trust the network (documented in OPERATIONS.md); MCP binds by
-machine token in the URL **or, when no token is presented, by the `sessionId` +
-`sessionKey` pair each tool accepts** (the committed `.mcp.json` cannot carry a per-clone
-secret — see ARCHITECTURE §5b); the board and the operator endpoint use a capability key.
-The session key is derived from the clone's machine token and the session's registration
-epoch and is published only into that session's own context, so it is a real possession
-check — but it is possession at SessionStart, proven once and then carried in a context
-window, and the hook endpoints under it are unauthenticated. That combination is the
-weakest link on this list and the reason §3 is not optional.
+Much of what this section originally demanded has since shipped at self-hosted grade
+(docs/AUTH.md, 2026-07-31 and 2026-08-11). The text below records what landed and what
+genuinely remains — the original opening claim here ("hook endpoints trust the network")
+stopped being true, and a security doc that overstates exposure misleads exactly like one
+that understates it.
 
-- **Hooks:** issue per-clone signed tokens at join (the flow already exists —
-  `.switchboard/local.json` machineToken, registered at SessionStart). Move it into
-  an `Authorization` header on every hook call; the native http hooks support a
-  `headers` map with `${VAR}` expansion + `allowedEnvVars`, so `switchboard init`
-  writes the header template and the join step exports the env var.
-- **Humans:** OIDC (GitHub SSO is the natural IdP — the tenant's repo lives there).
-  Map `humanId` to the IdP subject instead of `git config user.name`.
-- **Board:** replace the capability key with session-cookie SSO for the SaaS UI;
+- **Hooks: DONE.** Every `/v1/hooks/*` request — and `/v1/tasks` and `/v1/profile` —
+  presents a per-clone token minted at `switchboard join` against the hub's join key,
+  as an `Authorization: Bearer` header, hashed at rest, revocable server-side. An
+  unenrolled clone is ungated and invisible, never blocked (fail-open holds). L0 and L1
+  merged into one command hook so the committed settings.json never carries a secret.
+- **MCP: DONE.** The clone token moved from the `?t=` URL query to the `Authorization`
+  header: the committed `.mcp.json` carries a `${SWITCHBOARD_CLONE_TOKEN:-}` header
+  template, and the join step writes that env var into the gitignored
+  `.claude/settings.local.json`, so connections are strongly bound from the first
+  session. The `sessionId` + `sessionKey` fallback and the legacy `?t=` query remain
+  accepted for un-joined and pre-template clones; **retiring both once a fleet has
+  re-joined is the remaining MCP item**. The session key's honest limit stands
+  meanwhile: possession proven at SessionStart, then carried in a context window.
+- **Humans: OPEN.** OIDC (GitHub SSO is the natural IdP — the tenant's repo lives there).
+  Map `humanId` to the IdP subject instead of `git config user.name`. One credential per
+  checkout says nothing about which human is calling; this is what makes auth per-user,
+  and it is what still gates SaaS.
+- **Board: OPEN.** Replace the capability key with session-cookie SSO for the SaaS UI;
   keep the capability-key mode as "projector mode" (read-only, expiring link).
-- **MCP:** move the machine token from the URL query to the `Authorization` header
-  (`.mcp.json` supports `headers` with `${VAR}` expansion); rotate on join, revoke
-  server-side (the `machineTokens` table already exists in state). That is also what
-  retires the `sessionId` fallback: once a committed `.mcp.json` can reference an env
-  var the join step exports, the tools can be present in the first session *and*
-  strongly bound.
 
 ## 4. Hosted hub + TLS
 

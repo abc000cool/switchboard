@@ -6,12 +6,19 @@
 //
 // IDENTITY — two paths, strongest first:
 //
-//  1. `?t=<clone token>` → the enrolled checkout (clones.ts) → that clone's active
+//  1. A clone token → the enrolled checkout (clones.ts) → that clone's active
 //     session, and that session must be BOUND to the same token (identity.ts). When a
 //     valid token resolves, it wins outright and any sessionId argument is ignored.
-//     `switchboard init` registered this way at local scope, and every clone
-//     initialised before the project-scope switch still does. Legacy machineTokens
-//     still resolve here until the docs/AUTH.md §Compatibility exchange retires them.
+//     The token arrives as an `Authorization: Bearer` header — the same shape every
+//     other clone-gated surface takes (http/clone-gate.ts: a query parameter is a
+//     credential in every proxy log), expanded from the committed `.mcp.json`'s
+//     `${SWITCHBOARD_CLONE_TOKEN:-}` header template against the env var the join
+//     step writes into `.claude/settings.local.json`. The legacy `?t=<token>` query
+//     is still read when no bearer is presented: clones initialised before the
+//     header template registered a local-scope URL that way, and legacy
+//     machineTokens still resolve there until the docs/AUTH.md §Compatibility
+//     exchange retires them. A presented bearer outranks the query outright —
+//     a caller who can set headers is never judged by a stale URL.
 //  2. No valid token → the `sessionId` AND `sessionKey` arguments each tool accepts.
 //     `sessionId` must name a registered, non-gone session; `sessionKey` must be
 //     that session's own key (identity.ts: HMAC over id, registration epoch and the
@@ -104,6 +111,7 @@ import {
   unknownMachineToken,
 } from './mcp-strings.ts'
 import { constantTimeEquals, type SessionIdentity } from './identity.ts'
+import { bearerFrom } from './http/clone-gate.ts'
 
 export type McpDeps = {
   store: Store
@@ -981,12 +989,17 @@ export function createMcp(deps: McpDeps): {
   return {
     async handleRequest(req, res, parsedUrl) {
       // Identity is resolved per request, never rejected here: a token-less
-      // connection (the committed project-scope .mcp.json) still lists and calls
+      // connection (the committed project-scope .mcp.json on an unenrolled clone,
+      // whose header template expands to an empty bearer) still lists and calls
       // tools, and each call names its session in the sessionId argument. A
       // connection-level 401 would hide the whole surface from the very sessions
       // this path exists for, and the refusal text has to reach the agent as a
       // tool result to be readable at all.
-      const identity = resolveIdentity(deps, parsedUrl.searchParams.get('t'))
+      //
+      // The bearer header outranks the legacy `?t=` query; an empty or malformed
+      // Authorization value reads as no token at all (bearerFrom), never as a
+      // bearer named "".
+      const identity = resolveIdentity(deps, bearerFrom(req.headers) ?? parsedUrl.searchParams.get('t'))
 
       // Stateless per-request server: no MCP session state survives the response.
       const server = buildServer(deps, identity)

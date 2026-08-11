@@ -503,10 +503,16 @@ function ensureMcpRegistered(root: string, config: SwitchboardConfig, local: Loc
   if (projectMcpDeclaresHub(root, config.hubUrl)) return 'project'
   if (local.mcpRegistered) return 'already'
   if (process.env.SWITCHBOARD_SKIP_MCP === '1') return 'skipped'
-  const url = `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`
+  // An enrolled clone presents its clone token as a header — the same credential
+  // and the same shape as every hook call, and never in a URL a proxy log keeps.
+  // Only a clone that predates enrolment falls back to the `?t=` machineToken
+  // URL, which is the sole credential a pre-auth hub can resolve.
+  const credential = local.cloneToken
+    ? ['--header', `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)]
+    : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`]
   const r = spawnSync(
     'claude',
-    ['mcp', 'add', '--transport', 'http', '--scope', 'local', MCP_SERVER_NAME, url],
+    ['mcp', 'add', '--transport', 'http', '--scope', 'local', ...credential],
     { cwd: root, timeout: 8000, stdio: 'ignore' },
   )
   // Only a confirmed success sets the once-marker, so a missing `claude` binary

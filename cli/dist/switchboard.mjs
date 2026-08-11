@@ -163,6 +163,9 @@ function writeJsonFile(file, value) {
 function configPath(root) {
   return path3.join(switchboardDir(root), "config.json");
 }
+function localSettingsPath(root) {
+  return path3.join(root, ".claude", "settings.local.json");
+}
 function localPath(root) {
   return path3.join(switchboardDir(root), "local.json");
 }
@@ -191,6 +194,14 @@ function writeLocal(root, state) {
   const file = localPath(root);
   mkdirSync(path3.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(state, null, 2) + "\n", { mode: 384 });
+  try {
+    chmodSync(file, 384);
+  } catch {
+  }
+}
+function writeLocalSettings(root, value) {
+  const file = localSettingsPath(root);
+  writeJsonFile(file, value);
   try {
     chmodSync(file, 384);
   } catch {
@@ -396,6 +407,7 @@ function writeClaudeMd(root, args) {
 // src/mcpjson.ts
 import path5 from "node:path";
 var MCP_SERVER_NAME = "switchboard";
+var CLONE_TOKEN_ENV = "SWITCHBOARD_CLONE_TOKEN";
 function mcpJsonPath(root) {
   return path5.join(root, ".mcp.json");
 }
@@ -403,7 +415,11 @@ function mcpEndpoint(hubUrl) {
   return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
 }
 function switchboardMcpServer(hubUrl) {
-  return { type: "http", url: mcpEndpoint(hubUrl) };
+  return {
+    type: "http",
+    url: mcpEndpoint(hubUrl),
+    headers: { Authorization: `Bearer \${${CLONE_TOKEN_ENV}:-}` }
+  };
 }
 function mergeMcpJson(existing, hubUrl) {
   const out = { ...existing ?? {} };
@@ -491,6 +507,20 @@ function mergeSettings(existing) {
   out.permissions = { ...out.permissions ?? {}, allow: withEntry(out.permissions?.allow, MCP_PERMISSION_RULE) };
   return out;
 }
+function mergeLocalSettings(existing, cloneToken) {
+  const out = { ...existing ?? {} };
+  out.env = { ...out.env ?? {}, [CLONE_TOKEN_ENV]: cloneToken };
+  return out;
+}
+function stripLocalSettings(existing) {
+  if (existing === null) return null;
+  const out = { ...existing };
+  const env = { ...out.env ?? {} };
+  delete env[CLONE_TOKEN_ENV];
+  if (Object.keys(env).length > 0) out.env = env;
+  else delete out.env;
+  return Object.keys(out).length === 0 ? null : out;
+}
 function stripSwitchboardHooks(existing) {
   const out = { ...existing ?? {} };
   const hooks = {};
@@ -519,7 +549,8 @@ var GITIGNORE_LINES = [
   ".switchboard/local.json",
   ".switchboard/*.pid",
   ".switchboard/cache.json",
-  ".switchboard/transcript.lock"
+  ".switchboard/transcript.lock",
+  ".claude/settings.local.json"
 ];
 function settingsPath(root) {
   return path6.join(root, ".claude", "settings.json");
@@ -588,7 +619,9 @@ function runInit(args) {
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`);
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
   console.log(`  CLAUDE.md:  ${claudeMd} (${path6.relative(root, claudeMdPath(root))})`);
-  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`);
+  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret \u2014`);
+  console.log("              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each");
+  console.log("              clone fills from .claude/settings.local.json after `switchboard join`)");
   console.log("  transcripts: while a session runs, projected conversation turns (role, capped text,");
   console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
   console.log("              blocks, tool results and file contents never leave the machine.");
@@ -625,6 +658,13 @@ function runUninstall(root) {
   const file = settingsPath(root);
   const existing = readJsonFile(file);
   if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing));
+  const localFile = localSettingsPath(root);
+  const localExisting = readJsonFile(localFile);
+  if (localExisting !== null) {
+    const stripped = stripLocalSettings(localExisting);
+    if (stripped === null) rmSync(localFile, { force: true });
+    else writeJsonFile(localFile, stripped);
+  }
   const mcpFile = mcpJsonPath(root);
   const mcpExisting = readJsonFile(mcpFile);
   let mcpRemoved = false;
@@ -720,6 +760,8 @@ function storeEnrolment(root, enrolled) {
     machineToken: existing?.machineToken ?? randomBytes(16).toString("hex")
   };
   writeLocal(root, local);
+  const settingsFile = localSettingsPath(root);
+  writeLocalSettings(root, mergeLocalSettings(readJsonFile(settingsFile), enrolled.cloneToken));
   return local;
 }
 function joinKeyMissingLines(hubUrl) {
@@ -778,7 +820,9 @@ async function runJoin(args) {
   appendGitignore(root);
   storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken });
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`);
-  console.log("The clone token is stored in .switchboard/local.json, mode 0600, gitignored.");
+  console.log("The clone token is stored in .switchboard/local.json (mode 0600) and as the");
+  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json \u2014 both gitignored.`);
+  console.log("MCP connections from this clone now authenticate with an Authorization header.");
   if (args.quiet !== true) {
     console.log("Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.");
   }

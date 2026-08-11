@@ -101,6 +101,13 @@ export function configPath(root: string): string {
   return path.join(switchboardDir(root), 'config.json')
 }
 
+/** Machine-local Claude Code settings — where join records the clone-token env var
+ *  the committed .mcp.json header template expands (settings.ts mergeLocalSettings).
+ *  Gitignored by init alongside .switchboard/local.json: it carries the same secret. */
+export function localSettingsPath(root: string): string {
+  return path.join(root, '.claude', 'settings.local.json')
+}
+
 export function localPath(root: string): string {
   return path.join(switchboardDir(root), 'local.json')
 }
@@ -149,6 +156,24 @@ export function writeLocal(root: string, state: LocalState): void {
   const file = localPath(root)
   mkdirSync(path.dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+  try {
+    chmodSync(file, 0o600)
+  } catch {
+    // no POSIX modes here (Windows, some network mounts)
+  }
+}
+
+/**
+ * Same posture as writeLocal, for .claude/settings.local.json: since join records
+ * the clone token in its env map (enroll.ts), the file carries the same secret as
+ * local.json and gets the same 0600 — knowing that Claude Code, which also writes
+ * this file, may loosen the mode again on its own saves. The token's real
+ * protections are the gitignore entry and per-session revocation (epoch bump),
+ * not the mode bit; this just refuses to be the sloppier of the two copies.
+ */
+export function writeLocalSettings(root: string, value: unknown): void {
+  const file = localSettingsPath(root)
+  writeJsonFile(file, value)
   try {
     chmodSync(file, 0o600)
   } catch {

@@ -9,6 +9,7 @@ import { claudeMdPath, removeClaudeMd, writeClaudeMd } from './claudemd.ts'
 import {
   configPath,
   heartbeatPidPath,
+  localSettingsPath,
   PRE_COMMIT_MARKER,
   readJsonFile,
   servePidPath,
@@ -19,17 +20,20 @@ import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
 import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
 import type { McpJson } from './mcpjson.ts'
-import { mergeSettings, stripSwitchboardHooks } from './settings.ts'
+import { mergeSettings, stripLocalSettings, stripSwitchboardHooks } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
 
 // .mcp.json is deliberately NOT here: it is meant to be committed (mcpjson.ts —
 // it holds no secret, and a clone that does not have it has no hub_* tools in
-// its first session). Only per-clone state is ignored.
+// its first session). Only per-clone state is ignored. .claude/settings.local.json
+// is per-clone state of ours since join started writing the clone token into its
+// env map (enroll.ts): committed, it would hand every teammate the same identity.
 export const GITIGNORE_LINES = [
   '.switchboard/local.json',
   '.switchboard/*.pid',
   '.switchboard/cache.json',
   '.switchboard/transcript.lock',
+  '.claude/settings.local.json',
 ]
 
 function settingsPath(root: string): string {
@@ -138,7 +142,9 @@ export function runInit(args: {
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`)
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
   console.log(`  CLAUDE.md:  ${claudeMd} (${path.relative(root, claudeMdPath(root))})`)
-  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret)`)
+  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret —`)
+  console.log('              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each')
+  console.log('              clone fills from .claude/settings.local.json after `switchboard join`)')
   console.log('  transcripts: while a session runs, projected conversation turns (role, capped text,')
   console.log('              tool names + targets) stream to the hub for the operator view. Thinking')
   console.log('              blocks, tool results and file contents never leave the machine.')
@@ -176,6 +182,16 @@ export function runUninstall(root: string): number {
   const file = settingsPath(root)
   const existing = readJsonFile<SettingsJson>(file)
   if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing))
+
+  // The clone-token env var goes with the install; the rest of the teammate's
+  // local settings file is not ours to remove.
+  const localFile = localSettingsPath(root)
+  const localExisting = readJsonFile<SettingsJson>(localFile)
+  if (localExisting !== null) {
+    const stripped = stripLocalSettings(localExisting)
+    if (stripped === null) rmSync(localFile, { force: true })
+    else writeJsonFile(localFile, stripped)
+  }
 
   // The project MCP registration goes the same way as the hooks. Another team's
   // servers in the same file survive; a file that held only ours is removed.

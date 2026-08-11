@@ -1,7 +1,7 @@
 // Generation and merging of the .claude/settings.json hook configuration.
 // Pure functions — the snapshot test in test/cli.test.ts asserts the exact shapes.
 
-import { MCP_SERVER_NAME } from './mcpjson.ts'
+import { CLONE_TOKEN_ENV, MCP_SERVER_NAME } from './mcpjson.ts'
 
 export const HOOK_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash'
 
@@ -22,6 +22,7 @@ export type SettingsJson = Record<string, unknown> & {
   hooks?: HooksConfig
   enabledMcpjsonServers?: string[]
   permissions?: Record<string, unknown> & { allow?: string[] }
+  env?: Record<string, unknown>
 }
 
 /** Append `value` to a string list without duplicating it or reordering what is there. */
@@ -122,6 +123,32 @@ export function mergeSettings(existing: SettingsJson | null): SettingsJson {
   out.enabledMcpjsonServers = withEntry(out.enabledMcpjsonServers, MCP_SERVER_NAME)
   out.permissions = { ...(out.permissions ?? {}), allow: withEntry(out.permissions?.allow, MCP_PERMISSION_RULE) }
   return out
+}
+
+/**
+ * .claude/settings.local.json — the machine-local, gitignored sibling of the
+ * committed settings.json. The join step records the clone token here as an env
+ * var: a session applies this file's `env` map to its environment, and the
+ * committed .mcp.json's Authorization header template (mcpjson.ts CLONE_TOKEN_ENV)
+ * expands against exactly that env at connection time — verified against a live
+ * session, 2026-08-11. Everything else in the file is the teammate's own and
+ * survives untouched; re-joining overwrites just the one var.
+ */
+export function mergeLocalSettings(existing: SettingsJson | null, cloneToken: string): SettingsJson {
+  const out: SettingsJson = { ...(existing ?? {}) }
+  out.env = { ...(out.env ?? {}), [CLONE_TOKEN_ENV]: cloneToken }
+  return out
+}
+
+/** Inverse of mergeLocalSettings; returns null when nothing of anyone's is left. */
+export function stripLocalSettings(existing: SettingsJson | null): SettingsJson | null {
+  if (existing === null) return null
+  const out: SettingsJson = { ...existing }
+  const env = { ...(out.env ?? {}) }
+  delete env[CLONE_TOKEN_ENV]
+  if (Object.keys(env).length > 0) out.env = env
+  else delete out.env
+  return Object.keys(out).length === 0 ? null : out
 }
 
 /** Remove every Switchboard hook group and MCP pre-approval; anything emptied is dropped. */
