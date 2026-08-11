@@ -37,7 +37,7 @@
   "devDependencies": {
     "@types/node": "^26.1.2",
     "esbuild": "^0.28.1",
-    "tsx": "^4.20.7",
+    "tsx": "^4.23.11",
     "typescript": "^7.0.2"
   },
   "engines": {
