@@ -534,23 +534,23 @@
       const fin = this._finEl; fin.style.visibility = 'hidden';
       const vw = this.clientWidth || innerWidth, vh = this.clientHeight || innerHeight;
       const s = this._zs || ((win.offsetWidth - 2) / vw), K = 1 / s;
-      const NAVH = 52, FOOTH = 38;
+      /* The clone is CHROMELESS on purpose: the real page keeps its top bar, rail,
+         HUD and room-feed strip hidden until sb-intro-done slides them in, so a
+         clone wearing a fake nav and footer would show the border chrome early and
+         then pop away at the zoom seam. Hero only — the zoom lands on exactly what
+         the page looks like the moment before the frame assembles around it. */
       const site = this._el('div', 'position:absolute;inset:0;background:#0A0A0A;overflow:hidden');
-      const full = this._el('div', `position:absolute;left:0;top:0;width:${vw}px;height:${vh + NAVH + FOOTH}px;transform:scale(${s});transform-origin:0 0;display:flex;flex-direction:column;background:#0A0A0A;box-sizing:border-box`);
-      const navC = this._el('div', `flex:none;height:${NAVH}px;display:flex;align-items:stretch;border-bottom:1px solid ${LN};box-sizing:border-box`,
-        `<span style="display:flex;align-items:center;gap:10px;padding:0 18px;border-right:1px solid ${LN}">${LOGO(20, 1.6)}<span style="font-family:'Schibsted Grotesk',system-ui,sans-serif;font-weight:800;font-size:12.5px;letter-spacing:.15em;color:${HI}">SWITCHBOARD</span></span><span style="display:flex;align-items:center;padding:0 14px;font-family:${MONO};font-size:9.5px;letter-spacing:.16em;color:${DIM};border-right:1px solid ${LN}">REL 1.0 · COORDINATION PLANE</span><span style="flex:1"></span><span style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid ${LN};font-family:${MONO};font-size:10px;letter-spacing:.12em;color:${MID}"><span style="color:${DIM}">02</span>EVIDENCE</span><span style="display:flex;align-items:center;gap:6px;padding:0 16px;border-left:1px solid ${LN};font-family:${MONO};font-size:10px;letter-spacing:.12em;color:${MID}"><span style="color:${DIM}">04</span>GREEN</span><span style="display:flex;align-items:center;padding:0 20px;border-left:1px solid ${LN};background:${G};color:#0A0A0A;font-family:${MONO};font-size:10px;font-weight:700;letter-spacing:.12em">OPEN THE BOARD ↗</span>`);
+      const full = this._el('div', `position:absolute;left:0;top:0;width:${vw}px;height:${vh}px;transform:scale(${s});transform-origin:0 0;display:flex;flex-direction:column;background:#0A0A0A;box-sizing:border-box`);
       const heroWrap = this._el('div', 'flex:1;min-height:0;position:relative');
       const heroC = fin.cloneNode(true);
       heroC.style.visibility = 'visible'; heroC.style.zIndex = 'auto';
       heroWrap.appendChild(heroC);
-      const footC = this._el('div', `flex:none;height:${FOOTH}px;display:flex;align-items:stretch;border-top:1px solid ${LN};font-family:${MONO};font-size:10px;box-sizing:border-box`,
-        `<span style="display:flex;align-items:center;padding:0 16px;border-right:1px solid ${LN};letter-spacing:.18em;color:${DIM};flex:none">ROOM FEED</span><span style="flex:1;display:flex;align-items:center;padding:0 16px;color:${MID};white-space:nowrap;overflow:hidden">▮ merge gated · green · switchboard/live @ b7e21d9</span><span style="display:flex;align-items:center;gap:7px;padding:0 16px;border-left:1px solid ${LN};color:${G};flex:none"><span style="font-size:11.5px">⠋</span>LIVE</span>`);
-      full.appendChild(navC); full.appendChild(heroWrap); full.appendChild(footC);
+      full.appendChild(heroWrap);
       site.appendChild(full);
       body.appendChild(site);
       A(site, [{ opacity: 0 }, { opacity: 1 }], { duration: 260, fill: 'both' });
       const rvC = heroC.firstChild;
-      [navC, ...(rvC ? Array.from(rvC.children) : []), footC].forEach((el, i) => A(el, [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 300, delay: 90 + i * 80, easing: 'ease-out', fill: 'both' }));
+      (rvC ? Array.from(rvC.children) : []).forEach((el, i) => A(el, [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 300, delay: 90 + i * 80, easing: 'ease-out', fill: 'both' }));
       /* big caption so it is unmissable: above the window, clamped inside the host */
       const capTop = Math.max(10, vh / 2 - win.offsetHeight / 2 - (this._narrow ? 58 : 72));
       const cap = this._el('div', `position:absolute;top:${capTop}px;text-align:center;z-index:4;width:94%`,
@@ -567,7 +567,7 @@
       const cx = wb.left - rr.left + wb.width / 2, cy = wb.top - rr.top + wb.height / 2;
       const chromeH = this._winChrome.offsetHeight;
       const dx = K * (win.offsetWidth / 2 - 1) - cx;
-      const dy = K * (win.offsetHeight / 2 - 1 - chromeH - NAVH * s) - cy;
+      const dy = K * (win.offsetHeight / 2 - 1 - chromeH) - cy;
       this._fx = { mode: 'idle' };
       A(cap, [{ opacity: 1 }, { opacity: 0 }], { duration: 250, fill: 'both' });
       A(this._winChrome, [{ opacity: 1 }, { opacity: 0 }], { duration: 300, delay: 450, fill: 'both' });
