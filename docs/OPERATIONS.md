@@ -634,7 +634,7 @@ MULTIPLAYER §2 addendum land — is reported as a stated skip rather than a pas
 ## Publishing
 
 Neither package has been published. Both are named, versioned and shaped so that
-publishing is one command per package — but read the two prerequisites first.
+publishing is one command per package — one prerequisite remains.
 
 | Package | npm name | bin | What it is |
 | --- | --- | --- | --- |
@@ -647,14 +647,14 @@ CLI is the thing that runs *beside an agent*, hence `switchboard-agent`. The
 **command** stays `switchboard` — only the package name differs, so every
 `switchboard <cmd>` line in this repo keeps working.
 
-**Before the first publish**, two things are missing on purpose rather than by
-oversight:
+**Before the first publish**, one decision is still open:
 
-1. **There is no LICENSE file and neither `package.json` declares a `license`.**
-   npm will warn, and a package with no license is a package nobody can safely
-   use. Add a LICENSE and the matching `"license"` field first.
+1. ~~LICENSE~~ — done. The repo root, `hub/` and `cli/` each carry an MIT
+   LICENSE (copyright "Switchboard contributors" — change the holder before
+   launch if you want a name on it), and both `package.json` files declare
+   `"license": "MIT"`. `npm pack` includes the file in both tarballs.
 2. **Decide the npm account/org.** These are unscoped names; whoever publishes
-   owns them.
+   owns them. Both names were still unclaimed (404) when last checked.
 
 Then, per package:
 
@@ -672,7 +672,7 @@ a red tree cannot be published. `files` is the whitelist: the hub ships `dist/`
 only — which is why `hub/dist` being gitignored does not matter — and the CLI
 ships `dist/` plus its README.
 
-Verified, not assumed: the hub's published tarball (5 files, ~537 kB) boots with
+Verified, not assumed: the hub's published tarball (6 files, ~535 kB) boots with
 **no `node_modules` at all** — `node dist/switchboard-hub.mjs start --repo …`
 clones, establishes the live branch, answers `/healthz` and serves `/board` from
 `dist/board`. That is what makes `npx switchboard-hub` work on the day it ships.

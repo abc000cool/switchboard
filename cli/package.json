@@ -2,6 +2,7 @@
   "name": "switchboard-agent",
   "version": "2.0.0",
   "description": "Switchboard agent-side CLI \u2014 installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
+  "license": "MIT",
   "keywords": [
     "switchboard",
     "coding-agents",

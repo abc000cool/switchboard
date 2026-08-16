@@ -2,6 +2,7 @@
   "name": "switchboard-hub",
   "version": "2.0.0",
   "description": "Switchboard coordination hub \u2014 leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
+  "license": "MIT",
   "keywords": [
     "switchboard",
     "coding-agents",
