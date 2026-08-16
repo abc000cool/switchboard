@@ -2,17 +2,15 @@
 
 ## Where the code comes from
 
-**Nothing is on npm yet.** Both packages are named and shaped for publication —
-`switchboard-hub` (the hub, bin `switchboard-hub`) and `switchboard-agent` (the
-agent-side CLI, bin `switchboard`) — but neither has been published, so
-`npx switchboard-hub` does not work today and the older `npx switchboard` never
-will: that name has been taken on npm since 2011 by an unrelated package, as has
-`switchboard-cli`. The install that works **today** is clone + build, and
-optionally `npm link` to put `switchboard` on PATH — and, on the hub machine,
-`switchboard-hub`, whose bin target `hub/dist/` is gitignored and therefore absent
-from a fresh clone until it is built. Everything below is written against that.
-What changes on the day someone publishes is listed under
-[Publishing](#publishing).
+**Both packages are on npm** — `switchboard-hub` (the hub, bin
+`switchboard-hub`) and `switchboard-agent` (the agent-side CLI, bin
+`switchboard`), published 2026-08-16 at 2.0.0. `npx switchboard-hub` works;
+`npx switchboard` never will — that name has been taken on npm since 2011 by an
+unrelated package, as has `switchboard-cli`, which is why the CLI package is
+`switchboard-agent` while its **command** stays `switchboard`. Clone + build
+remains the contributor's install (and `npm link` puts the bins on PATH); the
+from-source command lines below all still work. See
+[Publishing](#publishing) for the release mechanics.
 
 ## Running the hub
 
@@ -20,7 +18,7 @@ What changes on the day someone publishes is listed under
 cd hub && npm install
 npx tsx src/index.ts start --repo <git-url-or-path> [flags]
 # or: npm run build && node dist/switchboard-hub.mjs start --repo <...>
-# once published: npx switchboard-hub start --repo <...>
+# or straight from npm: npx switchboard-hub start --repo <...>
 ```
 
 ### Making `switchboard-hub` a real command (one time, hub machine only)
@@ -633,8 +631,9 @@ MULTIPLAYER §2 addendum land — is reported as a stated skip rather than a pas
 
 ## Publishing
 
-Neither package has been published. Both are named, versioned and shaped so that
-publishing is one command per package — one prerequisite remains.
+Both packages are published — 2.0.0 went out 2026-08-16 under the `abc000cool`
+npm account (granular access token with 2FA bypass; the account requires 2FA
+for interactive publishes). The mechanics below are for future releases.
 
 | Package | npm name | bin | What it is |
 | --- | --- | --- | --- |
@@ -647,14 +646,8 @@ CLI is the thing that runs *beside an agent*, hence `switchboard-agent`. The
 **command** stays `switchboard` — only the package name differs, so every
 `switchboard <cmd>` line in this repo keeps working.
 
-**Before the first publish**, one decision is still open:
-
-1. ~~LICENSE~~ — done. The repo root, `hub/` and `cli/` each carry an MIT
-   LICENSE (copyright "Switchboard contributors" — change the holder before
-   launch if you want a name on it), and both `package.json` files declare
-   `"license": "MIT"`. `npm pack` includes the file in both tarballs.
-2. **Decide the npm account/org.** These are unscoped names; whoever publishes
-   owns them. Both names were still unclaimed (404) when last checked.
+Both prerequisites are resolved: MIT LICENSE ships in every tarball (copyright
+"Switchboard contributors"), and the unscoped names are owned by `abc000cool`.
 
 Then, per package:
 
