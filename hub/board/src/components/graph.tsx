@@ -152,17 +152,40 @@ function Halo({ color, r }: { color: string; r: number }) {
   )
 }
 
-/** Glyph geometry per node kind, drawn inside the camera transform (world units). */
+/** Pointy-top hexagon path — the contract species' shape (web/tokens: node species). */
+function hexPoints(d: number): string {
+  const pts: string[] = []
+  for (let i = 0; i < 6; i++) {
+    const a = (-90 + i * 60) * (Math.PI / 180)
+    pts.push(`${(Math.cos(a) * d).toFixed(2)},${(Math.sin(a) * d).toFixed(2)}`)
+  }
+  return pts.join(' ')
+}
+
+/** Overlap marker hue — the warn amber, matching --warm; shape (dash) carries it too. */
+const OVERLAP_COLOR = '#f5b83d'
+
+/**
+ * Glyph geometry per node kind, drawn inside the camera transform (world units).
+ * Species per the release contract: session = circle + outer ring, task = diamond,
+ * contract = hexagon, leased path = small square. Ownership stays in the hue — a
+ * session, its tasks and its held files share the human's lane color — because on a
+ * many-person board "whose is that" is the question the map exists to answer.
+ */
 function NodeGlyph({ node }: { node: GraphNode }) {
   const r = node.radius
   const hollow = node.state === 'open' || node.state === 'proposed' || node.state === 'free' || node.ghost
-  const fill = hollow ? 'transparent' : node.color
+  // Bodies are dark with a colored stroke (the release look: light is information);
+  // hollow states drop the body entirely so open/free/gone stay obviously vacant.
+  const fill = hollow ? 'transparent' : '#101010'
   const common = { stroke: node.color, fill, strokeWidth: 2.5, vectorEffect: 'non-scaling-stroke' as const }
   if (node.kind === 'session') {
     return (
       <>
         <Halo color={node.color} r={r} />
         <circle r={r} {...common} />
+        {/* The center dot is the species mark: a session has a core, a hole does not. */}
+        {!node.ghost && <circle r={r * 0.22} fill={node.color} />}
         <circle
           r={r + 9}
           fill="none"
@@ -176,76 +199,76 @@ function NodeGlyph({ node }: { node: GraphNode }) {
     )
   }
   if (node.kind === 'task') {
-    const s = r * 1.62
+    const d = r * 1.3
+    const orbitR = r + 10
+    const orbitC = 2 * Math.PI * orbitR
     return (
       <>
         <Halo color={node.color} r={r} />
-        <rect x={-s / 2} y={-s / 2} width={s} height={s} rx={8} {...common} />
+        <polygon points={`0,${-d} ${d},0 0,${d} ${-d},0`} {...common} />
         {node.state === 'in_progress' && (
-          <polygon points={`${-r * 0.3},${-r * 0.45} ${r * 0.5},0 ${-r * 0.3},${r * 0.45}`} fill="#0d0d11" />
+          <polygon points={`${-r * 0.3},${-r * 0.45} ${r * 0.5},0 ${-r * 0.3},${r * 0.45}`} fill={node.color} />
         )}
-        {node.state === 'blocked' && <rect x={-r * 0.55} y={-r * 0.14} width={r * 1.1} height={r * 0.28} fill="#0d0d11" />}
+        {node.state === 'blocked' && <rect x={-r * 0.55} y={-r * 0.14} width={r * 1.1} height={r * 0.28} fill={node.color} />}
         {node.state === 'done' && (
           <polyline
             points={`${-r * 0.45},0 ${-r * 0.1},${r * 0.35} ${r * 0.5},${-r * 0.4}`}
             fill="none"
-            stroke="#0d0d11"
+            stroke={node.color}
             strokeWidth={4}
             strokeLinecap="round"
             strokeLinejoin="round"
           />
         )}
+        {/* The running task's mover: a 60° arc orbiting the diamond (~4s/rev, CSS) —
+            the same one-motion budget the old pulsing ring spent, in the release
+            contract's shape. */}
         {node.state === 'in_progress' && (
-          <rect
-            x={-s / 2 - 7}
-            y={-s / 2 - 7}
-            width={s + 14}
-            height={s + 14}
-            rx={12}
+          <circle
+            r={orbitR}
             fill="none"
             stroke={node.color}
             strokeWidth={2}
             vectorEffect="non-scaling-stroke"
-            className="ring pulse"
+            strokeDasharray={`${(orbitC / 6).toFixed(2)} ${((orbitC * 5) / 6).toFixed(2)}`}
+            strokeLinecap="round"
+            className="ring orbit"
           />
         )}
       </>
     )
   }
   if (node.kind === 'contract') {
-    const d = r * 1.25
+    const d = r * 1.2
     return (
       <>
         <Halo color={node.color} r={r} />
-        <polygon points={`0,${-d} ${d},0 0,${d} ${-d},0`} {...common} />
-        {node.state === 'implemented' && <circle r={r * 0.24} fill="#0d0d11" />}
-        {node.state === 'changed' && (
-          <polygon points={`0,${-d * 0.42} ${d * 0.42},0 0,${d * 0.42} ${-d * 0.42},0`} fill="#0d0d11" />
-        )}
+        <polygon points={hexPoints(d)} {...common} />
+        {node.state === 'implemented' && <circle r={r * 0.24} fill={node.color} />}
+        {node.state === 'changed' && <polygon points={hexPoints(d * 0.42)} fill={node.color} />}
         {/* A proposal has no ring: contracts never pulse (graph.ts), because a state that
             can hold for a whole settling window is not an event. */}
       </>
     )
   }
-  const w = r * 2.6
-  const h = r * 1.5
+  const w = r * 1.8
   return (
     <>
-      <rect x={-w / 2} y={-h / 2} width={w} height={h} rx={5} {...common} />
-      {node.state === 'held' && <rect x={-r * 0.5} y={-r * 0.18} width={r} height={r * 0.36} fill="#0d0d11" />}
+      <rect x={-w / 2} y={-w / 2} width={w} height={w} rx={3} {...common} />
+      {node.state === 'held' && <rect x={-r * 0.4} y={-r * 0.14} width={r * 0.8} height={r * 0.28} fill={node.color} />}
       {/* A second session is editing under this path's lease (graph.ts coEdited): a
-          dashed second outline, like the stale session ring — shape, not color, and
-          static, because a recorded overlap is a state rather than an event. The card
-          on this node carries the words. */}
+          dashed second outline in the warn amber — shape and color both, and static,
+          because a recorded overlap is a state rather than an event. The card on this
+          node carries the words. */}
       {node.coEdited === true && (
         <rect
           x={-w / 2 - 5}
-          y={-h / 2 - 5}
+          y={-w / 2 - 5}
           width={w + 10}
-          height={h + 10}
-          rx={8}
+          height={w + 10}
+          rx={5}
           fill="none"
-          stroke={node.color}
+          stroke={OVERLAP_COLOR}
           strokeWidth={1.6}
           vectorEffect="non-scaling-stroke"
           strokeDasharray="5 6"
@@ -258,9 +281,9 @@ function NodeGlyph({ node }: { node: GraphNode }) {
 /** The shape vocabulary, drawn once on the empty board so the full one needs no legend. */
 const EMPTY_KEY: { label: string; glyph: ReactElement }[] = [
   { label: 'session', glyph: <circle r={10} /> },
-  { label: 'task', glyph: <rect x={-9} y={-9} width={18} height={18} rx={4} /> },
-  { label: 'contract', glyph: <polygon points="0,-11 11,0 0,11 -11,0" /> },
-  { label: 'leased path', glyph: <rect x={-13} y={-6} width={26} height={12} rx={4} /> },
+  { label: 'task', glyph: <polygon points="0,-11 11,0 0,11 -11,0" /> },
+  { label: 'contract', glyph: <polygon points={hexPoints(11)} /> },
+  { label: 'leased path', glyph: <rect x={-8} y={-8} width={16} height={16} rx={3} /> },
 ]
 
 /**
@@ -905,9 +928,9 @@ export function GraphSurface({
           {/* The words are spans so the rail's container query can drop them whole
               when a drawer squeezes the row — glyphs never clip mid-run. */}
           <span className="key-glyph">●</span> <span className="key-word">person</span>{' '}
-          <span className="key-glyph">■</span> <span className="key-word">task</span>{' '}
-          <span className="key-glyph">◆</span> <span className="key-word">contract</span>{' '}
-          <span className="key-glyph">▭</span> <span className="key-word">file</span>
+          <span className="key-glyph">◆</span> <span className="key-word">task</span>{' '}
+          <span className="key-glyph">⬢</span> <span className="key-word">contract</span>{' '}
+          <span className="key-glyph">▪</span> <span className="key-word">file</span>
           <span className="key-more">key</span>
         </button>
         <div className="pill graph-hint">

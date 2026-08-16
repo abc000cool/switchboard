@@ -10,7 +10,7 @@ import { parseHashParams, readOperatorName, readTurns, type TranscriptTurn } fro
 
 export type { BoardSnapshot, SnapshotFrame }
 
-export const FALLBACK_LANE_COLOR = '#9aa3b4'
+export const FALLBACK_LANE_COLOR = '#8f8f8f'
 
 export function boardKey(): string {
   return parseHashParams(window.location.hash).k

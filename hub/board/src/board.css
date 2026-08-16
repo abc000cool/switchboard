@@ -4,25 +4,30 @@
    app. Nothing under 16px; state is always carried by a shape or a word as well as color,
    so the board survives a bad projector and a colorblind room. */
 
+/* The release identity (web/tokens — the /design port contract): deep-space neutrals,
+   signal green, semantic hues per species. Where the contract and this board's own laws
+   conflict, the board's laws win: the 16px type floor and the ≥5.5:1 quiet-ink contrast
+   are projector invariants, so --ink-3 sits brighter than the contract's #5C5C5C. */
 :root {
-  --bg: #141416;
-  --bg-deep: #0d0d11;
-  --panel: rgba(26, 26, 32, 0.82);
-  --panel-solid: #1a1a20;
-  --border: rgba(255, 255, 255, 0.09);
-  --border-lit: rgba(167, 139, 250, 0.42);
-  --ink: #e9e9ef;
-  --ink-2: #a3a3b4;
-  /* The quiet ink still clears 5.5:1 on --bg. The previous value measured 4.1:1, which
-     reads fine on a laptop panel and disappears on a projector at the back of a room. */
-  --ink-3: #9090a4;
-  --accent: #a78bfa; /* primary: violet, the graph's own color */
-  --accent-2: #7dd3fc; /* secondary: links and live/sync signals */
+  --bg: #0a0a0a;
+  --bg-deep: #050505;
+  --panel: rgba(14, 14, 14, 0.92);
+  --panel-solid: #101010;
+  --border: #1f1f1f;
+  --border-lit: rgba(53, 240, 150, 0.42);
+  --ink: #ededed;
+  --ink-2: #a3a3a3;
+  /* The quiet ink still clears 5.5:1 on --bg. The token contract's #5C5C5C measures
+     ~2.8:1 — fine on a laptop, gone from the back of a room — so the dim role keeps
+     this board's floor instead. */
+  --ink-3: #8f8f8f;
+  --accent: #35f096; /* signal: alive things — live sessions, leases, merges, CTAs */
+  --accent-2: #3dc8f5; /* contracts and async intelligence */
   /* Status colors — always paired with a word or a shape, never color alone. */
-  --calm: #4ade80;
-  --warm: #fbbf24;
-  --alarm: #f87171;
-  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --calm: #35f096;
+  --warm: #f5b83d;
+  --alarm: #ff5c5c;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --blur: saturate(140%) blur(14px);
 }
 
@@ -41,7 +46,7 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--ink);
-  font: 16px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font: 16px/1.4 'Schibsted Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -63,7 +68,7 @@ button {
   height: 100%;
   color: var(--ink-2);
   font-size: 22px;
-  background: radial-gradient(circle at 50% 40%, #1c1c24 0%, var(--bg) 62%);
+  background: radial-gradient(circle at 50% 40%, #121212 0%, var(--bg) 62%);
 }
 
 .board {
@@ -79,7 +84,7 @@ button {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(circle at 50% 42%, rgba(124, 92, 240, 0.1) 0%, rgba(20, 20, 22, 0) 58%),
+    radial-gradient(circle at 50% 42%, rgba(53, 240, 150, 0.05) 0%, rgba(20, 20, 22, 0) 58%),
     var(--bg);
   touch-action: none;
 }
@@ -106,7 +111,7 @@ button {
 
 .edge {
   fill: none;
-  stroke: rgba(180, 180, 205, 0.26);
+  stroke: rgba(163, 163, 163, 0.26);
   stroke-width: 1.6;
   transition: stroke 0.18s ease, opacity 0.18s ease;
 }
@@ -116,27 +121,27 @@ button {
    contract's consumers are the faintest — context you follow deliberately, never
    something that competes with a person's own work at a glance. */
 .edge-claims {
-  stroke: rgba(198, 178, 255, 0.88);
+  stroke: rgba(53, 240, 150, 0.88);
   stroke-width: 2.6;
 }
 
 .edge-depends {
-  stroke: rgba(125, 211, 252, 0.62);
+  stroke: rgba(61, 200, 245, 0.62);
   stroke-width: 2.1;
 }
 
 .edge-holds {
-  stroke: rgba(200, 200, 225, 0.34);
+  stroke: rgba(53, 240, 150, 0.34);
   stroke-width: 1.6;
 }
 
 .edge-defines {
-  stroke: rgba(167, 139, 250, 0.44);
+  stroke: rgba(61, 200, 245, 0.44);
   stroke-width: 1.9;
 }
 
 .edge-consumes {
-  stroke: rgba(167, 139, 250, 0.2);
+  stroke: rgba(61, 200, 245, 0.2);
   stroke-width: 1.4;
   stroke-dasharray: 3 6;
 }
@@ -148,7 +153,7 @@ button {
    alarm red, so the *form* carries it: nothing else is this wide, this dashed, or moving
    this way. */
 .edge-conflict {
-  stroke: #ff6b6b;
+  stroke: #ff5c5c;
   stroke-width: 3.6;
   stroke-dasharray: 14 9;
   stroke-linecap: round;
@@ -210,11 +215,11 @@ button {
 }
 
 .arrow-dep {
-  fill: rgba(125, 211, 252, 0.75);
+  fill: rgba(61, 200, 245, 0.75);
 }
 
 .arrow-contract {
-  fill: rgba(167, 139, 250, 0.7);
+  fill: rgba(61, 200, 245, 0.7);
 }
 
 @keyframes flow {
@@ -266,6 +271,22 @@ button {
   transform-box: fill-box;
   transform-origin: center;
   animation: ringpulse 2.6s ease-in-out infinite;
+}
+
+/* The running task's mover: a 60° arc orbiting the diamond, ~4s per revolution
+   (web/tokens: motion). Same budget as the session ring — one motion per running
+   task, nothing else on the node moves. */
+.node .ring.orbit {
+  opacity: 0.85;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: orbit 4s linear infinite;
+}
+
+@keyframes orbit {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes ringpulse {
@@ -323,7 +344,7 @@ button {
 /* The backdrop is what makes a label survive an edge crossing behind it; the text keeps
    a thin stroke halo as well so it stays readable against the backdrop's own edge. */
 .label-bg {
-  fill: rgba(11, 11, 15, 0.74);
+  fill: rgba(10, 10, 10, 0.74);
   stroke: rgba(255, 255, 255, 0.06);
   stroke-width: 1;
 }
@@ -333,7 +354,7 @@ button {
   font-size: 17px;
   font-weight: 600;
   paint-order: stroke;
-  stroke: rgba(11, 11, 15, 0.8);
+  stroke: rgba(10, 10, 10, 0.8);
   stroke-width: 3px;
   stroke-linejoin: round;
 }
@@ -350,7 +371,7 @@ button {
   font-size: 16px;
   letter-spacing: 0.05em;
   paint-order: stroke;
-  stroke: rgba(11, 11, 15, 0.8);
+  stroke: rgba(10, 10, 10, 0.8);
   stroke-width: 3px;
   stroke-linejoin: round;
 }
@@ -717,7 +738,7 @@ button {
 .toggle.on {
   color: var(--ink);
   border-color: var(--border-lit);
-  background: rgba(167, 139, 250, 0.16);
+  background: rgba(53, 240, 150, 0.16);
 }
 
 .chip {
@@ -737,12 +758,12 @@ button {
 
 .chip.build-passing {
   color: var(--calm);
-  border-color: rgba(74, 222, 128, 0.42);
+  border-color: rgba(53, 240, 150, 0.42);
 }
 
 .chip.build-failing {
   color: var(--alarm);
-  border-color: rgba(248, 113, 113, 0.5);
+  border-color: rgba(255, 92, 92, 0.5);
 }
 
 .chip.build-unknown {
@@ -764,7 +785,7 @@ button {
    rejected token. The rejected state carries a mark as well as a color. */
 .chip.tier-control {
   color: var(--accent-2);
-  border-color: rgba(125, 211, 252, 0.45);
+  border-color: rgba(61, 200, 245, 0.45);
 }
 
 .chip.tier-control b {
@@ -778,7 +799,7 @@ button {
 
 .chip.tier-invalid {
   color: var(--warm);
-  border-color: rgba(251, 191, 36, 0.5);
+  border-color: rgba(245, 184, 61, 0.5);
 }
 
 /* ---- the room line ---- */
@@ -827,7 +848,7 @@ button {
 
 .crew:hover {
   border-color: var(--border-lit);
-  background: rgba(167, 139, 250, 0.14);
+  background: rgba(53, 240, 150, 0.14);
 }
 
 .crew-dot {
@@ -890,8 +911,8 @@ button {
 .roomline-state.bad {
   color: #ffd7d7;
   font-weight: 600;
-  border: 1px solid rgba(248, 113, 113, 0.55);
-  background: rgba(248, 113, 113, 0.16);
+  border: 1px solid rgba(255, 92, 92, 0.55);
+  background: rgba(255, 92, 92, 0.16);
 }
 
 .roomline-mark {
@@ -908,7 +929,7 @@ button {
   text-align: center;
   font-size: 17px;
   font-weight: 600;
-  color: #1a1116;
+  color: #1a1010;
   background: var(--warm);
 }
 
@@ -1026,7 +1047,7 @@ button {
 }
 
 .contract-row:hover {
-  background: rgba(167, 139, 250, 0.1);
+  background: rgba(53, 240, 150, 0.1);
 }
 
 .contract-name {
@@ -1058,12 +1079,12 @@ button {
 
 .lifecycle.agreed {
   color: var(--calm);
-  border-color: rgba(74, 222, 128, 0.4);
+  border-color: rgba(53, 240, 150, 0.4);
 }
 
 .lifecycle.changed {
   color: var(--warm);
-  border-color: rgba(251, 191, 36, 0.4);
+  border-color: rgba(245, 184, 61, 0.4);
 }
 
 .contract-meta {
@@ -1166,17 +1187,17 @@ button {
 
 .sev-btn.block.on {
   color: var(--alarm);
-  border-color: rgba(248, 113, 113, 0.5);
+  border-color: rgba(255, 92, 92, 0.5);
 }
 
 .sev-btn.warn.on {
   color: var(--warm);
-  border-color: rgba(251, 191, 36, 0.5);
+  border-color: rgba(245, 184, 61, 0.5);
 }
 
 .sev-btn.info.on {
   color: var(--accent-2);
-  border-color: rgba(125, 211, 252, 0.45);
+  border-color: rgba(61, 200, 245, 0.45);
 }
 
 /* The ambient lane's own switch: dashed, because what it hides is a dashed lane. */
@@ -1193,7 +1214,7 @@ button {
   margin-left: auto;
   border-radius: 8px;
   border: 1px solid var(--border-lit);
-  background: rgba(167, 139, 250, 0.14);
+  background: rgba(53, 240, 150, 0.14);
   color: var(--ink);
   padding: 4px 10px;
   font-size: 16px;
@@ -1216,7 +1237,7 @@ button {
 .notice-row.block {
   border-left-color: var(--alarm);
   border-left-width: 4px;
-  background: rgba(248, 113, 113, 0.075);
+  background: rgba(255, 92, 92, 0.075);
 }
 
 .notice-row.block .notice-msg {
@@ -1311,7 +1332,7 @@ input[type='text']:focus {
 
 .btn:hover:not(:disabled) {
   border-color: var(--border-lit);
-  background: rgba(167, 139, 250, 0.16);
+  background: rgba(53, 240, 150, 0.16);
 }
 
 /* Dim enough to read as unavailable, not so dim it drops under 4.5:1 on a projector. */
@@ -1322,12 +1343,12 @@ input[type='text']:focus {
 
 .btn.danger {
   color: #ffd7d7;
-  border-color: rgba(248, 113, 113, 0.45);
-  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(255, 92, 92, 0.45);
+  background: rgba(255, 92, 92, 0.14);
 }
 
 .btn.danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.26);
+  background: rgba(255, 92, 92, 0.26);
   border-color: var(--alarm);
 }
 
@@ -1396,7 +1417,7 @@ input[type='text']:focus {
   flex: 0 0 auto;
   padding: 8px 13px;
   border-top: 1px solid var(--border);
-  background: rgba(251, 191, 36, 0.1);
+  background: rgba(245, 184, 61, 0.1);
   color: #ffeec2;
   font-size: 16px;
 }
@@ -1415,7 +1436,7 @@ input[type='text']:focus {
   justify-content: center;
   align-items: flex-start;
   padding-top: 12vh;
-  background: rgba(8, 8, 12, 0.58);
+  background: rgba(8, 8, 8, 0.58);
   backdrop-filter: blur(2px);
 }
 
@@ -1477,7 +1498,7 @@ input[type='text']:focus {
    rather than by colour alone — the same rule every state on this board follows. */
 .palette-row.on {
   border-left-color: var(--accent);
-  background: rgba(167, 139, 250, 0.14);
+  background: rgba(53, 240, 150, 0.14);
 }
 
 .palette-kind {
@@ -1719,15 +1740,15 @@ input[type='text']:focus {
 }
 
 .card-diverge.calm {
-  border-color: rgba(74, 222, 128, 0.36);
+  border-color: rgba(53, 240, 150, 0.36);
 }
 
 .card-diverge.warm {
-  border-color: rgba(251, 191, 36, 0.42);
+  border-color: rgba(245, 184, 61, 0.42);
 }
 
 .card-diverge.alarm {
-  border-color: rgba(248, 113, 113, 0.5);
+  border-color: rgba(255, 92, 92, 0.5);
   color: #ffd7d7;
 }
 
@@ -1770,7 +1791,7 @@ input[type='text']:focus {
   border-radius: 8px;
   padding: 7px 9px;
   font-size: 16px;
-  border: 1px dashed rgba(248, 113, 113, 0.34);
+  border: 1px dashed rgba(255, 92, 92, 0.34);
   color: var(--ink-2);
 }
 
@@ -2066,7 +2087,7 @@ input[type='text']:focus {
    breathes nothing — the ◌/✓ mark and the stated status carry it. */
 .prompt-row {
   border-left: 3px solid var(--accent);
-  background: rgba(167, 139, 250, 0.08);
+  background: rgba(53, 240, 150, 0.08);
   border-radius: 0 8px 8px 0;
   padding: 6px 10px;
   display: flex;
@@ -2079,8 +2100,8 @@ input[type='text']:focus {
 }
 
 .prompt-row.delivered {
-  border-left-color: rgba(167, 139, 250, 0.4);
-  background: rgba(167, 139, 250, 0.04);
+  border-left-color: rgba(53, 240, 150, 0.4);
+  background: rgba(53, 240, 150, 0.04);
 }
 
 .prompt-status {
@@ -2105,7 +2126,7 @@ input[type='text']:focus {
 .prompt-row.local.failed {
   border-left-color: var(--alarm);
   border-left-style: solid;
-  background: rgba(248, 113, 113, 0.1);
+  background: rgba(255, 92, 92, 0.1);
 }
 
 .prompt-row.local.failed .prompt-status {
@@ -2152,7 +2173,7 @@ input[type='text']:focus {
   flex: 0 0 auto;
   padding: 5px 13px;
   font-size: 16px;
-  color: #1a1116;
+  color: #1a1010;
   background: var(--warm);
 }
 
@@ -2234,7 +2255,7 @@ input[type='text']:focus {
   flex: 0 0 auto;
   border-top: 1px solid var(--border);
   border-left: 3px solid var(--warm);
-  background: rgba(251, 191, 36, 0.07);
+  background: rgba(245, 184, 61, 0.07);
   padding: 10px 13px;
   display: flex;
   flex-direction: column;
@@ -2246,7 +2267,7 @@ input[type='text']:focus {
 
 .drawer-resume.cancelling {
   border-left-color: var(--accent);
-  background: rgba(167, 139, 250, 0.08);
+  background: rgba(53, 240, 150, 0.08);
 }
 
 .drawer-resume-head {
@@ -2306,12 +2327,12 @@ input[type='text']:focus {
 .flash-scrim {
   position: absolute;
   inset: 0;
-  background: rgba(8, 8, 11, 0.62);
+  background: rgba(8, 8, 8, 0.62);
   animation: scrimlife 3s ease-out forwards;
 }
 
 .flash-scrim.block {
-  background: radial-gradient(circle at 50% 50%, rgba(60, 12, 16, 0.5) 0%, rgba(8, 8, 11, 0.74) 62%);
+  background: radial-gradient(circle at 50% 50%, rgba(58, 12, 12, 0.5) 0%, rgba(8, 8, 8, 0.74) 62%);
 }
 
 @keyframes scrimlife {
@@ -2344,17 +2365,17 @@ input[type='text']:focus {
 
 .flash.block {
   border-color: var(--alarm);
-  box-shadow: 0 0 90px rgba(248, 113, 113, 0.28), 0 30px 90px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 0 90px rgba(255, 92, 92, 0.28), 0 30px 90px rgba(0, 0, 0, 0.7);
 }
 
 .flash.warn {
   border-color: var(--warm);
-  box-shadow: 0 0 90px rgba(251, 191, 36, 0.24), 0 30px 90px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 0 90px rgba(245, 184, 61, 0.24), 0 30px 90px rgba(0, 0, 0, 0.7);
 }
 
 .flash.info {
   border-color: var(--accent);
-  box-shadow: 0 0 90px rgba(167, 139, 250, 0.26), 0 30px 90px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 0 90px rgba(53, 240, 150, 0.26), 0 30px 90px rgba(0, 0, 0, 0.7);
 }
 
 .flash-kind {

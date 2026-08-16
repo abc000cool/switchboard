@@ -16,11 +16,11 @@ export type EdgeKind = 'claims' | 'depends' | 'holds' | 'defines' | 'consumes' |
 /** A conflict edge is transient: it lives this long after the notice that named the pair. */
 export const CONFLICT_WINDOW_MS = 25_000
 
-export const FALLBACK_COLOR = '#9aa3b4'
-export const CONTRACT_COLOR = '#a78bfa'
-export const PATH_COLOR = '#8892a8'
-export const CONFLICT_COLOR = '#f87171'
-export const TASK_IDLE_COLOR = '#6f7b93'
+export const FALLBACK_COLOR = '#8f8f8f'
+export const CONTRACT_COLOR = '#3dc8f5'
+export const PATH_COLOR = '#8fa8b8'
+export const CONFLICT_COLOR = '#ff5c5c'
+export const TASK_IDLE_COLOR = '#8f8f8f'
 
 export type GraphNode = {
   /** Kind-prefixed and unique across the whole graph; also the layout body key. */

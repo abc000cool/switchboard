@@ -69,7 +69,7 @@ export const REAP_AFTER_MS = LEASE_TTL_MS
 
 // Per-human lane colors (board §24): deterministic from humanId so lanes are stable
 // across restarts. Palette chosen for dark-background contrast.
-const PALETTE = ['#7dd3fc', '#f9a8d4', '#86efac', '#fcd34d', '#c4b5fd', '#fda4af', '#5eead4', '#fdba74']
+const PALETTE = ['#35f096', '#3dc8f5', '#f5b83d', '#a78cf5', '#f58cd0', '#5eead4', '#b8f53d', '#74b8f5']
 
 export function colorFor(humanId: string): string {
   let h = 0
