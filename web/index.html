@@ -309,12 +309,12 @@
         </div>
         <div style="flex:1 1 480px;min-width:280px;padding:22px 26px 28px;box-sizing:border-box">
           <div data-doc-panel="0">
-            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">Quickstart · the one-command demo</h3>
-            <p style="margin:0 0 14px;font-size:14px;line-height:1.7;color:#A3A3A3">One command boots a hub, enrolls two clones of a fixture repo, and puts four overlapping tasks on the board. Nothing touches GitHub and nothing needs credentials.</p>
-            <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:13px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.9;color:#EDEDED;overflow-x:auto"><span style="color:#5C5C5C"># clone, build once, then:</span><br>git clone https://github.com/abc000cool/roster &amp;&amp; cd roster<br>(cd cli &amp;&amp; npm install &amp;&amp; npm run build) &amp;&amp; (cd hub &amp;&amp; npm install)<br><span style="color:#35F096">node scripts/demo.mjs --clones 2</span></div>
+            <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">Quickstart · straight from npm</h3>
+            <p style="margin:0 0 14px;font-size:14px;line-height:1.7;color:#A3A3A3">One command on the machine that hosts the hub, one in each teammate&rsquo;s clone. Nothing to build — the hub bundle has zero runtime dependencies.</p>
+            <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:13px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.9;color:#EDEDED;overflow-x:auto"><span style="color:#5C5C5C"># on the hub machine:</span><br><span style="color:#35F096">npx switchboard-hub start --repo &lt;git-url&gt;</span><br><span style="color:#5C5C5C"># in each teammate's clone of that repo:</span><br>npm install -g switchboard-agent<br>switchboard init --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</div>
             <p style="margin:14px 0;font-size:14px;line-height:1.7;color:#A3A3A3">When the room is live, the board URL prints:</p>
             <div style="background:#0D0D0D;border:1px solid #1F1F1F;padding:13px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.9;color:#A3A3A3;overflow-x:auto">[hub] switchboard-hub listening on :7420<br>[hub] board: <span style="color:#35F096">http://localhost:7420/board#k=TwvvnKnuLkai…</span></div>
-            <p style="margin:14px 0 0;font-size:14px;line-height:1.7;color:#A3A3A3">There is no login on the board. <strong style="color:#EDEDED;font-weight:600">The key rides the URL.</strong> For your own repo: run <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#EDEDED">switchboard-hub start --repo &lt;git-url&gt;</span> on any machine, then <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#EDEDED">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span> in each teammate&rsquo;s clone.</p>
+            <p style="margin:14px 0 0;font-size:14px;line-height:1.7;color:#A3A3A3">There is no login on the board. <strong style="color:#EDEDED;font-weight:600">The key rides the URL.</strong> The join key is in the same banner — <span style="font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#EDEDED">npx switchboard-hub join-key</span> reprints it whenever a new teammate needs one.</p>
           </div>
           <div data-doc-panel="1" hidden>
             <h3 style="margin:0 0 10px;font-size:18px;font-weight:700">How it works</h3>
@@ -364,7 +364,7 @@
           <p style="margin:16px 0 0;font-size:13.5px;line-height:1.65;color:#A3A3A3;text-wrap:pretty">Several people. Several coding agents. One repo. Full speed by default, and a deny needs evidence.</p>
         </div>
         <div style="padding:34px 28px;border-right:1px solid #1A1A1A88;font-family:'JetBrains Mono',monospace;font-size:11px">
-          <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">source</span><a href="https://github.com/abc000cool/roster">github ↗</a></div>
+          <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">install</span><a href="https://www.npmjs.com/package/switchboard-hub">npm ↗</a></div>
           <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">product</span><a href="board">the board ↗</a></div>
           <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1A1A1A88"><span style="color:#5C5C5C">identity</span><a href="tokens">design tokens ↗</a></div>
           <div style="display:flex;justify-content:space-between;padding:8px 0"><span style="color:#5C5C5C">reference</span><a href="#docs">docs ↑</a></div>

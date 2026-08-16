@@ -1,6 +1,6 @@
 {
   "name": "switchboard-hub",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Switchboard coordination hub \u2014 leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
   "license": "MIT",
   "keywords": [
@@ -11,21 +11,14 @@
     "coordination",
     "mcp"
   ],
-  "homepage": "https://github.com/abc000cool/roster#readme",
-  "bugs": {
-    "url": "https://github.com/abc000cool/roster/issues"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/abc000cool/roster.git",
-    "directory": "hub"
-  },
+  "homepage": "https://www.switchboardhq.us",
   "type": "module",
   "bin": {
     "switchboard-hub": "dist/switchboard-hub.mjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "README.md"
   ],
   "scripts": {
     "dev": "tsx src/index.ts start",
