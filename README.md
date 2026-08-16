@@ -103,8 +103,9 @@ projector laptop is not doing work between events.
 
 ## See it in one command
 
-No repo of your own required. This builds a fixture repo on a local bare origin,
-starts the hub, initialises N clones, and puts four overlapping tasks on the board:
+No repo of your own required (Node >= 22.13 — the hub's durable state is SQLite via
+`node:sqlite`). This builds a fixture repo on a local bare origin, starts the hub,
+initialises N clones, and puts four overlapping tasks on the board:
 
 ```bash
 git clone https://github.com/abc000cool/roster && cd roster
@@ -181,7 +182,9 @@ It refuses to start if it cannot clone the repo or establish `switchboard/live`,
 then prints the board URL on localhost **and on every LAN address**, the resolved
 build gate, and the exact `switchboard init` line teammates should use. Use the
 LAN one — the hub URL gets committed, so `localhost` there is a broken install for
-everyone else.
+everyone else. A team that is not on one network sets `--public-url` (a Tailscale
+MagicDNS name, a reverse proxy) and the printed URLs state that base instead —
+the runbook is `docs/OPERATIONS.md` → **Remote teams**.
 
 **Once per repo** — install the hooks and commit them:
 
@@ -301,7 +304,7 @@ browser: `hub/test/board.test.ts` renders the real component tree through
 | `docs/OPERATIONS.md` | Runbook: configuration, latency budget, degradation tiers, operator controls, troubleshooting |
 | `docs/DEMO.md` | The demo-day script: setup, four beats, and the failure playbook |
 | `docs/SAAS_UPGRADE.md` | The ordered path from this demo-day system to a hosted, multi-tenant product |
-| `web/` | Static landing page (Vercel-deployable) |
+| `web/` | The release site: the scroll story, the live board demo (`/board`), and the design-token port contract (`/tokens`). Static, Vercel-deployed from main |
 
 ## Security model, stated honestly
 
@@ -318,15 +321,17 @@ browser: `hub/test/board.test.ts` renders the real component tree through
   as a network error does, so an unenrolled clone is ungated and invisible rather
   than broken. The full contract, including what this closed and what it does not,
   is `docs/AUTH.md`.
-- Because `.mcp.json` is committed it cannot carry a per-clone token, so MCP
-  callers identify themselves with a `sessionId` **and** a `sessionKey` when no
-  token is present. The id is a name (peers can read it); the key is derived from
-  the clone's machine token and the session's registration epoch, is stated only in
-  that session's own SessionStart context and only to the clone that presented the
-  token, and stops working when the session ends. Reading a session id therefore
-  takes nothing. What the key cannot defend against is a reader of the agent's own
-  context — it is a LAN-trust binding, with the hardening path in
-  `docs/SAAS_UPGRADE.md`.
+- **MCP presents the same clone token, as an `Authorization` header.** The
+  committed `.mcp.json` carries no secret — its header is a
+  `${SWITCHBOARD_CLONE_TOKEN:-}` template, and `switchboard join` writes the real
+  value into gitignored `.claude/settings.local.json`, so even the first session
+  in a fresh clone is strongly bound. A clone that has not joined falls back to
+  the `sessionId` **and** `sessionKey` pair each tool accepts: the id is a name
+  (peers can read it); the key is derived from the clone's token and the
+  session's registration epoch, is stated only in that session's own SessionStart
+  context, and stops working when the session ends. What the key cannot defend
+  against is a reader of the agent's own context — possession is proven at
+  SessionStart, with the per-user hardening path in `docs/SAAS_UPGRADE.md` §3.
 - The hub pushes only `switchboard/*` branches. `main` merges stay human.
 - Enforcement is honest about its limits: it degrades (never silently), and the
   spec's Part VIII lists what is deliberately unmeasured or unbuilt.
