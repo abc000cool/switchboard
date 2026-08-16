@@ -1,7 +1,7 @@
 {
   "name": "switchboard-agent",
   "version": "2.0.0",
-  "description": "Switchboard agent-side CLI — installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
+  "description": "Switchboard agent-side CLI \u2014 installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
   "keywords": [
     "switchboard",
     "coding-agents",
@@ -35,9 +35,9 @@
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "devDependencies": {
-    "@types/node": "^26.1.2",
+    "@types/node": "^26.2.0",
     "esbuild": "^0.28.1",
-    "tsx": "^4.20.7",
+    "tsx": "^4.23.11",
     "typescript": "^7.0.2"
   },
   "engines": {
