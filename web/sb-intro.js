@@ -490,7 +490,7 @@
       const winW = Math.min(this._narrow ? vw * .92 : 640, vw * .92, Math.round(vh * .82 * vw / (vh + 90)));
       const win = this._win = this._el('div', `position:absolute;left:0;top:50%;width:${winW}px;background:#0D0D0D;border:1px solid #2a2a2a;box-shadow:0 40px 110px rgba(0,0,0,.7);z-index:3;will-change:transform`);
       const chrome = this._winChrome = this._el('div', `display:flex;align-items:center;gap:6px;padding:8px 11px;border-bottom:1px solid ${LN}`,
-        `<span style="width:8px;height:8px;border-radius:50%;background:#FF5F57"></span><span style="width:8px;height:8px;border-radius:50%;background:#FEBC2E"></span><span style="width:8px;height:8px;border-radius:50%;background:#28C840"></span><span data-url style="flex:1;margin:0 8px;padding:3px 10px;background:#0A0A0A;border:1px solid #1c1c1c;border-radius:3px;font-family:${MONO};font-size:9px;color:${DIM};text-align:center">staging.switchboard.dev · old build</span>`);
+        `<span style="width:8px;height:8px;border-radius:50%;background:#FF5F57"></span><span style="width:8px;height:8px;border-radius:50%;background:#FEBC2E"></span><span style="width:8px;height:8px;border-radius:50%;background:#28C840"></span><span data-url style="flex:1;margin:0 8px;padding:3px 10px;background:#0A0A0A;border:1px solid #1c1c1c;border-radius:3px;font-family:${MONO};font-size:9px;color:${DIM};text-align:center">staging.switchboardhq.us · old build</span>`);
       win.appendChild(chrome);
       const zs = this._zs = winW / vw;
       const body = this._winBody = this._el('div', `position:relative;height:${Math.round((vh + 90) * zs)}px;overflow:hidden`);
@@ -526,7 +526,7 @@
       await this._sleep(240); if (!this._ok(g)) return;
       /* boring page dies */
       A(this._boring, [{ opacity: 1, filter: 'none' }, { opacity: 0, filter: 'saturate(0) brightness(1.6)' }], { duration: 380, easing: 'ease-in', fill: 'both' });
-      if (url) { url.innerHTML = `<span style="color:${G}">●</span> switchboard.dev · <span style="color:${G}">deploy a41f0c2 live</span>`; url.style.borderColor = 'rgba(53,240,150,.4)'; }
+      if (url) { url.innerHTML = `<span style="color:${G}">●</span> switchboardhq.us · <span style="color:${G}">deploy a41f0c2 live</span>`; url.style.borderColor = 'rgba(53,240,150,.4)'; }
       await this._sleep(360); if (!this._ok(g)) return;
       /* build the REAL final hero now (hidden beneath the world), then show an exact scaled clone
          of it inside the window: the zoom maps the clone 1:1 onto the final — no cut, no fade */
