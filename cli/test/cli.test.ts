@@ -5198,7 +5198,18 @@ describe('a stop that pulls says nothing about divergence', () => {
       writeFileSync(path.join(peer, 'theirs.ts'), 'export const t = 1\n')
       gitOut(peer, 'add', '-A')
       gitOut(peer, 'commit', '--no-verify', '-m', 'work from another checkout')
-      gitOut(peer, 'push', 'origin', branch)
+      // The stops above spawned detached bg-syncs that push this same branch. A
+      // straggler landing between this peer's clone and its push rejects the push
+      // as non-fast-forward (seen on a slow CI runner; bg-sync's pidfile cannot be
+      // waited on — it is written by the child, so a just-spawned one is invisible).
+      // Rebasing onto whatever landed and retrying preserves exactly what this test
+      // needs: origin ends up holding a commit the main clone has not fetched.
+      for (let attempt = 0; ; attempt++) {
+        const push = sh(peer, 'git', ['push', 'origin', branch])
+        if (push.status === 0) break
+        assert.ok(attempt < 3, `the peer push kept losing to bg-sync: ${push.stderr}`)
+        gitOut(peer, 'pull', '--rebase', 'origin', branch)
+      }
     } finally {
       rmSync(peer, { recursive: true, force: true })
     }
