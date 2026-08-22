@@ -9,7 +9,13 @@ import http from 'node:http'
 
 import { PROTOCOL_VERSION } from './wire.ts'
 
-export const HUB_TIMEOUT_MS = 2500
+// 2500ms is the product deadline: a hook sits on the agent's critical path, so a
+// slow hub must degrade to the offline tiers, not stall the turn. The env knob
+// exists for environments where the *machine* is the slow part — CI runners under
+// load blow a 2.5s budget on a localhost roundtrip and turn fail-open into test
+// flakes. It widens the deadline; the fail-open contract is unchanged.
+const envHubTimeout = Number(process.env.SWITCHBOARD_HUB_TIMEOUT_MS ?? '')
+export const HUB_TIMEOUT_MS = Number.isFinite(envHubTimeout) && envHubTimeout > 0 ? envHubTimeout : 2500
 
 /**
  * The hub's answer to a legacy `machineToken` presented as a bearer credential:

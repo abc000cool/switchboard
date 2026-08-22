@@ -229,7 +229,8 @@ function gitUserName(root) {
 
 // src/hub.ts
 import http from "node:http";
-var HUB_TIMEOUT_MS = 2500;
+var envHubTimeout = Number(process.env.SWITCHBOARD_HUB_TIMEOUT_MS ?? "");
+var HUB_TIMEOUT_MS = Number.isFinite(envHubTimeout) && envHubTimeout > 0 ? envHubTimeout : 2500;
 var CLONE_TOKEN_HEADER = "X-Switchboard-Clone-Token";
 var CLONE_ID_HEADER = "X-Switchboard-Clone-Id";
 function headers(token) {

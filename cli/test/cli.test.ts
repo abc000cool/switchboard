@@ -3,6 +3,15 @@
 // an in-test mock hub — no real hub, no model, no network beyond loopback.
 
 import assert from 'node:assert/strict'
+
+// On CI, widen the hooks' internal hub deadline before any child spawns (runHook
+// children inherit process.env). A loaded shared runner can stall a localhost
+// roundtrip past the 2.5s product deadline, at which point the hook CORRECTLY
+// fails open — and every stdout-shape assertion that expected hub context fails
+// with it (observed once on a Dependabot branch: the stop-hook divergence tests).
+// PRE_TOOL_HUB_TIMEOUT_MS is untouched: the pre-tool 'hang' test needs a bounded
+// deadline, and the pre-tool assertions have not flaked.
+if (process.env.CI) process.env.SWITCHBOARD_HUB_TIMEOUT_MS ??= '15000'
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -214,9 +223,14 @@ function startMockHub(responses: Map<string, unknown>): Promise<{
 }
 
 async function waitFor(cond: () => boolean, timeoutMs = 8_000): Promise<void> {
+  // Budgets document intent against a healthy machine; a loaded CI runner is not
+  // one. waitFor returns the moment the condition holds, so the CI floor costs
+  // nothing on green — it only stops runner stalls from reading as failures
+  // (observed: a condition met locally in 125ms blowing 8s on a shared runner).
+  const budget = process.env.CI ? Math.max(timeoutMs, 30_000) : timeoutMs
   const start = Date.now()
   while (!cond()) {
-    assert.ok(Date.now() - start < timeoutMs, 'condition not reached in time')
+    assert.ok(Date.now() - start < budget, 'condition not reached in time')
     await new Promise((r) => setTimeout(r, 25))
   }
 }
