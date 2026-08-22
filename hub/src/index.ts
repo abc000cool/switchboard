@@ -43,6 +43,7 @@ import { providerLabel, verifyProvider } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createSessionIdentity } from './identity.ts'
 import { createBoardRoutes, sanitizeRepo } from './http/board.ts'
+import { demoCommand } from './demo.ts'
 import { createCloneGate } from './http/clone-gate.ts'
 import { createCloneRegistry, createEnrolLimiter, handleEnrol, JOIN_KEY_FILE } from './clones.ts'
 import { upgradeLegacyClone } from './upgrade.ts'
@@ -788,10 +789,18 @@ if (cmd === 'start') {
   process.exit(operatorCommand(process.argv.slice(3)))
 } else if (cmd === 'join-key') {
   process.exit(joinKeyCommand(process.argv.slice(3)))
+} else if (cmd === 'demo') {
+  demoCommand(process.argv.slice(3), selfInvocation())
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error('[hub] demo failed:', err)
+      process.exit(1)
+    })
 } else {
   const self = selfInvocation()
   console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`)
   console.log(`       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
   console.log(`       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`)
+  console.log(`       ${self} demo [--clones 2] [--dir <dir>] [--port 7420] [--stop]`)
   process.exit(cmd ? 1 : 0)
 }

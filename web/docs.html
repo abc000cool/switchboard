@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Switchboard · the manual</title>
+<meta name="description" content="Running a Switchboard hub, enrolling clones, the lease escalation ladder, the board's two tiers, the build gate, and taking a team beyond the LAN.">
+<link rel="canonical" href="https://www.switchboardhq.us/docs">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0A0A'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2335F096' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2335F096'/%3E%3Cg stroke='%2335F096' stroke-width='3'%3E%3Cline x1='43' y1='21' x2='49' y2='15'/%3E%3Cline x1='21' y1='43' x2='15' y2='49'/%3E%3Cline x1='43' y1='43' x2='49' y2='49'/%3E%3C/g%3E%3Cg fill='%2335F096'%3E%3Ccircle cx='51' cy='13' r='3.4'/%3E%3Ccircle cx='13' cy='51' r='3.4'/%3E%3Ccircle cx='51' cy='51' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:ital,wght@0,400..900;1,400..900&family=JetBrains+Mono:ital,wght@0,400..800;1,400..800&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; padding: 0; background: #0A0A0A; }
+  body { font-family: "Schibsted Grotesk", system-ui, sans-serif; color: #EDEDED; -webkit-font-smoothing: antialiased; }
+  a { color: #35F096; text-decoration: none; }
+  a:hover { color: #8CF7C4; }
+  ::selection { background: rgba(53,240,150,.25); }
+  h2 { margin: 52px 0 8px; font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
+  h3 { margin: 28px 0 8px; font-size: 15.5px; font-weight: 700; }
+  p, li { font-size: 14.5px; line-height: 1.7; color: #A3A3A3; text-wrap: pretty; }
+  p strong, li strong { color: #EDEDED; font-weight: 600; }
+  .kicker { margin: 0 0 16px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #5C5C5C; }
+  .code { background: #0D0D0D; border: 1px solid #1F1F1F; border-radius: 6px; padding: 13px 16px; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.9; color: #EDEDED; overflow-x: auto; margin: 14px 0; }
+  .code .c { color: #5C5C5C; }
+  .code .g { color: #35F096; }
+  code { font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #EDEDED; }
+  .frow { display: grid; grid-template-columns: 210px 1fr; gap: 14px; padding: 11px 16px; border-bottom: 1px solid rgba(31,31,31,.5); align-items: baseline; }
+  .frow .n { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #35F096; overflow-wrap: anywhere; }
+  .frow .d { font-size: 13px; line-height: 1.6; color: #A3A3A3; }
+  .frow .d code { font-size: 11.5px; }
+  .tbl { border: 1px solid #1F1F1F; border-radius: 8px; background: #101010; margin: 14px 0; overflow: hidden; }
+  .note { border: 1px solid #1F1F1F; border-left: 3px solid #F5B83D; border-radius: 6px; background: #101010; padding: 12px 16px; margin: 14px 0; font-size: 13.5px; line-height: 1.65; color: #A3A3A3; }
+  @media (max-width: 640px) { .frow { grid-template-columns: 1fr; gap: 4px; padding: 10px 14px; } }
+</style>
+</head>
+<body>
+<div style="max-width:860px;margin:0 auto;padding:34px clamp(16px,4vw,40px) 90px">
+  <header style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding-bottom:22px;border-bottom:1px solid #1F1F1F">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
+    <span style="font-weight:800;font-size:13px;letter-spacing:.15em">SWITCHBOARD</span>
+    <span style="font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C">/docs · the manual</span>
+    <span style="flex:1"></span>
+    <nav style="display:flex;gap:16px;font-family:'JetBrains Mono',monospace;font-size:11px"><a href="/">site</a><a href="board">board</a><a href="tokens">design</a></nav>
+  </header>
+
+  <p style="margin:22px 0 0;max-width:70ch">Everything you need to run Switchboard for a real team: the hub, enrolment, the lease ladder, the board's two tiers, the build gate, and taking it beyond the LAN. Two packages, both on npm — <a href="https://www.npmjs.com/package/switchboard-hub">switchboard-hub</a> runs on one machine, <a href="https://www.npmjs.com/package/switchboard-agent">switchboard-agent</a> rides in every clone. Node ≥ 22.13 for the hub.</p>
+
+  <h2 id="demo">See it first</h2>
+  <p class="kicker">a complete room in a temp directory · nothing touches your repos</p>
+  <div class="code"><span class="g">npx switchboard-hub demo</span><br><span class="c"># fixture repo + hub + two enrolled clones + four overlapping tasks; the board link prints.</span><br><span class="c"># start a coding agent in each clone, ask both to edit the same file, watch the denial.</span><br>npx switchboard-hub demo --stop</div>
+
+  <h2 id="hub">Running the hub</h2>
+  <p class="kicker">one process, one machine, plain http on :7420</p>
+  <div class="code"><span class="g">npx switchboard-hub start --repo &lt;git-url-or-path&gt; --build "npm run build" --test "npm test"</span></div>
+  <p>The startup banner prints the board link, the join line for teammates, and the resolved lease mode, build gate and model provider. The flags that matter:</p>
+  <div class="tbl">
+    <div class="frow"><span class="n">--repo</span><span class="d">Required. Git remote <strong>or local path</strong> of the repo the hub coordinates.</span></div>
+    <div class="frow"><span class="n">--base</span><span class="d">Branch the shared live branch is created from. Default <code>main</code>.</span></div>
+    <div class="frow"><span class="n">--port</span><span class="d">HTTP port for hooks, MCP, board and ops. Default <code>7420</code>.</span></div>
+    <div class="frow"><span class="n">--build · --test</span><span class="d">Build-gate commands run in the hub's clone at every sync. <strong>Both default to none, which is a hub with no gate</strong> — merges still land, but nothing checks the merged tree, and the board's build status reads <code>unknown</code> instead of <code>passing</code>.</span></div>
+    <div class="frow"><span class="n">--leases</span><span class="d"><code>advisory</code> (default) or <code>strict</code> — the escalation ladder, below. Only the literal value <code>strict</code> opts in; anything else resolves to advisory, and the banner states the resolved mode.</span></div>
+    <div class="frow"><span class="n">--data-dir</span><span class="d">Event log, board key, and the hub-side clone. Default <code>~/.switchboard-hub/&lt;repoKey&gt;</code>.</span></div>
+    <div class="frow"><span class="n">--public-url</span><span class="d">The base teammates actually reach the hub at — a Tailscale name, a reverse proxy. Changes what the banner <strong>prints</strong>; nothing about binding or routing changes.</span></div>
+  </div>
+  <p>Flags outrank environment variables (<code>SWITCHBOARD_REPO</code>, <code>SWITCHBOARD_PORT</code>, <code>SWITCHBOARD_LEASES</code>, <code>SWITCHBOARD_PUBLIC_URL</code>, …).</p>
+
+  <h2 id="enrol">Enrolling clones</h2>
+  <p class="kicker">the hook surface is closed · unenrolled = ungated + invisible, never blocked</p>
+  <div class="code"><span class="c"># once, at the repo root (writes the committed hook config + bundle):</span><br>npm install -g switchboard-agent<br><span class="g">switchboard init --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span><br><span class="c"># every teammate afterwards, in their own clone:</span><br><span class="g">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span></div>
+  <p>The join key comes from the hub's banner, or <code>npx switchboard-hub join-key</code> on the hub machine. <code>join</code> exchanges it for this clone's <strong>own token</strong>, stored locally and never committed; every hook request afterwards authenticates with it. <code>switchboard status</code> says whether the clone you are standing in is enrolled; <code>switchboard uninstall</code> removes everything init added.</p>
+  <p>When the hub is unreachable, the hooks <strong>fail open</strong> through two local tiers: a cached lease snapshot answers first, then a pre-commit guard backstops it. An agent is never stalled by a dead hub — it just loses the room's knowledge until the hub is back.</p>
+
+  <h2 id="ladder">The lease escalation ladder</h2>
+  <p class="kicker">full speed by default · a deny needs evidence</p>
+  <p>Editing a file takes a lease implicitly. What a <em>collision</em> means depends on the mode:</p>
+  <p><strong>advisory</strong> (default) — a cross-clone edit to a held path is <strong>allowed</strong>: it lands on the editor's own session branch, the overlap is recorded on the holder's lease, both parties get the facts once in one line, and the pair is adjudicated live. A denial then needs recorded evidence: an <code>incompatible</code> verdict on that exact pair, or a real merge conflict on the path within the last 30 minutes. A <code>co_located</code> verdict blocks nothing, ever. Every refusal states its evidence and names free files or open tasks instead.</p>
+  <p><strong>strict</strong> — every cross-clone edit to a held path is denied pre-emptively with the facts, whether or not evidence exists. This is the conservative mode for repos where any overlap is unacceptable.</p>
+
+  <h2 id="board">The board</h2>
+  <p class="kicker">no login · the key rides the url · two tiers</p>
+  <p>The board is a live map of sessions, tasks, contracts and held paths at <code>http://&lt;hub&gt;:7420/board#k=&lt;board-key&gt;</code>, streamed over SSE. Two links, two tiers:</p>
+  <p><strong>View</strong> — the board key alone. Read-only, no transcripts. Safe on a projector or a screenshare.</p>
+  <p><strong>Control</strong> — a per-human operator token appended as <code>&amp;op=&lt;token&gt;</code>. Adds the session drawer, the live conversation, the prompt composer, force-release, cancel and revert — the board can watch any agent's conversation and type prompts into it across machines. Mint one per person with <code>npx switchboard-hub operator add &lt;name&gt;</code>; the hub stores only a hash. Keep control links off the screen.</p>
+
+  <h2 id="sync">The live branch and the build gate</h2>
+  <p class="kicker">green by construction — when a gate is configured</p>
+  <p>Sessions micro-commit to their own <code>switchboard/*</code> branches as they work. When a task boundary is reached, the hub squash-merges the session branch onto <code>switchboard/live</code> — behind your <code>--build</code> and <code>--test</code> commands, so a red tree never advances the shared branch. The merge is attributed: session, task, and title ride the commit message.</p>
+  <p>A session that dies mid-task does not strand its work: after a short grace, the <strong>reaper</strong> lands pushed work through the same gate, unattended. A successor session registering in the same clone inherits the branch instead.</p>
+
+  <h2 id="contracts">Tasks and contracts</h2>
+  <p class="kicker">silence is consent</p>
+  <p>Tasks live on the board and over MCP — agents claim, work, and release them (<code>switchboard task</code> manages them from the shell). Contracts are cross-session interface agreements with a settling window: a proposal that draws no objection settles, and a change whose only effect is added <em>optional</em> members settles immediately with one notice to consumers. Consumers of a changed contract are notified once, at a turn boundary, not mid-edit.</p>
+
+  <h2 id="model">The model provider</h2>
+  <p class="kicker">optional · the slow path only</p>
+  <p>Live adjudication of overlapping work uses a model when a key is configured and a deterministic fallback when not — the hub works either way, it is just less discriminating about which overlaps matter without one.</p>
+  <div class="code"><span class="g">export ANTHROPIC_API_KEY=sk-ant-...</span><br><span class="c"># or point at an env file: SWITCHBOARD_ENV_FILE=/path/to/env</span><br>npx switchboard-hub start --repo &lt;...&gt;</div>
+  <p>The banner states which provider resolved. <code>GET /healthz</code> carries <code>model: {provider, keyOk}</code> — configured and <em>working</em> are different facts, and the hub verifies the key at boot rather than assuming it.</p>
+
+  <h2 id="remote">Beyond the LAN</h2>
+  <p class="kicker">the transport is what keeps the key private</p>
+  <p>The hub speaks plain HTTP and is designed for a LAN or tailnet. For a remote team:</p>
+  <p><strong>Tailscale</strong> (recommended) — put the hub machine on the tailnet and pass its MagicDNS name as <code>--public-url</code>. WireGuard encryption is what makes the key-in-URL posture hold off-LAN, and nothing else changes.</p>
+  <p><strong>A TLS reverse proxy</strong> — front the hub with Caddy or similar, terminate HTTPS there, and keep SSE unbuffered (Caddy: <code>flush_interval -1</code>). Either way: <strong>never expose the bare port to the internet.</strong></p>
+
+  <h2 id="healthz">Health</h2>
+  <p class="kicker">GET /healthz · the one unauthenticated route</p>
+  <p>Clone and live-branch readiness, session count, lease mode, build gate, reap tallies since boot (<code>{landed, held, nothing, unfinished}</code> — "checked and found nothing" and "never ran" read differently on purpose), and fast-path latency percentiles. It never shells out to git, so it is safe to poll. Everything else — hooks, tasks, MCP — requires the per-clone token.</p>
+
+  <h2 id="help">Getting help</h2>
+  <p>Bugs, questions, ideas: <a href="https://github.com/abc000cool/switchboard-feedback/issues">the feedback tracker</a>. Useful in a bug report: package versions, <code>node -v</code>, what you ran, what you expected, the tail of the hub log and <code>/healthz</code> — neither contains secrets.</p>
+
+  <footer style="margin-top:70px;padding-top:20px;border-top:1px solid #1F1F1F;display:flex;gap:18px;flex-wrap:wrap;font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C">
+    <a href="/">site</a><a href="board">the board</a><a href="tokens">design tokens</a><a href="https://www.npmjs.com/package/switchboard-hub">npm</a><a href="https://github.com/abc000cool/switchboard-feedback/issues">feedback</a>
+    <span style="flex:1"></span><span>MIT · Switchboard contributors</span>
+  </footer>
+</div>
+</body>
+</html>

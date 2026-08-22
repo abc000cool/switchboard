@@ -1,6 +1,6 @@
 {
   "name": "switchboard-hub",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Switchboard coordination hub \u2014 leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
   "license": "MIT",
   "keywords": [
@@ -12,6 +12,9 @@
     "mcp"
   ],
   "homepage": "https://www.switchboardhq.us",
+  "bugs": {
+    "url": "https://github.com/abc000cool/switchboard-feedback/issues"
+  },
   "type": "module",
   "bin": {
     "switchboard-hub": "dist/switchboard-hub.mjs"

@@ -13,6 +13,18 @@ installs the hooks in each teammate's clone.
 
 Site, demo and full docs: **https://www.switchboardhq.us**
 
+## See it first
+
+```bash
+npx switchboard-hub demo
+```
+
+One command stands up a complete room in a temp directory: a fixture repo on a
+local bare origin, the hub, two enrolled clones, and four overlapping tasks on
+a live board — the link prints when it is ready. Start a coding agent in each
+clone and ask both to edit the same file to watch a denial happen. Nothing
+touches your real repos; `npx switchboard-hub demo --stop` tears it down.
+
 ## Quickstart
 
 ```bash
