@@ -363,7 +363,7 @@ export async function performSync(
       at,
     )
     store.mutate('session.health', { sessionId, state: 'erroring', lastError: gate.output.slice(-300) }, at)
-    store.mutate('build.status', { status: 'failing' }, at)
+    store.mutate('build.status', { status: 'failing', source: 'gate' }, at)
     store.mutate(
       'activity.add',
       {
@@ -482,7 +482,7 @@ export async function performSync(
   // a check that ran and said no. It also clears a stale 'failing' left by a Bash exit
   // code, which described a tree the merge has now replaced.
   const verified = gate.commandsRun > 0
-  store.mutate('build.status', { status: verified ? 'passing' : 'unknown' }, at)
+  store.mutate('build.status', { status: verified ? 'passing' : 'unknown', source: 'gate' }, at)
   if (!verified) {
     store.mutate(
       'activity.add',

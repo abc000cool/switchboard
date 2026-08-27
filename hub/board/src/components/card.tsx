@@ -24,7 +24,7 @@ import {
   postAction,
   postOps,
   truncate,
-  useServerNow,
+  useServerNowUnlessFrozen,
   type BoardSnapshot,
 } from '../model.ts'
 import { CONTROL_HINT, type OperatorTier } from '../session.ts'
@@ -547,6 +547,7 @@ export function FloatingCard({
   node,
   snapshot,
   clockOffset,
+  frozenNow,
   sx,
   sy,
   sr,
@@ -563,6 +564,8 @@ export function FloatingCard({
    * here means one open card re-renders, not the graph behind it.
    */
   clockOffset: number
+  /** In replay this is the frozen instant, and the clock above does not tick at all. */
+  frozenNow: number | null
   /** Node centre in screen pixels. */
   sx: number
   sy: number
@@ -575,7 +578,7 @@ export function FloatingCard({
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const [size, setSize] = useState({ w: 340, h: 220 })
-  const nowSrv = useServerNow(clockOffset)
+  const nowSrv = useServerNowUnlessFrozen(clockOffset, frozenNow)
 
   useLayoutEffect(() => {
     const el = ref.current

@@ -141,6 +141,9 @@ test('1. session-start registers A and B; the seed context carries board state; 
     // The lease mode is stated for the same reason the gate is: whether overlaps are
     // denied pre-emptively or on evidence is invisible until the first collision.
     leases: 'advisory',
+    conductor: 'off',
+    replay: false,
+    webhook: { configured: false, delivered: 0, failed: 0 },
   })
 })
 

@@ -189,7 +189,7 @@ function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | n
  * unreachable hub. Neither ever blocks anything — the difference is only what
  * the session is told.
  */
-async function hubCallRaw<T>(args: {
+export async function hubCallRaw<T>(args: {
   root: string
   hubUrl: string
   endpoint: string
@@ -210,7 +210,7 @@ async function hubCallRaw<T>(args: {
 }
 
 /** hubCallRaw collapsed to the old hubPost contract: null for any non-2xx or failure. */
-async function hubCall<T>(args: {
+export async function hubCall<T>(args: {
   root: string
   hubUrl: string
   endpoint: string
@@ -223,7 +223,7 @@ async function hubCall<T>(args: {
   return reply.body
 }
 
-function hookCommon(sessionId: string, local: LocalState | null, now: number) {
+export function hookCommon(sessionId: string, local: LocalState | null, now: number) {
   return {
     sessionId,
     cloneId: local?.cloneId ?? 'unknown',
@@ -232,7 +232,7 @@ function hookCommon(sessionId: string, local: LocalState | null, now: number) {
   }
 }
 
-function spawnDetachedHook(root: string, args: string[]): number | null {
+export function spawnDetachedHook(root: string, args: string[]): number | null {
   const hookPath = path.join(root, '.switchboard', 'hook.mjs')
   if (!existsSync(hookPath)) return null
   try {
@@ -249,7 +249,7 @@ function spawnDetachedHook(root: string, args: string[]): number | null {
   }
 }
 
-function readPid(file: string): number | null {
+export function readPid(file: string): number | null {
   try {
     const n = Number(readFileSync(file, 'utf8').trim())
     return Number.isInteger(n) && n > 0 ? n : null
@@ -258,7 +258,7 @@ function readPid(file: string): number | null {
   }
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
     return true
@@ -383,7 +383,7 @@ async function modeUserPromptSubmit(input: HookStdin): Promise<void> {
  * partially-written file must not leave the clone without the machine token the
  * MCP fallback URL and the transcript POSTs key on.
  */
-function ensureLocal(root: string, sessionId: string): LocalState {
+export function ensureLocal(root: string, sessionId: string): LocalState {
   const local: LocalState = { ...(readLocal(root) ?? {}) } as LocalState
   if (typeof local.cloneId !== 'string' || local.cloneId.length === 0) local.cloneId = randomUUID()
   if (typeof local.machineToken !== 'string' || local.machineToken.length === 0) {
@@ -394,7 +394,7 @@ function ensureLocal(root: string, sessionId: string): LocalState {
   return local
 }
 
-function ensureWorkBranch(root: string, config: SwitchboardConfig, sessionId: string): string {
+export function ensureWorkBranch(root: string, config: SwitchboardConfig, sessionId: string): string {
   const branch = currentBranch(root)
   if (branch === null) return 'unknown'
   // 'HEAD' is rev-parse's spelling of a detached HEAD (a checked-out tag or
@@ -649,7 +649,7 @@ function microCommit(
 }
 
 /** All paths a sweep commit touched: staged names plus the from-side of renames. */
-function sweptPaths(files: string[], renames: { from: string; to: string }[]): string[] {
+export function sweptPaths(files: string[], renames: { from: string; to: string }[]): string[] {
   const paths = [...files]
   for (const r of renames) {
     if (!paths.includes(r.from)) paths.push(r.from)
@@ -665,7 +665,7 @@ function sweptPaths(files: string[], renames: { from: string; to: string }[]): s
  * and the working tree is clean again for safe-point pulls. A clean status is
  * the fast exit: no further git work.
  */
-function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
+export function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
   // This probe looks redundant against the emptiness check below, and is not: most Bash
   // calls an agent makes change no files, and that case exits here having forked git once.
   // Reaching the same conclusion through `add -A` + stagedSummary costs two forks, so
@@ -1237,4 +1237,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch(() => process.exit(0))
+// This module is the hook bundle's ENTRYPOINT: the dispatch above runs at
+// evaluation, and dist/hook.mjs is only ever invoked as `node hook.mjs <mode>`.
+// `switchboard watch` (watch.ts) imports the exported functions the modes are
+// built from, and an importer must not trigger the dispatch — under the CLI's
+// argv the switch would answer 'watch' by exiting the whole process. The
+// importer states itself through this global before the import happens; a
+// global rather than an env var, because spawnDetachedHook hands
+// {...process.env} to every child and the daemons those spawns start (heartbeat,
+// bg-sync) must still dispatch normally.
+if (!('__switchboardHookmainAsLibrary' in globalThis)) main().catch(() => process.exit(0))

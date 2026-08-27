@@ -282,6 +282,9 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
       // These fixtures build their hook handlers with no lease mode stated, which is the
       // strict (pre-ladder) fallback — /healthz says the same thing the hooks do.
       leases: 'strict',
+      conductor: 'off' as const,
+      replay: false,
+      webhook: { configured: false, delivered: 0, failed: 0 },
     }),
     control: { boardKey: BOARD_KEY, verifyOperator: (t) => (t === OP_TOKEN ? OPERATOR : null) },
     // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).

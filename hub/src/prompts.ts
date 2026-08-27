@@ -105,6 +105,16 @@ export function queuePrompt(
   if (!session) {
     return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
   }
+  // A watch session (cli `switchboard watch`) never posts the Stop hook, and Stop is
+  // the only delivery channel a live session has — a prompt queued here would sit
+  // pending forever, looking like steering that never lands (and blocking the
+  // conductor's re-dispatch of that task). Refused with the reason, like 'gone'.
+  if (session.agentKind === 'watch') {
+    return {
+      ok: false,
+      error: `${session.humanName}'s session is a watcher: it syncs and reports but runs no agent to steer, so prompts cannot be delivered to it.`,
+    }
+  }
   // An ended session fires no more hooks, so neither the turn-boundary nor the mid-turn
   // path exists for it. The third path does (docs/MULTIPLAYER.md §7): its clone's
   // resident `switchboard serve` resumes it. Without one, the prompt would sit
@@ -157,7 +167,7 @@ export function queuePrompt(
     {
       entry: {
         at,
-        text: `Operator ${operator} sent a prompt to ${session.humanName}'s session: "${text.length > 120 ? `${text.slice(0, 120)}…` : text}"${
+        text: `${operator === 'conductor' ? 'The conductor dispatched a task to' : `Operator ${operator} sent a prompt to`} ${session.humanName}'s session: "${text.length > 120 ? `${text.slice(0, 120)}…` : text}"${
           viaResumer ? ` That session has ended; the resident switchboard serve daemon on ${session.machine} resumes it with the prompt.` : ''
         }`,
         sessionId,
@@ -453,6 +463,16 @@ export function requestResumeCancel(
   const session = store.state.sessions[sessionId]
   if (!session) {
     return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
+  }
+  // A watch session (cli `switchboard watch`) never posts the Stop hook, and Stop is
+  // the only delivery channel a live session has — a prompt queued here would sit
+  // pending forever, looking like steering that never lands (and blocking the
+  // conductor's re-dispatch of that task). Refused with the reason, like 'gone'.
+  if (session.agentKind === 'watch') {
+    return {
+      ok: false,
+      error: `${session.humanName}'s session is a watcher: it syncs and reports but runs no agent to steer, so prompts cannot be delivered to it.`,
+    }
   }
 
   const view = args.resumer(session.cloneId)

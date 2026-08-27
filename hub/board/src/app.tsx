@@ -11,9 +11,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { LeaseMode, Notice, NoticeSeverity } from '../../src/types.ts'
-import {
+import { fetchConductorLive,
   boardKey,
   fetchLeaseMode,
+  fetchReplayBounds,
+  fetchReplaySlice,
   fetchWhoami,
   fmtClock,
   hubClockOffset,
@@ -22,6 +24,7 @@ import {
   type BoardSnapshot,
   type SnapshotFrame,
 } from './model.ts'
+import { fmtReplayStamp, readConductor } from './replaymodel.ts'
 import { buildGraph, nextGraphChangeAt, sessionNodeId, type Graph } from './graph.ts'
 import { GraphSurface, type Insets, type Reveal } from './components/graph.tsx'
 import { TopBar, type PanelKey } from './components/topbar.tsx'
@@ -87,9 +90,36 @@ const MAX_SLEEP_MS = 12 * 60 * 60 * 1000
  * covered the map every time somebody alt-tabbed would be closed on reflex.
  */
 const AWAY_MIN_MS = 60_000
+/** What the REPLAY band adds to the top inset while the board is showing history. */
+const REPLAY_INSET = 38
+/**
+ * How long a scrub position has to hold still before its slice is fetched. A drag emits
+ * positions faster than any hub should be asked to rebuild history; the map follows the
+ * settled instant, and the band's timestamp follows the thumb so nothing feels dropped.
+ */
+const SCRUB_DEBOUNCE_MS = 200
 
 const BARE_INSETS: Insets = { left: 0, right: 0, top: TOP_INSET, bottom: BOTTOM_INSET }
 const EMPTY_GRAPH: Graph = { nodes: [], edges: [] }
+
+/**
+ * Replay mode's whole client state. 'loading' is the bounds probe in flight; 'error' is
+ * the hub's refusal, stated verbatim in the band; 'on' carries the scrub bounds, the
+ * scrubbed instant `at`, and `shown` — the last slice that actually arrived, which is
+ * what renders. The scrub position leads the shown slice by one debounce window, so the
+ * map is always a real historical instant, never an old snapshot at a new timestamp.
+ */
+type ReplayUi =
+  | { phase: 'loading' }
+  | { phase: 'error'; error: string }
+  | {
+      phase: 'on'
+      minAt: number
+      maxAt: number
+      at: number
+      shown: { at: number; snapshot: BoardSnapshot } | null
+      error: string | null
+    }
 
 /** The soonest moment either derived model changes without a new snapshot arriving. */
 function nextModelChangeAt(snapshot: BoardSnapshot, at: number): number | null {
@@ -105,9 +135,10 @@ function nextModelChangeAt(snapshot: BoardSnapshot, at: number): number | null {
  * than duplicated from the stylesheet — a media query that narrows a panel is then
  * something the graph fit already knows about.
  */
-function measureInsets(bannerUp: boolean, roomUp: boolean): Insets {
+function measureInsets(bannerUp: boolean, roomUp: boolean, replayUp: boolean): Insets {
   const vw = window.innerWidth
-  const top = TOP_INSET + (bannerUp ? BANNER_INSET : 0) + (roomUp ? ROOMLINE_INSET : 0)
+  const top =
+    TOP_INSET + (bannerUp ? BANNER_INSET : 0) + (roomUp ? ROOMLINE_INSET : 0) + (replayUp ? REPLAY_INSET : 0)
   let left = 0
   let right = 0
   for (const el of document.querySelectorAll('.panel')) {
@@ -163,6 +194,12 @@ function App() {
   // not carry it (readouts.ts readLeaseMode). Null until the hub states it; the rail
   // then shows the chip, and an older hub that never states a mode shows none.
   const [leaseMode, setLeaseMode] = useState<LeaseMode | null>(null)
+  // /healthz's per-boot conductor fact — the snapshot's field is durable history and
+  // lies after a restart without --conductor (replaymodel.ts readConductor's caveat).
+  const [conductorLive, setConductorLive] = useState<'off' | 'running' | 'paused' | null>(null)
+  // Replay (spec: feature 5). Null is live. Control tier only in practice: the toggle
+  // renders at control tier and the endpoint demands the operator token regardless.
+  const [replay, setReplay] = useState<ReplayUi | null>(null)
 
   useEffect(() => {
     if (tier.kind !== 'checking') return
@@ -241,9 +278,34 @@ function App() {
     return () => window.clearTimeout(t)
   }, [unreachableSince])
 
+  const clockOffset = frame ? hubClockOffset(frame, receivedAt) : 0
+  const snapshot = frame?.snapshot ?? null
+
+  // The two derived models read the clock only to cross thresholds — a lease expiring, a
+  // conflict edge ageing out, a denial leaving the last minute — and every one of those
+  // moments is known in advance. So they are derived at the frame's own hub timestamp and
+  // re-derived at each threshold, rather than against a clock that ticks whether or not
+  // anything is due. A board nobody is touching rebuilds nothing between two of them.
+  // Reset by every frame (the SSE handler): a snapshot carries the hub's own timestamp,
+  // which is a better clock than anything derived here, and clearing this is what stops a
+  // single bad value outliving the frame that provoked it.
+  const [agedAt, setAgedAt] = useState(0)
+  const modelAt = frame === null ? 0 : Math.max(frame.at, agedAt)
+
+  // What the board is looking at. Live, that is the latest frame at modelAt; in replay
+  // it is the last fetched slice at the slice's OWN instant — the same pure derivations
+  // with the clock frozen dead. The live frame keeps flowing into `frame` underneath
+  // (the SSE handler never pauses), so leaving replay is nothing more than looking back.
+  const replayView = replay !== null && replay.phase === 'on' && replay.shown !== null ? replay.shown : null
+  const shownSnapshot = replayView !== null ? replayView.snapshot : snapshot
+  const shownAt = replayView !== null ? replayView.at : modelAt
+  const frozenNow = replayView !== null ? replayView.at : null
+  const replayUp = replay !== null
+
   // The room line only exists when there is a room: a hub nobody has joined states that
   // in the middle of the empty map instead, and the graph keeps the strip's height.
-  const roomUp = frame !== null && Object.values(frame.snapshot.sessions).some((s) => s.status !== 'gone')
+  const roomUp =
+    shownSnapshot !== null && Object.values(shownSnapshot.sessions).some((s) => s.status !== 'gone')
 
   // Measured after commit so the panels that just mounted are the ones being measured;
   // the equality guard is what stops measure → setState → measure from looping.
@@ -251,10 +313,10 @@ function App() {
   // is itself a `.panel` the graph must slide out from under.
   useLayoutEffect(() => {
     setInsets((cur) => {
-      const next = measureInsets(bannerUp, roomUp)
+      const next = measureInsets(bannerUp, roomUp, replayUp)
       return sameInsets(cur, next) ? cur : next
     })
-  }, [panels, winW, frame, bannerUp, roomUp, focusNodeId])
+  }, [panels, winW, frame, bannerUp, roomUp, replayUp, replayView, focusNodeId])
 
   useEffect(() => {
     // EventSource reconnects on its own after a drop; the hub answers every fresh
@@ -269,6 +331,9 @@ function App() {
       // exactly when to ask, and no timer ever re-asks a hub that has not restarted.
       void fetchLeaseMode().then((mode) => {
         if (!closed) setLeaseMode(mode)
+      })
+      void fetchConductorLive().then((live) => {
+        if (!closed) setConductorLive(live)
       })
     }
     es.addEventListener('snapshot', (ev) => {
@@ -306,24 +371,42 @@ function App() {
     return () => window.clearTimeout(t)
   }, [currentFlashId])
 
-  const clockOffset = frame ? hubClockOffset(frame, receivedAt) : 0
-  const snapshot = frame?.snapshot ?? null
+  const graph = useMemo(
+    () => (shownSnapshot ? buildGraph(shownSnapshot, shownAt) : EMPTY_GRAPH),
+    [shownSnapshot, shownAt],
+  )
+  const room = useMemo(
+    () => (shownSnapshot ? roomSummary(shownSnapshot, shownAt) : null),
+    [shownSnapshot, shownAt],
+  )
 
-  // The two derived models read the clock only to cross thresholds — a lease expiring, a
-  // conflict edge ageing out, a denial leaving the last minute — and every one of those
-  // moments is known in advance. So they are derived at the frame's own hub timestamp and
-  // re-derived at each threshold, rather than against a clock that ticks whether or not
-  // anything is due. A board nobody is touching rebuilds nothing between two of them.
-  // Reset by every frame (the SSE handler): a snapshot carries the hub's own timestamp,
-  // which is a better clock than anything derived here, and clearing this is what stops a
-  // single bad value outliving the frame that provoked it.
-  const [agedAt, setAgedAt] = useState(0)
-  const modelAt = frame === null ? 0 : Math.max(frame.at, agedAt)
-  const graph = useMemo(() => (snapshot ? buildGraph(snapshot, modelAt) : EMPTY_GRAPH), [snapshot, modelAt])
-  const room = useMemo(() => (snapshot ? roomSummary(snapshot, modelAt) : null), [snapshot, modelAt])
+  // The scrub → slice fetch, debounced. A fetch timer, not a model clock: it schedules
+  // network work while the thumb moves and never advances a rendered instant — in
+  // replay the model is static by law, and the ageing scheduler below is off entirely.
+  const replayAt = replay !== null && replay.phase === 'on' ? replay.at : null
+  useEffect(() => {
+    if (replayAt === null) return
+    const t = window.setTimeout(() => {
+      void fetchReplaySlice(replayAt).then((r) => {
+        setReplay((cur) => {
+          // Only the answer to the instant still being asked for lands; a slow reply
+          // to an abandoned scrub position is history nobody wants anymore.
+          if (cur === null || cur.phase !== 'on' || cur.at !== replayAt) return cur
+          return r.ok ? { ...cur, shown: { at: r.at, snapshot: r.snapshot }, error: null } : { ...cur, error: r.error }
+        })
+      })
+    }, SCRUB_DEBOUNCE_MS)
+    return () => window.clearTimeout(t)
+  }, [replayAt])
 
   useEffect(() => {
     if (snapshot === null) return
+    // A shown slice holds the scheduler entirely: the rendered model is a frozen
+    // instant, and a wake would advance a clock nothing on screen consumes. But ONLY
+    // a shown slice — in the loading and error phases the LIVE map is what renders,
+    // and on a quiet hub (no fresh frames resetting agedAt) a held scheduler would
+    // let its thresholds go stale under the band. Leaving replay re-runs this effect.
+    if (replayView !== null) return
     const due = nextModelChangeAt(snapshot, modelAt)
     if (due === null) return
     // Advance to the threshold that just came due, NOT to this browser's idea of now.
@@ -342,7 +425,7 @@ function App() {
     const delay = Math.max(0, target - modelAt)
     const t = window.setTimeout(() => setAgedAt(target), delay)
     return () => window.clearTimeout(t)
-  }, [snapshot, modelAt])
+  }, [snapshot, modelAt, replayView])
 
   if (!frame || !snapshot) {
     return (
@@ -362,6 +445,31 @@ function App() {
       return next
     })
 
+  const toggleReplay = (): void => {
+    if (replay !== null) {
+      // Exit is reconciliation: `frame` went on receiving live snapshots the whole
+      // time, so standing the replay state down re-reveals the present as it is now.
+      setReplay(null)
+      return
+    }
+    setReplay({ phase: 'loading' })
+    void fetchReplayBounds().then((r) => {
+      setReplay((cur) => {
+        if (cur === null || cur.phase !== 'loading') return cur
+        if (!r.ok) return { phase: 'error', error: r.error }
+        // Open at the newest recorded instant: the scrub starts where "now" ends.
+        return { phase: 'on', minAt: r.bounds.minAt, maxAt: r.bounds.maxAt, at: r.bounds.maxAt, shown: null, error: null }
+      })
+    })
+  }
+
+  // After the boot guard both operands are non-null; the ?? is for the type checker —
+  // replayView's snapshot came from a fetch, `snapshot` from the guard above.
+  const viewSnapshot = shownSnapshot ?? snapshot
+  // The catch-up compares "since you left" against the live room; under a replay band
+  // that comparison is nonsense, so the panel stands down (its toggle state survives).
+  const catchupUp = panels.has('catchup') && replayView === null
+
   /**
    * Focus a node named from somewhere other than the map: a palette pick, a row in the
    * feed, a name on the room line. Same dimming and same drawer a click gives — plus the
@@ -380,11 +488,12 @@ function App() {
   const drawerUp = drawerSessionId !== null
 
   return (
-    <div className={`board${bannerUp ? ' banner-up' : ''}`}>
+    <div className={`board${bannerUp ? ' banner-up' : ''}${replayUp ? ' replay-up' : ''}`}>
       <GraphSurface
         graph={graph}
-        snapshot={snapshot}
+        snapshot={viewSnapshot}
         clockOffset={clockOffset}
+        frozenNow={frozenNow}
         focusId={focusNodeId}
         reveal={reveal}
         insets={insets}
@@ -395,11 +504,16 @@ function App() {
       />
 
       <TopBar
-        snapshot={snapshot}
+        snapshot={viewSnapshot}
         graph={graph}
         open={panels}
         tier={tier}
         leaseMode={leaseMode}
+        conductor={readConductor(snapshot)}
+        conductorLive={conductorLive}
+        onConductorSet={() => void fetchConductorLive().then(setConductorLive)}
+        replayOn={replay !== null}
+        onToggleReplay={toggleReplay}
         onToggle={togglePanel}
         onAllOff={() => setPanels(new Set())}
         onOpenPalette={() => setPalette(true)}
@@ -409,22 +523,60 @@ function App() {
         <div className="banner-down">hub unreachable since {fmtClock(unreachableSince)}</div>
       )}
 
+      {/* The loud part of the false-map inversion: while any replay state is up, the
+          band names what the wall is showing — history — and at which instant. The
+          timestamp follows the scrub thumb; the map follows one debounce behind. */}
+      {replay !== null && (
+        <div className="replay-bar" style={{ top: 52 + (bannerUp ? BANNER_INSET : 0) }}>
+          <span className="replay-mark">REPLAY</span>
+          {replay.phase === 'loading' && <span className="replay-note">loading the recorded bounds…</span>}
+          {replay.phase === 'error' && <span className="replay-note">▲ {replay.error}</span>}
+          {replay.phase === 'on' && (
+            <>
+              <span className="replay-time">{fmtReplayStamp(replay.at)}</span>
+              {replay.shown === null && replay.error === null && (
+                <span className="replay-note">fetching that instant — the map below is still live</span>
+              )}
+              <input
+                className="replay-scrub"
+                type="range"
+                min={replay.minAt}
+                max={replay.maxAt}
+                // Arrow keys move one step: over epoch millis a step of 1 is 86 million
+                // presses per day of history. ~500 stops across the span, floored at 1s.
+                step={Math.max(1000, Math.round((replay.maxAt - replay.minAt) / 500) || 1000)}
+                value={replay.at}
+                onChange={(e) => {
+                  const at = Number(e.currentTarget.value)
+                  setReplay((cur) => (cur !== null && cur.phase === 'on' ? { ...cur, at } : cur))
+                }}
+                title="scrub between the first and last recorded instants"
+              />
+              {replay.error !== null && <span className="replay-note">▲ {replay.error}</span>}
+            </>
+          )}
+          <button className="replay-exit" onClick={toggleReplay} title="leave replay and return to the live room">
+            return to live
+          </button>
+        </div>
+      )}
+
       {roomUp && room !== null && (
         <RoomLine
           summary={room}
           width={Math.max(320, winW - insets.left - insets.right - 24)}
           left={insets.left + 12}
           right={insets.right + 12}
-          top={TOP_INSET - 8 + (bannerUp ? BANNER_INSET : 0)}
+          top={TOP_INSET - 8 + (bannerUp ? BANNER_INSET : 0) + (replayUp ? REPLAY_INSET : 0)}
           onFocusSession={revealNode}
         />
       )}
 
       {/* The catch-up takes the top-left slot, so the contracts roster stands down while
           it is up — the same trade the notifications column makes for the drawer. */}
-      {panels.has('catchup') && (
+      {catchupUp && (
         <CatchUpPanel
-          snapshot={snapshot}
+          snapshot={viewSnapshot}
           clockOffset={clockOffset}
           since={catchSince}
           awayAt={awayAt}
@@ -433,13 +585,13 @@ function App() {
           onClose={() => togglePanel('catchup')}
         />
       )}
-      {panels.has('contracts') && !panels.has('catchup') && (
-        <ContractPanel snapshot={snapshot} onFocusContract={revealNode} />
+      {panels.has('contracts') && !catchupUp && (
+        <ContractPanel snapshot={viewSnapshot} onFocusContract={revealNode} />
       )}
-      {panels.has('feed') && <ActivityFeed snapshot={snapshot} onFocusSession={revealNode} />}
+      {panels.has('feed') && <ActivityFeed snapshot={viewSnapshot} onFocusSession={revealNode} />}
       {panels.has('notices') && !drawerUp && (
         <NotificationsPanel
-          snapshot={snapshot}
+          snapshot={viewSnapshot}
           sevFilter={sevFilter}
           onToggleSev={(sev) =>
             setSevFilter((cur) => {
@@ -457,7 +609,9 @@ function App() {
       )}
       {panels.has('legend') && !drawerUp && <Legend />}
 
-      {drawerSessionId !== null && (
+      {/* The drawer is live steering — transcript ring, composer, resume controls — and
+          none of that has an as-of-t answer, so it stands down while history is shown. */}
+      {drawerSessionId !== null && replayView === null && (
         <SessionDrawer
           snapshot={snapshot}
           sessionId={drawerSessionId}
@@ -471,21 +625,24 @@ function App() {
 
       {palette && (
         <CommandPalette
-          rows={paletteRows(graph, snapshot)}
+          rows={paletteRows(graph, viewSnapshot)}
           tier={tier}
           onPick={(row, compose) => {
             setPalette(false)
             revealNode(row.nodeId)
             // Session NODE ids are prefixed (graph.ts); the drawer keys on the bare session
             // id, and the two must be the same thing here or the caret never arrives.
-            setComposeFor(compose && row.nodeId.startsWith('s:') ? row.nodeId.slice(2) : null)
-            if (compose) setComposeSeq((n) => n + 1)
+            // No composing at a historical instant: the drawer is down, and an armed
+            // composeFor would grab the caret whenever replay exits, hours later.
+            const composing = compose && replayView === null && row.nodeId.startsWith('s:')
+            setComposeFor(composing ? row.nodeId.slice(2) : null)
+            if (composing) setComposeSeq((n) => n + 1)
           }}
           onClose={() => setPalette(false)}
         />
       )}
 
-      <FlashZone notice={flashes.queue[0] ?? null} alsoWaiting={flashes.overflow} />
+      {replayView === null && <FlashZone notice={flashes.queue[0] ?? null} alsoWaiting={flashes.overflow} />}
     </div>
   )
 }

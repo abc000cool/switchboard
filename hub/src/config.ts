@@ -59,6 +59,26 @@ export type HubConfig = {
   repoKey: string
   dataDir: string
   /**
+   * The conductor (conductor.ts): when on, the hub dispatches open tasks to sessions
+   * that reach a turn boundary with nothing in flight, over the same queued-prompt
+   * channel operators use. Off by default — a hub that never asked for orchestration
+   * must never see a hub-authored prompt. The flag constructs the subsystem; the
+   * control tier can pause/resume a constructed conductor live.
+   */
+  conductor: boolean
+  /**
+   * The board's replay endpoint (http/replay.ts): control-tier reads of the room's
+   * history rebuilt as of a timestamp. On by default because it is read-only and
+   * operator-gated; `--replay off` removes the route entirely.
+   */
+  replayEnabled: boolean
+  /**
+   * Room-event webhook (webhook.ts): absent = off. Present, the hub POSTs small
+   * factual texts (task done, merge landed, gate red, contract proposed, denial)
+   * to this URL, fire-and-forget — a dead webhook never touches the hub's paths.
+   */
+  webhookUrl?: string
+  /**
    * The address teammates actually reach this hub at, when the LAN guess is wrong —
    * a Tailscale MagicDNS name, a reverse proxy, a tunnel (docs/OPERATIONS.md
    * §Remote teams). Only PRINTING changes: the board link and the join line state
@@ -248,6 +268,22 @@ export function normalizePublicUrl(raw: string | undefined): string | undefined 
   return value.replace(/\/+$/, '')
 }
 
+/** Same posture as --public-url: a mistyped webhook fails the start, not every delivery. */
+export function normalizeWebhookUrl(raw: string | undefined): string | undefined {
+  const value = raw?.trim()
+  if (value === undefined || value === '') return undefined
+  // The URL constructor is the validator — a regex passes shapes ('http://foo:99999',
+  // 'http://[') that `new URL` inside createWebhook would then throw on, turning a
+  // config typo into a stack trace out of start() instead of this sentence.
+  try {
+    const parsed = new URL(value)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('scheme')
+  } catch {
+    throw new Error(`--webhook must be a full http(s) URL (got "${raw}")`)
+  }
+  return value
+}
+
 export function loadConfig(argv: string[]): HubConfig {
   const remote = flagValue(argv, '--repo') ?? process.env.SWITCHBOARD_REPO
   if (!remote) {
@@ -305,6 +341,11 @@ export function loadConfig(argv: string[]): HubConfig {
     // the advisory default rather than a third mode. The banner states the resolved
     // mode at every start, which is where a mistyped flag becomes visible.
     leases: (flagValue(argv, '--leases') ?? process.env.SWITCHBOARD_LEASES) === 'strict' ? 'strict' : 'advisory',
+    // 'on' is the only value that opts in — same shape as the leases flag: a typo is
+    // the safe default (off), and the banner states the resolved mode.
+    conductor: (flagValue(argv, '--conductor') ?? process.env.SWITCHBOARD_CONDUCTOR) === 'on',
+    replayEnabled: (flagValue(argv, '--replay') ?? process.env.SWITCHBOARD_REPLAY ?? 'on') !== 'off',
+    webhookUrl: normalizeWebhookUrl(flagValue(argv, '--webhook') ?? process.env.SWITCHBOARD_WEBHOOK),
     autoAgreeAdditive: (flagValue(argv, '--auto-agree') ?? process.env.SWITCHBOARD_AUTO_AGREE ?? 'on') !== 'off',
     landOnSessionEnd:
       (flagValue(argv, '--land-on-session-end') ?? process.env.SWITCHBOARD_LAND_ON_SESSION_END ?? 'on') !== 'off',

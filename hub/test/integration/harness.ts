@@ -576,6 +576,9 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       // The live mode, exactly as index.ts states config.leases — a scenario that
       // flips leaseMode is described honestly rather than by a constant.
       leases: leaseMode.value,
+      conductor: 'off' as const,
+      replay: false,
+      webhook: { configured: false, delivered: 0, failed: 0 },
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),

@@ -162,6 +162,21 @@ test('operator tokens: minted once, stored only as sha256 in a 0600 file, verifi
   assert.equal(bad.ok, false)
 })
 
+test("the registry refuses 'conductor' in any casing: the machine sender is not a mintable identity", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-operators-'))
+  const registry = createOperatorRegistry(dir)
+  // Every attribution sentinel keys on the literal sender string (messages.ts,
+  // prompts.ts): a human credential under it would steer agents while the room reads
+  // the words as the hub's own task queue — the conductor's promise inverted.
+  for (const name of ['conductor', 'Conductor', 'CONDUCTOR']) {
+    const refused = registry.add(name, { at: T0 })
+    assert.equal(refused.ok, false)
+    assert.match((refused as { error: string }).error, /hub's own dispatch sender/)
+  }
+  // The pattern check still speaks first for names that fail both.
+  assert.equal(registry.add('con ductor', { at: T0 }).ok, false)
+})
+
 test('the registry re-reads its file per verify: an `operator add` beside a live hub needs no restart', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-operators-live-'))
   const hubSide = createOperatorRegistry(dir) // the running hub's instance
@@ -295,6 +310,9 @@ async function bootHttp(): Promise<HttpHarness> {
       // These fixtures build their hook handlers with no lease mode stated, which is the
       // strict (pre-ladder) fallback — /healthz says the same thing the hooks do.
       leases: 'strict',
+      conductor: 'off' as const,
+      replay: false,
+      webhook: { configured: false, delivered: 0, failed: 0 },
     }),
     boardHandle,
     control: {
@@ -2059,4 +2077,29 @@ test('a verbose tool excerpt survives the hub, capped and control-stripped; summ
   assert.ok(bash.excerpt.length <= 400 && bash.excerpt.length >= 399, `excerpt length ${bash.excerpt.length}`)
   // A summary-mode tool carries no excerpt field at all rather than an empty one.
   assert.equal('excerpt' in (edit ?? {}), false)
+})
+
+test('queuePrompt refuses a watch session with the reason: no Stop hook, no delivery channel', () => {
+  const store = new Store(emptyState({ name: 'demo', remote: 'r', baseBranch: 'main', liveBranch: 'live' }), null)
+  registerSession(
+    store,
+    {
+      sessionId: 'sess-w',
+      cloneId: 'clone-w',
+      machine: 'mbp',
+      humanName: 'Watcher',
+      cwd: '/repo',
+      workBranch: 'switchboard/sess-w',
+      baseSha: 'b0',
+      agentKind: 'watch',
+      at: T0,
+    },
+    T0,
+  )
+  const refused = queuePrompt(store, { sessionId: 'sess-w', text: 'do a thing', operator: 'ansh', at: T0, newId: () => 'p1' })
+  assert.equal(refused.ok, false)
+  // The reason states the mechanism, not just a no: a prompt here would sit pending
+  // forever (deliverPrompts fires on Stop alone, and watch never posts one).
+  assert.match((refused as { error: string }).error, /watcher.*no agent to steer|runs no agent/)
+  assert.equal(store.state.prompts.length, 0)
 })

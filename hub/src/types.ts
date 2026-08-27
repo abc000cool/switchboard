@@ -57,7 +57,7 @@ export type ScopeLease = {
 }
 
 export type SessionStatus = 'active' | 'idle' | 'stale' | 'gone'
-export type AgentKind = 'claude-code' | 'codex' | 'other'
+export type AgentKind = 'claude-code' | 'codex' | 'watch' | 'other'
 export type HealthState = 'working' | 'blocked' | 'waiting_sync' | 'erroring' | 'replanning'
 
 export type Session = {
@@ -220,6 +220,13 @@ export type ActivityEntry = {
   text: string
   sessionId?: string
   severity: NoticeSeverity
+  /**
+   * Structured marker for entries whose TEXT downstream consumers would otherwise
+   * have to pattern-match (webhook.ts, report.ts). A reap landing is the first: the
+   * sentence is quotable inside other activity lines (prompt excerpts, task titles),
+   * so a substring match over text is spoofable where a tag is not.
+   */
+  tag?: 'reap.landed'
 }
 
 /**
@@ -358,6 +365,22 @@ export type HubState = {
    * cross-clone overlap on that path to a deny.
    */
   pathHeat: Record<string, number>
+  /**
+   * The conductor's durable half (conductor.ts). `configured` records that some run of
+   * this hub has constructed the conductor, which is what makes `enabled` history
+   * rather than a default: first construction seeds {configured: true, enabled: true},
+   * and every later boot keeps the replayed value — a pause survives restart. Rides
+   * the board snapshot so the chip can render the state.
+   */
+  conductor: { configured: boolean; enabled: boolean }
+  /**
+   * Task id → the conductor's standing dispatch (conductor.ts). A record suppresses
+   * re-dispatch of its task while the session it went to is still live, and stops
+   * suppressing once that session has ended — the task is presumed acted on only
+   * while someone who heard about it is around to act. WAL-logged so a hub restart
+   * does not re-spam every open task.
+   */
+  dispatches: Record<string, { sessionId: string; at: number }>
   /**
    * LEGACY, drained by the docs/AUTH.md §Compatibility exchange. See MachineToken.
    *

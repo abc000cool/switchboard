@@ -12,6 +12,11 @@ import { Wal, replayWal } from './wal.ts'
 import type { EventSink } from './wal.ts'
 import { openStorage, restoreSnapshotState, SNAPSHOT_EVERY } from './storage.ts'
 import { createHookHandlers } from './http/hooks.ts'
+import { createConductor } from './conductor.ts'
+import { createWebhook, teeSink } from './webhook.ts'
+import { createReplay } from './http/replay.ts'
+import { upCommand } from './up.ts'
+import { reportCommand } from './report.ts'
 import { createServer } from './http/server.ts'
 import { expireLeases, pruneLeases } from './leases.ts'
 import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync, windDownSession } from './sessions.ts'
@@ -84,12 +89,16 @@ async function start(): Promise<void> {
   // node:sqlite falls back to the JSONL Wal so an ignored engines floor degrades
   // the durability story instead of refusing to start.
   const storage = await openStorage({ dbPath: config.dbPath, legacyWalPath: config.walPath, tenantId: config.repoKey })
+  // The webhook observes the persisted event stream through a tee on the Store's
+  // sink (webhook.ts) — same events, zero new write paths, and a no-URL webhook is
+  // an inert passthrough.
+  const webhook = createWebhook(config.webhookUrl)
   let wal: EventSink & { close(): void }
   let store: Store
   if (storage) {
     wal = storage
     const restored = storage.snapshot ? restoreSnapshotState(storage.snapshot.state, repoConfig) : null
-    store = new Store(restored ?? emptyState(repoConfig), storage)
+    store = new Store(restored ?? emptyState(repoConfig), teeSink(storage, webhook))
     if (restored && storage.snapshot) store.state.rev = storage.snapshot.rev
     const sinceRev = restored && storage.snapshot ? storage.snapshot.rev : 0
     const replayed = storage.replay((e) => store.applyReplay(e), sinceRev)
@@ -115,7 +124,7 @@ async function start(): Promise<void> {
     console.log('[hub] node:sqlite is unavailable in this runtime (engines say >=22.13) — falling back to the JSONL WAL; snapshots and the queryable audit log are off')
     const jsonlWal = new Wal(config.walPath)
     wal = jsonlWal
-    store = new Store(emptyState(repoConfig), jsonlWal)
+    store = new Store(emptyState(repoConfig), teeSink(jsonlWal, webhook))
     const replayed = await replayWal(config.walPath, (e) => store.applyReplay(e))
     if (replayed > 0) console.log(`[hub] replayed ${replayed} WAL entries (rev ${store.state.rev})`)
   }
@@ -124,6 +133,10 @@ async function start(): Promise<void> {
   // sweep tick would walk every live session straight to gone (leases freed, tasks
   // returned) while its owner is mid-edit.
   clampLivenessToBoot(store, now())
+
+  // The conductor exists only when asked for (config.ts `conductor`): an off hub has
+  // no subsystem, not a paused one. Its only write path is the operator-prompt queue.
+  const conductor = config.conductor ? createConductor({ store, now, newId }) : null
 
   const repo = new HubRepo({
     // HubRepo appends 'repo' itself, so it takes the DATA dir — handing it
@@ -322,6 +335,7 @@ async function start(): Promise<void> {
       onDefinerLeaseGranted(store, { lease, now: at, newId, options: { autoAgreeAdditive: config.autoAgreeAdditive } }),
     identity: sessionIdentity,
     leases: () => config.leases,
+    ...(conductor ? { conductor: { onStop: (sessionId: string, at: number) => conductor.onStop(sessionId, at) } } : {}),
     // A clean SessionEnd accelerates the reap of that session's unmerged branch — the
     // same gated, git-locked, ledgered reap the timed window drives from the sweep
     // below, minus the REAP_AFTER_MS wait (sync/reap.ts). Off, the timed window is the
@@ -409,6 +423,10 @@ async function start(): Promise<void> {
     },
   })
 
+  // Replay exists only with SQLite storage (history is the event table) and only when
+  // --replay is on. A JSONL-fallback hub states replay: off on /healthz like the flag.
+  const replayProvider = config.replayEnabled && storage ? createReplay({ storage, repoConfig }) : null
+
   // null until verification answers (or when there is no key to verify); healthz carries
   // it so "the model is configured" and "the model is working" stay distinguishable.
   let modelKeyOk: boolean | null = null
@@ -428,6 +446,9 @@ async function start(): Promise<void> {
       buildGate: { configured: gate.length > 0, commands: gate.length },
       model: { provider: providerLabel() === 'none' ? 'none' : providerLabel().startsWith('Anthropic') ? 'anthropic' : 'openai_compat', keyOk: modelKeyOk },
       leases: config.leases,
+      conductor: conductor ? conductor.status() : 'off',
+      replay: replayProvider !== null,
+      webhook: webhook.counters(),
       // Outcome counts, not session ids: 'nothing' is silent on the board by design, so
       // without a counter "the reaper checked and found nothing stranded" and "the reaper
       // never ran" read identically from outside — which is exactly how a correct reap
@@ -436,6 +457,16 @@ async function start(): Promise<void> {
     }),
     mcpHandle: (req, res, url) => mcp.handleRequest(req, res, url),
     boardHandle: (req, res, url) => board.handle(req, res, url),
+    ...(replayProvider
+      ? {
+          replay: async (at: number | null) => {
+            const slice = await replayProvider.slice(at)
+            return slice === null
+              ? { status: 404, payload: { ok: false, error: 'No history is recorded yet.' } }
+              : { status: 200, payload: slice }
+          },
+        }
+      : {}),
     // The two-tier gate (docs/MULTIPLAYER.md §5): the board key stays the view tier;
     // everything that drives an agent verifies an operator token and is attributed.
     control: { boardKey: config.boardKey, verifyOperator: (token) => operators.verify(token) },
@@ -514,6 +545,12 @@ async function start(): Promise<void> {
       // Stopping a running resume (docs/MULTIPLAYER.md §8). The registry is the same one
       // the polls feed, so "is that clone running that session" is answered by what the
       // daemon itself last stated, and the cancel rides its next poll.
+      ...(conductor
+        ? {
+            conductorSet: ({ enabled, operator }: { enabled: boolean; operator: string }) =>
+              conductor.setEnabled(enabled, operator),
+          }
+        : {}),
       cancelResume: ({ sessionId, operator }) => {
         const at = now()
         return requestResumeCancel(store, {
@@ -643,6 +680,19 @@ async function start(): Promise<void> {
     )
     const joinBase = config.publicUrl ?? `http://${lanAddresses()[0] ?? '<this-host>'}:${config.port}`
     console.log(`[hub] agents join with: switchboard init --hub ${joinBase}`)
+    if (conductor) {
+      console.log(
+        conductor.status() === 'paused'
+          ? '[hub] conductor: PAUSED — open tasks are not being dispatched; POST /v1/control/conductor {enabled:true} resumes'
+          : '[hub] conductor: on — open, unblocked tasks are dispatched to idle sessions at turn boundaries (control tier can pause)',
+      )
+    }
+    if (config.webhookUrl) {
+      console.log(`[hub] webhook: room events post to ${new URL(config.webhookUrl).host}`)
+    }
+    if (!replayProvider) {
+      console.log(`[hub] replay: off${config.replayEnabled ? ' (needs the SQLite event log; this runtime fell back to JSONL)' : ''}`)
+    }
     // The join key is not printed with the board URL on purpose: the board key is meant
     // to be shown on a wall, and this one buys write access to the lease registry.
     console.log(
@@ -796,11 +846,27 @@ if (cmd === 'start') {
       console.error('[hub] demo failed:', err)
       process.exit(1)
     })
+} else if (cmd === 'up') {
+  upCommand(process.argv.slice(3), selfInvocation())
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error('[hub] up failed:', err)
+      process.exit(1)
+    })
+} else if (cmd === 'report') {
+  reportCommand(process.argv.slice(3))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error('[hub] report failed:', err)
+      process.exit(1)
+    })
 } else {
   const self = selfInvocation()
   console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`)
   console.log(`       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
   console.log(`       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`)
   console.log(`       ${self} demo [--clones 2] [--dir <dir>] [--port 7420] [--stop]`)
+  console.log(`       ${self} up [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--stop]   (run at your repo root)`)
+  console.log(`       ${self} report [--repo <url> | --data-dir <dir>] [--since 24h|7d|<ISO>] [--json]`)
   process.exit(cmd ? 1 : 0)
 }

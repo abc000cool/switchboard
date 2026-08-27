@@ -13,6 +13,7 @@ import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { runInit, runUninstall } from './init.ts'
 import { runReset } from './reset.ts'
+import { watchCommand } from './watch.ts'
 import { runServe } from './serve.ts'
 import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 
@@ -58,6 +59,12 @@ usage:
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
       in .switchboard/config.json turns the automatic start off.
+  switchboard watch [--name <label>] [--interval <ms>]
+      Presence + sync + awareness for any agent that edits through git, in an
+      enrolled clone: registers a session on the board, micro-commits and
+      syncs detected edits, and prints the room's facts. It cannot gate a
+      foreign agent and does not pretend to. Ctrl-C ends the session.
+
 
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
@@ -318,6 +325,9 @@ async function main(): Promise<void> {
       break
     case 'serve':
       process.exit(await runServe({ root: process.cwd(), argv: rest }))
+      break
+    case 'watch':
+      process.exit(await watchCommand(rest))
       break
     case 'reset':
       process.exit(await cmdReset(rest))

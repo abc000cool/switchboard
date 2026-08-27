@@ -60,6 +60,9 @@ the answer is ambiguous rather than guessing which team's keys to print.
 | `--land-on-session-end` | `SWITCHBOARD_LAND_ON_SESSION_END` | `on` | `on`: a clean SessionEnd with unmerged pushed work triggers the reaper's gated landing after a short grace (~15s with the 5s sweep) instead of the 10-minute timed window; a successor session registering in the same clone inherits instead, and the clone's grace is measured from its latest SessionEnd (`sync/reap.ts`). `off`: only the timed window lands abandoned work |
 | `--data-dir` | `SWITCHBOARD_DATA_DIR` | `~/.switchboard-hub/<repoKey>` | WAL, board key, hub-side clone |
 | `--public-url` | `SWITCHBOARD_PUBLIC_URL` | none | The full http(s) base teammates actually reach this hub at — a Tailscale MagicDNS name, a reverse proxy, a tunnel. Changes what the banner **prints** (the board link and the `switchboard init --hub` line state this base instead of a LAN guess); nothing about binding or routing changes. See [Remote teams](#remote-teams-beyond-the-lan) |
+| `--conductor` | `SWITCHBOARD_CONDUCTOR` | off | `on`: the hub dispatches open, unblocked tasks to sessions that reach a turn boundary with nothing in flight, over the same queued-prompt channel operators use. Only the literal `on` opts in. See [The conductor](#the-conductor---conductor-on) |
+| `--replay` | `SWITCHBOARD_REPLAY` | on | The board's control-tier replay endpoint. `off` removes the route. Needs the SQLite event log — a JSONL-fallback runtime reports `replay: off` on /healthz either way |
+| `--webhook` | `SWITCHBOARD_WEBHOOK` | none | Full http(s) URL. When set, the hub POSTs small factual texts on room events (merge landed, gate red, task done, contract proposed, denial, reaper landing). Slack shape `{text}`; Discord hosts get `{content}`. Absent = off |
 
 ### The lease escalation ladder (`--leases`)
 
@@ -214,7 +217,12 @@ merges at all, and how many commands it runs. The command **strings** are
 deliberately not published here — `/healthz` is the one unauthenticated route and
 a gate command is arbitrary operator shell. `model` is
 `{provider, keyOk}` — configured and *working* are different facts, and a dead
-key behind a confident banner once ran a whole trial on silent fallbacks. `reap`
+key behind a confident banner once ran a whole trial on silent fallbacks.
+`conductor` is `off | running | paused` — the subsystem THIS process constructed,
+which is why the board's chip trusts it over the snapshot's durable history.
+`replay` says whether the control-tier history endpoint is serving, and
+`webhook` is `{configured, delivered, failed}` — a dead endpoint is counted
+here, never retried and never on the hub's own paths. `reap`
 tallies abandoned-branch outcomes since boot (`{landed, held, nothing,
 unfinished}`); "checked and found nothing stranded" and "never ran" would
 otherwise read identically from outside. `leases` is the enforcement mode
@@ -628,6 +636,96 @@ SWITCHBOARD_DRAWER_SKIP=1 npm run test:drawer   # states the skip, exits 0
 It prints one line per check and exits non-zero if any failed. A check it cannot
 make yet — the verbose tool_result disclosure, until the CLI and hub halves of the
 MULTIPLAYER §2 addendum land — is reported as a stated skip rather than a pass.
+
+## The conductor (`--conductor on`)
+
+Off by default. On, the hub turns its task queue into dispatch: when a session
+reaches a Stop boundary with nothing in flight — no claimed task, no held
+lease, no undelivered prompt — the conductor picks the smallest-id open task
+whose `dependsOn` are all done and queues it to that session as a prompt,
+attributed as **the conductor**, never as a human. Delivery rides the same
+Stop-hook channel operator prompts use, so a dispatch can never stall a turn:
+the conductor is advisory intelligence, and any internal fault leaves the Stop
+response exactly as if no conductor existed.
+
+Rules a dispatch obeys: operator words outrank it (any queued human prompt
+suppresses dispatch); one dispatch per boundary; a task already dispatched is
+not re-offered until the session it went to has ended; a `queuePrompt` refusal
+leaves the task eligible for the next boundary.
+
+Pause and resume live from the control tier: `POST /v1/control/conductor`
+`{"enabled": false}` with an operator token (the board's conductor chip does
+this). A pause survives restart — the flag constructs the subsystem, the
+toggle is a pause switch. `/healthz` carries `conductor: off | running |
+paused`; the startup banner states the mode.
+
+## `switchboard-hub up` — the one-command start
+
+Run at your repo's root on the machine that will host the hub:
+
+```bash
+npx switchboard-hub up [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--public-url <base>]
+```
+
+It resolves your `origin` remote, starts a detached hub against it, enrols the
+clone you are standing in (running `switchboard init` for you when the repo has
+no committed hook config yet), and prints the board link, the join line for
+teammates, and the stop line. `up --stop` stops the hub it started; a repeat
+`up` while it runs reprints the links. Refusals are stated plainly: no `.git`,
+or no `origin` remote (origin-based sync needs one — `switchboard-hub demo` is
+the no-remote playground). `up` is for the hub machine; teammates still join
+with the printed line.
+
+## Watching a non-Claude agent (`switchboard watch`)
+
+Claude Code gets the full hook surface. Every other agent that edits through
+git — aider, Codex CLI, Cursor, a human — can get presence, sync and awareness:
+
+```bash
+switchboard watch [--name <label>] [--interval <ms>]
+```
+
+In an **enrolled** clone, `watch` registers a session (agentKind `watch` on the
+board), heartbeats, micro-commits detected edits through the same sweep the
+Bash-attribution path uses (leases taken, work synced, reaper and build gate
+apply), and **prints** the room's facts — a peer's lease on a path it touched,
+denial-shaped notices. It cannot gate the foreign agent and does not pretend
+to: awareness is stdout. Ctrl-C posts a clean session end. An unenrolled clone
+is refused — the watcher is a client of the closed hook surface, not a bypass.
+Run one watch per clone; a watch session and a live Claude Code session in the
+same clone contend for the clone's single heartbeat daemon.
+
+## The digest (`report`) and the webhook
+
+```bash
+npx switchboard-hub report [--repo <url> | --data-dir <dir>] [--since 24h|7d|<ISO>] [--json]
+```
+
+The coordination report, computed from the same event log the hub runs on:
+sessions and people, merges landed with gate results, reaper outcomes,
+denials, overlaps and verdicts, contracts. Default window 24h (the old
+`scripts/report.mjs` defaulted 7d; that script is now a thin wrapper over
+this). Honesty rule: when the log begins after the window starts, the report
+says the earlier stretch is unobserved, not quiet.
+
+`--webhook <url>` on `start` posts room events as they happen — merge landed
+(with gate result), build gate red, task done, contract proposed, denial,
+reaper landing. Fire-and-forget with a 3s ceiling; a dead endpoint is counted
+on `/healthz` (`webhook: {configured, delivered, failed}`) and logged once,
+never retried, never on the hub's own paths. Payloads carry titles, ids,
+paths and outcomes — never prompt text, transcript text, or a credential.
+
+## Board replay (`--replay`, on by default)
+
+`GET /v1/board/replay?at=<epoch-ms>` rebuilds the room as of `at` from the
+event log and answers the same sanitized snapshot shape the live SSE stream
+sends, plus `{minAt, maxAt}` bounds (omit `at` to probe bounds). **Control
+tier**: prompt text rides the event log, so history is exactly as privileged
+as the live transcript surface — the board key alone is refused. On the board
+the control tier gets a replay toggle: a scrub bar, a loud REPLAY band with
+the moment being shown, live frames held (not applied) until replay exits.
+`--replay off` removes the route; a runtime without `node:sqlite` never serves
+it (the JSONL fallback has no queryable history) and `/healthz` says so.
 
 ## Publishing
 

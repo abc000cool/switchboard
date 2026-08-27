@@ -1,6 +1,6 @@
 {
   "name": "switchboard-agent",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Switchboard agent-side CLI \u2014 installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
   "license": "MIT",
   "keywords": [
@@ -26,7 +26,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
-    "test": "node scripts/build.mjs && tsx --test test/cli.test.ts",
+    "test": "node scripts/build.mjs && tsx --test test/*.test.ts",
     "prepack": "node scripts/build.mjs",
     "prepublishOnly": "npm run typecheck && npm test"
   },

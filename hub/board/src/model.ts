@@ -2,10 +2,11 @@
 // client state anywhere is the camera, node pins, hover/focus, panel toggles, filters,
 // and flash bookkeeping (spec §24).
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import type { BoardSnapshot, SnapshotFrame } from '../../src/http/board.ts'
 import type { LeaseMode, Notice, ScopeLease, Session } from '../../src/types.ts'
 import { readLeaseMode } from './readouts.ts'
+import { readReplayBounds, readReplaySlice, type ReplayBounds } from './replaymodel.ts'
 import { parseHashParams, readOperatorName, readTurns, type TranscriptTurn } from './session.ts'
 
 export type { BoardSnapshot, SnapshotFrame }
@@ -93,6 +94,25 @@ export async function fetchWhoami(): Promise<string | null> {
  * Same origin, view tier, no credential. Null when the hub is unreachable or predates
  * the ladder and does not state a mode; the caller shows nothing rather than a guess.
  */
+/**
+ * The conductor's live state from /healthz. The snapshot's conductor field is durable
+ * room history — a hub that once ran --conductor still streams {configured: true}
+ * after a restart without it — while /healthz reports the SUBSYSTEM this process
+ * actually constructed. The chip trusts this and uses the snapshot only for flips
+ * between fetches.
+ */
+export async function fetchConductorLive(): Promise<'off' | 'running' | 'paused' | null> {
+  try {
+    const res = await fetch('/healthz')
+    if (!res.ok) return null
+    const body = (await res.json()) as { conductor?: unknown }
+    const v = body.conductor
+    return v === 'off' || v === 'running' || v === 'paused' ? v : null
+  } catch {
+    return null
+  }
+}
+
 export async function fetchLeaseMode(): Promise<LeaseMode | null> {
   try {
     const res = await fetch('/healthz')
@@ -199,6 +219,90 @@ export async function postResumeCancel(sessionId: string): Promise<ResumeCancelR
   }
 }
 
+/** A body's error sentence, when it carries one worth repeating (`not_found` is not one). */
+function errorSentence(body: unknown): string | null {
+  if (body === null || typeof body !== 'object') return null
+  const err = (body as { error?: unknown }).error
+  return typeof err === 'string' && err.length > 0 && err !== 'not_found' ? err : null
+}
+
+export type ReplayBoundsFetch = { ok: true; bounds: ReplayBounds } | { ok: false; error: string }
+
+/**
+ * The recorded history's first and last instants, to bound the scrub bar. Control
+ * tier: the event log carries prompt text, so the endpoint demands the operator
+ * token — a view key must never see history it cannot see live.
+ */
+export async function fetchReplayBounds(): Promise<ReplayBoundsFetch> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/board/replay?op=${encodeURIComponent(op)}`)
+    const body: unknown = await res.json().catch(() => null)
+    if (res.status === 404) {
+      // Two different facts share the status: --replay off (or a JSONL-era log) has no
+      // route, and an empty log has no history. The hub's own sentence tells them apart.
+      return {
+        ok: false,
+        error: errorSentence(body) ?? 'This hub does not serve replay (--replay off, or no SQLite event log).',
+      }
+    }
+    if (!res.ok) return { ok: false, error: errorSentence(body) ?? `The hub answered ${res.status} for replay bounds.` }
+    const bounds = readReplayBounds(body)
+    if (bounds === null) return { ok: false, error: 'The hub answered without replay bounds.' }
+    return { ok: true, bounds }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export type ReplaySliceFetch = { ok: true; at: number; snapshot: BoardSnapshot } | { ok: false; error: string }
+
+/** The room as of `at`, rebuilt hub-side and sanitized exactly like the live stream. */
+export async function fetchReplaySlice(at: number): Promise<ReplaySliceFetch> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/board/replay?at=${at}&op=${encodeURIComponent(op)}`)
+    const body: unknown = await res.json().catch(() => null)
+    if (!res.ok) return { ok: false, error: errorSentence(body) ?? `The hub answered ${res.status} for the replay slice.` }
+    const slice = readReplaySlice(body)
+    if (slice === null) return { ok: false, error: 'The hub answered without a replay snapshot.' }
+    return { ok: true, at: slice.at, snapshot: slice.snapshot }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export type ConductorSetResult = { ok: boolean; error?: string }
+
+/**
+ * Pause/resume the conductor (control tier). The body carries only the wish
+ * {enabled}; the hub attributes the change to the token's operator — identity is
+ * never in a request body, the same rule as every other control POST here.
+ */
+export async function postConductorSet(enabled: boolean): Promise<ConductorSetResult> {
+  const op = opToken()
+  if (op === null) return { ok: false, error: 'This link carries no operator token.' }
+  try {
+    const res = await fetch(`/v1/control/conductor?op=${encodeURIComponent(op)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+    if (res.status === 404) {
+      return { ok: false, error: 'This hub has no conductor to control (started without --conductor).' }
+    }
+    const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null
+    if (!res.ok || body === null || body.ok !== true) {
+      return { ok: false, error: body?.error ?? `The hub answered ${res.status} for the conductor change.` }
+    }
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 /**
  * Whether a keystroke belongs to something someone is typing into. The board binds one
  * unmodified key globally (Escape, app.tsx), and it stands down whenever this is true:
@@ -274,6 +378,36 @@ export function hubClockOffset(frame: SnapshotFrame, receivedAt: number): number
 /** Hub-clock estimate at one-second resolution, for the countdowns and ago-counters. */
 export function useServerNow(offset: number): number {
   return useNow() + offset
+}
+
+/**
+ * useServerNow with a hold for replay: while `frozenAt` is non-null the answer IS that
+ * instant — history must not age, so a TTL countdown on a historical lease stands
+ * dead still — and the one-second interval is not even running. Null ticks exactly
+ * like useServerNow, with the clock re-read on the flip back so a card that lived
+ * through a replay does not show a stale second while it waits for the first tick.
+ */
+export function useServerNowUnlessFrozen(offset: number, frozenAt: number | null): number {
+  const ticking = frozenAt === null
+  const [now, setNow] = useState(() => Date.now())
+  // The stored tick is as stale as the freeze was long, and the effect that refreshes
+  // it runs AFTER the first thawed render — which would paint one frame of TTLs and
+  // ago-counters computed from the pre-freeze clock. So the thaw renders read the wall
+  // clock directly until the effect catches up; the flag flips inside the effect, on
+  // the same pass that seeds a fresh tick.
+  const thawing = useRef(false)
+  useEffect(() => {
+    if (!ticking) {
+      thawing.current = true
+      return
+    }
+    thawing.current = false
+    setNow(Date.now())
+    const t = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [ticking])
+  if (frozenAt !== null) return frozenAt
+  return (thawing.current ? Date.now() : now) + offset
 }
 
 export function laneColor(snapshot: BoardSnapshot, sessionId: string | undefined): string {

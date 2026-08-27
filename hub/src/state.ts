@@ -55,6 +55,8 @@ export function emptyState(repo: HubState['repo']): HubState {
     dropped: { notices: 0, prompts: 0 },
     denials: [],
     pathHeat: {},
+    conductor: { configured: false, enabled: false },
+    dispatches: {},
     machineTokens: {},
     caches: { adjudication: {}, semantic: {}, integration: {} },
   }
@@ -280,7 +282,10 @@ const mutators = {
     s.syncLog.push(p.event)
     if (s.syncLog.length > SYNC_LOG_CAP) s.syncLog = s.syncLog.slice(-SYNC_LOG_CAP)
   },
-  'build.status': (s: HubState, p: { status: HubState['buildStatus'] }) => {
+  // `source` rides the payload for the WAL's readers (webhook.ts, report.ts): the sync
+  // gate's verdict and a session's local `npm test` exit code both set the room's build
+  // status, and only the first is "the gate held a merge".
+  'build.status': (s: HubState, p: { status: HubState['buildStatus']; source?: 'gate' | 'session' }) => {
     s.buildStatus = p.status
   },
 
@@ -354,6 +359,22 @@ const mutators = {
         ...(cancelledBy !== undefined ? { cancelledBy } : {}),
       }
     }
+  },
+
+  // The conductor's durable state (conductor.ts). `by`/`at` are read by nothing here —
+  // they ride the payload so the WAL records who flipped the switch and when, the same
+  // audit posture as every attributed action. The ??= covers state restored from a
+  // snapshot written before the field, like `dropped` above.
+  'conductor.set': (s: HubState, p: { configured?: boolean; enabled: boolean; by: string; at: number }) => {
+    s.conductor ??= { configured: false, enabled: false }
+    if (p.configured !== undefined) s.conductor.configured = p.configured
+    s.conductor.enabled = p.enabled
+  },
+  // One standing dispatch per task, newest wins: the conductor only re-dispatches after
+  // the previous target session ended, so a single record is the whole suppression story.
+  'conductor.dispatch': (s: HubState, p: { taskId: string; sessionId: string; at: number }) => {
+    s.dispatches ??= {}
+    s.dispatches[p.taskId] = { sessionId: p.sessionId, at: p.at }
   },
 
   // LEGACY (docs/AUTH.md §Compatibility). `machineToken.add` is NOT here — it is
@@ -446,9 +467,13 @@ export class Store {
     const fn =
       (mutators as Record<string, Mutator>)[entry.kind] ??
       (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
-    if (!fn) return // unknown kind from a future/older version: skip, state stays consistent
-    ;(fn as (s: HubState, p: unknown) => void)(this.state, entry.payload)
+    // rev advances even for a kind this binary does not know: an older hub replaying a
+    // newer WAL must resume appending AFTER the rows it skipped, or its next mutation
+    // overwrites the tail it could not read (the (tenant, rev) primary key makes that an
+    // INSERT OR REPLACE, not an error).
     this.state.rev = entry.rev
+    if (!fn) return // unknown kind from a future/older version: payload skipped, state stays consistent
+    ;(fn as (s: HubState, p: unknown) => void)(this.state, entry.payload)
   }
 
   subscribe(fn: (rev: number) => void): () => void {

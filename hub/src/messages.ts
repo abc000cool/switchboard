@@ -458,11 +458,21 @@ export function taskCancelled(args: {
  * and is never dropped.
  */
 export function operatorPromptRelay(args: { operator: string; text: string }): string {
+  // The conductor's dispatches ride this same channel under the literal sender
+  // 'conductor' (conductor.ts) — never a human's name. "Operator conductor sent" would
+  // dress the room's task queue as a person, so the honesty rule cuts the other way
+  // here: machine advice must read as machine advice.
+  if (args.operator === 'conductor') return `The conductor suggests: ${args.text}`
   return `Operator ${args.operator} sent: ${args.text}`
 }
 
 /** The session's own record that a human steered it; the text itself arrives via the relay. */
 export function operatorPromptRecord(args: { operator: string; at: number }): string {
+  // The conductor is the hub's own task queue speaking, and every line that names a
+  // sender must say so — "Operator conductor" would dress the machine as a person.
+  if (args.operator === 'conductor') {
+    return `The conductor queued this session a task suggestion at ${clock(args.at)}. Its text is relayed in a hook response, attributed as the conductor.`
+  }
   return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)}. Its text is relayed in a hook response, attributed by name.`
 }
 

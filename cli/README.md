@@ -267,3 +267,22 @@ npm run typecheck
 npm run build       # dist/switchboard.mjs + dist/hook.mjs
 npm test            # builds, then node:test suite (spawns the real bundles)
 ```
+
+## Watching a non-Claude agent
+
+Claude Code gets the full hook surface. Every other agent that edits through
+git — aider, Codex CLI, Cursor, a human — can get presence, sync and awareness:
+
+```bash
+switchboard watch [--name <label>] [--interval <ms>]
+```
+
+In an **enrolled** clone, `watch` registers a session (kind `watch` on the
+board), heartbeats, micro-commits detected edits through the same sweep the
+Bash-attribution path uses — leases taken, work synced, build gate and reaper
+apply — and **prints** the room's facts as they arrive. It cannot gate the
+foreign agent and does not pretend to: awareness is stdout here. Ctrl-C posts a
+clean session end. An unenrolled clone is refused (the watcher is a client of
+the closed hook surface, not a bypass), and a clone with a live Claude Code
+session is refused too — the two would fight over the clone's heartbeat; run
+the watcher in its own clone.

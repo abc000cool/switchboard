@@ -83,6 +83,13 @@ export function createOperatorRegistry(dataDir: string): OperatorRegistry {
           error: `Operator names are 1-40 characters of letters, digits, dot, dash or underscore; "${name.slice(0, 60)}" is not.`,
         }
       }
+      // 'conductor' is the hub's own dispatch sender (conductor.ts): every attribution
+      // sentinel keys on that string, so a human credential under it would speak to
+      // agents as the machine — the exact inversion the conductor's framing promises
+      // against. Reserved, case-insensitively.
+      if (name.toLowerCase() === 'conductor') {
+        return { ok: false, error: `'conductor' is the hub's own dispatch sender and cannot be an operator name.` }
+      }
       const records = readOperators(dataDir)
       if (records.some((r) => r.name === name)) {
         return { ok: false, error: `An operator named ${name} already exists. Revoking it first is what rotates a token.` }

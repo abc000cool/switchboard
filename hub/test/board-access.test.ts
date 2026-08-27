@@ -75,6 +75,9 @@ async function boot(boardKey: string): Promise<Harness> {
       // These fixtures build their hook handlers with no lease mode stated, which is the
       // strict (pre-ladder) fallback — /healthz says the same thing the hooks do.
       leases: 'strict',
+      conductor: 'off' as const,
+      replay: false,
+      webhook: { configured: false, delivered: 0, failed: 0 },
     }),
     boardHandle: (req, res, url) => board.handle(req, res, url),
     // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).

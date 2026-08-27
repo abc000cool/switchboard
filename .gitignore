@@ -11,3 +11,4 @@ hub/dist/
 
 # Migration scratch env holding the new project service_role key
 .env.local.new-project
+roster/

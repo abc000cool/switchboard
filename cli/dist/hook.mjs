@@ -1950,4 +1950,16 @@ async function main() {
       process.exit(0);
   }
 }
-main().catch(() => process.exit(0));
+if (!("__switchboardHookmainAsLibrary" in globalThis)) main().catch(() => process.exit(0));
+export {
+  ensureLocal,
+  ensureWorkBranch,
+  hookCommon,
+  hubCall,
+  hubCallRaw,
+  microCommitSweep,
+  pidAlive2 as pidAlive,
+  readPid2 as readPid,
+  spawnDetachedHook,
+  sweptPaths
+};

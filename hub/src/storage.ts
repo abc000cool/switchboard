@@ -218,6 +218,8 @@ export function restoreSnapshotState(raw: unknown, repo: HubState['repo']): HubS
   // Fields younger than the snapshot's writer get their empty-state value, the same
   // as an old-WAL replay into a fresh emptyState() would give them.
   state.dropped ??= { notices: 0, prompts: 0 }
+  state.conductor ??= { configured: false, enabled: false }
+  state.dispatches ??= {}
   for (const session of Object.values(state.sessions)) {
     if (session.sync?.pullRequested !== undefined) delete session.sync.pullRequested
   }

@@ -297,6 +297,7 @@ export function GraphSurface({
   graph,
   snapshot,
   clockOffset,
+  frozenNow,
   focusId,
   reveal,
   insets,
@@ -309,6 +310,12 @@ export function GraphSurface({
   snapshot: BoardSnapshot
   /** Handed to the cards, which are the only thing on this surface that ages by itself. */
   clockOffset: number
+  /**
+   * Non-null while the board is in replay: the instant the whole surface is frozen at.
+   * Handed to the cards so their per-second clock holds dead still — history must not
+   * age (app.tsx's sleep-scheduler law, extended to the one leaf that ticks here).
+   */
+  frozenNow: number | null
   focusId: string | null
   /** Null until something off the map names a node; the camera then goes to it. */
   reveal: Reveal | null
@@ -690,7 +697,10 @@ export function GraphSurface({
   // only the other kinds pin here; hover cards still cover every kind.
   const cardNodes: { node: GraphNode; interactive: boolean }[] = []
   const focusNode = focusId !== null ? nodeById.get(focusId) : undefined
-  if (focusNode && focusNode.kind !== 'session') cardNodes.push({ node: focusNode, interactive: true })
+  // A frozen instant makes every card facts-only: the buttons POST to the LIVE hub,
+  // and a revert aimed off a historical task under a REPLAY band is the exact
+  // false-map action the band exists to prevent.
+  if (focusNode && focusNode.kind !== 'session') cardNodes.push({ node: focusNode, interactive: frozenNow === null })
   if (hoverId !== null && hoverId !== focusId) {
     const hovered = nodeById.get(hoverId)
     if (hovered) cardNodes.push({ node: hovered, interactive: false })
@@ -989,6 +999,7 @@ export function GraphSurface({
             node={node}
             snapshot={snapshot}
             clockOffset={clockOffset}
+            frozenNow={frozenNow}
             tier={tier}
             sx={p.x}
             sy={p.y}

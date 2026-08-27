@@ -3,7 +3,7 @@
 
 export const PROTOCOL_VERSION = 2
 
-export type AgentKind = 'claude-code' | 'codex' | 'other'
+export type AgentKind = 'claude-code' | 'codex' | 'watch' | 'other'
 
 export type HookCommon = {
   sessionId: string

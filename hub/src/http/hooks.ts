@@ -36,6 +36,13 @@ export type HookDeps = {
   store: Store
   newId: () => string
   now: () => number
+  /**
+   * The conductor's turn-boundary hook (conductor.ts), present only when --conductor
+   * is on. Called inside stop() before prompt delivery, wrapped in a catch: dispatch
+   * is advisory, and the Stop response must be identical to a conductor-less hub when
+   * anything about it fails.
+   */
+  conductor?: { onStop(sessionId: string, at: number): void }
   /** In-memory repo file list, refreshed by the sync engine after each sync. */
   repoTree: () => string[]
   liveTip: () => string | null
@@ -531,7 +538,7 @@ export function createHookHandlers(deps: HookDeps) {
       if (body.toolName === 'Bash' && typeof body.exitCode === 'number') {
         const buildish = /\b(test|build|tsc|typecheck|lint|vitest|jest|pytest)\b/.test(body.command ?? '')
         if (buildish) {
-          store.mutate('build.status', { status: body.exitCode === 0 ? 'passing' : 'failing' }, at)
+          store.mutate('build.status', { status: body.exitCode === 0 ? 'passing' : 'failing', source: 'session' }, at)
         }
         const streak = body.exitCode === 0 ? 0 : (failureStreaks.get(body.sessionId) ?? 0) + 1
         failureStreaks.set(body.sessionId, streak)
@@ -607,6 +614,14 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
       deps.enqueue({ kind: 'semantic_sweep', payload: {} }) // §3 Tier 3 fires on Stop
+      // The conductor's moment, BEFORE delivery: a dispatch it enqueues here rides this
+      // very response like any operator prompt. The catch is the fail-open guarantee —
+      // the conductor is advisory intelligence, and no error of its may touch a hook.
+      try {
+        deps.conductor?.onStop(body.sessionId, at)
+      } catch {
+        // stated policy, not an oversight: the Stop response proceeds as if no conductor existed
+      }
       // Turn boundary: the primary prompt-delivery point (docs/MULTIPLAYER.md §3).
       // stop_hook_active true means this stop was already blocked once, so the prompt
       // rides context instead — the consecutive-block cap stays unreachable from here.

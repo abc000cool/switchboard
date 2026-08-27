@@ -28,6 +28,8 @@ touches your real repos; `npx switchboard-hub demo --stop` tears it down.
 ## Quickstart
 
 ```bash
+npx switchboard-hub up          # at your repo root: hub + this clone enrolled + links printed
+# or by hand:
 npx switchboard-hub start --repo <git-url-or-path>
 ```
 
@@ -51,6 +53,9 @@ dependencies. The startup banner prints everything a team needs:
 | `--leases` | `advisory` | `advisory`: overlapping edits are allowed, recorded and adjudicated — a deny needs evidence. `strict`: every cross-clone edit to a held path is denied pre-emptively |
 | `--data-dir` | `~/.switchboard-hub/<repoKey>` | Event log (SQLite), board key, hub-side clone |
 | `--public-url` | none | The base teammates actually reach the hub at (Tailscale name, reverse proxy). Changes what the banner prints, not how the hub binds |
+| `--conductor` | off | `on`: dispatch open, unblocked tasks to idle sessions at turn boundaries; pause/resume live from the control tier |
+| `--replay` | on | The control-tier board-history endpoint; `off` removes it |
+| `--webhook` | none | POST room events to this URL (Slack `{text}`, Discord `{content}`); absent = off |
 
 ### Subcommands
 
@@ -77,6 +82,18 @@ npx switchboard-hub operator add <name> # mints a control token for driving sess
   conversation, type prompts into it, force-release, cancel, revert.
 - **Contracts.** Cross-session interface agreements with a settling window —
   silence is consent; additive-optional changes settle immediately.
+- **The conductor (opt-in).** `--conductor on` turns the task queue into
+  dispatch: a session that reaches a turn boundary with nothing in flight gets
+  the next open, unblocked task as a prompt attributed to the machine, never a
+  person. Operator words outrank it; the board's chip (or
+  `POST /v1/control/conductor`) pauses it live; a pause survives restarts.
+- **Replay.** The control tier can scrub the board back through the room's
+  history — same snapshot shape as live, operator-token gated, `--replay off`
+  to remove the route.
+- **The digest.** `npx switchboard-hub report` summarizes the room's
+  coordination from its own event log; `--webhook <url>` on start posts room
+  events (merge landed, gate red, task done, contract proposed, denial, reap)
+  as they happen — titles and outcomes only, never prompt text or credentials.
 - **Fail-open tiers.** With the hub unreachable, agents fall back to a local
   lease snapshot, then a pre-commit guard. An unenrolled clone is never
   blocked — it is simply ungated and invisible.

@@ -802,6 +802,38 @@ button {
   border-color: rgba(245, 184, 61, 0.5);
 }
 
+/* The conductor's posture (topbar.tsx): a status chip in the build/leases family. At
+   control tier it is a <button> and pause/resume is one click; the state always rides
+   the text, never the color alone (§24). Paused is warm because a paused dispatcher
+   is a thing an operator chose and should keep noticing. */
+.chip.conductor-running {
+  color: var(--accent);
+  border-color: rgba(53, 240, 150, 0.42);
+}
+
+.chip.conductor-paused {
+  color: var(--warm);
+  border-color: rgba(245, 184, 61, 0.5);
+}
+
+.chip.conductor-off {
+  color: var(--ink-3);
+}
+
+button.chip:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* The replay toggle lights in the replay band's own blue rather than the panels'
+   green, so "this wall is showing history" reads the same on the switch as on the
+   band it raises. */
+.toggle.replay.on {
+  color: var(--ink);
+  border-color: rgba(61, 200, 245, 0.55);
+  background: rgba(61, 200, 245, 0.2);
+}
+
 /* ---- the room line ---- */
 
 /* One line, always there, directly under the rail: who is holding what, and — at the far
@@ -931,6 +963,74 @@ button {
   font-weight: 600;
   color: #1a1010;
   background: var(--warm);
+}
+
+/* ---- replay ---- */
+
+/* A solid band directly under the rail (app.tsx positions it below the unreachable
+   banner when both are up): the deliberate inversion of the false-map trap — history
+   on a projector must LOOK historical. Solid blue on purpose: the banner's warm says
+   "the hub is gone", this says "you are looking at the past", and the two can stack. */
+/* The band takes real vertical room: everything docked at the top slides down by
+   REPLAY_INSET, exactly the banner-up trade, and the two stack when both are up. */
+.board.replay-up .contracts,
+.board.replay-up .catchup,
+.board.replay-up .notices,
+.board.replay-up .drawer {
+  top: 100px;
+}
+.board.banner-up.replay-up .contracts,
+.board.banner-up.replay-up .catchup,
+.board.banner-up.replay-up .notices,
+.board.banner-up.replay-up .drawer {
+  top: 138px;
+}
+
+.replay-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 14px;
+  font-size: 16px;
+  font-weight: 600;
+  color: #081217;
+  background: var(--accent-2);
+}
+
+.replay-mark {
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.replay-time {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.replay-note {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.replay-scrub {
+  flex: 1 1 auto;
+  min-width: 120px;
+  accent-color: #081217;
+}
+
+.replay-exit {
+  border: 1px solid rgba(8, 18, 23, 0.55);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.25);
+  color: #081217;
+  padding: 3px 11px;
+  white-space: nowrap;
+  font-weight: 600;
 }
 
 /* ---- floating panels ---- */

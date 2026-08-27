@@ -255,7 +255,11 @@ export function createReaper(deps: ReapDeps): Reaper {
         },
         at,
       )
-      deps.store.mutate('activity.add', { entry: { at, text: message, sessionId: session.id, severity: 'info' } }, at)
+      deps.store.mutate(
+        'activity.add',
+        { entry: { at, text: message, sessionId: session.id, severity: 'info', tag: 'reap.landed' } },
+        at,
+      )
       return
     }
 

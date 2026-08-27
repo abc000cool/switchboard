@@ -105,7 +105,7 @@ export async function performRevert(
     }
     if (claimantSession) toSession(store, claimantSession.id, draft, at)
     else toDashboard(store, draft, at)
-    store.mutate('build.status', { status: 'failing' }, at)
+    store.mutate('build.status', { status: 'failing', source: 'gate' }, at)
     store.mutate(
       'activity.add',
       { entry: { at, text: `Build gate ${gate.result} for the revert of ${task.id}: the revert is held.`, severity: 'block' } },
@@ -190,7 +190,7 @@ export async function performRevert(
 
   // Same rule as a merge (engine.ts): a gate that ran zero commands verified nothing, so
   // the revert lands but the status says unknown rather than claiming a verdict.
-  store.mutate('build.status', { status: gate.commandsRun > 0 ? 'passing' : 'unknown' }, at)
+  store.mutate('build.status', { status: gate.commandsRun > 0 ? 'passing' : 'unknown', source: 'gate' }, at)
   deps.enqueue({ kind: 'stale_context', payload: { syncEventId: event.id } })
 
   return { result: 'green', sha: revert.sha }

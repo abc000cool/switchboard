@@ -56,6 +56,12 @@ export type HubHealth = {
    * that from a hub still denying every overlap pre-emptively ('strict').
    */
   leases: LeaseMode
+  /** The conductor's live state: 'off' (not constructed), 'running', or 'paused'. */
+  conductor: 'off' | 'running' | 'paused'
+  /** Whether the control-tier replay endpoint is serving (flag on + SQLite storage). */
+  replay: boolean
+  /** Room-event webhook: configured, and delivery tallies since boot. */
+  webhook: { configured: boolean; delivered: number; failed: number }
 }
 
 export type OpsResponse = { ok: true; detail: string } | { ok: false; error: string }
@@ -81,6 +87,12 @@ export type OpsDeps = {
    * compile. The hub only marks the intent — the daemon collects it on its next poll.
    */
   cancelResume: (args: { sessionId: string; operator: string }) => OpsResponse
+  /**
+   * Pause/resume a constructed conductor (conductor.ts). Optional, unlike the four
+   * above: a hub started without --conductor has no conductor to control, and the
+   * route answering 404 states that more honestly than a 409 from a stub would.
+   */
+  conductorSet?: (args: { enabled: boolean; operator: string }) => { ok: true } | { ok: false; error: string }
 }
 
 /**
@@ -140,6 +152,13 @@ export type ServerDeps = {
    * the field is simply not stated, and the panel behaves as it did before §7.
    */
   sessionResumable?: (sessionId: string) => boolean
+  /**
+   * The board's replay surface (http/replay.ts): state rebuilt as of a timestamp,
+   * CONTROL tier only — prompt text rides the event log, so history is exactly as
+   * privileged as the live transcript surface. Absent (--replay off, or a JSONL-era
+   * runtime with no SQLite storage) means the route 404s like any unknown path.
+   */
+  replay?: (at: number | null) => Promise<{ status: number; payload: unknown }>
   /**
    * The board panel's revert, control-gated here because /v1/board/actions is
    * otherwise a view-tier surface: a revert rewrites the live branch, so it needs the
@@ -345,6 +364,20 @@ export function createServer(deps: ServerDeps): http.Server {
           if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
           return json(res, 200, { enrolments: deps.enrolments.list() })
         }
+        if (url.pathname === '/v1/board/replay') {
+          if (!deps.control || !deps.replay) return json(res, 404, { error: 'not_found' })
+          const { operator } = resolveTiers(url, req.headers, deps.control)
+          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          const atRaw = url.searchParams.get('at')
+          // '' probes bounds like an absent param — Number('') is 0, and a slice at
+          // epoch 0 (an empty room) is a confusing answer to a malformed link.
+          const at = atRaw === null || atRaw === '' ? null : Number(atRaw)
+          if (at !== null && !Number.isFinite(at)) {
+            return json(res, 400, { ok: false, error: '`at` is epoch milliseconds.' })
+          }
+          const { status, payload } = await deps.replay(at)
+          return json(res, status, payload)
+        }
         const sessionRoute = SESSION_ROUTE.exec(url.pathname)
         if (sessionRoute) {
           if (!deps.control || !deps.transcripts) return json(res, 404, { error: 'not_found' })
@@ -478,6 +511,20 @@ export function createServer(deps: ServerDeps): http.Server {
             return json(res, 400, { ok: false, error: 'A prompt carries non-empty text.' })
           }
           const result = deps.ops.queuePrompt({ sessionId: prompt.sessionId, text: prompt.text, operator })
+          return json(res, result.ok ? 200 : 409, result)
+        }
+        case '/v1/control/conductor': {
+          // Pause/resume dispatch. Control tier: turning the room's task queue into
+          // prompts steers agents, which is exactly the line the operator token draws.
+          // The operator name comes from the CREDENTIAL; the body carries only the wish.
+          if (!deps.ops?.conductorSet || !deps.control) return json(res, 404, { error: 'not_found' })
+          const { operator } = resolveTiers(url, req.headers, deps.control)
+          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          const wish = body as { enabled?: unknown }
+          if (typeof wish.enabled !== 'boolean') {
+            return json(res, 400, { ok: false, error: 'The body carries {enabled: boolean}.' })
+          }
+          const result = deps.ops.conductorSet({ enabled: wish.enabled, operator })
           return json(res, result.ok ? 200 : 409, result)
         }
         case '/v1/ops/resume/cancel': {

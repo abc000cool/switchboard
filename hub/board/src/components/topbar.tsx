@@ -10,11 +10,13 @@
 // supported width — the sub-50ms hub decision is the product's headline claim, so the
 // number that either proves or disproves it outranks every count beside it.
 
-import { metaKeyLabel, type BoardSnapshot } from '../model.ts'
+import { useState } from 'react'
+import { metaKeyLabel, postConductorSet, type BoardSnapshot } from '../model.ts'
 import type { LeaseMode } from '../../../src/types.ts'
 import type { Graph } from '../graph.ts'
 import type { OperatorTier } from '../session.ts'
 import { denialTally, fastPathReadout, leaseModeTitle } from '../readouts.ts'
+import { conductorState, type ConductorRead, type ConductorState } from '../replaymodel.ts'
 
 export type PanelKey = 'feed' | 'notices' | 'contracts' | 'catchup' | 'legend'
 
@@ -54,6 +56,71 @@ function TierChip({ tier }: { tier: OperatorTier }) {
   )
 }
 
+const CONDUCTOR_FACTS: Record<ConductorState, string> = {
+  off: 'This hub was started without --conductor: open tasks wait to be claimed; nothing dispatches them.',
+  running: 'The conductor dispatches open tasks to idle sessions.',
+  paused: 'The conductor is paused: open tasks stay queued until it resumes.',
+}
+
+/**
+ * The conductor's posture, from the snapshot. A hub that predates the field states
+ * nothing, so the chip is not rendered — absent until stated, like the leases chip.
+ * View tier reads it; control tier clicks it to pause/resume, and the POST carries
+ * only the wish {enabled} — the hub attributes the change to the token's operator.
+ * The next SSE frame is what flips the label: no optimistic state to roll back.
+ */
+function ConductorChip({
+  conductor,
+  live,
+  tier,
+  onSet,
+}: {
+  conductor: ConductorRead | null
+  /** /healthz's per-boot fact; the snapshot's conductor field is durable history. */
+  live: 'off' | 'running' | 'paused' | null
+  tier: OperatorTier
+  onSet: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (conductor === null) return null
+  // The snapshot outlives the subsystem: a hub that once ran --conductor replays
+  // {configured: true} forever, restarts without the flag included. /healthz says what
+  // THIS process constructed — 'off' hides the chip no matter what history streams.
+  // (null = healthz not answered yet; the snapshot is then the only voice there is.)
+  if (live === 'off') return null
+  const state = conductorState(conductor)
+  // An unconfigured conductor has nothing to pause: POSTing would only earn a 404,
+  // so the chip is a plain statement unless there is both a token and a conductor.
+  if (tier.kind !== 'control' || !conductor.configured) {
+    return (
+      <span className={`chip conductor-${state} prio-2`} title={CONDUCTOR_FACTS[state]}>
+        conductor: {state}
+      </span>
+    )
+  }
+  const wish = !conductor.enabled
+  return (
+    <button
+      className={`chip conductor-${state} prio-2`}
+      disabled={busy}
+      title={error ?? `${CONDUCTOR_FACTS[state]} Click to ${wish ? 'resume' : 'pause'} it.`}
+      onClick={() => {
+        setBusy(true)
+        void postConductorSet(wish).then((r) => {
+          setBusy(false)
+          setError(r.ok ? null : (r.error ?? 'The hub refused the conductor change.'))
+          // Re-ask /healthz either way: a 404 here IS the restarted-without-the-flag
+          // case, and the refetch is what retires the chip instead of the error.
+          onSet()
+        })
+      }}
+    >
+      {error !== null && '▲ '}conductor: {state}
+    </button>
+  )
+}
+
 const PANEL_LABELS: Record<PanelKey, string> = {
   feed: 'activity',
   notices: 'notices',
@@ -68,6 +135,11 @@ export function TopBar({
   open,
   tier,
   leaseMode,
+  conductor,
+  conductorLive,
+  onConductorSet,
+  replayOn,
+  onToggleReplay,
   onToggle,
   onAllOff,
   onOpenPalette,
@@ -82,6 +154,18 @@ export function TopBar({
    * not stated, the same discipline as the unmeasured fast path.
    */
   leaseMode: LeaseMode | null
+  /**
+   * Read from the LIVE snapshot even in replay (app.tsx): the chip is chrome that can
+   * pause a live dispatcher, and a wish computed off a historical enabled bit would
+   * invert against the present. Null — the hub never stated one — renders nothing.
+   */
+  conductor: ConductorRead | null
+  /** /healthz's per-boot conductor fact; 'off' hides the chip whatever history streams. */
+  conductorLive: 'off' | 'running' | 'paused' | null
+  /** Called after any chip POST so app.tsx re-asks /healthz. */
+  onConductorSet: () => void
+  replayOn: boolean
+  onToggleReplay: () => void
   onToggle: (key: PanelKey) => void
   onAllOff: () => void
   /** The palette's shortcut is the fast way in; this is the way anyone finds out it exists. */
@@ -107,6 +191,7 @@ export function TopBar({
             leases: {leaseMode}
           </span>
         )}
+        <ConductorChip conductor={conductor} live={conductorLive} tier={tier} onSet={onConductorSet} />
         {/* Calm by construction: a label, a number, no border, no color until it is slow. */}
         <span className={`metric${fast.measured ? '' : ' unmeasured'}`} title={fast.detail}>
           <span className="metric-k">fast path</span>
@@ -145,6 +230,21 @@ export function TopBar({
       </div>
       <div className="topbar-right">
         {tier.kind !== 'checking' && <TierChip tier={tier} />}
+        {/* Control tier only, because the endpoint is: the replay slice rides the
+            operator token, so a view link would only ever earn a 401 from this. */}
+        {tier.kind === 'control' && (
+          <button
+            className={`toggle replay${replayOn ? ' on' : ''}`}
+            onClick={onToggleReplay}
+            title={
+              replayOn
+                ? 'leave replay and return to the live room'
+                : "scrub the room's recorded history — the map freezes at the instant you pick"
+            }
+          >
+            replay
+          </button>
+        )}
         <button
           className="toggle jump prio-2"
           onClick={onOpenPalette}

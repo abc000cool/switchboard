@@ -10,45 +10,18 @@
 // Nothing here touches real repos: everything lives under --dir, and --stop or a
 // re-run cleans up after it.
 //
-// Two seams keep this runnable both from the published bundle and from a source
-// checkout, without this file knowing which it is in:
-//
-// - The hub's own subcommands (start / operator add / join-key) are re-invocations
-//   of THIS entry point: execPath + execArgv + argv[1] reproduces the bundle
-//   (`node dist/switchboard-hub.mjs`) and the tsx form alike — under tsx the
-//   loader rides execArgv, so the child inherits it.
-// - The agent-side CLI is a different package (switchboard-agent). The published
-//   path fetches it with npx — the same tool that fetched this hub — while
-//   SWITCHBOARD_AGENT_CLI points at a local switchboard.mjs for repo development,
-//   where the network round-trip would test npm instead of the demo.
+// The self-invocation and agent-CLI seams live in demolib.ts, shared with `up` —
+// the same machinery pointed at a real repo instead of this fixture.
 
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-type Invocation = { cmd: string; args: string[] }
+import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
 
-const sh = (cwd: string, inv: Invocation, args: string[]): string =>
-  execFileSync(inv.cmd, [...inv.args, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const git = (cwd: string, args: string[]): string =>
   sh(cwd, { cmd: 'git', args: [] }, args)
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
-
-function selfSpawn(): Invocation {
-  return { cmd: process.execPath, args: [...process.execArgv, process.argv[1] ?? ''] }
-}
-
-function agentCli(): Invocation {
-  const local = process.env.SWITCHBOARD_AGENT_CLI
-  if (local) return { cmd: process.execPath, args: [local] }
-  // npx resolves and caches switchboard-agent on first use — the one network
-  // dependency of the demo, and the same one that delivered this hub.
-  return {
-    cmd: process.platform === 'win32' ? 'npx.cmd' : 'npx',
-    args: ['--yes', '-p', 'switchboard-agent@^2', 'switchboard'],
-  }
-}
 
 export async function demoCommand(argv: string[], selfName: string): Promise<number> {
   const flag = (name: string, fallback: string): string => {
@@ -147,21 +120,18 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   )
   hub.unref()
 
-  let key = ''
-  for (let i = 0; i < 80; i++) {
-    await sleep(500)
-    const log = fs.readFileSync(path.join(dir, 'hub.log'), 'utf8')
-    key = /#k=([A-Za-z0-9_-]+)/.exec(log)?.[1] ?? ''
-    if (key) break
-    if (/fatal/.test(log)) {
-      console.error(log.slice(-1200))
+  // The log is fresh — the rmSync above wiped the whole --dir — so what the wait
+  // reads can only be this boot's output.
+  const waited = await waitForBoardKey(path.join(dir, 'hub.log'))
+  if (!waited.ok) {
+    if (waited.fatalTail !== undefined) {
+      console.error(waited.fatalTail)
       return 1
     }
-  }
-  if (!key) {
     console.error(`the hub did not come up; see ${path.join(dir, 'hub.log')}`)
     return 1
   }
+  const key = waited.key
 
   // The join key exists only once the hub has started; every clone enrols with it.
   let joinKey = ''
