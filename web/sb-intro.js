@@ -597,12 +597,12 @@
       Object.assign(wm.style, { fontFamily: DISP, fontWeight: '800', fontSize: 'clamp(30px,7.2vw,98px)', lineHeight: '.98', letterSpacing: '.01em', color: HI });
       wm.textContent = 'SWITCHBOARD';
       const rule = this._el('div', `height:2px;background:${G};width:min(300px,58%);margin:22px auto 0`);
-      const sub = this._el('div', `margin-top:18px;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:clamp(14px,1.7vw,16.5px);line-height:1.6;color:${MID}`, 'Several people, several coding agents, one repo. Full speed by default, and a deny needs evidence.');
+      const sub = this._el('div', `margin-top:18px;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:clamp(14px,1.7vw,16.5px);line-height:1.6;color:${MID}`, 'Your team’s coding agents, all in one repo at once, without stepping on each other.');
       const dirs = this._el('div', 'display:flex;flex-wrap:wrap;justify-content:center;gap:10px 30px;margin-top:20px');
       ['LEASES, NOT LOCKS', 'VERDICTS RUN ASYNC', 'LIVE STAYS GREEN'].forEach(t => dirs.appendChild(this._el('span', `font-family:${MONO};font-size:9.5px;font-weight:500;letter-spacing:.2em;color:${DIM}`, `<span style="color:${G}">▮</span> ${t}`)));
-      const ctas = this._el('div', 'display:flex;justify-content:center;align-items:stretch;margin-top:30px;flex-wrap:wrap');
-      ctas.appendChild(this._el('span', '', `<a href="board" style="display:flex;align-items:center;font-family:${MONO};font-size:11px;font-weight:700;letter-spacing:.1em;color:#0A0A0A;background:${G};padding:13px 22px">VIEW A DEMO BOARD ↗</a>`));
-      ctas.appendChild(this._el('span', '', `<a href="#docs" style="display:flex;align-items:center;font-family:${MONO};font-size:11px;letter-spacing:.1em;color:${HI};border:1px solid ${LN};border-left:none;background:#0A0A0A;padding:13px 22px">QUICKSTART → 09</a>`));
+      const ctas = this._el('div', 'display:flex;justify-content:center;align-items:stretch;gap:10px;margin-top:30px;flex-wrap:wrap');
+      ctas.appendChild(this._el('span', '', `<a href="board" style="display:flex;align-items:center;height:46px;box-sizing:border-box;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:15px;font-weight:600;letter-spacing:-.01em;color:#062012;background:${G};border-radius:999px;padding:0 24px">View a demo board ↗</a>`));
+      ctas.appendChild(this._el('span', '', `<a href="#docs" style="display:flex;align-items:center;height:46px;box-sizing:border-box;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:15px;font-weight:600;letter-spacing:-.01em;color:${HI};border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.03);border-radius:999px;padding:0 24px">Install in a minute</a>`));
       rv.appendChild(wm); rv.appendChild(rule); rv.appendChild(sub); rv.appendChild(dirs); rv.appendChild(ctas);
       if (!this.reduced) {
         const replay = this._el('button', `margin-top:22px;font-family:${MONO};font-size:9px;letter-spacing:.18em;color:${DIM};background:none;border:none;cursor:pointer`, '↺ REPLAY THE DEMO');
