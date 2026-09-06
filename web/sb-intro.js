@@ -601,7 +601,7 @@
       const dirs = this._el('div', 'display:flex;flex-wrap:wrap;justify-content:center;gap:10px 30px;margin-top:20px');
       ['LEASES, NOT LOCKS', 'VERDICTS RUN ASYNC', 'LIVE STAYS GREEN'].forEach(t => dirs.appendChild(this._el('span', `font-family:${MONO};font-size:9.5px;font-weight:500;letter-spacing:.2em;color:${DIM}`, `<span style="color:${G}">▮</span> ${t}`)));
       const ctas = this._el('div', 'display:flex;justify-content:center;align-items:stretch;margin-top:30px;flex-wrap:wrap');
-      ctas.appendChild(this._el('span', '', `<a href="board" style="display:flex;align-items:center;font-family:${MONO};font-size:11px;font-weight:700;letter-spacing:.1em;color:#0A0A0A;background:${G};padding:13px 22px">OPEN THE LIVE BOARD ↗</a>`));
+      ctas.appendChild(this._el('span', '', `<a href="board" style="display:flex;align-items:center;font-family:${MONO};font-size:11px;font-weight:700;letter-spacing:.1em;color:#0A0A0A;background:${G};padding:13px 22px">VIEW A DEMO BOARD ↗</a>`));
       ctas.appendChild(this._el('span', '', `<a href="#docs" style="display:flex;align-items:center;font-family:${MONO};font-size:11px;letter-spacing:.1em;color:${HI};border:1px solid ${LN};border-left:none;background:#0A0A0A;padding:13px 22px">QUICKSTART → 09</a>`));
       rv.appendChild(wm); rv.appendChild(rule); rv.appendChild(sub); rv.appendChild(dirs); rv.appendChild(ctas);
       if (!this.reduced) {
