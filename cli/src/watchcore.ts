@@ -315,14 +315,10 @@ export async function openWatchSession(args: {
     async end() {
       if (ended) return
       ended = true
-      // Same body a real SessionEnd sends (hookmain modeSessionEnd): the bare hook
-      // common, then the heartbeat daemon is stopped through its pidfile.
-      await hm.hubCall<HookResponse>({
-        root,
-        hubUrl: config.hubUrl,
-        endpoint: '/v1/hooks/session-end',
-        body: hm.hookCommon(sessionId, readLocal(root), Date.now()),
-      })
+      // Local teardown FIRST, network second: the daemon and its pidfile are
+      // ours to stop whether or not the hub answers, and the session-end POST
+      // is the slow part — an exit racing it (a SIGTERM handler losing to the
+      // main loop's own return) must never leave the pidfile behind.
       const pidFile = heartbeatPidPath(root)
       const pid = hm.readPid(pidFile)
       if (pid !== null) {
@@ -333,6 +329,13 @@ export async function openWatchSession(args: {
         }
       }
       rmSync(pidFile, { force: true })
+      // Same body a real SessionEnd sends (hookmain modeSessionEnd).
+      await hm.hubCall<HookResponse>({
+        root,
+        hubUrl: config.hubUrl,
+        endpoint: '/v1/hooks/session-end',
+        body: hm.hookCommon(sessionId, readLocal(root), Date.now()),
+      })
     },
   }
   return session

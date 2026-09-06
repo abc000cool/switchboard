@@ -4019,12 +4019,6 @@ async function openWatchSession(args) {
     async end() {
       if (ended) return;
       ended = true;
-      await hm.hubCall({
-        root,
-        hubUrl: config.hubUrl,
-        endpoint: "/v1/hooks/session-end",
-        body: hm.hookCommon(sessionId, readLocal(root), Date.now())
-      });
       const pidFile = heartbeatPidPath(root);
       const pid = hm.readPid(pidFile);
       if (pid !== null) {
@@ -4034,6 +4028,12 @@ async function openWatchSession(args) {
         }
       }
       rmSync10(pidFile, { force: true });
+      await hm.hubCall({
+        root,
+        hubUrl: config.hubUrl,
+        endpoint: "/v1/hooks/session-end",
+        body: hm.hookCommon(sessionId, readLocal(root), Date.now())
+      });
     }
   };
   return session;
@@ -4150,13 +4150,13 @@ async function watchCommand(argv) {
   );
   console.log("gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.");
   if (session.context !== null) console.log(session.context);
-  let ending = false;
-  const end = async () => {
-    if (ending) return;
-    ending = true;
-    await session.end();
-    console.log("watch session ended");
-    process.exit(0);
+  let ending = null;
+  const end = () => {
+    ending ??= session.end().then(() => {
+      console.log("watch session ended");
+      process.exit(0);
+    });
+    return ending;
   };
   process.on("SIGINT", () => {
     void end();
@@ -4167,7 +4167,10 @@ async function watchCommand(argv) {
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
     await sleep2(intervalMs);
-    if (ending) return 0;
+    if (ending !== null) {
+      await ending;
+      return 0;
+    }
     await sweepOnce(session);
   }
 }

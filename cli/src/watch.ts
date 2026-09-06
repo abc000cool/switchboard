@@ -52,13 +52,13 @@ export async function watchCommand(argv: string[]): Promise<number> {
   console.log("gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.")
   if (session.context !== null) console.log(session.context)
 
-  let ending = false
-  const end = async (): Promise<void> => {
-    if (ending) return
-    ending = true
-    await session.end()
-    console.log('watch session ended')
-    process.exit(0)
+  let ending: Promise<void> | null = null
+  const end = (): Promise<void> => {
+    ending ??= session.end().then(() => {
+      console.log('watch session ended')
+      process.exit(0)
+    })
+    return ending
   }
   process.on('SIGINT', () => {
     void end()
@@ -70,7 +70,14 @@ export async function watchCommand(argv: string[]): Promise<number> {
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
   for (;;) {
     await sleep(intervalMs)
-    if (ending) return 0
+    // A signal arrived mid-sleep: end() owns the shutdown, and it exits the
+    // process itself. Returning here instead would hand control back to the
+    // dispatcher's process.exit, which races end()'s teardown and can kill the
+    // process between the session-end POST and the pidfile removal.
+    if (ending !== null) {
+      await ending
+      return 0
+    }
     await sweepOnce(session)
   }
 }
