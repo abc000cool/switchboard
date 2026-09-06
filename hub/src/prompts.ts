@@ -22,7 +22,9 @@ import type { ResumerView } from './resumers.ts'
 import { RESUMER_MISSED_POLLS, RESUMER_POLL_MS } from './resumers.ts'
 import { toSession } from './routing.ts'
 import { cleanText } from './sanitize.ts'
+import { hasPromptChannel } from './sessions.ts'
 import {
+  noPromptChannelRefusal,
   operatorPromptRecord,
   operatorPromptRelay,
   promptQueuedForResume,
@@ -105,14 +107,15 @@ export function queuePrompt(
   if (!session) {
     return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
   }
-  // A watch session (cli `switchboard watch`) never posts the Stop hook, and Stop is
-  // the only delivery channel a live session has — a prompt queued here would sit
-  // pending forever, looking like steering that never lands (and blocking the
-  // conductor's re-dispatch of that task). Refused with the reason, like 'gone'.
-  if (session.agentKind === 'watch') {
+  // A session without a prompt channel (a watcher, or a harness whose Stop responses
+  // its adapter cannot render into the agent) never receives what Stop delivers — a
+  // prompt queued here would sit pending forever, looking like steering that never
+  // lands (and blocking the conductor's re-dispatch of that task). Refused with the
+  // reason, like 'gone'. The capability is declared at registration (sessions.ts).
+  if (!hasPromptChannel(session)) {
     return {
       ok: false,
-      error: `${session.humanName}'s session is a watcher: it syncs and reports but runs no agent to steer, so prompts cannot be delivered to it.`,
+      error: noPromptChannelRefusal(session),
     }
   }
   // An ended session fires no more hooks, so neither the turn-boundary nor the mid-turn
@@ -464,14 +467,12 @@ export function requestResumeCancel(
   if (!session) {
     return { ok: false, error: `No session ${sessionId} is registered with this hub.` }
   }
-  // A watch session (cli `switchboard watch`) never posts the Stop hook, and Stop is
-  // the only delivery channel a live session has — a prompt queued here would sit
-  // pending forever, looking like steering that never lands (and blocking the
-  // conductor's re-dispatch of that task). Refused with the reason, like 'gone'.
-  if (session.agentKind === 'watch') {
+  // Same capability gate as queuePrompt: no prompt channel, no steering surface —
+  // and resume-cancel is steering.
+  if (!hasPromptChannel(session)) {
     return {
       ok: false,
-      error: `${session.humanName}'s session is a watcher: it syncs and reports but runs no agent to steer, so prompts cannot be delivered to it.`,
+      error: noPromptChannelRefusal(session),
     }
   }
 

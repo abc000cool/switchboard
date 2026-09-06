@@ -3,7 +3,8 @@
 // Liveness comes from hook traffic plus the per-session heartbeat daemon (20s), so
 // thresholds are generous enough that a long model think never false-positives.
 
-import type { HubState, Session, SessionStartBody } from './types.ts'
+import type { AgentKind, HubState, Session, SessionStartBody } from './types.ts'
+import { AGENT_KINDS } from './types.ts'
 import type { Store } from './state.ts'
 import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
@@ -150,6 +151,22 @@ export type CloneIdentity = { cloneId: string; tokenFp: string }
  *    403 before it reaches here; the branch stays because defence in depth is what kept
  *    the earlier key disclosure to one surface instead of three.
  */
+/** The wire value is a claim like any other body field: anything off the list renders
+ *  as 'other' rather than as whatever string a client typed onto the board. */
+function normalizeAgentKind(v: unknown): AgentKind {
+  return (AGENT_KINDS as readonly string[]).includes(v as string) ? (v as AgentKind) : 'other'
+}
+
+/**
+ * Can prompts actually be DELIVERED to this session? Absence of the field means the
+ * session registered before promptChannel existed — and back then the only kind whose
+ * Stop responses rendered into an agent was claude-code, so that default keeps an old
+ * WAL replaying to the same refusals it produced live.
+ */
+export function hasPromptChannel(session: Session): boolean {
+  return session.promptChannel ?? session.agentKind === 'claude-code'
+}
+
 export function registerSession(
   store: Store,
   body: SessionStartBody,
@@ -194,13 +211,15 @@ export function registerSession(
   // from the CLEANED name so the profile key and the displayed name cannot disagree —
   // two names differing only by a zero-width character used to be two humans.
   const humanName = label(body.humanName, SESSION_LABEL_CAP)
+  const agentKind = normalizeAgentKind(body.agentKind)
   const session: Session = {
     id: body.sessionId,
     humanId: humanName.toLowerCase(),
     humanName,
     machine: label(body.machine, SESSION_LABEL_CAP),
     cloneId,
-    agentKind: body.agentKind,
+    agentKind,
+    promptChannel: typeof body.promptChannel === 'boolean' ? body.promptChannel : agentKind === 'claude-code',
     ...(tokenFp ? { keyBinding: { epoch: FIRST_KEY_EPOCH, tokenFp } } : {}),
     status: 'active',
     lastSeen: now,

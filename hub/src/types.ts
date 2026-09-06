@@ -57,7 +57,20 @@ export type ScopeLease = {
 }
 
 export type SessionStatus = 'active' | 'idle' | 'stale' | 'gone'
-export type AgentKind = 'claude-code' | 'codex' | 'watch' | 'other'
+export type AgentKind = 'claude-code' | 'codex' | 'cursor' | 'gemini' | 'opencode' | 'aider' | 'watch' | 'other'
+
+/** Registration normalizes against this list — an unrecognized wire value renders as
+ *  'other' rather than whatever string a client typed (sessions.ts normalizeAgentKind). */
+export const AGENT_KINDS: readonly AgentKind[] = [
+  'claude-code',
+  'codex',
+  'cursor',
+  'gemini',
+  'opencode',
+  'aider',
+  'watch',
+  'other',
+]
 export type HealthState = 'working' | 'blocked' | 'waiting_sync' | 'erroring' | 'replanning'
 
 export type Session = {
@@ -73,6 +86,16 @@ export type Session = {
    */
   cloneId: string
   agentKind: AgentKind
+  /**
+   * Whether this session has a channel prompts can actually be DELIVERED through —
+   * a Stop hook whose response the harness renders into the agent's context.
+   * Declared at registration (a capability, not an identity: the adapter knows
+   * what its harness can render). Absent on sessions registered before the field
+   * existed; readers use hasPromptChannel (sessions.ts), which defaults absence
+   * to `agentKind === 'claude-code'` — exactly the set that could receive
+   * prompts before this field, so an old WAL replays to the same answers.
+   */
+  promptChannel?: boolean
   /**
    * What this session's token-less MCP key is derived from (identity.ts): the
    * fingerprint of the CLONE TOKEN its clone authenticated with at registration, plus
@@ -474,6 +497,8 @@ export type SessionStartBody = HookCommon & {
   workBranch: string
   baseSha: string
   agentKind: AgentKind
+  /** See Session.promptChannel. Absent (an older CLI) means claude-code semantics. */
+  promptChannel?: boolean
 }
 
 export type UserPromptSubmitBody = HookCommon & {

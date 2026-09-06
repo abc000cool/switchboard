@@ -2103,3 +2103,42 @@ test('queuePrompt refuses a watch session with the reason: no Stop hook, no deli
   assert.match((refused as { error: string }).error, /watcher.*no agent to steer|runs no agent/)
   assert.equal(store.state.prompts.length, 0)
 })
+
+test('agentKind is normalized at registration and promptChannel is a declared capability', () => {
+  const store = new Store(emptyState({ name: 'demo', remote: 'r', baseBranch: 'main', liveBranch: 'live' }), null)
+  const register = (id: string, kind: string, promptChannel?: boolean) =>
+    registerSession(
+      store,
+      {
+        sessionId: id,
+        cloneId: `clone-${id}`,
+        machine: 'mbp',
+        humanName: id,
+        cwd: '/repo',
+        workBranch: `switchboard/${id}`,
+        baseSha: 'b0',
+        agentKind: kind as never,
+        ...(promptChannel !== undefined ? { promptChannel } : {}),
+        at: T0,
+      },
+      T0,
+    ).session
+
+  // A wire value off the list renders as 'other' — never as whatever a client typed.
+  assert.equal(register('sess-garbage', 'shiny-new-agent').agentKind, 'other')
+  // The new kinds are first-class.
+  assert.equal(register('sess-cur', 'cursor', true).agentKind, 'cursor')
+  assert.equal(register('sess-gem', 'gemini', false).agentKind, 'gemini')
+
+  // Absent promptChannel keeps the pre-field truth: only claude-code delivered.
+  assert.equal(register('sess-cc', 'claude-code').promptChannel, true)
+  assert.equal(register('sess-cx', 'codex').promptChannel, false)
+
+  // A channel-less kind is refused steering with the generic capability reason.
+  const gem = queuePrompt(store, { sessionId: 'sess-gem', text: 'go', operator: 'ansh', at: T0, newId: () => 'p2' })
+  assert.equal(gem.ok, false)
+  assert.match((gem as { error: string }).error, /registered without a prompt channel/)
+  // A cursor session that DECLARED the channel queues normally.
+  const cur = queuePrompt(store, { sessionId: 'sess-cur', text: 'go', operator: 'ansh', at: T0, newId: () => 'p3' })
+  assert.equal(cur.ok, true)
+})

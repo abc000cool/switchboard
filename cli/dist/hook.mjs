@@ -1250,8 +1250,27 @@ var STDIN_MODES = /* @__PURE__ */ new Set([
   "session-start",
   "post-tool-use",
   "stop",
-  "session-end"
+  "session-end",
+  "cursor-session-start",
+  "cursor-shell",
+  "cursor-edit",
+  "cursor-post",
+  "cursor-prompt",
+  "cursor-stop",
+  "cursor-session-end"
 ]);
+var CLI_AGENTS = /* @__PURE__ */ new Set(["claude-code", "codex", "cursor", "gemini", "opencode"]);
+function agentFromArgv(argv) {
+  const v = flag(argv, "agent");
+  return CLI_AGENTS.has(v) ? v : "claude-code";
+}
+var PROMPT_CHANNEL = {
+  "claude-code": true,
+  codex: true,
+  cursor: true,
+  gemini: false,
+  opencode: true
+};
 function readStdin() {
   return new Promise((resolve) => {
     const chunks = [];
@@ -1287,8 +1306,27 @@ function flag(argv, name) {
 }
 function toolFilePath(input) {
   const ti = input.tool_input ?? {};
-  const p = ti.file_path ?? ti.notebook_path;
+  const p = ti.file_path ?? ti.filePath ?? ti.notebook_path ?? ti.path ?? ti.absolute_path;
   return typeof p === "string" && p.length > 0 ? p : null;
+}
+var SHELL_TOOL_NAMES = /* @__PURE__ */ new Set([
+  "Bash",
+  "bash",
+  "Shell",
+  "shell",
+  "local_shell",
+  "run_shell_command",
+  // gemini
+  "run_terminal_cmd"
+  // cursor's internal spelling
+]);
+function normalizeHookStdin(agent, input) {
+  if (agent === "claude-code") return input;
+  const name = input.tool_name;
+  if (typeof name === "string" && name !== "Bash" && SHELL_TOOL_NAMES.has(name)) {
+    return { ...input, tool_name: "Bash" };
+  }
+  return input;
 }
 function ownSessionIds(stdinSessionId, local) {
   const ids = [];
@@ -1368,7 +1406,60 @@ function platformAnswer(reply) {
   const body = reply.body;
   return typeof body === "object" && body !== null && !Array.isArray(body) ? body : null;
 }
-async function modePreToolUse(input) {
+function denyReasonFrom(answer) {
+  const hso = answer.hookSpecificOutput;
+  if (typeof hso !== "object" || hso === null) return null;
+  const h = hso;
+  if (h.permissionDecision !== "deny") return null;
+  return typeof h.permissionDecisionReason === "string" ? h.permissionDecisionReason : "";
+}
+function renderPreToolDeny(agent, reason) {
+  switch (agent) {
+    case "gemini":
+      return { decision: "deny", reason };
+    case "cursor":
+      return { permission: "deny", agent_message: reason, user_message: reason };
+    default:
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: reason
+        }
+      };
+  }
+}
+function renderSessionStartContext(agent, context) {
+  if (agent === "cursor") return { additional_context: context };
+  return { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } };
+}
+function renderPostToolContext(agent, context) {
+  if (agent === "cursor") {
+    return { additional_context: context };
+  }
+  return { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } };
+}
+function renderStopDelivery(agent, reason) {
+  switch (agent) {
+    case "codex":
+      return { hookSpecificOutput: { hookEventName: "Stop", additionalContext: reason } };
+    case "gemini":
+      return null;
+    default:
+      return { decision: "block", reason };
+  }
+}
+function renderStopContext(agent, context) {
+  switch (agent) {
+    case "cursor":
+      return null;
+    case "gemini":
+      return null;
+    default:
+      return { hookSpecificOutput: { hookEventName: "Stop", additionalContext: context } };
+  }
+}
+async function modePreToolUse(input, agent = "claude-code") {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
@@ -1383,7 +1474,12 @@ async function modePreToolUse(input) {
     })
   );
   if (hubAnswer !== null) {
-    if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
+    if (agent === "claude-code" || agent === "codex" || agent === "opencode") {
+      if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
+      process.exit(0);
+    }
+    const denyReason = denyReasonFrom(hubAnswer);
+    if (denyReason !== null) emitAndExit(renderPreToolDeny(agent, denyReason));
     process.exit(0);
   }
   const filePath = toolFilePath(input);
@@ -1395,13 +1491,7 @@ async function modePreToolUse(input) {
     ownSessionIds: ownSessionIds(input.session_id, local)
   });
   if (reason === null) process.exit(0);
-  emitAndExit({
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: reason
-    }
-  });
+  emitAndExit(renderPreToolDeny(agent, reason));
 }
 async function modeUserPromptSubmit(input) {
   const root = resolveRoot(input);
@@ -1500,23 +1590,31 @@ function ensureMcpRegistered(root, config, local) {
   }
   return "failed";
 }
-async function modeSessionStart(input) {
+async function modeSessionStart(input, agent = "claude-code") {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const sessionId = input.session_id;
   if (config === null || !sessionId) process.exit(0);
   const local = ensureLocal(root, sessionId);
+  local.agentKind = agent;
   const workBranch = ensureWorkBranch(root, config, sessionId);
   const baseSha = mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? "unknown";
   local.baseSha = baseSha;
-  if (typeof input.transcript_path === "string" && input.transcript_path.length > 0) {
-    local.transcriptPath = input.transcript_path;
+  if (agent === "claude-code") {
+    if (typeof input.transcript_path === "string" && input.transcript_path.length > 0) {
+      local.transcriptPath = input.transcript_path;
+    }
+  } else {
+    delete local.transcriptPath;
+    delete local.transcriptTail;
   }
   writeLocal(root, local);
   installPreCommitGuard(root);
   startHeartbeat(root, sessionId);
-  startResumer(root, config, local);
-  const mcp = ensureMcpRegistered(root, config, local);
+  if (agent === "claude-code") {
+    startResumer(root, config, local);
+  }
+  const mcp = agent === "claude-code" ? ensureMcpRegistered(root, config, local) : "skipped";
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
@@ -1524,7 +1622,8 @@ async function modeSessionStart(input) {
     cwd: root,
     workBranch,
     baseSha,
-    agentKind: "claude-code",
+    agentKind: agent,
+    promptChannel: PROMPT_CHANNEL[agent],
     machineToken: local.machineToken
   };
   const reply = await hubCallRaw({
@@ -1538,11 +1637,13 @@ async function modeSessionStart(input) {
   const res = reply !== null && reply.status >= 200 && reply.status < 300 ? reply.body : null;
   const unenrolled = reply?.status === 401;
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
-  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
+  if (agent === "claude-code" && transcriptsEnabled(config.transcripts)) {
+    spawnDetachedHook(root, ["transcript-pump"]);
+  }
   const mcpNote = mcp === "registered" ? mcpToolsFromNextSession() : mcp === "failed" ? mcpRegistrationIncomplete() : null;
   const context = [res?.context, mcpNote, unenrolled ? cloneNotEnrolled(config.hubUrl) : null].filter((s) => typeof s === "string" && s.length > 0).join("\n\n");
   if (context.length > 0) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } });
+    emitAndExit(renderSessionStartContext(agent, context));
     return;
   }
   process.exit(0);
@@ -1550,13 +1651,15 @@ async function modeSessionStart(input) {
 async function reRegisterSession(root, config, sessionId) {
   const local = readLocal(root);
   const now = Date.now();
+  const kind = local?.agentKind !== void 0 && CLI_AGENTS.has(local.agentKind) ? local.agentKind : "claude-code";
   const body = {
     ...hookCommon(sessionId, local, now),
     humanName: gitUserName(root) ?? os2.userInfo().username,
     cwd: root,
     workBranch: currentBranch(root) ?? "unknown",
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? "unknown",
-    agentKind: "claude-code",
+    agentKind: kind,
+    promptChannel: PROMPT_CHANNEL[kind],
     ...local?.machineToken ? { machineToken: local.machineToken } : {}
   };
   const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/session-start", body });
@@ -1606,7 +1709,7 @@ function microCommitSweep(root, sessionId) {
     ...renames.length > 0 ? { renames } : {}
   };
 }
-async function modePostToolUse(input) {
+async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const sessionId = input.session_id;
@@ -1642,9 +1745,12 @@ async function modePostToolUse(input) {
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
   if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
-  if (res?.context) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: res.context } });
-    return;
+  if (res?.context && opts.emit !== false) {
+    const rendered = renderPostToolContext(agent, res.context);
+    if (rendered !== null) {
+      emitAndExit(rendered);
+      return;
+    }
   }
   process.exit(0);
 }
@@ -1689,7 +1795,7 @@ async function modeBgSync() {
   if (handoff) spawnDetachedHook(root, ["bg-sync"]);
   process.exit(0);
 }
-async function modeStop(input) {
+async function modeStop(input, agent = "claude-code") {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const sessionId = input.session_id;
@@ -1738,12 +1844,18 @@ async function modeStop(input) {
   }
   if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ["transcript-pump"]);
   if (typeof res?.stopBlockReason === "string" && res.stopBlockReason.length > 0) {
-    emitAndExit({ decision: "block", reason: res.stopBlockReason });
-    return;
+    const rendered = renderStopDelivery(agent, res.stopBlockReason);
+    if (rendered !== null) {
+      emitAndExit(rendered);
+      return;
+    }
   }
   if (typeof res?.context === "string" && res.context.length > 0) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: res.context } });
-    return;
+    const rendered = renderStopContext(agent, res.context);
+    if (rendered !== null) {
+      emitAndExit(rendered);
+      return;
+    }
   }
   process.exit(0);
 }
@@ -1912,10 +2024,34 @@ async function modePreCommit() {
     () => process.exit(1)
   );
 }
+function cursorCommon(raw) {
+  const sessionId = typeof raw.conversation_id === "string" ? raw.conversation_id : raw.session_id;
+  const roots = Array.isArray(raw.workspace_roots) ? raw.workspace_roots : [];
+  const cwd = typeof raw.cwd === "string" ? raw.cwd : typeof roots[0] === "string" ? roots[0] : void 0;
+  return {
+    ...typeof sessionId === "string" && sessionId.length > 0 ? { session_id: sessionId } : {},
+    ...cwd !== void 0 ? { cwd } : {}
+  };
+}
+function cursorToolInput(raw) {
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  return void 0;
+}
 async function main() {
   const argv = process.argv.slice(2);
   const mode = argv[0] ?? "";
-  const input = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
+  const agent = agentFromArgv(argv);
+  const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
+  const input = normalizeHookStdin(agent, raw);
   switch (mode) {
     case "pre-tool-use":
     // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
@@ -1925,15 +2061,15 @@ async function main() {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case "pre-l1":
-      return modePreToolUse(input);
+      return modePreToolUse(input, agent);
     case "user-prompt-submit":
       return modeUserPromptSubmit(input);
     case "session-start":
-      return modeSessionStart(input);
+      return modeSessionStart(input, agent);
     case "post-tool-use":
-      return modePostToolUse(input);
+      return modePostToolUse(input, agent);
     case "stop":
-      return modeStop(input);
+      return modeStop(input, agent);
     case "session-end":
       return modeSessionEnd(input);
     case "heartbeat":
@@ -1946,12 +2082,71 @@ async function main() {
       return modeBgSync();
     case "pre-commit":
       return modePreCommit();
+    /* Cursor's events, one per hooks.json entry (harness/cursor.ts writes it). */
+    case "cursor-session-start":
+      return modeSessionStart({ ...cursorCommon(raw) }, "cursor");
+    case "cursor-shell": {
+      const c = raw;
+      return modePreToolUse(
+        {
+          ...cursorCommon(c),
+          tool_name: "Bash",
+          tool_input: typeof c.command === "string" ? { command: c.command } : {}
+        },
+        "cursor"
+      );
+    }
+    case "cursor-edit": {
+      const c = raw;
+      return modePostToolUse(
+        {
+          ...cursorCommon(c),
+          tool_name: "Edit",
+          tool_input: typeof c.file_path === "string" ? { file_path: c.file_path } : {}
+        },
+        "cursor",
+        { emit: false }
+      );
+    }
+    case "cursor-post": {
+      const c = raw;
+      return modePostToolUse(
+        {
+          ...cursorCommon(c),
+          ...typeof c.tool_name === "string" ? { tool_name: c.tool_name } : {},
+          ...cursorToolInput(c.tool_input) !== void 0 ? { tool_input: cursorToolInput(c.tool_input) } : {}
+        },
+        "cursor"
+      );
+    }
+    case "cursor-prompt": {
+      const c = raw;
+      return modeUserPromptSubmit({
+        ...cursorCommon(c),
+        ...typeof c.prompt === "string" ? { prompt: c.prompt } : {}
+      });
+    }
+    case "cursor-stop": {
+      const c = raw;
+      return modeStop(
+        {
+          ...cursorCommon(c),
+          ...typeof c.loop_count === "number" && c.loop_count > 0 ? { stop_hook_active: true } : {}
+        },
+        "cursor"
+      );
+    }
+    case "cursor-session-end":
+      return modeSessionEnd({ ...cursorCommon(raw) });
     default:
       process.exit(0);
   }
 }
 if (!("__switchboardHookmainAsLibrary" in globalThis)) main().catch(() => process.exit(0));
 export {
+  agentFromArgv,
+  cursorCommon,
+  cursorToolInput,
   ensureLocal,
   ensureWorkBranch,
   hookCommon,

@@ -115,7 +115,7 @@ type HookStdin = {
   stop_hook_active?: boolean
 }
 
-/** Modes fed JSON on stdin by Claude Code; the others must not wait on stdin. */
+/** Modes fed JSON on stdin by the harness; the others must not wait on stdin. */
 const STDIN_MODES = new Set([
   'pre-tool-use',
   'pre-l1',
@@ -124,7 +124,50 @@ const STDIN_MODES = new Set([
   'post-tool-use',
   'stop',
   'session-end',
+  'cursor-session-start',
+  'cursor-shell',
+  'cursor-edit',
+  'cursor-post',
+  'cursor-prompt',
+  'cursor-stop',
+  'cursor-session-end',
 ])
+
+/**
+ * Which harness invoked this hook — `--agent <kind>` in the hooks config the
+ * harness writer laid down (harness/*.ts). It changes three things and only
+ * three: the agentKind the registration states, whether the registration
+ * declares a prompt channel, and the SHAPE of what this process prints
+ * (each harness parses its own hook-response dialect). The wire to the hub is
+ * identical for every kind — adapters translate at the edges, never grow a
+ * second surface.
+ */
+type CliAgent = 'claude-code' | 'codex' | 'cursor' | 'gemini' | 'opencode'
+
+const CLI_AGENTS = new Set<CliAgent>(['claude-code', 'codex', 'cursor', 'gemini', 'opencode'])
+
+export function agentFromArgv(argv: string[]): CliAgent {
+  const v = flag(argv, 'agent')
+  return CLI_AGENTS.has(v as CliAgent) ? (v as CliAgent) : 'claude-code'
+}
+
+/**
+ * Can this harness render a Stop-delivered prompt into its agent?
+ * claude-code: Stop `decision: block`. codex: Stop `additionalContext`
+ * (its hooks parse the same contract). cursor: `followup_message`, and it
+ * accepts Claude's block shape verbatim. opencode: the plugin injects via
+ * `client.session.prompt`, which starts a real turn. gemini: its AfterAgent
+ * hook has no injection channel — prompts would sit queued until a HUMAN
+ * started the next turn, so the registration says so and the hub refuses
+ * steering with the reason instead of queueing silently.
+ */
+const PROMPT_CHANNEL: Record<CliAgent, boolean> = {
+  'claude-code': true,
+  codex: true,
+  cursor: true,
+  gemini: false,
+  opencode: true,
+}
 
 function readStdin(): Promise<string> {
   return new Promise((resolve) => {
@@ -167,8 +210,37 @@ function flag(argv: string[], name: string): string | undefined {
 
 function toolFilePath(input: HookStdin): string | null {
   const ti = input.tool_input ?? {}
-  const p = ti.file_path ?? ti.notebook_path
+  // file_path is Claude Code's and Gemini's spelling, filePath is OpenCode's;
+  // the others are common variants. First present wins; a command-shaped input
+  // (a shell tool) has none of these and correctly yields null.
+  const p = ti.file_path ?? ti.filePath ?? ti.notebook_path ?? ti.path ?? ti.absolute_path
   return typeof p === 'string' && p.length > 0 ? p : null
+}
+
+/** Shell-tool names across harnesses; the sweep and the hub's retro-grant key on 'Bash'. */
+const SHELL_TOOL_NAMES = new Set([
+  'Bash',
+  'bash',
+  'Shell',
+  'shell',
+  'local_shell',
+  'run_shell_command', // gemini
+  'run_terminal_cmd', // cursor's internal spelling
+])
+
+/**
+ * One normalization pass at entry for a foreign harness's stdin: shell-tool
+ * names become 'Bash' (the spelling the sweep and the hub's retro-grant path
+ * key on). Everything else passes through — edit tools only need a readable
+ * file path, which toolFilePath already extracts across dialects.
+ */
+function normalizeHookStdin(agent: CliAgent, input: HookStdin): HookStdin {
+  if (agent === 'claude-code') return input
+  const name = input.tool_name
+  if (typeof name === 'string' && name !== 'Bash' && SHELL_TOOL_NAMES.has(name)) {
+    return { ...input, tool_name: 'Bash' }
+  }
+  return input
 }
 
 function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | null): string[] {
@@ -292,6 +364,94 @@ function platformAnswer(reply: HubHttpReply<Record<string, unknown>> | null): Re
   return typeof body === 'object' && body !== null && !Array.isArray(body) ? body : null
 }
 
+/* ----------------- response dialects (one per harness) -------------------- */
+//
+// The hub always answers in Claude Code's hook-response shape — that is the
+// wire dialect, unchanged. What each harness's hook runner can PARSE differs,
+// so the translation lives here, at the last moment before stdout, and
+// nowhere else. A shape a harness cannot parse is dropped rather than guessed:
+// hooks fail open, and an unparseable print is worse than silence.
+
+/** The deny a Claude-shaped hub answer carries, if any. */
+function denyReasonFrom(answer: Record<string, unknown>): string | null {
+  const hso = answer.hookSpecificOutput
+  if (typeof hso !== 'object' || hso === null) return null
+  const h = hso as Record<string, unknown>
+  if (h.permissionDecision !== 'deny') return null
+  return typeof h.permissionDecisionReason === 'string' ? h.permissionDecisionReason : ''
+}
+
+/** A pre-tool denial in the dialect the invoking harness parses. */
+function renderPreToolDeny(agent: CliAgent, reason: string): unknown {
+  switch (agent) {
+    case 'gemini':
+      // Gemini's BeforeTool contract: top-level decision/reason (its docs also
+      // accept 'block' as an alias). Its BeforeTool has no context channel.
+      return { decision: 'deny', reason }
+    case 'cursor':
+      // cursor-shell (beforeShellExecution): agent_message reaches the model,
+      // user_message the human. Both get the same evidence-stating sentence.
+      return { permission: 'deny', agent_message: reason, user_message: reason }
+    default:
+      // claude-code, codex and the opencode plugin all parse Claude's shape.
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: reason,
+        },
+      }
+  }
+}
+
+/** Context injection at session start, per dialect (null = no channel: stay silent). */
+function renderSessionStartContext(agent: CliAgent, context: string): unknown {
+  if (agent === 'cursor') return { additional_context: context }
+  return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }
+}
+
+/** Context injection after a tool, per dialect (null = no channel: stay silent). */
+function renderPostToolContext(agent: CliAgent, context: string): unknown | null {
+  if (agent === 'cursor') {
+    // Only the postToolUse event can carry context back into a Cursor agent;
+    // afterFileEdit has no output channel, and cursor-edit passes emit=false.
+    return { additional_context: context }
+  }
+  // Claude Code, Codex (same contract) and Gemini (AfterTool) all inject this shape.
+  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: context } }
+}
+
+/** A delivered prompt at the turn boundary, per dialect (null = undeliverable). */
+function renderStopDelivery(agent: CliAgent, reason: string): unknown | null {
+  switch (agent) {
+    case 'codex':
+      // Codex's Stop hook parses additionalContext, not decision:block.
+      return { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: reason } }
+    case 'gemini':
+      // AfterAgent has no injection channel; registration declared no prompt
+      // channel, so the hub never queues for us — this is defence in depth.
+      return null
+    default:
+      // claude-code natively; cursor parses this exact shape as followup_message;
+      // the opencode plugin reads it off our stdout and injects via its client.
+      return { decision: 'block', reason }
+  }
+}
+
+/** Passive context at the turn boundary, per dialect (null = no channel). */
+function renderStopContext(agent: CliAgent, context: string): unknown | null {
+  switch (agent) {
+    case 'cursor':
+      // Cursor's stop output is followup_message alone, and a followup SUBMITS
+      // as the next user message — far too strong a channel for passive facts.
+      return null
+    case 'gemini':
+      return null
+    default:
+      return { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: context } }
+  }
+}
+
 /**
  * L0 and L1 in one process (docs/AUTH.md). The hub tier and the cache tier used
  * to be two hooks running in parallel — a native `http` hook that could carry no
@@ -306,7 +466,7 @@ function platformAnswer(reply: HubHttpReply<Record<string, unknown>> | null): Re
  * can grant: a silent hub plus a silent cache is a silent allow, and this
  * process exits 0 in every one of those cases (spec §21).
  */
-async function modePreToolUse(input: HookStdin): Promise<void> {
+async function modePreToolUse(input: HookStdin, agent: CliAgent = 'claude-code'): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   const local = readLocal(root)
@@ -325,10 +485,15 @@ async function modePreToolUse(input: HookStdin): Promise<void> {
           }),
         )
   if (hubAnswer !== null) {
-    // The hub spoke: its JSON is already the platform's own shape (deny with a
-    // reason, additionalContext, or nothing at all). An empty answer stays
-    // silent rather than printing `{}`.
-    if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer)
+    // The hub spoke, in Claude's shape. claude-code, codex and the opencode
+    // plugin parse that verbatim; the other dialects get the DENIAL translated
+    // and anything else dropped (their pre-tool hooks have no context channel).
+    if (agent === 'claude-code' || agent === 'codex' || agent === 'opencode') {
+      if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer)
+      process.exit(0)
+    }
+    const denyReason = denyReasonFrom(hubAnswer)
+    if (denyReason !== null) emitAndExit(renderPreToolDeny(agent, denyReason))
     process.exit(0)
   }
 
@@ -341,13 +506,7 @@ async function modePreToolUse(input: HookStdin): Promise<void> {
     ownSessionIds: ownSessionIds(input.session_id, local),
   })
   if (reason === null) process.exit(0)
-  emitAndExit({
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: reason,
-    },
-  })
+  emitAndExit(renderPreToolDeny(agent, reason))
 }
 
 /* ----------------------------- user-prompt-submit -------------------------- */
@@ -525,27 +684,46 @@ function ensureMcpRegistered(root: string, config: SwitchboardConfig, local: Loc
   return 'failed'
 }
 
-async function modeSessionStart(input: HookStdin): Promise<void> {
+async function modeSessionStart(input: HookStdin, agent: CliAgent = 'claude-code'): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   const sessionId = input.session_id
   if (config === null || !sessionId) process.exit(0)
 
   const local = ensureLocal(root, sessionId)
+  // Re-registration (reRegisterSession) happens in a hook that no longer knows
+  // which harness registered — the kind is a session fact, so it lives with the
+  // session's other local facts.
+  local.agentKind = agent
   const workBranch = ensureWorkBranch(root, config, sessionId)
   const baseSha = mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? 'unknown'
   local.baseSha = baseSha
-  // Captured before the heartbeat daemon spawns below: the daemon tails this
-  // file and POSTs projected turns (docs/MULTIPLAYER.md §2, transcript.ts).
-  if (typeof input.transcript_path === 'string' && input.transcript_path.length > 0) {
-    local.transcriptPath = input.transcript_path
+  if (agent === 'claude-code') {
+    // Captured before the heartbeat daemon spawns below: the daemon tails this
+    // file and POSTs projected turns (docs/MULTIPLAYER.md §2, transcript.ts).
+    if (typeof input.transcript_path === 'string' && input.transcript_path.length > 0) {
+      local.transcriptPath = input.transcript_path
+    }
+  } else {
+    // Foreign transcripts are other formats entirely (Codex rollouts, Cursor
+    // store.db, Gemini chat JSONL) — the pump would mis-read them. Worse, a
+    // POINTER LEFT BY AN EARLIER CLAUDE SESSION in this clone would be pumped
+    // again, restating an old conversation under THIS session's id (the exact
+    // identity leak `switchboard watch` scrubs). The pointers go.
+    delete local.transcriptPath
+    delete local.transcriptTail
   }
   writeLocal(root, local)
 
   installPreCommitGuard(root)
   startHeartbeat(root, sessionId)
-  startResumer(root, config, local)
-  const mcp = ensureMcpRegistered(root, config, local)
+  if (agent === 'claude-code') {
+    // The resumer runs `claude --resume`; the MCP fallback runs `claude mcp add`.
+    // Both are Claude-Code-specific machinery — other harnesses get their MCP
+    // registration from the committed config their harness writer laid down.
+    startResumer(root, config, local)
+  }
+  const mcp = agent === 'claude-code' ? ensureMcpRegistered(root, config, local) : 'skipped'
 
   const now = Date.now()
   const body: SessionStartBody = {
@@ -554,7 +732,8 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
     cwd: root,
     workBranch,
     baseSha,
-    agentKind: 'claude-code',
+    agentKind: agent,
+    promptChannel: PROMPT_CHANNEL[agent],
     machineToken: local.machineToken,
   }
   const reply = await hubCallRaw<HookResponse>({
@@ -576,7 +755,9 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
   // Detached first pump: the session's opening turns reach the board within a
   // second of the start instead of one heartbeat interval later. Fire-and-forget
   // — no blocking hook ever waits on a pump.
-  if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ['transcript-pump'])
+  if (agent === 'claude-code' && transcriptsEnabled(config.transcripts)) {
+    spawnDetachedHook(root, ['transcript-pump'])
+  }
 
   // The hub's seed names the hub_* tools as the pull channel. On the project-scope
   // path that is already true in this session, so nothing is added. It is only the
@@ -587,7 +768,7 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
     .filter((s): s is string => typeof s === 'string' && s.length > 0)
     .join('\n\n')
   if (context.length > 0) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } })
+    emitAndExit(renderSessionStartContext(agent, context))
     return
   }
   process.exit(0)
@@ -602,13 +783,20 @@ async function modeSessionStart(input: HookStdin): Promise<void> {
 async function reRegisterSession(root: string, config: SwitchboardConfig, sessionId: string): Promise<void> {
   const local = readLocal(root)
   const now = Date.now()
+  // The kind the original registration stated, restated — a cursor session that
+  // re-registers as claude-code would suddenly look steerable to the board.
+  const kind =
+    local?.agentKind !== undefined && CLI_AGENTS.has(local.agentKind as CliAgent)
+      ? (local.agentKind as CliAgent)
+      : 'claude-code'
   const body: SessionStartBody = {
     ...hookCommon(sessionId, local, now),
     humanName: gitUserName(root) ?? os.userInfo().username,
     cwd: root,
     workBranch: currentBranch(root) ?? 'unknown',
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? 'unknown',
-    agentKind: 'claude-code',
+    agentKind: kind,
+    promptChannel: PROMPT_CHANNEL[kind],
     ...(local?.machineToken ? { machineToken: local.machineToken } : {}),
   }
   const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/session-start', body })
@@ -685,7 +873,11 @@ export function microCommitSweep(root: string, sessionId: string): ReturnType<ty
   }
 }
 
-async function modePostToolUse(input: HookStdin): Promise<void> {
+async function modePostToolUse(
+  input: HookStdin,
+  agent: CliAgent = 'claude-code',
+  opts: { emit?: boolean } = {},
+): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   const sessionId = input.session_id
@@ -732,9 +924,14 @@ async function modePostToolUse(input: HookStdin): Promise<void> {
   spawnDetachedHook(root, ['bg-sync'])
   if (transcriptsEnabled(config.transcripts)) spawnDetachedHook(root, ['transcript-pump'])
 
-  if (res?.context) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: res.context } })
-    return
+  // `emit: false` is cursor-edit's lane: afterFileEdit has no output channel,
+  // so printing anything there would be noise Cursor never parses.
+  if (res?.context && opts.emit !== false) {
+    const rendered = renderPostToolContext(agent, res.context)
+    if (rendered !== null) {
+      emitAndExit(rendered)
+      return
+    }
   }
   process.exit(0)
 }
@@ -855,7 +1052,7 @@ async function modeBgSync(): Promise<void> {
 // detached bg-sync, not here. Until a stop can read that outcome, silence is
 // what this hook can honestly say.
 
-async function modeStop(input: HookStdin): Promise<void> {
+async function modeStop(input: HookStdin, agent: CliAgent = 'claude-code'): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   const sessionId = input.session_id
@@ -936,15 +1133,22 @@ async function modeStop(input: HookStdin): Promise<void> {
 
   // Prompt delivery at the turn boundary (docs/MULTIPLAYER.md §3): the hub
   // relays an operator's words as the block reason and the session continues
-  // with them. Anything else — hub error, timeout, a malformed or empty
-  // reason — is a normal stop: fail-open, exactly like every other hub path.
+  // with them — rendered in whatever shape THIS harness's stop hook parses.
+  // Anything else — hub error, timeout, a malformed or empty reason — is a
+  // normal stop: fail-open, exactly like every other hub path.
   if (typeof res?.stopBlockReason === 'string' && res.stopBlockReason.length > 0) {
-    emitAndExit({ decision: 'block', reason: res.stopBlockReason })
-    return
+    const rendered = renderStopDelivery(agent, res.stopBlockReason)
+    if (rendered !== null) {
+      emitAndExit(rendered)
+      return
+    }
   }
   if (typeof res?.context === 'string' && res.context.length > 0) {
-    emitAndExit({ hookSpecificOutput: { hookEventName: 'Stop', additionalContext: res.context } })
-    return
+    const rendered = renderStopContext(agent, res.context)
+    if (rendered !== null) {
+      emitAndExit(rendered)
+      return
+    }
   }
   process.exit(0)
 }
@@ -1195,12 +1399,52 @@ async function modePreCommit(): Promise<void> {
   )
 }
 
+/* --------------------------- cursor translation ---------------------------- */
+//
+// Cursor's hooks speak their own dialect on stdin — conversation_id instead of
+// session_id, per-event field names, tool_input sometimes JSON-stringified —
+// and hooks.json maps EVENTS to commands, so each cursor-* mode is one event
+// translated onto the shared mode it corresponds to. Identity note: the
+// conversation id is only ever a SESSION NAME here; authority still rides the
+// clone token every hubCall attaches.
+
+type CursorStdin = Record<string, unknown>
+
+/** The shared fields every Cursor agent-hook payload carries, canonicalized. */
+export function cursorCommon(raw: CursorStdin): HookStdin {
+  const sessionId = typeof raw.conversation_id === 'string' ? raw.conversation_id : raw.session_id
+  const roots = Array.isArray(raw.workspace_roots) ? raw.workspace_roots : []
+  const cwd = typeof raw.cwd === 'string' ? raw.cwd : typeof roots[0] === 'string' ? roots[0] : undefined
+  return {
+    ...(typeof sessionId === 'string' && sessionId.length > 0 ? { session_id: sessionId } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+  }
+}
+
+/** Cursor's tool_input arrives as an object OR a JSON string; either way, an object. */
+export function cursorToolInput(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) return raw as Record<string, unknown>
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      // an unparseable string is no input at all
+    }
+  }
+  return undefined
+}
+
 /* ---------------------------------- main ---------------------------------- */
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2)
   const mode = argv[0] ?? ''
-  const input = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {}
+  const agent = agentFromArgv(argv)
+  const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {}
+  const input = normalizeHookStdin(agent, raw as HookStdin)
 
   switch (mode) {
     case 'pre-tool-use':
@@ -1211,15 +1455,15 @@ async function main(): Promise<void> {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case 'pre-l1':
-      return modePreToolUse(input)
+      return modePreToolUse(input, agent)
     case 'user-prompt-submit':
       return modeUserPromptSubmit(input)
     case 'session-start':
-      return modeSessionStart(input)
+      return modeSessionStart(input, agent)
     case 'post-tool-use':
-      return modePostToolUse(input)
+      return modePostToolUse(input, agent)
     case 'stop':
-      return modeStop(input)
+      return modeStop(input, agent)
     case 'session-end':
       return modeSessionEnd(input)
     case 'heartbeat':
@@ -1232,6 +1476,75 @@ async function main(): Promise<void> {
       return modeBgSync()
     case 'pre-commit':
       return modePreCommit()
+    /* Cursor's events, one per hooks.json entry (harness/cursor.ts writes it). */
+    case 'cursor-session-start':
+      return modeSessionStart({ ...cursorCommon(raw as CursorStdin) }, 'cursor')
+    case 'cursor-shell': {
+      // beforeShellExecution: {command, cwd} — the shell gate, our Bash lane.
+      const c = raw as CursorStdin
+      return modePreToolUse(
+        {
+          ...cursorCommon(c),
+          tool_name: 'Bash',
+          tool_input: typeof c.command === 'string' ? { command: c.command } : {},
+        },
+        'cursor',
+      )
+    }
+    case 'cursor-edit': {
+      // afterFileEdit: {file_path, edits} — micro-commit lane; NO output channel,
+      // so the shared mode runs with emission off.
+      const c = raw as CursorStdin
+      return modePostToolUse(
+        {
+          ...cursorCommon(c),
+          tool_name: 'Edit',
+          tool_input: typeof c.file_path === 'string' ? { file_path: c.file_path } : {},
+        },
+        'cursor',
+        { emit: false },
+      )
+    }
+    case 'cursor-post': {
+      // postToolUse: the one Cursor event that can hand context back to the
+      // agent (additional_context). Shell tools sweep here — afterFileEdit
+      // never fires for a shell edit. An edit tool's own path was already
+      // committed by cursor-edit; the second microCommit finds nothing staged
+      // and reports {}, which is the harmless no-op it looks like.
+      const c = raw as CursorStdin
+      return modePostToolUse(
+        {
+          ...cursorCommon(c),
+          ...(typeof c.tool_name === 'string' ? { tool_name: c.tool_name } : {}),
+          ...(cursorToolInput(c.tool_input) !== undefined ? { tool_input: cursorToolInput(c.tool_input) } : {}),
+        },
+        'cursor',
+      )
+    }
+    case 'cursor-prompt': {
+      // beforeSubmitPrompt: intent capture only; {continue: true} is implicit in
+      // silence, and this hook never blocks a human's words.
+      const c = raw as CursorStdin
+      return modeUserPromptSubmit({
+        ...cursorCommon(c),
+        ...(typeof c.prompt === 'string' ? { prompt: c.prompt } : {}),
+      })
+    }
+    case 'cursor-stop': {
+      // stop: {status, loop_count}. loop_count > 0 plays the role of Claude's
+      // stop_hook_active — the hub delivers as context, never as another block,
+      // once a boundary has already been held open.
+      const c = raw as CursorStdin
+      return modeStop(
+        {
+          ...cursorCommon(c),
+          ...(typeof c.loop_count === 'number' && c.loop_count > 0 ? { stop_hook_active: true } : {}),
+        },
+        'cursor',
+      )
+    }
+    case 'cursor-session-end':
+      return modeSessionEnd({ ...cursorCommon(raw as CursorStdin) })
     default:
       process.exit(0)
   }

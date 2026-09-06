@@ -96,10 +96,15 @@
   <div class="code"><span class="g">npx switchboard-hub up</span></div>
   <p>At your repo root on the hub machine: resolves your <code>origin</code> remote, starts the hub, enrols this clone (running init for you when the repo has no hook config yet), and prints the board link and the teammates' join line. <code>up --stop</code> ends it; re-running while it lives reprints the links. A repo with no origin remote gets a plain refusal — origin-based sync needs one, and <code>switchboard-hub demo</code> is the no-remote playground.</p>
 
-  <h2 id="watch">Any agent, watched</h2>
-  <p class="kicker">switchboard watch · presence + sync + awareness, no gating pretence</p>
-  <div class="code"><span class="g">switchboard watch [--name &lt;label&gt;] [--interval &lt;ms&gt;]</span></div>
-  <p>For agents without hooks — aider, Codex CLI, Cursor, humans. In an enrolled clone: a session on the board (kind <code>watch</code>), heartbeats, detected edits micro-committed and synced through the same machinery — leases, build gate, reaper — and the room's facts printed as they arrive. It cannot block the foreign agent and says so. Ctrl-C ends the session cleanly; an unenrolled clone, or one with a live Claude Code session already heartbeating, is refused with the reason.</p>
+  <h2 id="harnesses">Every harness</h2>
+  <p class="kicker">switchboard init --for · Codex, Cursor, Gemini, OpenCode as members, not guests</p>
+  <div class="code"><span class="g">switchboard init --hub &lt;url&gt; --for codex,cursor,gemini,opencode</span><br><span class="c"># or --for all. Committed hook + MCP config per harness, plus an AGENTS.md section they all read.</span></div>
+  <p>Each adapter translates that harness's own hooks onto the same closed surface — same endpoints, same clone-token identity, same fail-open posture. <strong>Codex</strong> speaks Claude's hook contract and gets everything: gate, sweep, notices, board prompts, the conductor. <strong>Cursor</strong> (IDE and CLI) the same, through its own dialect — shell gate, edit sweep, prompt delivery via its stop hook. <strong>Gemini</strong> is gated and swept and receives notices, but its turn-end hook cannot inject a prompt — so its sessions register <code>promptChannel: false</code> and the board refuses steering with the reason instead of queueing words that could never land. <strong>OpenCode</strong> gets a plugin: denials by throw, board prompts delivered as a real turn. Nothing written is a secret — auth headers are env templates that expand empty and degrade to session-key identity.</p>
+
+  <h2 id="watch">Anything else, wrapped</h2>
+  <p class="kicker">switchboard run / switchboard watch · presence + sync + awareness, no gating pretence</p>
+  <div class="code"><span class="g">switchboard run [--name &lt;label&gt;] -- aider --model sonnet</span><br><span class="g">switchboard watch [--name &lt;label&gt;] [--interval &lt;ms&gt;]</span></div>
+  <p>For agents with no hook surface at all — aider, scripts, humans. <code>run</code> wraps a command in a session for its lifetime; <code>watch</code> is the same loop for an agent started separately. In an enrolled clone: a session on the board (kind <code>aider</code>, <code>watch</code>, …), heartbeats, detected edits micro-committed and synced through the same machinery — leases, build gate, reaper — <em>including commits the agent makes for itself</em> (aider auto-commits; the sweep reports the moved HEAD without rewriting its history), and the room's facts printed as they arrive. It cannot block the foreign agent and says so. An unenrolled clone, or one whose heartbeat already serves a hooked session, is refused with the reason.</p>
 
   <h2 id="digest">The digest</h2>
   <p class="kicker">report on demand · webhook on events</p>

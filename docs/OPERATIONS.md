@@ -676,24 +676,60 @@ or no `origin` remote (origin-based sync needs one — `switchboard-hub demo` is
 the no-remote playground). `up` is for the hub machine; teammates still join
 with the printed line.
 
-## Watching a non-Claude agent (`switchboard watch`)
+## Other harnesses (`init --for`, adapters, `run`, `watch`)
 
-Claude Code gets the full hook surface. Every other agent that edits through
-git — aider, Codex CLI, Cursor, a human — can get presence, sync and awareness:
+Claude Code is one member of the room. `switchboard init --for
+codex,cursor,gemini,opencode` (or `--for all`) lays down committed hook + MCP
+config per harness, plus an AGENTS.md section they all read natively
+(CLAUDE.md stays — Claude Code does not read AGENTS.md). Every adapter
+translates that harness's hooks onto the SAME closed surface: same endpoints,
+same clone-token identity, same fail-open posture. Nothing `--for` writes
+carries a secret — Authorization headers are env templates
+(`SWITCHBOARD_CLONE_TOKEN`) that expand empty when unset, degrading to the
+sessionId/sessionKey identity the session-start seed states.
+
+Depth per harness is a fact of its hook surface, declared at registration:
+
+- **Codex CLI** — full member. Its hooks speak Claude's exact contract, so the
+  committed `.codex/hooks.json` invokes the canonical modes with
+  `--agent codex`; the one dialect difference is Stop delivery
+  (`additionalContext`, not `decision: block`). Board prompts and the
+  conductor work.
+- **Cursor** (IDE and CLI) — full member through the `cursor-*` translator
+  modes (`.cursor/hooks.json`): shell gate at `beforeShellExecution`, sweep at
+  `afterFileEdit`, notices at `postToolUse`, delivery via the stop hook
+  (Cursor parses Claude's block shape as a `followup_message`).
+- **Gemini CLI** — gated and swept (`BeforeTool`/`AfterTool` in
+  `.gemini/settings.json`), notices inject, syncs at `AfterAgent` — but that
+  hook has no injection channel, so the registration declares
+  `promptChannel: false` and the board REFUSES steering with the reason
+  instead of queueing prompts that could never land. The conductor skips such
+  sessions the same way.
+- **OpenCode** — full member via `.opencode/plugins/switchboard.js`: denials
+  by throw in `tool.execute.before`, notices injected without triggering a
+  turn, board prompts delivered through OpenCode's client as a real turn.
+- **aider, scripts, humans** — no hook surface exists; wrap them:
 
 ```bash
-switchboard watch [--name <label>] [--interval <ms>]
+switchboard run [--name <label>] -- aider ...   # session for the child's lifetime
+switchboard watch [--name <label>] [--interval <ms>]   # same loop, no child
 ```
 
-In an **enrolled** clone, `watch` registers a session (agentKind `watch` on the
-board), heartbeats, micro-commits detected edits through the same sweep the
-Bash-attribution path uses (leases taken, work synced, reaper and build gate
-apply), and **prints** the room's facts — a peer's lease on a path it touched,
-denial-shaped notices. It cannot gate the foreign agent and does not pretend
-to: awareness is stdout. Ctrl-C posts a clean session end. An unenrolled clone
-is refused — the watcher is a client of the closed hook surface, not a bypass.
-Run one watch per clone; a watch session and a live Claude Code session in the
-same clone contend for the clone's single heartbeat daemon.
+Both register a session in an **enrolled** clone, heartbeat, micro-commit
+dirty edits through the Bash-attribution sweep (leases taken, work synced,
+reaper and build gate apply), and report commits the agent makes for itself —
+aider auto-commits every edit; the sweep notices the moved HEAD and reports
+those paths without touching the agent's history (after a rebase or reset it
+resyncs its bookmark and claims nothing, rather than attributing other work).
+The room's facts land on stdout; neither can gate the foreign agent and
+neither pretends to. One synthetic session per clone: a live hooked session's
+heartbeat daemon refuses a second claimant. aider bypasses the L2 pre-commit
+guard by default (`--no-verify`); `aider --git-commit-verify` restores it.
+
+On the board and in `/healthz`-adjacent surfaces the kind is a fact
+(`claude-code`, `codex`, `cursor`, `gemini`, `opencode`, `aider`, `watch`,
+`other`), normalized at registration — an unknown wire value renders as
+`other`, never as whatever a client typed.
 
 ## The digest (`report`) and the webhook
 

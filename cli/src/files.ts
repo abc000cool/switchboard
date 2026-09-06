@@ -56,6 +56,9 @@ export type LocalState = {
   lastSessionId?: string
   baseSha?: string
   mcpRegistered?: boolean
+  /** Which harness registered the last session (hookmain `--agent`); a
+   *  re-registration restates it rather than defaulting back to claude-code. */
+  agentKind?: string
   /** The platform transcript JSONL for the last session, tailed by transcript pump passes. */
   transcriptPath?: string
   /**

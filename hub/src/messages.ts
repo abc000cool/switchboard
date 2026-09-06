@@ -483,6 +483,19 @@ export function operatorPromptRecord(args: { operator: string; at: number }): st
  * what is ABSENT from that machine — a statement of state — rather than instructing
  * anyone to start it (§16).
  */
+/**
+ * A prompt for a session that declared no delivery channel at registration. The
+ * watcher keeps its own sentence (it predates the capability field and is what a
+ * watch user learns to recognize); every other channel-less kind gets the fact
+ * stated in terms of what its harness cannot render.
+ */
+export function noPromptChannelRefusal(session: Session): string {
+  if (session.agentKind === 'watch') {
+    return `${session.humanName}'s session is a watcher: it syncs and reports but runs no agent to steer, so prompts cannot be delivered to it.`
+  }
+  return `${session.humanName}'s session (${session.agentKind}) registered without a prompt channel: its harness has no way to render a delivered prompt into the agent, so steering it from the board would sit pending forever.`
+}
+
 export function promptToEndedSessionRefused(args: { session: Session }): string {
   const { session } = args
   return `${session.humanName}'s session on ${session.machine} has ended and its clone has no resident switchboard serve daemon registered with this hub, so a prompt for it has no delivery path: an ended session fires no hooks, and nothing on that machine is resident to resume it.`

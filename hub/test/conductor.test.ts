@@ -167,6 +167,36 @@ test('conductor: a session with a claimed in_progress task gets nothing', () => 
   assert.equal(conductorPrompts(h.store).length, 0)
 })
 
+test('conductor: a session without a prompt channel gets nothing — dispatch is a prompt', () => {
+  const h = makeHarness({ conductor: true })
+  // A gemini adapter session: real hooks, real stops, but its AfterAgent hook has
+  // no injection channel, so its registration declares promptChannel false.
+  registerSession(
+    h.store,
+    {
+      sessionId: 'sess-g',
+      cloneId: 'clone-sess-g',
+      machine: 'gem-mbp',
+      humanName: 'Gem',
+      cwd: '/repo',
+      workBranch: 'switchboard/sess-g',
+      baseSha: 'base0',
+      agentKind: 'gemini',
+      promptChannel: false,
+      at: T0,
+    },
+    T0,
+  )
+  createTask(h.store, { id: 'T-01', title: 'Wire the widget', area: 'backend' }, T0)
+
+  const res = h.handlers.stop(stopBody('sess-g'))
+
+  assert.equal(res.stopBlockReason, undefined)
+  assert.equal(conductorPrompts(h.store).length, 0)
+  // The task is untouched and stays eligible for a session that CAN be prompted.
+  assert.equal(h.store.state.tasks['T-01']?.status, 'open')
+})
+
 test('conductor: a held lease is work in flight — no dispatch', () => {
   const h = makeHarness({ conductor: true })
   const session = addSession(h.store, 'sess-a', 'Ansh')

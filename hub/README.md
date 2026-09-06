@@ -3,13 +3,15 @@
 Several people. Several coding agents. One repo. Full speed by default, and a
 deny needs evidence.
 
-Switchboard coordinates multiple coding-agent sessions — Claude Code today —
+Switchboard coordinates multiple coding-agent sessions — Claude Code, Codex
+CLI, Cursor, Gemini CLI, OpenCode, and anything else that edits through git —
 working on the same repository from different machines. This package is the
 **hub**: the always-on service that holds the leases, runs the escalation
 ladder, squash-merges finished work onto a build-gated shared branch, and
 serves the live board. The agent-side half is
 [`switchboard-agent`](https://www.npmjs.com/package/switchboard-agent), which
-installs the hooks in each teammate's clone.
+installs the hooks in each teammate's clone (`switchboard init --for all`
+covers every harness at once; `switchboard run -- <cmd>` wraps the rest).
 
 Site, demo and full docs: **https://www.switchboardhq.us**
 
@@ -94,6 +96,14 @@ npx switchboard-hub operator add <name> # mints a control token for driving sess
   coordination from its own event log; `--webhook <url>` on start posts room
   events (merge landed, gate red, task done, contract proposed, denial, reap)
   as they happen — titles and outcomes only, never prompt text or credentials.
+- **Every harness, at its harness's depth.** Adapters translate Codex, Cursor,
+  Gemini CLI and OpenCode hooks onto the same closed surface — same identity,
+  same fail-open posture. Each session registers what it is and whether the
+  board can steer it; a harness whose hooks cannot render a delivered prompt
+  is refused steering with the reason, never left looking steerable. Agents
+  with no hook surface at all (aider, scripts, humans) ride
+  `switchboard run -- <cmd>`: presence, sweep and sync, advisory facts on
+  stdout — including commits the agent makes for itself.
 - **Fail-open tiers.** With the hub unreachable, agents fall back to a local
   lease snapshot, then a pre-commit guard. An unenrolled clone is never
   blocked — it is simply ungated and invisible.

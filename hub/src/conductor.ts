@@ -10,6 +10,7 @@ import type { Store } from './state.ts'
 import type { Task } from './types.ts'
 import { ownLease } from './leases.ts'
 import { queuePrompt } from './prompts.ts'
+import { hasPromptChannel } from './sessions.ts'
 
 export type ConductorStatus = 'off' | 'running' | 'paused'
 
@@ -74,6 +75,9 @@ export function createConductor(deps: ConductorDeps): Conductor {
     if (!state.conductor.enabled) return
     const session = state.sessions[sessionId]
     if (!session) return
+    // Dispatch is a prompt: a session whose harness cannot render one gets none.
+    // (queuePrompt would refuse anyway — returning here skips the whole scan.)
+    if (!hasPromptChannel(session)) return
     // Operator words outrank the conductor: a session with ANY undelivered prompt gets
     // nothing stacked behind or in front of a human's instruction.
     for (const p of state.prompts) if (p.sessionId === sessionId && !p.delivered) return

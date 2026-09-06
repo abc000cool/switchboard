@@ -6,6 +6,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { claudeMdPath, removeClaudeMd, writeClaudeMd } from './claudemd.ts'
+import { removeAgentsMd, writeAgentsMd } from './harness/agentsmd.ts'
+import { HARNESS_NAMES, HARNESSES } from './harness/index.ts'
+import type { HarnessName } from './harness/index.ts'
 import {
   configPath,
   heartbeatPidPath,
@@ -79,8 +82,12 @@ export function runInit(args: {
   baseBranch: string
   buildCmd: string
   testCmd: string
+  /** Extra harnesses to write committed config for (`--for`, parseForFlag).
+   *  Claude Code is not listable here — its config is always installed above. */
+  harnesses?: HarnessName[]
 }): number {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args
+  const harnesses = args.harnesses ?? []
   if (!existsSync(path.join(root, '.git'))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`)
     return 1
@@ -136,12 +143,31 @@ export function runInit(args: {
   // work never merges. The section is committed, so every clone inherits it.
   const claudeMd = writeClaudeMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch })
 
+  // The other harnesses, when asked for. AGENTS.md is written once, not per
+  // harness: it is the cross-harness twin of the CLAUDE.md section — every
+  // selected harness reads it natively (or is pointed at it by its own config;
+  // gemini.ts context.fileName), while Claude Code alone does not, which is why
+  // CLAUDE.md stays a separate file.
+  let agentsMd: 'created' | 'updated' | null = null
+  const harnessBlocks: { name: HarnessName; files: string[]; notes: string[] }[] = []
+  if (harnesses.length > 0) {
+    agentsMd = writeAgentsMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch })
+    for (const name of harnesses) {
+      const files = HARNESSES[name].write(root, config)
+      harnessBlocks.push({ name, files, notes: HARNESSES[name].notes(config) })
+    }
+  }
+
   console.log(`switchboard installed in ${root}`)
   console.log(`  hub:        ${config.hubUrl}`)
   console.log(`  repoKey:    ${config.repoKey}`)
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`)
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
   console.log(`  CLAUDE.md:  ${claudeMd} (${path.relative(root, claudeMdPath(root))})`)
+  if (agentsMd !== null) {
+    console.log(`  AGENTS.md:  ${agentsMd} — the harness-neutral twin of the CLAUDE.md section, read by`)
+    console.log('              the harnesses below (Claude Code keeps reading CLAUDE.md)')
+  }
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret —`)
   console.log('              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each')
   console.log('              clone fills from .claude/settings.local.json after `switchboard join`)')
@@ -164,9 +190,26 @@ export function runInit(args: {
   console.log('              `claude --resume` here for prompts the board sends to a session that has')
   console.log('              ended. One per clone, outliving its sessions; `switchboard serve --stop`')
   console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.')
+  for (const block of harnessBlocks) {
+    console.log('')
+    console.log(`  ${block.name}:`)
+    for (const file of block.files) console.log(`    wrote ${file}`)
+    for (const note of block.notes) console.log(`    ${note}`)
+  }
+
+  // Only files actually written appear in the commit line: a harness that wrote
+  // nothing (aider), or a file its writer refused (a foreign opencode plugin),
+  // must not be committed on this line's say-so.
+  const commitFiles = ['.claude/settings.json', '.mcp.json', '.switchboard/config.json', '.switchboard/hook.mjs', 'CLAUDE.md']
+  if (agentsMd !== null) commitFiles.push('AGENTS.md')
+  for (const block of harnessBlocks) {
+    for (const file of block.files) if (!commitFiles.includes(file)) commitFiles.push(file)
+  }
+  commitFiles.push('.gitignore')
+
   console.log('')
   console.log('Next steps:')
-  console.log('  1. Commit .claude/settings.json, .mcp.json, .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md, .gitignore.')
+  console.log(`  1. Commit ${commitFiles.join(', ')}.`)
   console.log('  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.')
   console.log('     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.')
   if (ignoredMcp) {
@@ -240,10 +283,20 @@ export function runUninstall(root: string): number {
 
   const sectionRemoved = removeClaudeMd(root)
 
+  // Which harnesses init was run with is recorded nowhere — the files ARE the
+  // record — so every harness's strip runs unconditionally. Each one is a safe
+  // no-op when its files are absent, and each removes exactly what its write
+  // added: foreign servers, hooks and keys in the same files survive.
+  const harnessRemoved: string[] = []
+  for (const name of HARNESS_NAMES) harnessRemoved.push(...HARNESSES[name].strip(root))
+  const agentsRemoved = removeAgentsMd(root)
+
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`)
   if (mcpRemoved) console.log(`The switchboard MCP server was removed from ${mcpFile}.`)
   if (guardRemoved) console.log('The switchboard pre-commit guard was removed from .git/hooks/.')
   if (sectionRemoved) console.log('The switchboard section was removed from CLAUDE.md.')
+  if (agentsRemoved) console.log('The switchboard section was removed from AGENTS.md.')
+  if (harnessRemoved.length > 0) console.log(`Harness config removed: ${harnessRemoved.join(', ')}.`)
   console.log('The .gitignore entries and any switchboard/* git branches were left in place.')
   return 0
 }

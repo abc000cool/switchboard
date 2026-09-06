@@ -3,7 +3,7 @@
 
 export const PROTOCOL_VERSION = 2
 
-export type AgentKind = 'claude-code' | 'codex' | 'watch' | 'other'
+export type AgentKind = 'claude-code' | 'codex' | 'cursor' | 'gemini' | 'opencode' | 'aider' | 'watch' | 'other'
 
 export type HookCommon = {
   sessionId: string
@@ -64,6 +64,13 @@ export type SessionStartBody = HookCommon & {
   workBranch: string
   baseSha: string
   agentKind: AgentKind
+  /**
+   * Whether this session's harness can render a delivered prompt into the agent
+   * (Claude Code's Stop decision:block, Cursor's followup_message, Codex's Stop
+   * additionalContext). The hub refuses board steering for sessions without one,
+   * with the reason, instead of queueing prompts that could never land.
+   */
+  promptChannel?: boolean
   /** Registers this clone's MCP identity with the hub (token → clone → session). */
   machineToken?: string
 }

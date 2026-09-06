@@ -11,8 +11,10 @@ import { readConfig, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
+import { HARNESS_NAMES, parseForFlag } from './harness/index.ts'
 import { runInit, runUninstall } from './init.ts'
 import { runReset } from './reset.ts'
+import { runCommand } from './run.ts'
 import { watchCommand } from './watch.ts'
 import { runServe } from './serve.ts'
 import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
@@ -20,9 +22,13 @@ import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 const USAGE = `switchboard — multi-machine agent coordination for one repo
 
 usage:
-  switchboard init --hub <url> [--key <join-key>] [--base main] [--build "npm run build"] [--test "npm test"]
+  switchboard init --hub <url> [--key <join-key>] [--for codex,cursor,gemini,opencode|all] [--base main] [--build "npm run build"] [--test "npm test"]
       Run at the target repo root. Installs the Claude Code hook config,
       the .switchboard/ hook bundle + config, and the .gitignore entries.
+      --for adds other harnesses on top: committed hook + MCP config per
+      harness (.codex/, .cursor/, .gemini/settings.json, opencode.json +
+      plugin) and an AGENTS.md section they all read. No file written by
+      --for carries a secret — tokens ride env templates, filled per clone.
       --key also enrols this clone in the same pass; on the hub machine the
       key is read from the hub's own data dir when --key is absent.
       --no-join installs without enrolling.
@@ -62,8 +68,15 @@ usage:
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
-      syncs detected edits, and prints the room's facts. It cannot gate a
-      foreign agent and does not pretend to. Ctrl-C ends the session.
+      syncs detected edits — commits the agent makes for itself included —
+      and prints the room's facts. It cannot gate a foreign agent and does
+      not pretend to. Ctrl-C ends the session.
+
+  switchboard run [--name <label>] -- <command> [args...]
+      The watch loop wrapped around a command: registers a session named for
+      the tool, runs it with the terminal untouched, sweeps while it lives,
+      ends the session when it exits, exits with its code. The zero-config
+      lane for agents without an adapter (aider, scripts, anything).
 
 
   switchboard reset [--yes]
@@ -92,6 +105,11 @@ async function cmdInit(argv: string[]): Promise<number> {
     console.error('init needs --hub <url> (or SWITCHBOARD_HUB in the environment)')
     return 1
   }
+  const harnesses = parseForFlag(flagValue(argv, 'for'))
+  if (harnesses === 'invalid') {
+    console.error(`--for takes a comma list of harnesses (${HARNESS_NAMES.join(', ')}), or 'all'. Claude Code is always installed.`)
+    return 1
+  }
   const root = process.cwd()
   const installed = runInit({
     root,
@@ -99,6 +117,7 @@ async function cmdInit(argv: string[]): Promise<number> {
     baseBranch: flagValue(argv, 'base') ?? 'main',
     buildCmd: flagValue(argv, 'build') ?? 'npm run build',
     testCmd: flagValue(argv, 'test') ?? 'npm test',
+    harnesses,
   })
   if (installed !== 0) return installed
   if (argv.includes('--no-join')) return 0
@@ -328,6 +347,8 @@ async function main(): Promise<void> {
       break
     case 'watch':
       process.exit(await watchCommand(rest))
+    case 'run':
+      process.exit(await runCommand(rest))
       break
     case 'reset':
       process.exit(await cmdReset(rest))

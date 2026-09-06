@@ -268,21 +268,74 @@ npm run build       # dist/switchboard.mjs + dist/hook.mjs
 npm test            # builds, then node:test suite (spawns the real bundles)
 ```
 
-## Watching a non-Claude agent
+## Other harnesses (`init --for`, adapters)
 
-Claude Code gets the full hook surface. Every other agent that edits through
-git — aider, Codex CLI, Cursor, a human — can get presence, sync and awareness:
+Claude Code is one member of the room, not the definition of it. `init` can lay
+down committed hook + MCP config for the other major harnesses:
 
 ```bash
+switchboard init --hub <url> --for codex,cursor,gemini,opencode   # or --for all
+```
+
+Every adapter is a TRANSLATOR onto the same closed hook surface — same
+endpoints, same clone-token identity, same fail-open posture (a dead hub never
+stalls anyone's turn). What differs per harness is only what its hooks can
+parse, and the registration says honestly what each session is (`agentKind`)
+and whether the board can steer it (`promptChannel`):
+
+| Harness | Gate | Sweep/sync | Notices in context | Board prompts / conductor |
+| --- | --- | --- | --- | --- |
+| Claude Code | ✓ | ✓ | ✓ | ✓ (Stop `decision: block`) |
+| Codex CLI | ✓ | ✓ | ✓ | ✓ (Stop `additionalContext`) |
+| Cursor (IDE + CLI) | ✓ (shell gate) | ✓ | ✓ | ✓ (`followup_message`) |
+| Gemini CLI | ✓ | ✓ | ✓ | ✗ — its turn-end hook has no injection channel; the board refuses steering with the reason |
+| OpenCode | ✓ (plugin throw) | ✓ | ✓ | ✓ (plugin injects via its client) |
+| aider / anything | advisory print | ✓ via `run`/`watch` | ✗ | ✗ |
+
+What `--for` writes (all committable — tokens ride env templates, never
+literals; unset, the template expands empty and identity falls back to the
+sessionId/sessionKey arguments the session-start seed states):
+
+- **codex**: `.codex/hooks.json` (Codex's hooks speak Claude's contract, so the
+  commands are the canonical modes with `--agent codex`) + a marked block in
+  `.codex/config.toml` registering the MCP server.
+- **cursor**: `.cursor/hooks.json` (Cursor speaks its own dialect — the
+  `cursor-*` translator modes parse `conversation_id`, per-event payloads, and
+  answer in Cursor's shapes) + `.cursor/mcp.json`.
+- **gemini**: one `.gemini/settings.json` carrying the MCP server, the hook
+  wiring (`BeforeTool`/`AfterTool`/`AfterAgent`), and `context.fileName` so
+  Gemini reads AGENTS.md.
+- **opencode**: `opencode.json` (remote MCP) + `.opencode/plugins/switchboard.js`,
+  a plugin that blocks by throw and delivers board prompts through OpenCode's
+  own client — a delivered prompt starts a real turn.
+- **AGENTS.md**: the cross-harness instruction section (Codex, Cursor, Gemini,
+  OpenCode and Amp read it natively; CLAUDE.md stays, because Claude Code does
+  not).
+
+`--for aider` writes nothing — aider has no hook or MCP surface — and prints
+what to do instead: run it wrapped.
+
+## Wrapping any agent (`switchboard run`, `switchboard watch`)
+
+```bash
+switchboard run [--name <label>] -- aider --model sonnet
 switchboard watch [--name <label>] [--interval <ms>]
 ```
 
-In an **enrolled** clone, `watch` registers a session (kind `watch` on the
-board), heartbeats, micro-commits detected edits through the same sweep the
-Bash-attribution path uses — leases taken, work synced, build gate and reaper
-apply — and **prints** the room's facts as they arrive. It cannot gate the
-foreign agent and does not pretend to: awareness is stdout here. Ctrl-C posts a
-clean session end. An unenrolled clone is refused (the watcher is a client of
-the closed hook surface, not a bypass), and a clone with a live Claude Code
-session is refused too — the two would fight over the clone's heartbeat; run
-the watcher in its own clone.
+`run` is the watch loop around a child command: it registers a session named
+for the tool (kind `aider`, `other`, ...), runs the command with the terminal
+untouched, sweeps while it lives, ends the session when it exits, and exits
+with the child's code. `watch` is the same loop without a child, for an agent
+someone started separately. Both micro-commit dirty edits through the same
+sweep the Bash-attribution path uses — leases taken, work synced, build gate
+and reaper apply — **and report commits the agent makes for itself** (aider
+auto-commits every edit; the sweep notices the moved HEAD and reports those
+paths without rewriting the agent's history). The room's facts land on stdout:
+neither can gate a foreign agent, and neither pretends to. An unenrolled clone
+is refused (these are clients of the closed hook surface, not a bypass), and a
+clone whose heartbeat daemon is already serving a hooked session is refused too
+— the two would fight over the clone's single heartbeat; use a separate clone.
+
+One aider caveat worth knowing: aider commits with `--no-verify` by default,
+which bypasses the L2 pre-commit guard; `aider --git-commit-verify` restores
+it.
