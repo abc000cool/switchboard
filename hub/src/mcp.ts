@@ -60,6 +60,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
+import pkg from '../package.json' with { type: 'json' }
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type { Contract, HubState, Session } from './types.ts'
@@ -235,7 +236,7 @@ const identityArgs = { sessionId: sessionIdArg, sessionKey: sessionKeyArg }
 type ClaimedIdentity = { sessionId?: string | undefined; sessionKey?: string | undefined }
 
 function buildServer(deps: McpDeps, identity: Identity): McpServer {
-  const server = new McpServer({ name: 'switchboard-hub', version: '2.0.0' })
+  const server = new McpServer({ name: 'switchboard-hub', version: pkg.version })
 
   /**
    * Per-call identity. State is re-read on every call (a bound session can go
