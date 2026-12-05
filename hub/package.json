@@ -3,6 +3,7 @@
   "version": "2.3.0",
   "description": "Switchboard coordination hub \u2014 leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
   "license": "MIT",
+  "author": "Ansh Pathak (https://www.anshpathak.us)",
   "keywords": [
     "switchboard",
     "coding-agents",
