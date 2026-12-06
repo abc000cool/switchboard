@@ -2,5 +2,11 @@
   "cleanUrls": true,
   "framework": null,
   "buildCommand": null,
-  "installCommand": null
+  "installCommand": null,
+  "rewrites": [
+    {
+      "source": "/google822552e36c77d626.html",
+      "destination": "/google822552e36c77d626.txt"
+    }
+  ]
 }
