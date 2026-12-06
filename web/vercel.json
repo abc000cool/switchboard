@@ -7,6 +7,10 @@
     {
       "source": "/google822552e36c77d626.html",
       "destination": "/google822552e36c77d626.txt"
+    },
+    {
+      "source": "/google822552e36c77d626",
+      "destination": "/google822552e36c77d626.txt"
     }
   ]
 }
