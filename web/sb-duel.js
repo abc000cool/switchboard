@@ -111,8 +111,8 @@
     _build() {
       this.innerHTML = '';
       const grid = this._el('div', 'sbd');
-      this._a = this._mac('a', 'maya@studio', 'MacBook Pro', 'Claude Code', 'maya — claude · sb_7f3a');
-      this._b = this._mac('b', 'dev@laptop', 'MacBook Air', 'Cursor', 'dev — cursor-agent · sb_9d21');
+      this._a = this._mac('a', 'maya@studio', 'MacBook Pro', 'Claude Code', 'maya · claude · sb_7f3a');
+      this._b = this._mac('b', 'dev@laptop', 'MacBook Air', 'Cursor', 'dev · cursor-agent · sb_9d21');
       const hub = this._el('div', 'sbd-hub');
       hub.appendChild(this._el('div', 'sbd-ring', LOGO));
       hub.appendChild(this._el('div', 'sbd-hub-t', 'SWITCHBOARD'));
