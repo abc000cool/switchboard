@@ -40,7 +40,7 @@ body:
     attributes:
       label: Versions
       description: switchboard-hub and switchboard-agent versions (or the commit), `node -v`, and your OS.
-      placeholder: hub 2.3.0, agent 2.2.0, Node 22.13.0, macOS 15
+      placeholder: hub 2.3.2, agent 2.2.2, Node 22.13.0, macOS 15
     validations:
       required: true
   - type: input
@@ -52,5 +52,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: The end of the hub log and the output of `curl http://<hub>:7420/healthz`.
+      description: The end of the hub log and the output of `curl http://<hub>:7420/healthz`. The log can hold your board key. Remove everything after `#k=`, and any password or token in the repo URL.
       render: text

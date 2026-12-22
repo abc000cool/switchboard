@@ -46,12 +46,13 @@ export function agentCli(): Invocation {
 }
 
 /**
- * Poll a just-spawned hub's log for the board key its startup banner prints
- * (`…/board#k=<key>`). The key appearing IS the readiness signal: it is the last
- * thing the banner states, and everything the caller prints next embeds it. A
- * `fatal` in the log ends the wait early with the tail for the caller to show;
- * the caller must hand this a log that holds only THIS boot's output, or a stale
- * key (or stale fatal) from a previous run answers for the new process.
+ * Poll a just-spawned hub's log for the board lines of its startup banner. Their
+ * appearing IS the readiness signal, and everything the caller prints next embeds the
+ * key. The log names the file that holds the key and not the key itself
+ * (boardLinkLines); a hub an older version started has it in the link. A `fatal` in the
+ * log ends the wait early with the tail for the caller to show; the caller must hand
+ * this a log that holds only THIS boot's output, or a stale banner (or stale fatal)
+ * from a previous run answers for the new process.
  */
 export async function waitForBoardKey(
   logPath: string,
@@ -64,7 +65,8 @@ export async function waitForBoardKey(
     } catch {
       log = ''
     }
-    const key = /#k=([A-Za-z0-9_-]+)/.exec(log)?.[1] ?? ''
+    const keyFile = /^\[hub\] board key: .* kept in (.+)\n/m.exec(log)?.[1]
+    const key = keyFile ? fs.readFileSync(keyFile, 'utf8').trim() : (/#k=([A-Za-z0-9_-]+)/.exec(log)?.[1] ?? '')
     if (key) return { ok: true, key }
     if (/fatal/.test(log)) return { ok: false, fatalTail: log.slice(-1200) }
   }

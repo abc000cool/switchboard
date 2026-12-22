@@ -55,8 +55,8 @@ npx switchboard-hub start --repo <git-url-or-path> --build "npm run build" --tes
 
 At startup it prints:
 
-- the **board link**, `http://<host>:7420/board#k=<board-key>`. Anyone with it can watch, but not steer
-  an agent or read what people asked one
+- the **board link**, `http://<host>:7420/board#k=<board-key>`. Anyone with it can watch, but not
+  change anything or read what people asked an agent
 - the command that sets up a clone, `switchboard init --hub <url>`
 - the build gate, the lease mode, and the model in use
 

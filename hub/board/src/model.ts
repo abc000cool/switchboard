@@ -28,9 +28,8 @@ export function opToken(): string | null {
 
 export async function postAction(body: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
   try {
-    // Revert is the one board action that moved to the control tier (MULTIPLAYER §5);
-    // resync and note stay on the view tier and never carry the op token.
-    const op = body.kind === 'revert' ? opToken() : null
+    // Every board action is a control action: the key alone only reads (MULTIPLAYER §5).
+    const op = opToken()
     const opQ = op !== null ? `&op=${encodeURIComponent(op)}` : ''
     const res = await fetch(`/v1/board/actions?k=${encodeURIComponent(boardKey())}${opQ}`, {
       method: 'POST',
@@ -45,7 +44,7 @@ export async function postAction(body: Record<string, unknown>): Promise<{ ok: b
 
 /**
  * The operator escape hatches (hub/src/ops.ts) behind POST /v1/ops. Separate endpoint,
- * same capability key: force-release and cancel move scope between sessions, so they are
+ * same operator token: force-release and cancel move scope between sessions, so they are
  * board-only — no agent surface has them — and each one carries a typed reason that the
  * activity feed and the affected session's notice quote verbatim.
  */

@@ -7,7 +7,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   gateCommands,
+  boardLinkLines,
   lanAddresses,
+  SAVED_LOG_ENV,
+  withoutUrlPassword,
   loadConfig,
   loadEnvFile,
   loadOrCreateSecret,
@@ -34,7 +37,7 @@ import {
   requestResync,
   retireClone,
 } from './sessions.ts'
-import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
+import { leaseExpired, noteFromBoard, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { statement } from './sanitize.ts'
 import { createGuard } from './timers.ts'
@@ -236,7 +239,7 @@ async function start(): Promise<void> {
   const cloned = await repo.ensureClone()
   if (!cloned.ok) {
     console.error(
-      `[hub] fatal: the clone of ${config.remote} at ${config.clonePath} could not be established: ${cloned.reason}`,
+      `[hub] fatal: the clone of ${withoutUrlPassword(config.remote)} at ${config.clonePath} could not be established: ${cloned.reason}`,
     )
     process.exit(1)
   }
@@ -420,7 +423,7 @@ async function start(): Promise<void> {
     boardKey: config.boardKey,
     verifyOperator: (token) => operators.verify(token),
     actions: {
-      resync: async (sessionId: string) => {
+      resync: async (sessionId, operator) => {
         const at = now()
         requestResync(store, sessionId, at)
         toSession(
@@ -430,20 +433,20 @@ async function start(): Promise<void> {
             id: newId(),
             kind: 'sync_event',
             severity: 'info',
-            message: resyncRequestedFromBoard(config.liveBranch),
+            message: resyncRequestedFromBoard({ liveBranch: config.liveBranch, operator }),
             at,
           },
           at,
         )
       },
       revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
-      note: (text: string, toSessionId?: string) => {
+      note: (text, toSessionId, operator) => {
         const at = now()
         const draft = {
           id: newId(),
           kind: 'info' as const,
           severity: 'info' as const,
-          message: `Note from the board: ${text}`,
+          message: noteFromBoard({ text, operator }),
           at,
         }
         if (toSessionId) toSession(store, toSessionId, draft, at)
@@ -684,22 +687,15 @@ async function start(): Promise<void> {
 
   server.listen(config.port, () => {
     console.log(`[hub] switchboard-hub listening on :${config.port}`)
-    console.log(`[hub] repo: ${config.remote} (base ${config.baseBranch} → ${config.liveBranch})`)
+    console.log(`[hub] repo: ${withoutUrlPassword(config.remote)} (base ${config.baseBranch} → ${config.liveBranch})`)
     // Teammates on other machines cannot reach localhost, and the hub URL is baked
     // into files `switchboard init` commits — so the reachable address is printed
     // here rather than left for someone to work out mid-demo. When the operator
     // stated where this hub is actually reachable (--public-url: a Tailscale name,
     // a reverse proxy), that address IS the answer and the LAN guesses would only
     // compete with it — a remote teammate is on none of these interfaces.
-    if (config.publicUrl !== undefined) {
-      console.log(`[hub] board: ${config.publicUrl}/board#k=${config.boardKey}`)
-      console.log(`[hub]   on this machine: http://localhost:${config.port}/board#k=${config.boardKey}`)
-    } else {
-      console.log(`[hub] board: http://localhost:${config.port}/board#k=${config.boardKey}`)
-      for (const addr of lanAddresses()) {
-        console.log(`[hub]   from another machine: http://${addr}:${config.port}/board#k=${config.boardKey}`)
-      }
-    }
+    const saved = process.env[SAVED_LOG_ENV] === '1'
+    for (const line of boardLinkLines({ ...config, lan: lanAddresses(), saved })) console.log(`[hub] ${line}`)
     // Stated at every start, in both shapes: a hub with no gate merges exactly as
     // readily as a gated one, and the only place that difference is visible before the
     // first merge lands is here.

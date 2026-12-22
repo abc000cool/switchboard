@@ -3,7 +3,8 @@
 //
 // Two request tiers exist on the human surface (docs/MULTIPLAYER.md §1, resolved by
 // ./tiers.ts): VIEW (board key) watches; CONTROL (operator token) additionally reads
-// transcripts, sends prompts, and uses force-release / cancel / revert. Every control
+// transcripts, sends prompts and notes, and uses resync / force-release / cancel / revert.
+// The board key changes nothing. Every control
 // action is attributed to the verified operator by name.
 //
 // The AGENT surface has its own credential, resolved by ./clone-gate.ts: every
@@ -18,7 +19,7 @@ import { Readable } from 'node:stream'
 import type { FastPathLatency, LeaseMode } from '../types.ts'
 import type { TranscriptStore, TranscriptWriteBody, TranscriptWriter } from '../transcripts.ts'
 import type { PublicEnrolment } from '../clones.ts'
-import { resolveTiers, type ControlDeps } from './tiers.ts'
+import { NO_CONTROL_ERROR, resolveTiers, type ControlDeps } from './tiers.ts'
 import { bearerFrom, type CloneAuth, type CloneGate } from './clone-gate.ts'
 import type { createHookHandlers } from './hooks.ts'
 
@@ -164,9 +165,8 @@ export type ServerDeps = {
    */
   replay?: (at: number | null) => Promise<{ status: number; payload: unknown }>
   /**
-   * The board panel's revert, control-gated here because /v1/board/actions is
-   * otherwise a view-tier surface: a revert rewrites the live branch, so it needs the
-   * per-human credential and lands attributed to the operator.
+   * The board panel's revert, kept apart from the other board actions because its outcome
+   * decides the status code, and it lands attributed to the operator.
    */
   boardRevert?: (taskId: string, reason: string, operator: string) => Promise<{ result: string; reason?: string }>
 }
@@ -308,9 +308,6 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(payload)
 }
 
-const NO_CONTROL_ERROR =
-  'The request carries no valid operator token. Control endpoints take one as the `op` query parameter or an Authorization bearer header; the board key alone is the view tier.'
-
 const SESSION_ROUTE = /^\/v1\/sessions\/([^/]+)\/(transcript|stream)$/
 
 /**
@@ -328,10 +325,11 @@ const SESSION_ROUTE = /^\/v1\/sessions\/([^/]+)\/(transcript|stream)$/
 const CLONE_GATED = new Set(['/v1/tasks', '/v1/profile'])
 
 /**
- * The board-actions triage (docs/MULTIPLAYER.md §5): resync and note stay view-tier
- * and pass through to board.ts untouched; REVERT rewrites the live branch, so it is
- * control-gated HERE and handled with the operator's name attached. The body has to
- * be read to know which kind arrived, so pass-through replays it.
+ * The board actions (docs/MULTIPLAYER.md §5), control tier whatever the kind: a note
+ * reaches every agent's context, a resync makes a clone pull, and a revert rewrites the
+ * live branch. Revert is handled HERE; the other two pass through to board.ts, which asks
+ * for the token again. The body has to be read to know which kind arrived, so
+ * pass-through replays it.
  */
 async function handleBoardActions(
   deps: ServerDeps,
@@ -339,18 +337,13 @@ async function handleBoardActions(
   res: http.ServerResponse,
   url: URL,
 ): Promise<void> {
+  const operator = deps.control ? resolveTiers(url, req.headers, deps.control).operator : null
+  if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
   const raw = await readRaw(req)
   const body = parseBody(raw) as { kind?: string; taskId?: string; reason?: string }
   if (body.kind !== 'revert') {
     if (deps.boardHandle?.(replayRequest(req, raw), res, url)) return
     return json(res, 404, { error: 'not_found' })
-  }
-  const operator = deps.control ? resolveTiers(url, req.headers, deps.control).operator : null
-  if (!operator) {
-    return json(res, 401, {
-      ok: false,
-      error: `A revert rewrites the live branch, which is a control action. ${NO_CONTROL_ERROR}`,
-    })
   }
   if (!deps.boardRevert) return json(res, 404, { error: 'not_found' })
   if (!nonEmpty(body.taskId)) return json(res, 400, { ok: false, error: 'A revert action carries a taskId.' })

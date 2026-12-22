@@ -13,9 +13,9 @@ npx switchboard-hub demo
 
 It prints two links and one `cd ... && claude` line for each clone.
 
-- The **view link** is safe to show on a screen. Whoever has it can watch.
-- The **control link** also lets you read conversations, send prompts, release files and revert
-  work. Keep it to yourself.
+- The **view link** is safe to show on a screen. Whoever has it can watch, and nothing else.
+- The **control link** also lets you read conversations, send prompts and notes, release files and
+  revert work. Keep it to yourself.
 
 Everything is in one folder, `switchboard-demo` in your system's temp folder. The clones are named
 `maya` and `dev`.

@@ -83,6 +83,7 @@ import {
   TOOL_EXCERPT_CAP,
   TRANSCRIPT_RING,
   controlGate,
+  noteGate,
   elideMiddle,
   excerptText,
   mergeTurns,
@@ -134,14 +135,14 @@ type Harness = {
   close: () => Promise<void>
 }
 
-function startHarness(opts?: { verifyOperator?: (opToken: string) => string | null }): Promise<Harness> {
+function startHarness(): Promise<Harness> {
   const store = makeStore()
   const calls: Harness['calls'] = { resync: [], revert: [], note: [] }
   const revertResult: Harness['revertResult'] = { value: { result: 'green' } }
   const deps: BoardDeps = {
     store,
     boardKey: BOARD_KEY,
-    ...(opts?.verifyOperator ? { verifyOperator: opts.verifyOperator } : {}),
+    verifyOperator: (op) => (op === 'op-good' ? 'ansh' : null),
     actions: {
       resync: async (sessionId) => {
         calls.resync.push(sessionId)
@@ -226,44 +227,44 @@ test('stream 401s on a bad key with a plain body', async () => {
   }
 })
 
-test('actions 401 on a bad key and 400 on a revert without reason', async () => {
+test('actions 401 on a bad operator token and 400 on a revert without reason', async () => {
   const h = await startHarness()
   try {
-    const bad = await fetch(`${h.base}/v1/board/actions?k=nope`, {
+    const bad = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}&op=nope`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'note', text: 'x' }),
     })
     assert.equal(bad.status, 401)
 
-    const noReason = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    const noReason = await fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'revert', taskId: 'T-01' }),
     })
     assert.equal(noReason.status, 400)
     assert.equal(h.calls.revert.length, 0)
 
-    const blankReason = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    const blankReason = await fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'revert', taskId: 'T-01', reason: '   ' }),
     })
     assert.equal(blankReason.status, 400)
     assert.equal(h.calls.revert.length, 0)
 
-    const ok = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    const ok = await fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'revert', taskId: 'T-01', reason: 'wrong contract shape' }),
     })
     assert.equal(ok.status, 200)
     assert.deepEqual(h.calls.revert, [['T-01', 'wrong contract shape']])
 
-    const note = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    const note = await fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'note', text: 'demo starts at 5' }),
     })
     assert.equal(note.status, 200)
     assert.deepEqual(h.calls.note, [['demo starts at 5', undefined]])
 
-    const resync = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    const resync = await fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'resync', sessionId: 's-1' }),
     })
@@ -277,7 +278,7 @@ test('actions 401 on a bad key and 400 on a revert without reason', async () => 
 test('a revert that does not land answers ok:false with the engine reason, never a silent 200 ok:true', async () => {
   const h = await startHarness()
   const postRevert = (taskId: string) =>
-    fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
+    fetch(`${h.base}/v1/board/actions?op=op-good`, {
       method: 'POST',
       body: JSON.stringify({ kind: 'revert', taskId, reason: 'agent is off the rails' }),
     })
@@ -316,8 +317,8 @@ test('a revert that does not land answers ok:false with the engine reason, never
   }
 })
 
-test('revert requires a valid operator token once the operator registry is wired (MULTIPLAYER §5)', async () => {
-  const h = await startHarness({ verifyOperator: (op) => (op === 'op-good' ? 'ansh' : null) })
+test('a revert requires a valid operator token (MULTIPLAYER §5)', async () => {
+  const h = await startHarness()
   const revert = (query: string) =>
     fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}${query}`, {
       method: 'POST',
@@ -340,18 +341,6 @@ test('revert requires a valid operator token once the operator registry is wired
     assert.equal(real.status, 200)
     assert.deepEqual(await real.json(), { ok: true })
     assert.deepEqual(h.calls.revert, [['T-01', 'wrong contract shape']])
-
-    // The other two originals stay view-tier: a room can still nudge without a token.
-    const resync = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
-      method: 'POST',
-      body: JSON.stringify({ kind: 'resync', sessionId: 's-1' }),
-    })
-    assert.equal(resync.status, 200)
-    const note = await fetch(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
-      method: 'POST',
-      body: JSON.stringify({ kind: 'note', text: 'demo at 5' }),
-    })
-    assert.equal(note.status, 200)
   } finally {
     await h.close()
   }
@@ -2193,6 +2182,9 @@ test('the tier gate is silent at control and states the missing credential every
   assert.match(controlGate({ kind: 'view' }) ?? '', /operator token/)
   assert.match(controlGate({ kind: 'invalid' }) ?? '', /not one this hub recognises/)
   assert.match(CONTROL_HINT, /operator token/)
+  assert.equal(noteGate({ kind: 'control', operator: 'ansh' }), null)
+  assert.match(noteGate({ kind: 'view' }) ?? '', /view-only.*operator token/)
+  for (const kind of ['checking', 'invalid'] as const) assert.equal(noteGate({ kind }), controlGate({ kind }))
 })
 
 test('an ended session is offered its real resume command, never a fake composer', () => {

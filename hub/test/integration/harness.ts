@@ -45,7 +45,7 @@ import {
   streamTranscript,
 } from '../../src/transcripts.ts'
 import { requestResync, retireClone } from '../../src/sessions.ts'
-import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
+import { noteFromBoard, resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 import {
   createCloneRegistry,
   createEnrolLimiter,
@@ -519,7 +519,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     boardKey: BOARD_KEY,
     verifyOperator: (t) => (t === OPERATOR_TOKEN ? OPERATOR_NAME : null),
     actions: {
-      resync: async (sessionId: string) => {
+      resync: async (sessionId, operator) => {
         const at = now()
         requestResync(store, sessionId, at)
         toSession(
@@ -529,20 +529,20 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
             id: newId(),
             kind: 'sync_event',
             severity: 'info',
-            message: resyncRequestedFromBoard(LIVE_BRANCH),
+            message: resyncRequestedFromBoard({ liveBranch: LIVE_BRANCH, operator }),
             at,
           },
           at,
         )
       },
       revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
-      note: (text: string, toSessionId?: string) => {
+      note: (text, toSessionId, operator) => {
         const at = now()
         const draft = {
           id: newId(),
           kind: 'info' as const,
           severity: 'info' as const,
-          message: `Note from the board: ${text}`,
+          message: noteFromBoard({ text, operator }),
           at,
         }
         if (toSessionId) toSession(store, toSessionId, draft, at)

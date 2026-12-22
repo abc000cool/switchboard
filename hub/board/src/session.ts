@@ -354,11 +354,17 @@ export function controlGate(tier: OperatorTier): string | null {
     case 'invalid':
       return 'The operator token in this link is not one this hub recognises. On the hub machine, switchboard-hub operator list names the valid operators and operator add <name> mints a new token.'
     case 'view':
-      return 'This link is view-only: it carries the board key and no operator token. The conversation, what the agent was asked, the prompt composer and the session controls need one. switchboard-hub operator add <name> on the hub machine prints it, and it goes on the end of the link as &op=<token>.'
+      return 'This link is view-only: it carries the board key and no operator token. The conversation, what the agent was asked, the prompt composer, notes and the session controls need one. switchboard-hub operator add <name> on the hub machine prints it, and it goes on the end of the link as &op=<token>.'
   }
 }
 
-/** The one-line form for controls on task and path cards; the drawer carries the long form (controlGate). */
+/** Why the note box is absent, or null for an operator. The drawer's sentence is about a session; this is not. */
+export function noteGate(tier: OperatorTier): string | null {
+  if (tier.kind !== 'view') return controlGate(tier)
+  return 'This link is view-only. A note reaches every agent, so sending one takes an operator token (&op= in the URL).'
+}
+
+/** The one-line form for task and path cards; the drawer carries the long form (controlGate). */
 export const CONTROL_HINT =
   'This control takes an operator token (&op= in the URL); this link carries none that the hub accepts.'
 

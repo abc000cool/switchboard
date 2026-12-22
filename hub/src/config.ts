@@ -373,3 +373,34 @@ export function loadConfig(argv: string[]): HubConfig {
       (flagValue(argv, '--land-on-session-end') ?? process.env.SWITCHBOARD_LAND_ON_SESSION_END ?? 'on') !== 'off',
   }
 }
+
+/** A repo URL as it may be printed: `https://<token>@host/…` is a common way to give a hub access. */
+export function withoutUrlPassword(remote: string): string {
+  return remote.replace(/^(https?:\/\/)[^/@]*@/i, '$1').replace(/^([a-z][a-z0-9+.-]*:\/\/[^/@:]*):[^/@]*@/i, '$1@')
+}
+
+/**
+ * Set by `up` and `demo`, which send the hub's output to a file: people attach that file to
+ * bug reports, and the board key in it opens the board to whoever reads them. Both print the
+ * full link in the terminal instead.
+ */
+export const SAVED_LOG_ENV = 'SWITCHBOARD_LOG_IS_SAVED'
+
+/** The banner's lines about the board: where it is, and its key or where the key is kept. */
+export function boardLinkLines(args: {
+  port: number
+  publicUrl?: string | undefined
+  boardKey: string
+  dataDir: string
+  lan: string[]
+  saved: boolean
+}): string[] {
+  const board = args.saved ? '/board' : `/board#k=${args.boardKey}`
+  const local = `http://localhost:${args.port}${board}`
+  const lines =
+    args.publicUrl !== undefined
+      ? [`board: ${args.publicUrl}${board}`, `  on this machine: ${local}`]
+      : [`board: ${local}`, ...args.lan.map((a) => `  from another machine: http://${a}:${args.port}${board}`)]
+  if (args.saved) lines.push(`board key: left out of this log, kept in ${path.join(args.dataDir, 'board.key')}`)
+  return lines
+}

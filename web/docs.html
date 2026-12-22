@@ -92,8 +92,8 @@
   <h2 id="board">The board</h2>
   <p class="kicker">no login · the key rides the url · two tiers</p>
   <p>The board is a live map of sessions, tasks, contracts and held paths at <code>http://&lt;hub&gt;:7420/board#k=&lt;board-key&gt;</code>, streamed over SSE. Two links, two tiers:</p>
-  <p><strong>View</strong>: the board key alone. Read-only, no transcripts. Safe on a projector or a screenshare.</p>
-  <p><strong>Control</strong>: a per-human operator token appended as <code>&amp;op=&lt;token&gt;</code>. Adds the session drawer, the live conversation, the prompt composer, force-release, cancel and revert, so the board can watch any agent's conversation and type prompts into it across machines. Mint one per person with <code>npx switchboard-hub operator add &lt;name&gt;</code>; the hub stores only a hash. Keep control links off the screen.</p>
+  <p><strong>View</strong>: the board key alone. Shows sessions, tasks, contracts, held files, notes and activity. Leaves out conversations, the text of prompts and what each person asked their agent. Changes nothing. Safe on a projector or a screenshare.</p>
+  <p><strong>Control</strong>: a per-human operator token appended as <code>&amp;op=&lt;token&gt;</code>. Adds the session drawer, the live conversation, the prompt composer, notes, resync, force-release, cancel and revert, so the board can watch any agent's conversation and type prompts into it across machines. Mint one per person with <code>npx switchboard-hub operator add &lt;name&gt;</code>; the hub stores only a hash. Keep control links off the screen.</p>
 
   <h2 id="conductor">The conductor</h2>
   <p class="kicker">off by default · a dispatch is a suggestion, attributed as the machine</p>
@@ -150,7 +150,7 @@
   <p>Clone and live-branch readiness, session count, lease mode, build gate, reap tallies since boot (<code>{landed, held, nothing, unfinished}</code>; "checked and found nothing" and "never ran" read differently on purpose), and fast-path latency percentiles. It never shells out to git, so it is safe to poll. Everything else (hooks, tasks, MCP) requires the per-clone token.</p>
 
   <h2 id="help">Getting help</h2>
-  <p>Bugs, questions, ideas: <a href="https://github.com/abc000cool/switchboard/issues">open an issue on GitHub</a>. Useful in a bug report: package versions, <code>node -v</code>, what you ran, what you expected, the tail of the hub log and <code>/healthz</code>; neither contains secrets.</p>
+  <p>Bugs, questions, ideas: <a href="https://github.com/abc000cool/switchboard/issues">open an issue on GitHub</a>. Useful in a bug report: package versions, <code>node -v</code>, what you ran, what you expected, <code>/healthz</code> and the end of the hub log. <strong>Read the log before you paste it.</strong> Remove the board key (everything after <code>#k=</code>) and any password or token in the repo URL. The log that <code>up</code> and <code>demo</code> save leaves both out since hub 2.3.2; the output of <code>start</code> still has the board key.</p>
   <p>Pull requests are welcome. <a href="https://github.com/abc000cool/switchboard/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> explains how to set up the repo and send one.</p>
 
   <footer style="margin-top:70px;padding-top:20px;border-top:1px solid #1F1F1F;display:flex;gap:18px;flex-wrap:wrap;font-family:'JetBrains Mono',monospace;font-size:11px;color:#808080">

@@ -491,6 +491,14 @@ const count = (page, sel) => page.locator(sel).count()
       !wire.includes('variantId field to the cart'),
   )
   await page.screenshot({ path: path.join(ws, 'drawer-view.png') })
+  await page.locator('.drawer .card-x').click()
+  // This window is under the width at which panels start open.
+  await page.getByRole('button', { name: 'notices', exact: true }).click()
+  await page.waitForSelector('.notices', { timeout: 3000 })
+  const notices = await text(page, '.notices')
+  check('the view tier has no note box', (await count(page, '.note-input input')) === 0)
+  check('…and says what a note takes', /view-only/.test(notices) && /operator token/.test(notices), notices.slice(-160))
+  await page.screenshot({ path: path.join(ws, 'drawer-view-notices.png') })
   // The op token is not on any wire this page uses.
   check(
     'no request from the view tier carries an op token',

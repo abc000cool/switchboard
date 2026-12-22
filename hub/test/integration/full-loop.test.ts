@@ -630,7 +630,7 @@ test('8. the board resync control sets the one-shot pull advisory; the next hook
   const before = hub.store.state.sessions[SESSION_A]
   assert.equal(before?.sync.pullRequested, undefined, 'A starts without a pending advisory')
 
-  const res = await fetch(`${hub.baseUrl}/v1/board/actions?k=${hub.boardKey}`, {
+  const res = await fetch(`${hub.baseUrl}/v1/board/actions?op=${hub.operatorToken}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ kind: 'resync', sessionId: SESSION_A }),
@@ -646,7 +646,7 @@ test('8. the board resync control sets the one-shot pull advisory; the next hook
   const stopA = await H.post(hub.baseUrl, '/v1/hooks/stop', { ...H.wireCommon(agentA) }, agentA.token)
   assert.equal(stopA.json.pullAdvised, true)
   assert.equal(stopA.json.liveTip, hub.liveTip())
-  assert.match(String(stopA.json.context), /A pause-and-resync was requested for this session from the board/)
+  assert.match(String(stopA.json.context), /Operator .+ requested a pause-and-resync for this session from the board/)
   assert.equal(hub.store.state.sessions[SESSION_A]?.sync.pullRequested, undefined, 'one-shot: consumed')
 
   await hub.slowpath.idle()

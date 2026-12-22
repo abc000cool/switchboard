@@ -1,13 +1,14 @@
 // Board serving (spec §24, ARCHITECTURE §9): static SPA bundle, the SSE snapshot
-// stream, and the three human actions — all gated by the capability key printed at
-// hub start, through the ONE shared comparison in ./capability.ts. Snapshots are
+// stream, and the three human actions. The bundle is public, the stream takes the
+// capability key printed at hub start, through the ONE shared comparison in
+// ./capability.ts, and the actions take an operator token. Snapshots are
 // sanitized: machine tokens, slow-path caches and the git remote URL never leave
 // the process. Transcripts never appear here at all — the per-session rings live
 // outside HubState (../transcripts.ts) and are served only to the control tier. What
 // people told their agents is in HubState, and reaches the control tier alone too
 // (withholdWords).
-// Of the three actions, revert alone moved to the control tier (MULTIPLAYER §5);
-// resync and note remain view-tier, so a room can still nudge without a token.
+// The key only reads. All three actions take an operator token (MULTIPLAYER §5): a note
+// and a resync notice end up in an agent's context, so they steer one as a prompt does.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -19,7 +20,7 @@ import type { HubState, ScopeLease, Session } from '../types.ts'
 import type { Store } from '../state.ts'
 import { dict } from '../maps.ts'
 import { capabilityKeyMatches } from './capability.ts'
-import { operatorTokenFrom } from './tiers.ts'
+import { NO_CONTROL_ERROR, operatorTokenFrom } from './tiers.ts'
 
 /** First existing candidate wins; none existing falls back to the first (503s per file). */
 export function firstExistingDir(candidates: string[]): string {
@@ -181,18 +182,17 @@ export type BoardDeps = {
   boardKey: string
   /**
    * Constant-time operator-token check (operators.ts): the operator's name for a valid
-   * token, null otherwise. Revert moved from the board key to the control tier
-   * (MULTIPLAYER §5) — it rewrites the live branch, and the board key is readable off a
+   * token, null otherwise. Every action needs one, because the board key is readable off a
    * projector. The stream asks it too, on every frame, for whether this connection gets
-   * the words people typed (withholdWords). Optional so the board routes stand alone;
-   * while absent, revert keeps its original view-tier behavior and no stream gets them.
+   * the words people typed (withholdWords). Optional so the board can be served alone;
+   * while absent, no action runs and no stream gets those words.
    */
   verifyOperator?: (opToken: string) => string | null
   actions: {
-    resync: (sessionId: string) => Promise<void>
+    resync: (sessionId: string, operator: string) => Promise<void>
     /** Returns the sync engine's outcome; anything but 'green' is surfaced as ok:false. */
     revert: (taskId: string, reason: string) => Promise<{ result: string; reason?: string }>
-    note: (text: string, toSessionId?: string) => void
+    note: (text: string, toSessionId: string | undefined, operator: string) => void
   }
 }
 
@@ -363,7 +363,7 @@ export function createBoardRoutes(deps: BoardDeps): {
     res.on('error', cleanup)
   }
 
-  const handleAction = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
+  const handleAction = async (req: IncomingMessage, res: ServerResponse, operator: string): Promise<void> => {
     let body: BoardActionBody
     try {
       const parsed: unknown = JSON.parse(await readBody(req, MAX_ACTION_BODY))
@@ -380,7 +380,7 @@ export function createBoardRoutes(deps: BoardDeps): {
             sendJson(res, 400, { ok: false, error: 'A resync action carries a sessionId.' })
             return
           }
-          await deps.actions.resync(body.sessionId)
+          await deps.actions.resync(body.sessionId, operator)
           break
         }
         case 'revert': {
@@ -391,18 +391,6 @@ export function createBoardRoutes(deps: BoardDeps): {
           if (!isNonEmpty(body.reason)) {
             sendJson(res, 400, { ok: false, error: 'A revert action carries a non-empty reason.' })
             return
-          }
-          // Revert requires control once the operator registry is wired (MULTIPLAYER §5):
-          // the board key on a projector must not be enough to rewrite the live branch.
-          if (deps.verifyOperator) {
-            const op = url.searchParams.get('op') ?? ''
-            if (op === '' || deps.verifyOperator(op) === null) {
-              sendJson(res, 401, {
-                ok: false,
-                error: 'A revert action requires a valid operator token (`&op=` in the board URL).',
-              })
-              return
-            }
           }
           // A revert that did not land is not a success: performRevert answers
           // 'error' (bad task, not-done task, fetch/push failure) or 'red' (the
@@ -423,7 +411,7 @@ export function createBoardRoutes(deps: BoardDeps): {
             sendJson(res, 400, { ok: false, error: 'A note action carries non-empty text.' })
             return
           }
-          deps.actions.note(body.text.trim(), isNonEmpty(body.toSessionId) ? body.toSessionId : undefined)
+          deps.actions.note(body.text.trim(), isNonEmpty(body.toSessionId) ? body.toSessionId : undefined, operator)
           break
         }
         default: {
@@ -468,11 +456,13 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 405, 'Board actions are accepted over POST.')
           return true
         }
-        if (!capabilityKeyMatches(url, deps.boardKey)) {
-          sendPlain(res, 401, 'The provided key does not match this hub board key.')
+        const opToken = operatorTokenFrom(url, req.headers)
+        const operator = opToken === undefined ? null : (deps.verifyOperator?.(opToken) ?? null)
+        if (operator === null) {
+          sendJson(res, 401, { ok: false, error: NO_CONTROL_ERROR })
           return true
         }
-        handleAction(req, res, url).catch(() => res.destroy())
+        handleAction(req, res, operator).catch(() => res.destroy())
         return true
       }
 

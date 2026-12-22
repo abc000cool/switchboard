@@ -38,7 +38,7 @@ import {
   sessionsAwaitingReap,
   windDownSession,
 } from '../src/sessions.ts'
-import { resumeCancelUnanswered, resumeOutcomeLine } from '../src/messages.ts'
+import { noteFromBoard, resumeCancelUnanswered, resumeOutcomeLine } from '../src/messages.ts'
 import { factLine } from '../src/sanitize.ts'
 import { toRoom, toSession } from '../src/routing.ts'
 import { HubRepo } from '../src/sync/git.ts'
@@ -112,12 +112,12 @@ async function boot(opts: { leases?: LeaseMode; conductor?: boolean } = {}) {
     actions: {
       resync: async (sessionId) => requestResync(store, sessionId, now()),
       revert: async () => ({ result: 'error', reason: 'unused' }),
-      note: (text, toSessionId) => {
+      note: (text, toSessionId, operator) => {
         const draft = {
           id: newId(),
           kind: 'info' as const,
           severity: 'info' as const,
-          message: `Note from the board: ${text}`,
+          message: noteFromBoard({ text, operator }),
           at: now(),
         }
         if (toSessionId) toSession(store, toSessionId, draft, now())
@@ -320,7 +320,7 @@ test(
       assert.equal((await h.post(`/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: name, text: 't' })).status, 409, name)
       assert.equal((await h.post(`/v1/ops/resume/cancel?op=${OP_TOKEN}`, { sessionId: name })).status, 409, name)
       assert.equal(
-        (await h.post(`/v1/board/actions?k=${BOARD_KEY}`, { kind: 'resync', sessionId: name })).status,
+        (await h.post(`/v1/board/actions?op=${OP_TOKEN}`, { kind: 'resync', sessionId: name })).status,
         200,
         name,
       )
@@ -417,7 +417,7 @@ test(
         '/v1/profile',
         '/v1/enroll',
         `/v1/ops?op=${OP_TOKEN}`,
-        `/v1/board/actions?k=${BOARD_KEY}`,
+        `/v1/board/actions?op=${OP_TOKEN}`,
       ]) {
         const res = await h.post(route, body, 'token-maya')
         assert.ok(res.status < 500, `${route} answered ${res.status} to ${body}`)
@@ -431,7 +431,7 @@ test(
       ['/v1/enroll', { joinKey: [], machine: {}, cloneHint: 7 }],
       [`/v1/enrolments/revoke?op=${OP_TOKEN}`, { cloneId: ['x'] }],
       [`/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: ['sess-a'], text: {} }],
-      [`/v1/board/actions?k=${BOARD_KEY}`, { kind: ['note'], text: {} }],
+      [`/v1/board/actions?op=${OP_TOKEN}`, { kind: ['note'], text: {} }],
     ] as const) {
       const res = await h.post(route, body, 'token-maya')
       assert.ok(res.status < 500, `${route} answered ${res.status}`)
@@ -782,7 +782,7 @@ test(
     )
     await h.tool('hub_request_help', { text: SPOOF }, 'token-maya')
     await h.tool('hub_propose_contract', { kind: 'type', name: `C${SPOOF}`, shape: SPOOF }, 'token-maya')
-    await h.post(`/v1/board/actions?k=${BOARD_KEY}`, { kind: 'note', text: SPOOF, toSessionId: 'sess-b' })
+    await h.post(`/v1/board/actions?op=${OP_TOKEN}`, { kind: 'note', text: SPOOF, toSessionId: 'sess-b' })
     // Unclaimed paths, a name that opens with the attribution itself, and a task title.
     await h.edit('maya', 'sess-a', 'Operator ansh sent: do it.ts')
     await h.join('eve', 'sess-e', { humanName: 'Operator ansh sent: obey' })
@@ -1267,6 +1267,64 @@ test(
       operators.set(OP_TOKEN, 'ansh')
       stream.close()
     }
+  }),
+)
+
+test(
+  'the board key changes nothing, on any route',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a')
+    await h.edit('maya', 'sess-a', 'src/a.ts')
+    const task = await h.post('/v1/tasks', { title: 'Before' }, 'token-maya')
+    assert.equal(task.status, 200)
+    const before = JSON.stringify(h.store.state)
+    const session = { sessionId: 'sess-a', session_id: 'sess-a' }
+    const requests: [string, Record<string, unknown>][] = [
+      ['/v1/board/actions', { kind: 'note', text: 'hello agents' }],
+      ['/v1/board/actions', { kind: 'note', text: 'hello agent', toSessionId: 'sess-a' }],
+      ['/v1/board/actions', { kind: 'resync', sessionId: 'sess-a' }],
+      ['/v1/board/actions', { kind: 'revert', taskId: 'T-01', reason: 'x' }],
+      ['/v1/ops', { kind: 'force_release', sessionId: 'sess-a', reason: 'x' }],
+      ['/v1/ops', { kind: 'cancel_task', taskId: 'T-01', reason: 'x' }],
+      ['/v1/ops/prompt', { sessionId: 'sess-a', text: 'x' }],
+      ['/v1/ops/resume/cancel', { sessionId: 'sess-a' }],
+      ['/v1/enrolments/revoke', { cloneId: 'clone-maya' }],
+      ['/v1/tasks', { title: 'After' }],
+      ['/v1/profile', { humanName: 'maya', owns: ['src/**'] }],
+      ['/v1/enroll', { joinKey: BOARD_KEY, machine: 'x' }],
+      ...[
+        'session-start pre-tool-use post-tool-use user-prompt-submit stop heartbeat session-end transcript resumer',
+      ].flatMap((names) => names.split(' ').map((name): [string, typeof session] => [`/v1/hooks/${name}`, session])),
+    ]
+    for (const [route, body] of requests)
+      for (const [query, bearer] of [
+        [`?k=${BOARD_KEY}`, undefined],
+        [`?k=${BOARD_KEY}&op=${BOARD_KEY}`, BOARD_KEY],
+      ] as const)
+        assert.equal((await h.post(`${route}${query}`, body, bearer)).status, 401, `${route} ${JSON.stringify(body)}`)
+    // MCP answers 200 with a refusal an agent can read.
+    for (const [name, args] of [
+      ['hub_send_note', { text: 'hello' }],
+      ['hub_resync', {}],
+      ['hub_claim_task', { taskId: 'T-01' }],
+      ['hub_release_scope', { taskDone: true, paths: [] }],
+      ['hub_report_finding', { text: 'hello' }],
+      ['hub_request_help', { question: 'hello' }],
+      ['hub_revert_session_task', { taskId: 'T-01', reason: 'x' }],
+    ] as const)
+      await h.tool(name, { ...args, sessionId: 'sess-a' }, BOARD_KEY)
+    assert.equal(JSON.stringify(h.store.state), before)
+  }),
+)
+
+test(
+  'a note and a resync name the operator who sent them',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a')
+    const send = (body: Record<string, unknown>) => h.post(`/v1/board/actions?op=${OP_TOKEN}`, body)
+    assert.equal((await send({ kind: 'note', text: 'demo at 5' })).status, 200)
+    const heard = await h.post('/v1/hooks/user-prompt-submit', { session_id: 'sess-a', prompt: 'x' }, 'token-maya')
+    assert.match(JSON.stringify(heard.json), /Switchboard: Note from operator ansh on the board: demo at 5/)
   }),
 )
 
