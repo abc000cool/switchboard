@@ -1,0 +1,113 @@
+# Changelog
+
+Notable changes to `switchboard-hub` (the hub) and `switchboard-agent` (the CLI and hooks).
+The two packages have separate version numbers. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## Unreleased
+
+### Hub 2.3.1
+
+**Security. Everyone who runs a hub should upgrade.**
+
+- Fixed a way to join a hub without the join key.
+- Fixed requests that could crash the hub without any credential.
+- One clone can no longer act as another clone's session.
+- Values sent by a client can no longer reach git as options.
+- A badly formed task can no longer switch off strict leases.
+- Text passed on from another session can no longer look like a prompt from an operator.
+- A clone can no longer take over another session's private branch.
+- The database is now readable only by the user who runs the hub.
+- Prompt text that operators send is no longer visible with the board link alone.
+- Build and test commands no longer receive the hub's model keys.
+- Updated bundled libraries that had known vulnerabilities.
+
+If your hub was reachable by people you do not trust, check it for clones you do not
+recognise after you upgrade.
+
+Added:
+
+- `switchboard-hub demo --leases strict` shows an edit being refused.
+- `SWITCHBOARD_OPENAI_API_KEY`, `SWITCHBOARD_OPENAI_BASE_URL` and `SWITCHBOARD_OPENAI_MODEL`
+  set an OpenAI-compatible model. The older `HQ_*` names still work.
+
+Changed:
+
+- `switchboard-hub up` prints and saves an address teammates can reach, not `127.0.0.1`.
+- Installing the hub no longer downloads about 80 MB of libraries it does not use.
+- `--help` works on every command and exits with 0.
+
+### Agent 2.2.1
+
+Fixed:
+
+- Edits from Codex CLI, Gemini CLI and OpenCode are now checked with the hub before they
+  happen. Until now they were only recorded afterwards. **To get this, run `switchboard init`
+  again with the same `--for` list and commit the result.**
+- The OpenCode plugin loads in OpenCode 2.
+
+Changed:
+
+- `switchboard join --hub <url>` points this clone at another hub without changing the shared
+  config file.
+- `--help` works on every command and exits with 0. `uninstall --help` no longer uninstalls.
+
+### Project
+
+- Switchboard is open source. The repository is now
+  [abc000cool/switchboard](https://github.com/abc000cool/switchboard), and issues have moved
+  there from `switchboard-feedback`.
+
+## Hub 2.3.0 and Agent 2.2.0 (2026-09-06)
+
+### Added
+
+- Codex CLI, Cursor, Gemini CLI and OpenCode can join as full members with
+  `switchboard init --for <name>`. Instructions for them go in `AGENTS.md`.
+- `switchboard run -- <command>` brings in agents that have no hooks, such as aider.
+- Commits that an agent makes itself are now reported to the hub.
+- Each session says whether it can receive prompts. The board refuses to steer one that
+  cannot, and gives the reason. The conductor skips it.
+
+### Fixed
+
+- `switchboard watch` no longer leaves its pid file behind when it stops.
+
+## Hub 2.2.0 and Agent 2.1.0 (2026-09-06)
+
+### Added
+
+- `switchboard-hub demo` builds a complete demo in a temp folder.
+- `switchboard-hub up` starts a hub for your repo and connects your clone in one command.
+- The conductor hands open tasks to idle sessions. It is off by default (`--conductor on`).
+- `switchboard-hub report` summarises a period of work, and `--webhook` posts events to
+  Slack, Discord or any URL.
+- Replay lets an operator scrub the board back through its history.
+- `switchboard watch` adds presence, sync and awareness for any agent that writes to git.
+
+### Fixed
+
+- The MCP server reported an old version number.
+
+## Hub 2.0.1 and Agent 2.0.1 (2026-08-16)
+
+### Changed
+
+- Package pages only: full READMEs and the new home page, switchboardhq.us.
+
+## Hub 2.0.0 and Agent 2.0.0 (2026-08-16)
+
+The first release on npm.
+
+### Added
+
+- The hub: file leases, git sync behind a build gate, contracts, MCP tools and a live board.
+- The `switchboard` CLI, and hooks that check each edit with the hub and fall back to local
+  checks when it is unreachable.
+- A separate token for each clone, on every hook request.
+- Operators can read and steer agents from the board.
+- Leases are advisory by default, with `--leases strict` to refuse every overlap.
+- Work left on a session's branch is landed when the session ends.
+- Event history is stored in SQLite.
+- `--public-url` for teams that are not on one network.
