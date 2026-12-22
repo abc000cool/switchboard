@@ -260,11 +260,11 @@ whatever changed. The hub then grants leases on those paths, or records an overl
 both sides and queues adjudication if someone else holds them. Renames and deletes count
 as edits to both the old and the new path.
 
-**Known gap.** The gate recognises the tool names `Edit`, `Write`, `MultiEdit` and
-`NotebookEdit`. File tools with other names, such as Gemini's `write_file`, OpenCode's
-`edit` or Codex's `apply_patch`, pass without a decision and take no lease. Cursor has no
-hook before a file edit in our adapter. For those agents, only what they change through a
-shell command takes a lease.
+**Other agents.** The hub knows four edit tools: `Edit`, `Write`, `MultiEdit` and
+`NotebookEdit`. `cli/src/harness/tooluse.ts` translates the edit tools of Codex CLI,
+Gemini CLI and OpenCode to those before asking. A patch that touches several files is
+checked file by file, and one refusal refuses the whole patch. Cursor has no hook before a
+file edit in our adapter, so its edits are recorded afterwards.
 
 ## 3b. Verified platform facts that shape the hook design
 
@@ -563,8 +563,9 @@ The model is optional. `model/provider.ts` picks the first that applies:
 1. `ANTHROPIC_API_KEY`: Anthropic. `claude-sonnet-5` by default, and
    `claude-haiku-4-5-20251001` for summaries. Override with `SWITCHBOARD_MODEL` and
    `SWITCHBOARD_MODEL_SMALL`.
-2. `HQ_API_KEY` or `NVIDIA_API_KEY`: any OpenAI-compatible endpoint. Set it with
-   `HQ_BASE_URL` and `HQ_MODEL`. The default is NVIDIA's API.
+2. `SWITCHBOARD_OPENAI_API_KEY`: any OpenAI-compatible endpoint. It needs
+   `SWITCHBOARD_OPENAI_MODEL`, and `SWITCHBOARD_OPENAI_BASE_URL` defaults to OpenAI. The
+   older names `HQ_API_KEY` and `NVIDIA_API_KEY` still work and default to NVIDIA's API.
    [docs/OPERATIONS.md](docs/OPERATIONS.md) lists every setting.
 3. Neither: no model.
 
@@ -631,8 +632,9 @@ file two people want. Those are edges, and lanes have nowhere to draw one.
   or a contract proposal takes over a large part of the screen for 3 seconds.
 
 Everything the board receives passes through `sanitizeForBoard`, which removes tokens, the
-remote URL, key bindings and caches. It does not remove operator prompts. Anyone with the
-board link can read the text of prompts sent to agents.
+remote URL, key bindings and caches. The text of operator
+prompts and of what each session was asked to do is blanked unless the connection has a
+valid operator token.
 
 ## 10. Notices
 

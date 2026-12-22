@@ -5446,3 +5446,49 @@ describe('bg-sync hands on a pass it cannot run itself', () => {
     rmSync(path.join(originDir, 'hooks', 'pre-receive'), { force: true })
   })
 })
+
+/* ------------- only the hub writes the live branch ------------ */
+
+describe('a clone checked out on the live branch', () => {
+  let repo: string
+  let originDir: string
+  let hub: Awaited<ReturnType<typeof startMockHub>>
+
+  before(async () => {
+    hub = await startMockHub(new Map<string, unknown>())
+    repo = makeRepo()
+    originDir = mkdtempSync(path.join(os.tmpdir(), 'swb-live-origin-'))
+    sh(originDir, 'git', ['init', '--bare', '-b', 'main'])
+    gitOut(repo, 'remote', 'add', 'origin', originDir)
+    gitOut(repo, 'push', 'origin', 'main:switchboard/live')
+    gitOut(repo, 'fetch', 'origin')
+    const r = runCli(repo, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+    assert.equal(r.status, 0, r.stderr)
+    gitOut(repo, 'add', '-A')
+    gitOut(repo, 'commit', '--no-verify', '-m', 'switchboard init')
+    gitOut(repo, 'checkout', '-b', 'switchboard/live')
+  })
+
+  after(async () => {
+    killHeartbeat(repo)
+    killServe(repo)
+    await hub.close()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(originDir, { recursive: true, force: true })
+  })
+
+  test('bg-sync does not push it past the build gate', async () => {
+    const landed = gitOut(originDir, 'rev-parse', 'switchboard/live')
+    assert.notEqual(gitOut(repo, 'rev-parse', 'HEAD'), landed, 'the clone has a commit the hub never gated')
+    const r = await runHook(repo, 'bg-sync')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(gitOut(originDir, 'rev-parse', 'switchboard/live'), landed)
+  })
+
+  test('a session that starts there gets its own branch', async () => {
+    const sid = 'abcdef12-0000-4000-8000-000000000000'
+    const r = await runHook(repo, 'session-start', { session_id: sid, cwd: repo })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'switchboard/abcdef12')
+  })
+})

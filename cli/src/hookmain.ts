@@ -680,7 +680,9 @@ export function ensureWorkBranch(root: string, config: SwitchboardConfig, sessio
   // sha). Staying detached would strand every micro-commit — bg-sync only
   // pushes switchboard/ branches — so branch off here too; `checkout -b` from a
   // detached HEAD keeps the checked-out commit as the branch point.
-  if (branch !== config.baseBranch && branch !== 'HEAD') return branch
+  // The live branch counts as a base too: only the hub writes it, after the build
+  // gate, and it starts with switchboard/, so bg-sync would push commits made on it.
+  if (branch !== config.baseBranch && branch !== config.liveBranch && branch !== 'HEAD') return branch
   const work = `switchboard/${sessionId.slice(0, 8)}`
   if (!git(root, 'checkout', '-b', work).ok) {
     // The branch may exist from a previous session in this clone.
@@ -1082,7 +1084,8 @@ const BG_SYNC_MAX_PASSES = 4
 /** One pass: push this clone's session branch if it has one, then refresh live. */
 function bgSyncPass(root: string, config: SwitchboardConfig): void {
   const branch = currentBranch(root)
-  if (branch !== null && branch.startsWith('switchboard/')) {
+  // Never the live branch: work reaches it only through the hub's build gate.
+  if (branch !== null && branch.startsWith('switchboard/') && branch !== config.liveBranch) {
     const push = pushSessionBranch(root, branch)
     // A push that fails is not a fact this hook may shrug off the way it
     // shrugs off an unreadable sha: it leaves the turn's work on one machine,

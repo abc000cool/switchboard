@@ -1656,7 +1656,7 @@ function ensureLocal(root, sessionId) {
 function ensureWorkBranch(root, config, sessionId) {
   const branch = currentBranch(root);
   if (branch === null) return "unknown";
-  if (branch !== config.baseBranch && branch !== "HEAD") return branch;
+  if (branch !== config.baseBranch && branch !== config.liveBranch && branch !== "HEAD") return branch;
   const work = `switchboard/${sessionId.slice(0, 8)}`;
   if (!git(root, "checkout", "-b", work).ok) {
     if (!git(root, "checkout", work).ok) return branch;
@@ -1894,7 +1894,7 @@ function bgSyncRerunPath(root) {
 var BG_SYNC_MAX_PASSES = 4;
 function bgSyncPass(root, config) {
   const branch = currentBranch(root);
-  if (branch !== null && branch.startsWith("switchboard/")) {
+  if (branch !== null && branch.startsWith("switchboard/") && branch !== config.liveBranch) {
     const push = pushSessionBranch(root, branch);
     if (push.state === "refused" && push.enforcedIncludes) git(root, "fetch", "origin", branch);
   }

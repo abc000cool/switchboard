@@ -43,7 +43,8 @@ While you work, it is quicker to run one part:
 | `cd hub && npx tsx --test test/sync.test.ts` | One test file |
 
 No test needs the network, a model key or a coding agent. Two extra suites do need more and
-are not in CI: `cd hub && npm run test:drawer` needs Playwright, and
+are not in CI: `npm run test:drawer` and
+`npm run test:control` in `hub/` need Playwright, and
 `cd hub && node scripts/e2e-live.mjs` runs two real Claude Code sessions, which uses your
 account.
 
