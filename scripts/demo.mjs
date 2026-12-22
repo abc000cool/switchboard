@@ -17,15 +17,29 @@ import { fileURLToPath } from 'node:url'
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const CLI = path.join(REPO, 'cli', 'dist', 'switchboard.mjs')
 const HUB = path.join(REPO, 'hub')
+const TSX = path.join(HUB, 'node_modules/tsx/dist/cli.mjs')
 
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  console.log(`usage: node scripts/demo.mjs [--clones <n>] [--dir <path>] [--port <n>] [--host <addr>]
+       node scripts/demo.mjs --stop [--dir <path>]
+
+Starts a local hub and sample clones in a temp directory (default: 2 clones, port 7420).
+--stop stops the hub a previous run started; pass the same --dir.`)
+  process.exit(0)
+}
+
+if (!fs.existsSync(TSX)) {
+  console.error('Hub dependencies are missing (hub/node_modules). Run `npm run setup` at the repo root.')
+  process.exit(1)
+}
 if (!fs.existsSync(CLI)) {
-  console.error(`The CLI bundle is missing at ${CLI}\nBuild it first:  cd ${path.join(REPO, 'cli')} && npm install && npm run build`)
+  console.error('The CLI build is missing (cli/dist/switchboard.mjs). Run `npm run setup` at the repo root.')
   process.exit(1)
 }
 
 const child = spawn(
-  path.join(HUB, 'node_modules/.bin/tsx'),
-  [path.join(HUB, 'src/index.ts'), 'demo', ...process.argv.slice(2)],
+  process.execPath,
+  [TSX, path.join(HUB, 'src/index.ts'), 'demo', ...process.argv.slice(2)],
   {
     stdio: 'inherit',
     env: { ...process.env, SWITCHBOARD_AGENT_CLI: CLI },

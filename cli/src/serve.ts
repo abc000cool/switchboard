@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url'
 
 import { readConfig, readLocal, servePidPath } from './files.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
+import { pidAlive, readPid } from './pid.ts'
 import {
   resumeCancelled,
   resumeDirtyTree,
@@ -87,24 +88,6 @@ const PARENT_CLAUDE_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE
 export function clampPollMs(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)))
-}
-
-function readPid(file: string): number | null {
-  try {
-    const n = Number(readFileSync(file, 'utf8').trim())
-    return Number.isInteger(n) && n > 0 ? n : null
-  } catch {
-    return null
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
 }
 
 function sleep(ms: number): Promise<void> {

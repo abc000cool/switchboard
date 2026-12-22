@@ -22,7 +22,15 @@ import { fileURLToPath } from 'node:url'
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const CLI = path.join(REPO, 'cli', 'dist', 'switchboard.mjs')
 const HUB = path.join(REPO, 'hub')
-const TSX = path.join(HUB, 'node_modules/.bin/tsx')
+const TSX = path.join(HUB, 'node_modules/tsx/dist/cli.mjs')
+
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  console.log(`usage: node scripts/bench-hooks.mjs [--samples <n>] [--port <n>] [--keep]
+
+Times each hook against a real hub and an enrolled clone in a temp directory
+(default: 40 samples, port 7742). --keep leaves the fixture and hub log in place.`)
+  process.exit(0)
+}
 
 const argv = process.argv.slice(2)
 const flag = (name, fallback) => {
@@ -43,8 +51,12 @@ const stats = (xs) => {
   return { p50: s[Math.floor(s.length * 0.5)], p95: s[Math.floor(s.length * 0.95)] ?? s[s.length - 1] }
 }
 
+if (!fs.existsSync(TSX)) {
+  console.error('Hub dependencies are missing (hub/node_modules). Run `npm run setup` at the repo root.')
+  process.exit(1)
+}
 if (!fs.existsSync(CLI)) {
-  console.error(`The CLI bundle is missing at ${CLI}\nBuild it first:  cd ${path.join(REPO, 'cli')} && npm install && npm run build`)
+  console.error('The CLI build is missing (cli/dist/switchboard.mjs). Run `npm run setup` at the repo root.')
   process.exit(1)
 }
 
@@ -67,8 +79,8 @@ const dataDir = path.join(ws, 'hub-data')
 const logPath = path.join(ws, 'hub.log')
 const hubLog = fs.openSync(logPath, 'a')
 const hub = spawn(
-  TSX,
-  [path.join(HUB, 'src/index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir],
+  process.execPath,
+  [TSX, path.join(HUB, 'src/index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir],
   { stdio: ['ignore', hubLog, hubLog], detached: true },
 )
 hub.unref()
@@ -94,7 +106,7 @@ if (!up) {
 // the refusal path would measure the wrong thing entirely.
 const joinKey = (() => {
   try {
-    const out = sh(REPO, TSX, [path.join(HUB, 'src/index.ts'), 'join-key', '--repo', bare, '--data-dir', dataDir])
+    const out = sh(REPO, process.execPath, [TSX, path.join(HUB, 'src/index.ts'), 'join-key', '--repo', bare, '--data-dir', dataDir])
     return /join key:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
   } catch {
     return ''

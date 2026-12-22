@@ -49,6 +49,7 @@ import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
+import { pidAlive, readPid } from './pid.ts'
 import { runServe } from './serve.ts'
 import {
   cloneNotEnrolled,
@@ -318,24 +319,6 @@ export function spawnDetachedHook(root: string, args: string[]): number | null {
     return child.pid ?? null
   } catch {
     return null
-  }
-}
-
-export function readPid(file: string): number | null {
-  try {
-    const n = Number(readFileSync(file, 'utf8').trim())
-    return Number.isInteger(n) && n > 0 ? n : null
-  } catch {
-    return null
-  }
-}
-
-export function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
   }
 }
 

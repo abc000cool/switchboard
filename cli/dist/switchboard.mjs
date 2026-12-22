@@ -388,6 +388,30 @@ var init_auth = __esm({
   }
 });
 
+// src/pid.ts
+import { readFileSync as readFileSync9 } from "node:fs";
+function readPid(file) {
+  try {
+    const n = Number(readFileSync9(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+var init_pid = __esm({
+  "src/pid.ts"() {
+    "use strict";
+  }
+});
+
 // src/strings.ts
 function clock(at) {
   const d = new Date(at);
@@ -517,7 +541,7 @@ var init_l1 = __esm({
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync3 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync9, readFileSync as readFileSync9, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync8, readFileSync as readFileSync10, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
 import os2 from "node:os";
 import path15 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -528,22 +552,6 @@ function envMs(name, fallback) {
 function clampPollMs(value, fallback) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)));
-}
-function readPid(file) {
-  try {
-    const n = Number(readFileSync9(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -608,7 +616,7 @@ function gitDirOf(root) {
     const st = statSync(dot);
     if (st.isDirectory()) return dot;
     if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync9(dot, "utf8"));
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync10(dot, "utf8"));
       const target = m?.[1]?.trim();
       if (target !== void 0 && target.length > 0) return path15.resolve(root, target);
     }
@@ -627,7 +635,7 @@ function gitOperationInProgress(gitDir) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync9(path15.join(gitDir, name))) return operation;
+    if (existsSync8(path15.join(gitDir, name))) return operation;
   }
   return null;
 }
@@ -682,8 +690,8 @@ function locateSessionTranscript(args) {
   const existing = [];
   for (const dir of dirs) {
     const file = path15.join(dir, `${args.sessionId}.jsonl`);
-    if (existsSync9(file)) return { state: "found", file };
-    if (existsSync9(dir)) existing.push(dir);
+    if (existsSync8(file)) return { state: "found", file };
+    if (existsSync8(dir)) existing.push(dir);
   }
   return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
 }
@@ -1137,6 +1145,7 @@ var init_serve = __esm({
     "use strict";
     init_files();
     init_hub();
+    init_pid();
     init_strings();
     RESUMER_ENDPOINT = "/v1/hooks/resumer";
     SERVE_POLL_MS = envMs("SWITCHBOARD_SERVE_MS", 5e3);
@@ -1366,14 +1375,12 @@ __export(hookmain_exports, {
   hubCall: () => hubCall,
   hubCallRaw: () => hubCallRaw,
   microCommitSweep: () => microCommitSweep,
-  pidAlive: () => pidAlive2,
-  readPid: () => readPid2,
   spawnDetachedHook: () => spawnDetachedHook,
   sweptPaths: () => sweptPaths
 });
 import { spawn as spawn2, spawnSync as spawnSync4 } from "node:child_process";
 import { randomBytes as randomBytes2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync10, readFileSync as readFileSync10, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync11, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
 import os3 from "node:os";
 import path17 from "node:path";
 function agentFromArgv(argv) {
@@ -1459,7 +1466,7 @@ function hookCommon(sessionId, local, now) {
 }
 function spawnDetachedHook(root, args) {
   const hookPath = path17.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync10(hookPath)) return null;
+  if (!existsSync9(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -1471,22 +1478,6 @@ function spawnDetachedHook(root, args) {
     return child.pid ?? null;
   } catch {
     return null;
-  }
-}
-function readPid2(file) {
-  try {
-    const n = Number(readFileSync10(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive2(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 function platformBody(input, event) {
@@ -1631,8 +1622,8 @@ function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
   const hookFile = path17.resolve(root, gitDir.out, "hooks", "pre-commit");
-  if (existsSync10(hookFile)) {
-    const current = readFileSync10(hookFile, "utf8");
+  if (existsSync9(hookFile)) {
+    const current = readFileSync11(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
   const script = [
@@ -1645,8 +1636,8 @@ function installPreCommitGuard(root) {
 }
 function startHeartbeat(root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = readPid2(pidFile);
-  if (stale !== null && pidAlive2(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
@@ -1666,8 +1657,8 @@ function startResumer(root, config, local) {
   if (config.resume === false) return;
   if (typeof local.cloneToken !== "string" || local.cloneToken.length === 0) return;
   const pidFile = servePidPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && pidAlive2(running)) return;
+  const running = readPid(pidFile);
+  if (running !== null && pidAlive(running)) return;
   rmSync9(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
@@ -1869,8 +1860,8 @@ async function modeBgSync() {
   if (config === null) process.exit(0);
   const pidFile = bgSyncPidPath(root);
   const rerunFile = bgSyncRerunPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && running !== process.pid && pidAlive2(running)) {
+  const running = readPid(pidFile);
+  if (running !== null && running !== process.pid && pidAlive(running)) {
     try {
       writeFileSync8(rerunFile, String(process.pid) + "\n");
     } catch {
@@ -1883,7 +1874,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync9(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync10(rerunFile)) break;
+      if (!existsSync9(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
@@ -1971,7 +1962,7 @@ async function modeSessionEnd(input) {
     });
   }
   const pidFile = heartbeatPidPath(root);
-  const pid = readPid2(pidFile);
+  const pid = readPid(pidFile);
   if (pid !== null) {
     try {
       process.kill(pid, "SIGTERM");
@@ -1989,21 +1980,21 @@ function acquireTranscriptLock(root) {
       return true;
     } catch {
     }
-    const holder = readPid2(file);
+    const holder = readPid(file);
     let age = 0;
     try {
       age = Date.now() - statSync3(file).mtimeMs;
     } catch {
       continue;
     }
-    if (holder !== null && pidAlive2(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
     rmSync9(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid2(file) === process.pid) rmSync9(file, { force: true });
+  if (readPid(file) === process.pid) rmSync9(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -2079,8 +2070,8 @@ async function modeHeartbeat(argv) {
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
-    if (readPid2(pidFile) !== process.pid) process.exit(0);
-    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive2(claudePid)) {
+    if (readPid(pidFile) !== process.pid) process.exit(0);
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
       rmSync9(pidFile, { force: true });
       process.exit(0);
     }
@@ -2249,6 +2240,7 @@ var init_hookmain = __esm({
     init_hub();
     init_l1();
     init_mcpjson();
+    init_pid();
     init_serve();
     init_strings();
     init_transcript();
@@ -2442,7 +2434,7 @@ import os from "node:os";
 import path13 from "node:path";
 
 // src/init.ts
-import { copyFileSync, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync, existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
 import path12 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -2562,6 +2554,13 @@ init_files();
 init_mcpjson();
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync2, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
 import path8 from "node:path";
+
+// src/harness/owned.ts
+function ownedBySwitchboard(entry) {
+  return JSON.stringify(entry).includes(".switchboard/hook.mjs");
+}
+
+// src/harness/codex.ts
 var CODEX_TOML_START = "# switchboard:start";
 var CODEX_TOML_END = "# switchboard:end";
 function codexConfigTomlPath(root) {
@@ -2621,9 +2620,6 @@ function switchboardCodexHooks() {
     Stop: [{ hooks: [entry("stop", 8)] }],
     SessionEnd: [{ hooks: [entry("session-end", 8)] }]
   };
-}
-function ownedBySwitchboard(group) {
-  return JSON.stringify(group).includes(".switchboard/hook.mjs");
 }
 function mergeCodexHooksJson(existing) {
   const out = { ...existing ?? {} };
@@ -2749,16 +2745,13 @@ function switchboardCursorHooks() {
     sessionEnd: [entry("cursor-session-end", 8)]
   };
 }
-function ownedBySwitchboard2(entry) {
-  return JSON.stringify(entry).includes(".switchboard/hook.mjs");
-}
 function mergeCursorHooksJson(existing) {
   const out = { ...existing ?? {} };
   if (typeof out.version !== "number") out.version = 1;
   const hooks = { ...out.hooks ?? {} };
   for (const [event, entries] of Object.entries(switchboardCursorHooks())) {
     const current = hooks[event];
-    const kept = (Array.isArray(current) ? current : []).filter((e) => !ownedBySwitchboard2(e));
+    const kept = (Array.isArray(current) ? current : []).filter((e) => !ownedBySwitchboard(e));
     hooks[event] = [...kept, ...entries];
   }
   out.hooks = hooks;
@@ -2773,7 +2766,7 @@ function stripCursorHooksJson(existing) {
       hooks[event] = value;
       continue;
     }
-    const kept = value.filter((e) => !ownedBySwitchboard2(e));
+    const kept = value.filter((e) => !ownedBySwitchboard(e));
     if (kept.length > 0) hooks[event] = kept;
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks;
@@ -2861,9 +2854,6 @@ function switchboardGeminiHooks() {
     SessionEnd: [{ hooks: [entry("switchboard-end", "session-end", 8e3)] }]
   };
 }
-function ownedBySwitchboard3(group) {
-  return JSON.stringify(group).includes(".switchboard/hook.mjs");
-}
 function mergeGeminiSettings(existing, hubUrl) {
   const out = { ...existing ?? {} };
   const servers = { ...out.mcpServers ?? {} };
@@ -2872,7 +2862,7 @@ function mergeGeminiSettings(existing, hubUrl) {
   const hooks = { ...out.hooks ?? {} };
   for (const [event, groups] of Object.entries(switchboardGeminiHooks())) {
     const current = hooks[event];
-    const kept = (Array.isArray(current) ? current : []).filter((g) => !ownedBySwitchboard3(g));
+    const kept = (Array.isArray(current) ? current : []).filter((g) => !ownedBySwitchboard(g));
     hooks[event] = [...kept, ...groups];
   }
   out.hooks = hooks;
@@ -2901,7 +2891,7 @@ function stripGeminiSettings(existing) {
       hooks[event] = value;
       continue;
     }
-    const kept = value.filter((g) => !ownedBySwitchboard3(g));
+    const kept = value.filter((g) => !ownedBySwitchboard(g));
     if (kept.length > 0) hooks[event] = kept;
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks;
@@ -2951,7 +2941,7 @@ function geminiNotes(_config) {
 // src/harness/opencode.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync5, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync5, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import path11 from "node:path";
 var OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json";
 var OPENCODE_PLUGIN_MARKER = "// switchboard:plugin";
@@ -3093,7 +3083,7 @@ function writeOpencode(root, config) {
   writeJsonFile(jsonFile, mergeOpencodeJson(readJsonFile(jsonFile), config.hubUrl));
   written.push("opencode.json");
   const pluginFile = opencodePluginPath(root);
-  if (existsSync6(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync5(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     notes.push(
       `.opencode/plugins/switchboard.js already exists without the "${OPENCODE_PLUGIN_MARKER}" marker; it was left untouched and the switchboard plugin (session registration, the gate, the sweep) is NOT installed.`
     );
@@ -3119,7 +3109,7 @@ function stripOpencode(root) {
     }
   }
   const pluginFile = opencodePluginPath(root);
-  if (existsSync6(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync5(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     rmSync5(pluginFile, { force: true });
     touched.push(".opencode/plugins/switchboard.js");
   }
@@ -3326,12 +3316,12 @@ function findBundledHook() {
     fileURLToPath(new URL("./hook.mjs", import.meta.url)),
     fileURLToPath(new URL("../dist/hook.mjs", import.meta.url))
   ];
-  for (const c of candidates) if (existsSync7(c)) return c;
+  for (const c of candidates) if (existsSync6(c)) return c;
   return null;
 }
 function appendGitignore(root) {
   const file = path12.join(root, ".gitignore");
-  const current = existsSync7(file) ? readFileSync7(file, "utf8") : "";
+  const current = existsSync6(file) ? readFileSync7(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
   if (missing.length === 0) return;
@@ -3341,7 +3331,7 @@ function appendGitignore(root) {
 function runInit(args) {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args;
   const harnesses = args.harnesses ?? [];
-  if (!existsSync7(path12.join(root, ".git"))) {
+  if (!existsSync6(path12.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
@@ -3363,7 +3353,7 @@ function runInit(args) {
   copyFileSync(hookBundle, path12.join(switchboardDir(root), "hook.mjs"));
   const settingsFile = settingsPath(root);
   const existing = readJsonFile(settingsFile);
-  if (existing === null && existsSync7(settingsFile)) {
+  if (existing === null && existsSync6(settingsFile)) {
     const backupFile = `${settingsFile}.switchboard-backup`;
     copyFileSync(settingsFile, backupFile);
     console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
@@ -3630,7 +3620,7 @@ init_hub();
 // src/reset.ts
 init_files();
 init_git();
-import { existsSync as existsSync8, readFileSync as readFileSync8, rmSync as rmSync7 } from "node:fs";
+import { existsSync as existsSync7, readFileSync as readFileSync8, rmSync as rmSync7 } from "node:fs";
 import { spawnSync as spawnSync2 } from "node:child_process";
 import path14 from "node:path";
 import readline from "node:readline/promises";
@@ -3730,7 +3720,7 @@ async function runReset(args) {
     console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
     return 1;
   }
-  if (!existsSync8(path14.join(root, ".git"))) {
+  if (!existsSync7(path14.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
@@ -3776,7 +3766,7 @@ async function runReset(args) {
   rmSync7(transcriptLockPath(root), { force: true });
   const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
-    const existed = existsSync8(file);
+    const existed = existsSync7(file);
     rmSync7(file, { force: true });
     console.log(`${existed ? "deleted" : "absent"}  ${path14.relative(root, file)}`);
   }
@@ -3837,6 +3827,7 @@ import path18 from "node:path";
 init_auth();
 init_files();
 init_git();
+init_pid();
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { rmSync as rmSync10, writeFileSync as writeFileSync9 } from "node:fs";
 import os4 from "node:os";
@@ -3860,8 +3851,8 @@ function registrationBody(hm, root, config, sessionId, name, kind, workBranch) {
 }
 function startWatchHeartbeat(hm, root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = hm.readPid(pidFile);
-  if (stale !== null && hm.pidAlive(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
@@ -3964,8 +3955,8 @@ async function openWatchSession(args) {
   }
   const name = args.name ?? `${args.namePrefix}:${gitUserName(root) ?? os4.userInfo().username}`;
   const hm = await loadHookmain();
-  const standingPid = hm.readPid(heartbeatPidPath(root));
-  if (standingPid !== null && hm.pidAlive(standingPid)) {
+  const standingPid = readPid(heartbeatPidPath(root));
+  if (standingPid !== null && pidAlive(standingPid)) {
     const prior = readLocal(root);
     console.error(
       `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ""}) \u2014 probably a live hooked session.`
@@ -4020,7 +4011,7 @@ async function openWatchSession(args) {
       if (ended) return;
       ended = true;
       const pidFile = heartbeatPidPath(root);
-      const pid = hm.readPid(pidFile);
+      const pid = readPid(pidFile);
       if (pid !== null) {
         try {
           process.kill(pid, "SIGTERM");
@@ -4215,7 +4206,7 @@ usage:
       hub knows this clone can be woken, and runs
       \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
       here whenever a prompt is sent from the board to a session in this clone that
-      has ended (docs/MULTIPLAYER.md \xA73). One per clone: a second invocation names
+      has ended. One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, when it is mid-rebase
       or mid-merge, and when its git state cannot be read at all, and every refusal
@@ -4224,6 +4215,8 @@ usage:
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
       in .switchboard/config.json turns the automatic start off.
+      Details: https://github.com/abc000cool/switchboard/blob/main/docs/MULTIPLAYER.md
+
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
@@ -4237,7 +4230,6 @@ usage:
       ends the session when it exits, exits with its code. The zero-config
       lane for agents without an adapter (aider, scripts, anything).
 
-
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
       the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
@@ -4245,6 +4237,8 @@ usage:
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
+
+docs: https://www.switchboardhq.us/docs
 `;
 function flagValue3(argv, name) {
   const i = argv.indexOf(`--${name}`);
@@ -4440,6 +4434,12 @@ async function cmdReset(argv) {
 }
 async function main2() {
   const [cmd, ...rest] = process.argv.slice(2);
+  const sep = rest.indexOf("--");
+  const ownArgs = sep < 0 ? rest : rest.slice(0, sep);
+  if (cmd === "--help" || cmd === "-h" || cmd === "help" || ownArgs.includes("--help") || ownArgs.includes("-h")) {
+    console.log(USAGE);
+    process.exit(0);
+  }
   switch (cmd) {
     case "init":
       process.exit(await cmdInit(rest));

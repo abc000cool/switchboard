@@ -4,7 +4,7 @@ const require = createRequire(import.meta.url);
 // src/hookmain.ts
 import { spawn as spawn2, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync4, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import os2 from "node:os";
 import path6 from "node:path";
 
@@ -412,9 +412,28 @@ function projectMcpDeclaresHub(root, hubUrl) {
   return projectMcpUrl(root) === mcpEndpoint(hubUrl);
 }
 
+// src/pid.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+function readPid(file) {
+  try {
+    const n = Number(readFileSync2(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // src/serve.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync as readFileSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync as readFileSync3, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
 import os from "node:os";
 import path4 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -435,22 +454,6 @@ var PARENT_CLAUDE_VARS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_S
 function clampPollMs(value, fallback) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)));
-}
-function readPid(file) {
-  try {
-    const n = Number(readFileSync2(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -516,7 +519,7 @@ function gitDirOf(root) {
     const st = statSync(dot);
     if (st.isDirectory()) return dot;
     if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dot, "utf8"));
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync3(dot, "utf8"));
       const target = m?.[1]?.trim();
       if (target !== void 0 && target.length > 0) return path4.resolve(root, target);
     }
@@ -1375,22 +1378,6 @@ function spawnDetachedHook(root, args) {
     return null;
   }
 }
-function readPid2(file) {
-  try {
-    const n = Number(readFileSync3(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive2(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 function platformBody(input, event) {
   return {
     ...input.session_id !== void 0 ? { session_id: input.session_id } : {},
@@ -1534,7 +1521,7 @@ function installPreCommitGuard(root) {
   if (!gitDir.ok) return;
   const hookFile = path6.resolve(root, gitDir.out, "hooks", "pre-commit");
   if (existsSync2(hookFile)) {
-    const current = readFileSync3(hookFile, "utf8");
+    const current = readFileSync4(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
   const script = [
@@ -1547,8 +1534,8 @@ function installPreCommitGuard(root) {
 }
 function startHeartbeat(root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = readPid2(pidFile);
-  if (stale !== null && pidAlive2(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
@@ -1568,8 +1555,8 @@ function startResumer(root, config, local) {
   if (config.resume === false) return;
   if (typeof local.cloneToken !== "string" || local.cloneToken.length === 0) return;
   const pidFile = servePidPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && pidAlive2(running)) return;
+  const running = readPid(pidFile);
+  if (running !== null && pidAlive(running)) return;
   rmSync2(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
@@ -1772,8 +1759,8 @@ async function modeBgSync() {
   if (config === null) process.exit(0);
   const pidFile = bgSyncPidPath(root);
   const rerunFile = bgSyncRerunPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && running !== process.pid && pidAlive2(running)) {
+  const running = readPid(pidFile);
+  if (running !== null && running !== process.pid && pidAlive(running)) {
     try {
       writeFileSync3(rerunFile, String(process.pid) + "\n");
     } catch {
@@ -1874,7 +1861,7 @@ async function modeSessionEnd(input) {
     });
   }
   const pidFile = heartbeatPidPath(root);
-  const pid = readPid2(pidFile);
+  const pid = readPid(pidFile);
   if (pid !== null) {
     try {
       process.kill(pid, "SIGTERM");
@@ -1892,21 +1879,21 @@ function acquireTranscriptLock(root) {
       return true;
     } catch {
     }
-    const holder = readPid2(file);
+    const holder = readPid(file);
     let age = 0;
     try {
       age = Date.now() - statSync3(file).mtimeMs;
     } catch {
       continue;
     }
-    if (holder !== null && pidAlive2(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
     rmSync2(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid2(file) === process.pid) rmSync2(file, { force: true });
+  if (readPid(file) === process.pid) rmSync2(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -1982,8 +1969,8 @@ async function modeHeartbeat(argv) {
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
-    if (readPid2(pidFile) !== process.pid) process.exit(0);
-    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive2(claudePid)) {
+    if (readPid(pidFile) !== process.pid) process.exit(0);
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
       rmSync2(pidFile, { force: true });
       process.exit(0);
     }
@@ -2153,8 +2140,6 @@ export {
   hubCall,
   hubCallRaw,
   microCommitSweep,
-  pidAlive2 as pidAlive,
-  readPid2 as readPid,
   spawnDetachedHook,
   sweptPaths
 };

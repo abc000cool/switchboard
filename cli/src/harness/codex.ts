@@ -17,6 +17,7 @@ import path from 'node:path'
 import { readJsonFile, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, mcpEndpoint } from '../mcpjson.ts'
+import { ownedBySwitchboard } from './owned.ts'
 
 // TOML has no dependency-free parser in this package, so config.toml is managed
 // as a MARKED BLOCK appended at EOF — a table at end-of-file is valid TOML
@@ -116,12 +117,6 @@ export function switchboardCodexHooks(): Record<string, CodexHookGroup[]> {
     Stop: [{ hooks: [entry('stop', 8)] }],
     SessionEnd: [{ hooks: [entry('session-end', 8)] }],
   }
-}
-
-/** Our entries are the ones whose command invokes the hook bundle — the same
- *  ownership test settings.ts uses, so a foreign hook is never ours by accident. */
-function ownedBySwitchboard(group: unknown): boolean {
-  return JSON.stringify(group).includes('.switchboard/hook.mjs')
 }
 
 /**

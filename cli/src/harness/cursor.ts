@@ -10,12 +10,13 @@
 // token at all, and identity degrades to the sessionId/sessionKey path — the
 // same behavior as Claude's committed `.mcp.json`.
 
-import { existsSync, rmSync, rmdirSync } from 'node:fs'
+import { rmSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
 
 import { readJsonFile, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, MCP_SERVER_NAME, mcpEndpoint } from '../mcpjson.ts'
+import { ownedBySwitchboard } from './owned.ts'
 
 export type CursorMcpJson = Record<string, unknown> & { mcpServers?: Record<string, unknown> }
 export type CursorHooksJson = Record<string, unknown> & { version?: unknown; hooks?: Record<string, unknown> }
@@ -84,11 +85,6 @@ export function switchboardCursorHooks(): Record<string, CursorHookEntry[]> {
     stop: [entry('cursor-stop', 8)],
     sessionEnd: [entry('cursor-session-end', 8)],
   }
-}
-
-/** Ownership by command content, same test as settings.ts: a foreign hook is never ours. */
-function ownedBySwitchboard(entry: unknown): boolean {
-  return JSON.stringify(entry).includes('.switchboard/hook.mjs')
 }
 
 /**

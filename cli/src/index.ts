@@ -56,7 +56,7 @@ usage:
       hub knows this clone can be woken, and runs
       \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
       here whenever a prompt is sent from the board to a session in this clone that
-      has ended (docs/MULTIPLAYER.md §3). One per clone: a second invocation names
+      has ended. One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, when it is mid-rebase
       or mid-merge, and when its git state cannot be read at all, and every refusal
@@ -65,6 +65,8 @@ usage:
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
       in .switchboard/config.json turns the automatic start off.
+      Details: https://github.com/abc000cool/switchboard/blob/main/docs/MULTIPLAYER.md
+
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
@@ -78,7 +80,6 @@ usage:
       ends the session when it exits, exits with its code. The zero-config
       lane for agents without an adapter (aider, scripts, anything).
 
-
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
       the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
@@ -86,6 +87,8 @@ usage:
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
+
+docs: https://www.switchboardhq.us/docs
 `
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -326,6 +329,15 @@ async function cmdReset(argv: string[]): Promise<number> {
 
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
+  // Answered before dispatch: most subcommands act on flags they do not know, and
+  // `uninstall --help` must not uninstall. Arguments after `--` belong to the
+  // command `run` wraps.
+  const sep = rest.indexOf('--')
+  const ownArgs = sep < 0 ? rest : rest.slice(0, sep)
+  if (cmd === '--help' || cmd === '-h' || cmd === 'help' || ownArgs.includes('--help') || ownArgs.includes('-h')) {
+    console.log(USAGE)
+    process.exit(0)
+  }
   switch (cmd) {
     case 'init':
       process.exit(await cmdInit(rest))

@@ -46,10 +46,6 @@ export function headShaAndBranch(root: string): { sha: string; branch: string } 
   return { sha, branch }
 }
 
-export function remoteLiveExists(root: string, liveBranch: string): boolean {
-  return git(root, 'rev-parse', '--verify', '--quiet', `origin/${liveBranch}`).ok
-}
-
 /**
  * The clone's base against live: merge-base with origin/<liveBranch> when that
  * ref exists locally (a local computation — no network), else null.

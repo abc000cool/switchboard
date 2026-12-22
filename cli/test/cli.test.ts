@@ -2012,7 +2012,7 @@ describe('transcript projection and tailing', () => {
     // Outside it: the basename, and nothing about where it lives.
     assert.equal(scrubCommandPaths('cat /Users/someone/.aws/credentials', root), 'cat credentials')
     assert.equal(scrubCommandPaths('cp /etc/hosts /var/tmp/h', root), 'cp hosts h')
-    for (const cmd of ['ls /Users/ansh/secret-client-work', 'node /home/dev/tools/x.js']) {
+    for (const cmd of ['ls /Users/someone/private-project', 'node /home/dev/tools/x.js']) {
       assert.ok(!scrubCommandPaths(cmd, root).includes('/'), `${cmd} still discloses a directory`)
     }
 
@@ -4208,7 +4208,6 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
     rmSync(shimLog, { force: true })
     // A pid that is certainly alive and is certainly not the daemon: this test.
     hub.setResumer({ pid: process.pid, machine: os.hostname(), root: '/some/other/checkout' })
-    const mark = hub.requests.length
     const { child, out } = spawnServe(serveEnv())
     try {
       await waitFor(() => child.exitCode !== null || child.signalCode !== null, 10_000)
