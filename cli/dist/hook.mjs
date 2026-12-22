@@ -4,12 +4,12 @@ const require = createRequire(import.meta.url);
 // src/hookmain.ts
 import { spawn as spawn2, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync3, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import os3 from "node:os";
 import path8 from "node:path";
 
 // src/files.ts
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 function switchboardDir(root) {
   return path.join(root, ".switchboard");
@@ -61,7 +61,15 @@ function readLocal(root) {
 function writeLocal(root, state) {
   const file = localPath(root);
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(state, null, 2) + "\n", { mode: 384 });
+  const text = JSON.stringify(state, null, 2) + "\n";
+  const temp = `${file}.${process.pid}.pid`;
+  try {
+    writeFileSync(temp, text, { mode: 384 });
+    renameSync(temp, file);
+  } catch {
+    rmSync(temp, { force: true });
+    writeFileSync(file, text, { mode: 384 });
+  }
   try {
     chmodSync(file, 384);
   } catch {
@@ -557,7 +565,7 @@ function pidAlive(pid) {
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync2, readFileSync as readFileSync3, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync, writeFileSync as writeFileSync2 } from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -913,7 +921,7 @@ async function serveLoop(ctx) {
       } catch {
       }
     }
-    if (readPid(ctx.pidFile) === process.pid) rmSync(ctx.pidFile, { force: true });
+    if (readPid(ctx.pidFile) === process.pid) rmSync2(ctx.pidFile, { force: true });
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);
@@ -940,7 +948,7 @@ async function serveLoop(ctx) {
     const config = readConfig(ctx.root);
     if (config === null) {
       ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
-      rmSync(ctx.pidFile, { force: true });
+      rmSync2(ctx.pidFile, { force: true });
       return 0;
     }
     if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, "");
@@ -1000,7 +1008,7 @@ async function serveLoop(ctx) {
           ctx.log(`the resume of ${busy ?? "this clone"} was stopped with it`);
           stopChild(child, RESUME_KILL_GRACE_MS);
         }
-        if (readPid(ctx.pidFile) === process.pid) rmSync(ctx.pidFile, { force: true });
+        if (readPid(ctx.pidFile) === process.pid) rmSync2(ctx.pidFile, { force: true });
         return 0;
       }
       const cancel = reply.body?.cancel;
@@ -1093,19 +1101,19 @@ function stopServe(pidFile) {
   const pid = readPid(pidFile);
   if (pid === null) {
     console.log("no switchboard serve daemon is recorded for this clone; nothing was stopped");
-    rmSync(pidFile, { force: true });
+    rmSync2(pidFile, { force: true });
     return 0;
   }
   if (!pidAlive(pid)) {
     console.log(`the recorded serve daemon (pid ${pid}) is not running; its pidfile was removed`);
-    rmSync(pidFile, { force: true });
+    rmSync2(pidFile, { force: true });
     return 0;
   }
   try {
     process.kill(pid, "SIGTERM");
   } catch {
   }
-  rmSync(pidFile, { force: true });
+  rmSync2(pidFile, { force: true });
   console.log(`stopped the switchboard serve daemon (pid ${pid})`);
   return 0;
 }
@@ -1128,7 +1136,7 @@ async function runServe(args) {
     console.error("`switchboard serve --stop` stops it.");
     return 1;
   }
-  rmSync(pidFile, { force: true });
+  rmSync2(pidFile, { force: true });
   const hubFlag = flagValue(argv, "hub");
   const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, "");
   const credential = cloneCredential(root);
@@ -1885,7 +1893,7 @@ function startHeartbeat(root, sessionId) {
     } catch {
     }
   }
-  rmSync2(pidFile, { force: true });
+  rmSync3(pidFile, { force: true });
   const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync3(pidFile, String(pid) + "\n");
 }
@@ -1895,7 +1903,7 @@ function startResumer(root, config, local) {
   const pidFile = servePidPath(root);
   const running = readPid(pidFile);
   if (running !== null && pidAlive(running)) return;
-  rmSync2(pidFile, { force: true });
+  rmSync3(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
 function ensureMcpRegistered(root, config, local) {
@@ -2115,13 +2123,13 @@ async function modeBgSync() {
   let handoff = false;
   try {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
-      rmSync2(rerunFile, { force: true });
+      rmSync3(rerunFile, { force: true });
       bgSyncPass(root, config);
       if (!existsSync4(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
-    rmSync2(pidFile, { force: true });
+    rmSync3(pidFile, { force: true });
   }
   if (handoff) spawnDetachedHook(root, ["bg-sync"]);
   process.exit(0);
@@ -2212,7 +2220,7 @@ async function modeSessionEnd(input) {
     } catch {
     }
   }
-  rmSync2(pidFile, { force: true });
+  rmSync3(pidFile, { force: true });
   process.exit(0);
 }
 function acquireTranscriptLock(root) {
@@ -2231,13 +2239,13 @@ function acquireTranscriptLock(root) {
       continue;
     }
     if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
-    rmSync2(file, { force: true });
+    rmSync3(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid(file) === process.pid) rmSync2(file, { force: true });
+  if (readPid(file) === process.pid) rmSync3(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -2315,7 +2323,7 @@ async function modeHeartbeat(argv) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
     if (readPid(pidFile) !== process.pid) process.exit(0);
     if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
-      rmSync2(pidFile, { force: true });
+      rmSync3(pidFile, { force: true });
       process.exit(0);
     }
     const local = readLocal(root);
@@ -2330,7 +2338,7 @@ async function modeHeartbeat(argv) {
     consecutiveFailures = res === null ? consecutiveFailures + 1 : 0;
     if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
     if (consecutiveFailures >= 20) {
-      rmSync2(pidFile, { force: true });
+      rmSync3(pidFile, { force: true });
       process.exit(0);
     }
     await pump(config);

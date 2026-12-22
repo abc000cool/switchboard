@@ -49,6 +49,7 @@ Fixed:
 - Edits made after an agent changes into a subfolder, or through a symlink or another spelling
   of a path, are checked against the right file.
 - A clone on the live branch no longer pushes to it without going through the build gate.
+- A hook could catch the clone's saved state half-written and act as if the clone had not joined.
 - `switchboard join --force` keeps your own branches and retires the old enrolment. Start a new
   session afterwards.
 - The OpenCode plugin loads in OpenCode 2.
