@@ -703,7 +703,7 @@ test('queuePrompt: refusals are factual, a queued prompt states itself to the se
   const record = pendingFor(store.state, sess.id).find((n) => n.message.includes('Operator ansh sent this session a prompt'))
   assert.ok(record, 'the session carries no record that a human steered it')
   const activity = store.state.activity.find((e) => e.text.startsWith('Operator ansh sent a prompt to'))
-  assert.match(activity?.text ?? '', /Maya's session: "check the failing gate first"/)
+  assert.equal(activity?.text, "Operator ansh sent a prompt to Maya's session.", 'the feed is the view tier\'s: no prompt text')
 
   // A gone session is not faked (§3): the refusal names the state.
   store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 6)
@@ -1069,6 +1069,62 @@ test("a clone cannot collect another clone's jobs: identity is the token, and th
   }
 })
 
+test('two checkouts holding one clone token: the first daemon keeps the clone, and only it is given work', () => {
+  const h = makeHookHarness()
+  const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
+  const auth = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
+  h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0)
+  const poll = (at: number, over: Record<string, unknown> = {}): ResumerResponse => {
+    h.setNow(at)
+    return h.handlers.resumer(
+      { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at, pid: 7, root: '/work/shop', claudeAvailable: true, ...over },
+      auth,
+    )
+  }
+  const copy = { pid: 8, root: '/work/shop-copy' }
+  const first = { pid: 7, machine: 'Maya-mbp', root: '/work/shop' }
+
+  assert.deepEqual(poll(T0).resumer, first)
+  h.setNow(T0 + 1)
+  const queued = queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 1,
+    newId,
+    resumable: (cloneId) => h.handlers.resumers.resumable(cloneId, T0 + 1),
+  })
+  assert.equal(queued.ok, true)
+
+  // The copy is told whose clone this is, and is handed nothing.
+  const refused = poll(T0 + 2, copy)
+  assert.deepEqual(refused.resumer, first)
+  assert.equal(refused.work, undefined)
+  assert.equal(h.handlers.resumers.view('clone-sess-a', T0 + 2)?.pid, 7)
+  // Another machine with the same path is another checkout too.
+  assert.deepEqual(poll(T0 + 3, { machine: 'Maya-desktop' }).resumer, first)
+  assert.equal(poll(T0 + 4).work?.[0]?.sessionId, sess.id)
+
+  // Nor is it handed a cancel for the run the other one is doing.
+  poll(T0 + 5, { busySessionId: sess.id })
+  h.store.mutate(
+    'prompt.resumeOutcome',
+    { promptIds: [h.store.state.prompts[0]!.id], state: 'cancelling', at: T0 + 6, cancelledBy: 'ansh' },
+    T0 + 6,
+  )
+  assert.equal(poll(T0 + 7, copy).cancel, undefined)
+  assert.deepEqual(poll(T0 + 8, { busySessionId: sess.id }).cancel, { sessionId: sess.id })
+
+  // A restarted daemon in the same checkout takes over at once, not after the window.
+  assert.deepEqual(poll(T0 + 9, { pid: 9 }).resumer, { ...first, pid: 9 })
+  // A daemon that has stopped polling loses the clone to the next one.
+  const later = T0 + 9 + RESUMER_POLL_MS * RESUMER_MISSED_POLLS
+  assert.deepEqual(poll(later - 1, copy).resumer, { ...first, pid: 9 })
+  assert.deepEqual(poll(later, copy).resumer, { ...first, ...copy })
+  // A CLI from before `root` was sent restarts as it always did.
+  assert.deepEqual(poll(later + 1, { pid: 10, root: undefined }).resumer, { pid: 10, machine: 'Maya-mbp' })
+})
+
 test("the resumed run's own SessionStart does not deliver the same words a second time", () => {
   const h = makeHookHarness()
   const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
@@ -1164,7 +1220,7 @@ test('a resume report lands on the prompt and in the activity feed, naming the o
   assert.equal(feed.length, 2, 'each report is one activity entry')
   assert.match(feed[0]?.text ?? '', /resume of Maya's session on Maya-mbp with operator ansh's prompt started/)
   assert.match(feed[1]?.text ?? '', /did not complete/)
-  assert.match(feed[1]?.text ?? '', /no claude executable/)
+  assert.doesNotMatch(feed[1]?.text ?? '', /no claude executable/, 'the run\'s own output stays on the prompt record')
   assert.match(feed[1]?.text ?? '', /Exit code 127/)
   assert.equal(feed[1]?.severity, 'warn')
 
@@ -1896,7 +1952,7 @@ test('prompt lifecycle survives the WAL: queued and delivered replay to the same
   const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
   queuePrompt(store, { sessionId: sess.id, text: 'delivered before the restart', operator: 'ansh', at: T0 + 1, newId })
   queuePrompt(store, { sessionId: sess.id, text: 'still pending at the restart', operator: 'ansh', at: T0 + 2, newId })
-  const delivery = deliverPrompts(store, { sessionId: sess.id, hook: 'stop', at: T0 + 3 })
+  const delivery = deliverPrompts(store, { sessionId: sess.id, at: T0 + 3 })
   assert.ok(delivery.stopBlockReason?.includes('delivered before the restart'))
   // Both were pending at the boundary, so both delivered; queue a third that stays pending.
   queuePrompt(store, { sessionId: sess.id, text: 'queued after delivery', operator: 'maya', at: T0 + 4, newId })
@@ -2006,7 +2062,7 @@ test('bidi, zero-width and control characters are stripped from every string the
     {
       ...sessionBody('sess-spoof', `safe.ts${RLO}gnp.exe`),
       machine: `box${ZWSP}1`,
-      workBranch: `switchboard/a${NUL}b`,
+      workBranch: `switchboard/a${RLO}b`,
     },
     { cloneId: 'clone-sess-spoof', machine: 'box1', tokenFp: h.identity.fingerprint('token-a') },
   )
@@ -2015,7 +2071,8 @@ test('bidi, zero-width and control characters are stripped from every string the
   assert.equal(session.humanName, 'safe.tsgnp.exe')
   assert.equal(session.humanId, 'safe.tsgnp.exe', 'the profile key and the shown name disagreed')
   assert.equal(session.machine, 'box1')
-  assert.equal(session.sync.workBranch, 'switchboard/ab')
+  // Not cleaned but refused: with a character taken out it would name a different branch.
+  assert.equal(session.sync.workBranch, '')
 
   h.handlers.userPromptSubmit({ session_id: 'sess-spoof', prompt: `intent${ESC}[31m${RLO}deloops` })
   assert.equal(h.store.state.sessions['sess-spoof']?.lastPrompt, 'intent[31mdeloops')

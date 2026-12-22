@@ -23,6 +23,7 @@ export const RESUME_DETAIL_CAP = 400
 /** Reports one poll may carry; a daemon that has been away re-sends, it does not flood. */
 const REPORTS_PER_POLL_CAP = 32
 const MACHINE_CAP = 120
+const ROOT_CAP = 1024
 const ID_CAP = 200
 const PROMPT_IDS_CAP = 64
 
@@ -31,6 +32,8 @@ export type ResumerRecord = {
   cloneId: string
   machine: string
   pid: number
+  /** The checkout it runs in; absent from a CLI that does not send it. */
+  root?: string
   /** False when no `claude` resolved on the daemon's PATH: resident, and still not wakeable. */
   claudeAvailable: boolean
   /** The session this clone is resuming right now; never more than one at a time. */
@@ -51,6 +54,7 @@ export type ResumerBeat = {
   cloneId: string
   machine: string
   pid: number
+  root?: string
   claudeAvailable: boolean
   busySessionId?: string
   queued: number
@@ -60,7 +64,13 @@ export type ResumerBeat = {
 export type ResumerRegistry = {
   /** The cadence this hub asks for, and therefore the base of the liveness window. */
   pollMs: number
-  /** Record a poll; returns the resulting view of that clone. */
+  /**
+   * Record a poll; returns the view of the clone's daemon, which is not always the one
+   * that polled. While a daemon is beating it keeps the clone, and a poll from another
+   * checkout holding a copy of the same token changes nothing: two of them running agents
+   * for one clone is what this prevents. A new pid in the same checkout is that daemon
+   * restarted, and takes over at once.
+   */
   observe(beat: ResumerBeat): ResumerView
   view(cloneId: string, now: number): ResumerView | null
   /**
@@ -85,6 +95,11 @@ export function createResumerRegistry(pollMs: number = RESUMER_POLL_MS): Resumer
 
   const beating = (record: ResumerRecord, now: number): boolean => now - record.lastSeen < windowMs
 
+  /** A CLI that sends no root cannot be told from a restart, so it is taken for one. */
+  const sameCheckout = (record: ResumerRecord, beat: ResumerBeat): boolean =>
+    record.machine === beat.machine &&
+    (record.root === beat.root || record.root === undefined || beat.root === undefined)
+
   const derive = (record: ResumerRecord, now: number): ResumerView => ({
     ...record,
     resident: beating(record, now),
@@ -95,10 +110,13 @@ export function createResumerRegistry(pollMs: number = RESUMER_POLL_MS): Resumer
     pollMs,
 
     observe(beat) {
+      const current = records.get(beat.cloneId)
+      if (current && beating(current, beat.at) && !sameCheckout(current, beat)) return derive(current, beat.at)
       const record: ResumerRecord = {
         cloneId: beat.cloneId,
         machine: beat.machine,
         pid: beat.pid,
+        ...(beat.root !== undefined ? { root: beat.root } : {}),
         claudeAvailable: beat.claudeAvailable,
         ...(beat.busySessionId !== undefined ? { busySessionId: beat.busySessionId } : {}),
         queued: beat.queued,
@@ -195,6 +213,7 @@ export function readResumerBeat(
   const body = (typeof raw === 'object' && raw !== null ? raw : {}) as Partial<ResumerBody> &
     Record<string, unknown>
   const machine = str(body.machine, MACHINE_CAP)
+  const root = str(body.root, ROOT_CAP)
   const busySessionId = str(body.busySessionId, ID_CAP)
   const queued = typeof body.queued === 'number' && Number.isFinite(body.queued) ? Math.max(0, Math.trunc(body.queued)) : 0
   const results = Array.isArray(body.results)
@@ -208,6 +227,7 @@ export function readResumerBeat(
       cloneId: args.cloneId,
       machine: machine ?? 'unknown',
       pid: typeof body.pid === 'number' && Number.isFinite(body.pid) ? Math.trunc(body.pid) : 0,
+      ...(root !== null ? { root } : {}),
       claudeAvailable: body.claudeAvailable === true,
       ...(busySessionId !== null ? { busySessionId } : {}),
       queued,

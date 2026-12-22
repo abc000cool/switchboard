@@ -645,7 +645,7 @@ test('a session-start naming a registered session without its clone token states
     assert.ok(!context.includes(realKey), `${label}: the seed leaked the session's key`)
     // The seed still reports board state and the session's own id: this endpoint
     // fails open, and naming a session was never the thing being refused.
-    assert.match(context, /Switchboard board state at session start:/)
+    assert.match(context, /^Switchboard: Board state at session start:/)
   }
 
   // The binding is untouched, so the real clone's key is still the same key.
@@ -756,7 +756,7 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
   }
 
   const seed = buildSessionSeed(seedDeps)
-  const openLine = seed.split('\n').find((l) => l.startsWith('Open tasks:'))!
+  const openLine = seed.split('\n').find((l) => l.startsWith('Switchboard: Open tasks:'))!
   assert.ok(openLine)
   assert.equal((openLine.match(/T-\d\d/g) ?? []).length, 12, 'open-task list capped at 12 entries')
   assert.match(openLine, /\+8 more open tasks on the board \(hub_get_board\)\./)
@@ -765,7 +765,7 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
   assert.equal(sessionLines.length, 10, 'session list capped at 10 lines')
   assert.match(seed, /\+4 more sessions on the board \(hub_get_board\)\./)
 
-  const settledLine = seed.split('\n').find((l) => l.startsWith('Settled contracts:'))!
+  const settledLine = seed.split('\n').find((l) => l.startsWith('Switchboard: Settled contracts:'))!
   assert.equal((settledLine.match(/Settled\d+ v1/g) ?? []).length, 15, 'settled list capped at 15 entries')
   assert.match(settledLine, /\+5 more settled contracts on the board \(hub_get_board\)\./)
 

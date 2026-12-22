@@ -55,8 +55,8 @@ npx switchboard-hub start --repo <git-url-or-path> --build "npm run build" --tes
 
 At startup it prints:
 
-- the **board link**, `http://<host>:7420/board#k=<board-key>`. Anyone with it can watch, but not change
-  anything
+- the **board link**, `http://<host>:7420/board#k=<board-key>`. Anyone with it can watch, but not steer
+  an agent or read what people asked one
 - the command that sets up a clone, `switchboard init --hub <url>`
 - the build gate, the lease mode, and the model in use
 
@@ -134,7 +134,8 @@ nothing without the key), and `POST /v1/enroll`, which needs the join key and is
 else needs a clone token, a board key or an operator token. The `/v1/mcp` tools also accept a session id
 with its session key. [Authentication](https://github.com/abc000cool/switchboard/blob/main/docs/AUTH.md) has the details.
 
-The build gate runs your commands on the hub's computer, on code that agents wrote.
+The build gate runs your commands on the hub's computer, on code that agents wrote. They do not get the
+hub's settings or model keys, but they can read any file the hub's user can.
 
 Please report security problems as described in [SECURITY.md](https://github.com/abc000cool/switchboard/blob/main/SECURITY.md), not in a public
 issue.

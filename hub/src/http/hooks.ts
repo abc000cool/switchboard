@@ -284,7 +284,8 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
       const { beat, results } = readResumerBeat(body, { cloneId: auth.cloneId, at })
-      resumers.observe(beat)
+      const { pid, machine, root } = resumers.observe(beat)
+      const holds = pid === beat.pid && machine === beat.machine && root === beat.root
       // Reports first: a poll that both reports a finished resume and collects the next
       // job leaves the board consistent in that order, never the other way round. It also
       // means a `cancelled` report in THIS body clears the cancelling state before the
@@ -299,12 +300,16 @@ export function createHookHandlers(deps: HookDeps) {
       // The cancel outranks new work (docs/MULTIPLAYER.md §8): takeResumeJob already
       // skips a session with a cancel in flight, so the two can ride one response without
       // the daemon being told to start and stop the same session at once.
-      const cancel = pendingResumeCancel(store.state, auth.cloneId)
-      const job = takeResumeJob(store, { cloneId: auth.cloneId, at })
+      //
+      // Both go only to the clone's own daemon. A second checkout with a copied token still
+      // has its reports recorded above, and is told below whose clone this is.
+      const cancel = holds ? pendingResumeCancel(store.state, auth.cloneId) : null
+      const job = holds ? takeResumeJob(store, { cloneId: auth.cloneId, at }) : null
       return {
         ok: true,
         ...(job ? { work: [job] } : {}),
         ...(cancel ? { cancel } : {}),
+        resumer: { pid, machine, ...(root !== undefined ? { root } : {}) },
         pollMs: resumers.pollMs,
       }
     },
@@ -366,17 +371,12 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
 
-      // A queued operator prompt rides this hook's context too (docs/MULTIPLAYER.md §3
-      // fallback 2): mid-turn is a legitimate delivery point, attributed by name.
       // This drain stays 'all': the advisory first-overlap FYI the decision above just
       // queued for THIS session (fastpath.ts) is info-severity and delivers on this
       // very response — the moment the facts are about. The measured mid-task noise
       // (trial 4) was info on POST-tool-use responses, and that is where the 'urgent'
       // filter sits.
-      const additionalContext = joinContext(
-        drainWithCompaction(sessionId, 'all'),
-        deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
-      )
+      const additionalContext = drainWithCompaction(sessionId, 'all')
       const out: Record<string, unknown> = { hookEventName: 'PreToolUse' }
       if (result.decision !== 'allow') {
         // Spec-defer ships as deny with the queue-behind-lease facts (ARCHITECTURE §3b).
@@ -396,10 +396,7 @@ export function createHookHandlers(deps: HookDeps) {
       touchSession(store, sessionId, at)
       if (typeof body.prompt === 'string' && body.prompt !== '') capturePrompt(store, sessionId, body.prompt, at)
       // A submitted prompt IS a turn boundary: everything queued drains here.
-      const additionalContext = joinContext(
-        drainWithCompaction(sessionId, 'all'),
-        deliverPrompts(store, { sessionId, hook: 'other', at }).contextLines,
-      )
+      const additionalContext = drainWithCompaction(sessionId, 'all')
       return additionalContext
         ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
         : {}
@@ -437,9 +434,6 @@ export function createHookHandlers(deps: HookDeps) {
         buildSessionSeed(deps, session.id, authenticated),
         branchRefused ? factLine(branchRefused) : '',
         ownCall ? drainForSession(store, session.id, at).context : '',
-        // A prompt queued while the session was between registrations delivers here —
-        // but only to its own clone: a POST that merely names the session takes nothing.
-        ownCall ? deliverPrompts(store, { sessionId: session.id, hook: 'other', at }).contextLines.join('\n') : '',
       ]
         .filter(Boolean)
         .join('\n\n')
@@ -591,10 +585,7 @@ export function createHookHandlers(deps: HookDeps) {
         // mid-task delivery has to earn itself — a denial or a stale warning does,
         // an FYI does not (trial 4: each mid-task info notice cost a reasoning
         // turn of pure latency). Info waits, undropped, for the Stop drain below.
-        context: joinContext(
-          drainWithCompaction(body.sessionId, 'urgent'),
-          deliverPrompts(store, { sessionId: body.sessionId, hook: 'other', at }).contextLines,
-        ),
+        context: drainWithCompaction(body.sessionId, 'urgent'),
         leaseSnapshot: leaseSnapshot(store, at, body.sessionId, leaseMode()),
         ...pullAdvice(deps, body.sessionId),
       }
@@ -646,7 +637,6 @@ export function createHookHandlers(deps: HookDeps) {
       // rides context instead — the consecutive-block cap stays unreachable from here.
       const delivery = deliverPrompts(store, {
         sessionId: body.sessionId,
-        hook: 'stop',
         stopHookActive: body.stopHookActive,
         at,
       })
@@ -789,7 +779,7 @@ const SEED_MAX_PROPOSALS = 10
 export function buildSessionSeed(deps: HookDeps, sessionId?: string, keyed = false): string {
   const state = deps.store.state
   const at = deps.now()
-  const lines: string[] = ['Switchboard board state at session start:']
+  const lines: string[] = ['Board state at session start:']
 
   const open = Object.values(state.tasks).filter((t) => t.status === 'open')
   const inProgress = Object.values(state.tasks).filter((t) => t.status === 'in_progress')

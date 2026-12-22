@@ -2280,7 +2280,7 @@ test('at the control tier the drawer carries the conversation, the queue and the
   assert.match(r.control!, /send prompt/)
   // The pending prompt rides the ordinary snapshot, so it is in the first paint.
   assert.match(r.control!, /prompt-row pending/)
-  assert.match(r.control!, /pending — delivers at the next hook/)
+  assert.match(r.control!, /pending: delivered when the agent finishes its turn/)
   // Controls unlock with the token: resync in the open, the escape hatches folded.
   assert.match(r.control!, /pause and resync/)
   assert.match(r.control!, /operator actions/)
@@ -2347,6 +2347,17 @@ test('a cancel already asked for reads as cancelling, and is not offered again',
   assert.match(r.resumeCancelled!, /✕ the resumed run was cancelled/)
   assert.match(r.resumeCancelled!, /class="prompt-detail">Stopped by operator ansh after 41s/)
   assert.ok(!r.resumeFinished!.includes('drawer-resume'), 'a finished run has nothing left to stop')
+})
+
+test('the drawer, view tier: board prompts are listed without their text, and an intent is not shown', () => {
+  const r = renderedDrawers()
+  assert.match(r.view!, /prompts from the board/)
+  assert.match(r.view!, /ansh · board/)
+  assert.match(r.view!, /text shown to operators only/)
+  assert.ok(!r.view!.includes('note the new shape in the summary'))
+  assert.ok(!r.view!.includes('card-quote'), 'an empty quote was drawn where the intent was')
+  assert.match(r.control!, /note the new shape in the summary/)
+  assert.ok(!r.control!.includes('text shown to operators only'))
 })
 
 test('stopping a resume is control tier: the projector link is not offered it', () => {

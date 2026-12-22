@@ -17,7 +17,7 @@
 import type { ServerResponse } from 'node:http'
 import type { Session } from './types.ts'
 import { tokenFpMatchesSession } from './sessions.ts'
-import { cleanLabel, cleanText } from './sanitize.ts'
+import { cleanLabel, cleanText, oneLine } from './sanitize.ts'
 
 /** Wire shape, hub ⇄ cli and hub ⇄ board (docs/MULTIPLAYER.md §2). */
 export type TranscriptTurn = {
@@ -104,7 +104,7 @@ function sanitizeTurn(raw: unknown): TranscriptTurn | null {
       const cleanName = cleanLabel(name.slice(0, TOOL_NAME_CAP))
       if (cleanName.length === 0) continue
       const cleanTarget =
-        typeof target === 'string' && target.length > 0 ? cleanLabel(target.slice(0, TOOL_TARGET_CAP)) : ''
+        typeof target === 'string' && target.length > 0 ? oneLine(target.slice(0, TOOL_TARGET_CAP)) : ''
       const cleanExcerpt =
         typeof excerpt === 'string' && excerpt.length > 0 ? cleanText(excerpt.slice(0, TOOL_EXCERPT_CAP)) : ''
       tools.push({
@@ -350,15 +350,26 @@ export function streamTranscript(
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
   })
+  // A reader that stops reading misses turns here rather than having them held for it in
+  // memory; the ring has them when it drains.
+  let missedFrom: number | null = null
   const send = (turn: TranscriptTurn): void => {
-    if (!res.writableEnded && !res.destroyed) res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
+    if (res.writableEnded || res.destroyed) return
+    if (res.writableNeedDrain) missedFrom ??= turn.seq
+    else res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
   }
-  if (after !== undefined && Number.isFinite(after)) {
-    for (const turn of transcripts.ring(sessionId)) if (turn.seq > after) send(turn)
+  const replay = (wanted: (turn: TranscriptTurn) => boolean): void => {
+    for (const turn of transcripts.ring(sessionId)) if (wanted(turn)) send(turn)
   }
+  if (after !== undefined && Number.isFinite(after)) replay((turn) => turn.seq > after)
+  res.on('drain', () => {
+    const from = missedFrom
+    missedFrom = null
+    if (from !== null) replay((turn) => turn.seq >= from)
+  })
   const unsubscribe = transcripts.subscribe(sessionId, send)
   const heartbeat = setInterval(() => {
-    if (!res.writableEnded && !res.destroyed) res.write(`: hb\n\n`)
+    if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) res.write(`: hb\n\n`)
   }, STREAM_HEARTBEAT_MS)
 
   let cleaned = false

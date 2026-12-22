@@ -322,7 +322,11 @@ function App() {
     // EventSource reconnects on its own after a drop; the hub answers every fresh
     // connection with a full snapshot, so a won reconnect clears the banner by itself
     // and only a hub that stays away keeps it up.
-    const es = new EventSource(`/v1/board/stream?k=${encodeURIComponent(boardKey())}`)
+    // The operator token rides along when the link has one: without it the hub leaves out
+    // what people typed to their agents (http/board.ts withholdWords).
+    const op = opToken()
+    const opQ = op !== null ? `&op=${encodeURIComponent(op)}` : ''
+    const es = new EventSource(`/v1/board/stream?k=${encodeURIComponent(boardKey())}${opQ}`)
     let closed = false
     es.onopen = () => {
       setUnreachableSince(null)

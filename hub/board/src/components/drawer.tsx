@@ -1,11 +1,11 @@
 // The session panel (docs/MULTIPLAYER.md §§1–3): clicking a session node docks this
 // drawer over the right edge — the agent's conversation streaming live, a prompt
-// composer that queues the operator's words for the session's next hook, and the same
+// composer that queues the operator's words for the end of the session's turn, and the same
 // facts and controls the pinned session card used to carry.
 //
 // Tier discipline: the transcript fetch, the turn stream and the composer exist at the
-// CONTROL tier alone. At view tier the drawer opens on the facts and states, once, why
-// the rest is absent — and no request it makes carries the op token, because it makes
+// CONTROL tier alone. At view tier the drawer opens on the facts, states once why the
+// rest is absent, and lists the session's board prompts without their text — and no request it makes carries the op token, because it makes
 // none of those requests.
 //
 // The conversation scroller follows the newest turn only while the human is already at
@@ -110,7 +110,13 @@ function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
         <span className="turn-who">{prompt.operator} · board</span>
         <span className="turn-at">{fmtClock(prompt.at)}</span>
       </div>
-      <div className="turn-text">{prompt.text}</div>
+      {/* The hub refuses an empty prompt, so an empty one here is a withheld one: the
+          stream of a view link carries who, when and how it went (http/board.ts). */}
+      {prompt.text === '' ? (
+        <div className="turn-text withheld">text shown to operators only</div>
+      ) : (
+        <div className="turn-text">{prompt.text}</div>
+      )}
       <div className="prompt-status">{promptMark(prompt)} {promptStatusText(prompt)}</div>
       {/* The daemon's own account of the run (MULTIPLAYER §7: nothing sits pending) —
           its words, not the board's, and escaped by React like any other machine text. */}
@@ -529,6 +535,14 @@ export function SessionDrawer({
         <div className="drawer-gate">
           <div className="drawer-gate-title">conversation &amp; controls</div>
           {gate}
+          {prompts.length > 0 && (
+            <div className="drawer-prompts">
+              <div className="drawer-gate-title">prompts from the board</div>
+              {prompts.map((p) => (
+                <PromptRow key={p.id} prompt={p} />
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <>

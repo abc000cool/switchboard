@@ -838,7 +838,7 @@ test('an enrolled clone runs the ordinary loop: register, lease, claim, heartbea
 
     const started = await post(`${h.base}/v1/hooks/session-start`, startBody('sess-a'), token)
     assert.equal(started.status, 200)
-    assert.match(String(started.json.context), /Switchboard board state at session start:/)
+    assert.match(String(started.json.context), /^Switchboard: Board state at session start:/)
 
     createTask(h.store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['api/routes.ts'] }, T0)
     const claim = claimTask(h.store, 'sess-a', 'T-01', T0, newId)

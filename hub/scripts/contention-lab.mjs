@@ -140,9 +140,7 @@ const USAGE = `contention-lab.mjs — generate contention against a real hub and
   --dir <path>         scratch dir (default: a fresh mkdtemp)
   --model              let the hub load an env file, so slow-path adjudication runs
   --env-file <path>    which env file --model loads (default <hub>/.env)
-  --join-key <key>     enrol the lab's clones before driving hooks (docs/AUTH.md); with
-                       no flag the lab asks the hub for one and proceeds without if the
-                       hub has no enrolment surface
+  --join-key <key>     the key the lab's clones enrol with (default: ask the hub for it)
   --drain-timeout <s>  how long to wait for adjudication verdicts after the run (default 180)
   --json <file>        write the full report as JSON
   --keep               keep the scratch dir and print its path
@@ -389,6 +387,7 @@ async function bootHub({ dir, bare, port, model, envFile, quiet }) {
     // Model-free by construction: no env file, and no inherited key can sneak in.
     env.SWITCHBOARD_ENV_FILE = path.join(dir, 'no-model.env')
     delete env.ANTHROPIC_API_KEY
+    delete env.SWITCHBOARD_OPENAI_API_KEY
     delete env.HQ_API_KEY
     delete env.NVIDIA_API_KEY
   }
@@ -441,25 +440,17 @@ async function bootHub({ dir, bare, port, model, envFile, quiet }) {
   }
 }
 
-/**
- * The hub's shared enrolment key (docs/AUTH.md), when the hub has one. A hub that
- * predates clone tokens answers the subcommand with its usage text and a non-zero
- * exit, which is the same "no enrolment surface" answer as an older binary — so the
- * lab keeps working on both sides of that change instead of assuming either.
- */
+/** The hub's shared enrolment key (docs/AUTH.md): every hook, and task creation, needs a clone token. */
 function resolveJoinKey(dataDir, explicit) {
   if (explicit) return explicit
-  try {
-    const out = execFileSync(
-      path.join(HUB, 'node_modules/.bin/tsx'),
-      [path.join(HUB, 'src/index.ts'), 'join-key', '--data-dir', dataDir],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 },
-    )
-    const match = /\b([A-Za-z0-9_-]{16,})\b/.exec(out)
-    return match ? match[1] : null
-  } catch {
-    return null
-  }
+  const out = execFileSync(
+    path.join(HUB, 'node_modules/.bin/tsx'),
+    [path.join(HUB, 'src/index.ts'), 'join-key', '--data-dir', dataDir],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], timeout: 30_000 },
+  )
+  const key = /join key: (\S+)/.exec(out)?.[1]
+  if (!key) throw new Error('the hub printed no join key')
+  return key
 }
 
 /** A free ephemeral port, so parallel runs never collide. */
@@ -478,25 +469,18 @@ async function freePort() {
 // ------------------------------------------------------------------ the wire
 
 function makeClient(baseUrl) {
-  /**
-   * Every /v1/hooks/* POST. `token` is attached as a bearer when the clone holds
-   * one: the hook surface is unauthenticated today (ARCHITECTURE §3b) and is being
-   * closed behind clone tokens (docs/AUTH.md), so the lab sends the credential when
-   * it has one and states the 401 plainly when it does not.
-   */
+  /** Every /v1/hooks/* POST. A 401 ends the run: a refused hook measures nothing. */
   async function hookPost(pathName, body, token) {
     const res = await fetch(baseUrl + pathName, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(body),
     })
     if (res.status === 401) {
-      throw new Error(
-        `${pathName} answered 401: this hub enforces clone tokens. Enrol the lab's clones by passing --join-key <key> once docs/AUTH.md's enrolment surface is live.`,
-      )
+      throw new Error(`${pathName} answered 401: the hub did not accept this clone's token.`)
     }
     const text = await res.text()
     try {
@@ -505,10 +489,10 @@ function makeClient(baseUrl) {
       return { status: res.status, json: {} }
     }
   }
-  async function jsonPost(pathName, body) {
+  async function jsonPost(pathName, body, token) {
     const res = await fetch(baseUrl + pathName, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
     })
     return { status: res.status, json: await res.json().catch(() => ({})) }
@@ -533,7 +517,7 @@ function makeSessions(count, rng, tree, dir, intentMode = 'distinct') {
       humanName: human,
       machine: `${human}-mbp`,
       cloneId: `clone-${human}-${i}`,
-      token: crypto.randomBytes(16).toString('hex'),
+      token: null, // the hub issues it at enrolment
       cwd: path.join(dir, 'clones', human),
       area,
       pool,
@@ -816,8 +800,7 @@ async function main() {
   const port = args.port || (await freePort())
   const hub = await bootHub({ dir, bare, port, model: args.model, envFile: args.envFile, quiet: args.quiet })
   const wire = makeClient(hub.baseUrl)
-  const joinKey = resolveJoinKey(hub.dataDir, args.joinKey)
-  say(joinKey ? '  enrolment: the hub issued a join key; the lab enrols each clone' : '  enrolment: this hub has no enrolment surface; hooks are posted without a clone token')
+  const baseSha = sh(seedDir, 'git', ['rev-parse', 'HEAD']).trim()
   const runStartedAt = Date.now()
 
   const report = { errors: [] }
@@ -826,6 +809,18 @@ async function main() {
     // --- tasks: one per session in its area, plus the definer/consumer pair that
     // makes contract coupling (and therefore DEFERS) reachable at all.
     sessions = makeSessions(args.sessions, rng, tree, dir, args.intents)
+    // docs/AUTH.md: one clone, one token. The lab's clones enrol like any other, and the
+    // token is the bearer on every call and the identity SessionStart binds the session to.
+    const joinKey = resolveJoinKey(hub.dataDir, args.joinKey)
+    for (const s of sessions) {
+      const { status, json } = await wire.jsonPost('/v1/enroll', { joinKey, machine: s.machine, cloneHint: s.humanName })
+      if (status !== 200 || !json?.cloneToken) {
+        throw new Error(`enrolment for ${s.humanName} answered ${status}: ${JSON.stringify(json).slice(0, 160)}`)
+      }
+      s.token = json.cloneToken
+      s.cloneId = json.cloneId
+    }
+    say(`  ${sessions.length} clones enrolled`)
     const taskSpecs = []
     for (const s of sessions) {
       const own = [pick(rng, s.pool), pick(rng, s.pool)].filter((p, i, a) => p && a.indexOf(p) === i)
@@ -844,7 +839,7 @@ async function main() {
     }
     const taskIds = []
     for (const spec of taskSpecs) {
-      const res = await wire.jsonPost('/v1/tasks', spec)
+      const res = await wire.jsonPost('/v1/tasks', spec, sessions[0].token)
       if (res.json?.taskId) taskIds.push(res.json.taskId)
       else report.errors.push(`task create refused: ${JSON.stringify(res.json).slice(0, 160)}`)
     }
@@ -852,18 +847,6 @@ async function main() {
     // --- register every session through the real SessionStart endpoint
     for (const s of sessions) {
       fs.mkdirSync(s.cwd, { recursive: true })
-      if (joinKey) {
-        // docs/AUTH.md: one clone, one token. The lab's clones enrol like any other,
-        // and the token is both the bearer on every hook call and the clone identity
-        // SessionStart binds the session's MCP key to.
-        const enrolled = await wire.jsonPost('/v1/enroll', { joinKey, machine: s.machine, cloneHint: s.humanName })
-        if (enrolled.status === 200 && enrolled.json?.cloneToken) {
-          s.token = enrolled.json.cloneToken
-          if (enrolled.json.cloneId) s.cloneId = enrolled.json.cloneId
-        } else {
-          report.errors.push(`enrolment for ${s.humanName} answered ${enrolled.status}: ${JSON.stringify(enrolled.json).slice(0, 120)}`)
-        }
-      }
       await wire.hookPost(
         '/v1/hooks/session-start',
         {
@@ -874,9 +857,8 @@ async function main() {
           humanName: s.humanName,
           cwd: s.cwd,
           workBranch: `switchboard/${s.sessionId.slice(0, 8)}`,
-          baseSha: 'lab',
+          baseSha,
           agentKind: 'claude-code',
-          machineToken: s.token,
         },
         s.token,
       )

@@ -48,7 +48,6 @@ export function emptyState(repo: HubState['repo']): HubState {
     notices: [],
     syncLog: [],
     profiles: dict(),
-    repoContext: '',
     activity: [],
     prompts: [],
     buildStatus: 'unknown',
@@ -120,6 +119,10 @@ const mutators = {
   'session.prompt': (s: HubState, p: { sessionId: string; prompt: string }) => {
     const sess = s.sessions[p.sessionId]
     if (sess) sess.lastPrompt = p.prompt
+  },
+  'session.branch': (s: HubState, p: { sessionId: string; workBranch: string }) => {
+    const sess = s.sessions[p.sessionId]
+    if (sess) sess.sync.workBranch = p.workBranch
   },
   'session.task': (s: HubState, p: { sessionId: string; taskId: string | null }) => {
     const sess = s.sessions[p.sessionId]
@@ -304,9 +307,6 @@ const mutators = {
 
   'profile.upsert': (s: HubState, p: { profile: TeamMemberProfile }) => {
     s.profiles[p.profile.humanId] = p.profile
-  },
-  'repoContext.set': (s: HubState, p: { text: string }) => {
-    s.repoContext = p.text
   },
 
   'activity.add': (s: HubState, p: { entry: ActivityEntry }) => {

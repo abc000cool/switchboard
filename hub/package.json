@@ -36,6 +36,7 @@
     "test": "tsx --test test/*.test.ts board/test/*.test.ts",
     "test:integration": "tsx --test test/integration/*.test.ts",
     "test:drawer": "node board/test/drawer-live.mjs",
+    "test:control": "node board/test/control-live.mjs",
     "build": "node scripts/build.mjs",
     "build:board": "node scripts/build-board.mjs",
     "prepack": "npm run build:board && npm run build",

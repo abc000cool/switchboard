@@ -73,7 +73,7 @@ import { findingRelay, helpWanted, noteRelay, sequencingFreed } from './messages
 import { emitSequencingNotices } from './sync/engine.ts'
 import { claimTask, validateClaim } from './tasks.ts'
 import { legacyTokenRecord } from './upgrade.ts'
-import { factLine } from './sanitize.ts'
+import { factLine, statement } from './sanitize.ts'
 import { proposeContract, respondContract } from './contracts/lifecycle.ts'
 import {
   claimRefusedBySync,
@@ -152,6 +152,14 @@ type TextResult = {
 function ok(lines: string | string[], structured: Record<string, unknown>): TextResult {
   const text = [lines].flat().map(factLine).join('\n')
   return { content: [{ type: 'text', text }], structuredContent: structured }
+}
+
+/**
+ * The board as JSON on one line, for the same reason: indented, a name or a path in it would
+ * have a line to itself. JSON escapes the ordinary breaks and leaves these as they are.
+ */
+function oneLineJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
 /** isError results skip output-schema validation; used only for identity loss mid-request. */
@@ -299,7 +307,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         pending.map((n) => n.message),
         {
           count: pending.length,
-          notices: pending.map((n) => ({ kind: n.kind, severity: n.severity, message: factLine(n.message), at: n.at })),
+          notices: pending.map((n) => ({ kind: n.kind, severity: n.severity, message: statement(n.message), at: n.at })),
         },
       )
     },
@@ -319,7 +327,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const snapshot = deps.boardSnapshot() as Record<string, unknown>
-      return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }], structuredContent: snapshot }
+      return { content: [{ type: 'text', text: oneLineJson(snapshot) }], structuredContent: snapshot }
     },
   )
 
@@ -938,8 +946,8 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const summary = [
         ...(await deps.resyncSummary(sessionId)).split('\n'),
         resyncPullQueued(deps.store.state.repo.liveBranch),
-      ].map(factLine)
-      return ok(summary, { summary: summary.join('\n') })
+      ]
+      return ok(summary, { summary: summary.map(factLine).join('\n') })
     },
   )
 

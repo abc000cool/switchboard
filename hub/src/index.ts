@@ -21,7 +21,7 @@ import { expireLeases, pruneLeases } from './leases.ts'
 import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync, windDownSession } from './sessions.ts'
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
-import { factLine } from './sanitize.ts'
+import { statement } from './sanitize.ts'
 import { createGuard } from './timers.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
 import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
@@ -45,7 +45,8 @@ import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts
 import { createSlowPath } from './slowpath/queue.ts'
 import { runStaleCheck } from './slowpath/stale.ts'
 import { ask, askJson } from './model/ask.ts'
-import { providerLabel, verifyProvider } from './model/provider.ts'
+import { commandHelp, usage } from './usage.ts'
+import { modelBanner, providerLabel, verifyProvider } from './model/provider.ts'
 import { createMcp } from './mcp.ts'
 import { createSessionIdentity } from './identity.ts'
 import { createBoardRoutes, sanitizeRepo } from './http/board.ts'
@@ -311,7 +312,7 @@ async function start(): Promise<void> {
         `Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`,
       )
     }
-    return lines.slice(0, 12).map(factLine).join('\n')
+    return lines.slice(0, 12).map(statement).join('\n')
   }
 
   const hooks = createHookHandlers({
@@ -386,6 +387,7 @@ async function start(): Promise<void> {
   const board = createBoardRoutes({
     store,
     boardKey: config.boardKey,
+    verifyOperator: (token) => operators.verify(token),
     actions: {
       resync: async (sessionId: string) => {
         const at = now()
@@ -703,11 +705,7 @@ async function start(): Promise<void> {
         ? `[hub] operators: none registered — \`${hubCommand('operator add <name>')}\` mints a control token (drives sessions from the board)`
         : `[hub] operators: ${operators.list().map((o) => o.name).join(', ')} — control links add \`&op=<token>\` to the board URL`,
     )
-    console.log(
-      providerLabel() === 'none'
-        ? '[hub] model: none — adjudication, semantic conflicts and packets use their deterministic fallbacks'
-        : `[hub] model: ${providerLabel()}${envFile ? ` (key from ${envFile})` : ''}`,
-    )
+    console.log(`[hub] ${modelBanner(process.env, envFile)}`)
     // The line above is what the CONFIG says; this asks the API whether the key works. In
     // a trial the two disagreed — a dead key behind a confident banner — and every
     // adjudication silently fell back while the operator believed a model was on. The
@@ -830,7 +828,11 @@ export function joinKeyCommand(argv: string[]): number {
 }
 
 const cmd = process.argv[2]
-if (cmd === 'start') {
+const help = commandHelp(process.argv.slice(2), selfInvocation())
+if (help !== null) {
+  console.log(help)
+  process.exit(0)
+} else if (cmd === 'start') {
   start().catch((err) => {
     console.error('[hub] fatal:', err)
     process.exit(1)
@@ -864,16 +866,8 @@ if (cmd === 'start') {
   // Asked for, the usage is the answer: stdout, exit 0. Printed because the command was
   // not one, it is an error: stderr, exit 1.
   const asked = cmd === undefined || ['help', '--help', '-h'].includes(cmd)
-  const self = selfInvocation()
-  const usage = [
-    `Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`,
-    `       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`,
-    `       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`,
-    `       ${self} demo [--clones 2] [--dir <dir>] [--port 7420] [--leases advisory|strict] [--stop]`,
-    `       ${self} up [--port 7420] [--public-url <url>] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--stop]   (run at your repo root)`,
-    `       ${self} report [--repo <url> | --data-dir <dir>] [--since 24h|7d|<ISO>] [--json]`,
-  ].join('\n')
-  if (asked) console.log(usage)
-  else console.error(`[hub] Unknown command: ${cmd}\n${usage}`)
+  const text = usage(selfInvocation())
+  if (asked) console.log(text)
+  else console.error(`[hub] Unknown command: ${cmd}\n${text}`)
   process.exit(asked ? 0 : 1)
 }

@@ -11,23 +11,25 @@ import fs from 'node:fs'
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
-function tighten(target: string, mode: number): void {
+function tighten(file: string): void {
   try {
-    fs.chmodSync(target, mode)
+    fs.chmodSync(file, FILE_MODE)
   } catch {
     // no such modes here, or not this user's file: stated policy above
   }
 }
 
-/** Create `dir` for this user alone; an existing one is tightened. Parents keep their modes. */
+/**
+ * Create `dir`, and any missing parent, for this user alone. One that is already there keeps
+ * its mode: it may be a folder shared on purpose. The files put in it are private either way.
+ */
 export function ensurePrivateDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE })
-  tighten(dir, DIR_MODE)
 }
 
 /** Tighten each of these files that exists. */
 export function tightenFiles(...files: string[]): void {
-  for (const file of files) if (fs.existsSync(file)) tighten(file, FILE_MODE)
+  for (const file of files) if (fs.existsSync(file)) tighten(file)
 }
 
 /**
@@ -37,5 +39,5 @@ export function tightenFiles(...files: string[]): void {
  */
 export function ensurePrivateFile(file: string): void {
   fs.closeSync(fs.openSync(file, 'a', FILE_MODE))
-  tighten(file, FILE_MODE)
+  tighten(file)
 }

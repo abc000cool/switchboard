@@ -131,9 +131,9 @@ test('conductor: dispatches exactly one task per stop — smallest id first — 
   assert.deepEqual({ ...h.store.state.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })
   // ONE feed line per dispatch, written by queuePrompt with conductor attribution —
   // never "Operator conductor", and never a second entry saying the same thing.
-  const dispatchLines = h.store.state.activity.filter((e) => e.text.startsWith('The conductor dispatched a task to'))
+  const dispatchLines = h.store.state.activity.filter((e) => e.text.startsWith('The conductor dispatched '))
   assert.equal(dispatchLines.length, 1)
-  assert.match(String(dispatchLines[0]?.text), /^The conductor dispatched a task to Ansh's session: "Task T-01/)
+  assert.equal(dispatchLines[0]?.text, "The conductor dispatched T-01 to Ansh's session.")
   assert.ok(!h.store.state.activity.some((e) => e.text.includes('Operator conductor')))
 
   // Next boundary: T-01 is suppressed (standing dispatch, target still live), so T-02

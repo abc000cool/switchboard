@@ -1,6 +1,6 @@
 // Model-layer provider resolution (ARCHITECTURE §8): Anthropic when ANTHROPIC_API_KEY
-// exists, else any OpenAI-compatible endpoint when SWITCHBOARD_OPENAI_API_KEY exists (its
-// address and model default to NVIDIA's hosted API), else none. Every consumer of the
+// exists, else any OpenAI-compatible endpoint when SWITCHBOARD_OPENAI_API_KEY (or one of
+// its older names) exists, else none. Every consumer of the
 // model has a deterministic fallback, so 'none' is a fully functional configuration.
 //
 // maxRetries: 0 is load-bearing: the SDKs default to 2 transport retries, which silently
@@ -14,21 +14,42 @@ import OpenAI from 'openai'
 export const DEFAULT_TIMEOUT_MS = 20_000
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5'
 export const DEFAULT_ANTHROPIC_SMALL_MODEL = 'claude-haiku-4-5-20251001'
+export const OPENAI_BASE_URL = 'https://api.openai.com/v1'
+/** Defaults for the older names only; see openAiCompat. */
 export const DEFAULT_OPENAI_COMPAT_BASE_URL = 'https://integrate.api.nvidia.com/v1'
 export const DEFAULT_OPENAI_COMPAT_MODEL = 'meta/llama-3.3-70b-instruct'
 
 export type Provider =
   | { kind: 'anthropic'; client: Anthropic; model: string; smallModel: string; timeoutMs: number }
   | { kind: 'openai_compat'; client: OpenAI; model: string; smallModel: string; timeoutMs: number }
-  | { kind: 'none' }
+  /** `reason`: a key is configured and something it needs is not. */
+  | { kind: 'none'; reason?: string }
+
+type OpenAiCompat = { apiKey: string; baseURL: string; model: string }
 
 /**
- * The OpenAI-compatible endpoint, when a key names one. The HQ_* names and
- * NVIDIA_API_KEY are what these settings were called first and keep working; a
- * SWITCHBOARD_* value outranks them. '' counts as unset, as an empty line in .env is.
+ * The OpenAI-compatible endpoint, when a key names one; a string is why the settings do
+ * not add up to one. The key's name decides which settings go with it, so a key is never
+ * sent to an address that was written for another one: SWITCHBOARD_OPENAI_API_KEY goes to
+ * OpenAI unless SWITCHBOARD_OPENAI_BASE_URL says otherwise. HQ_API_KEY and NVIDIA_API_KEY
+ * are what these settings were called first; they keep NVIDIA's address and model as
+ * their defaults. '' counts as unset, as an empty line in .env is.
+ *
+ * A SWITCHBOARD_* key has no default model: the endpoint may be anybody's, and a guess
+ * that the endpoint does not serve fails on every call instead of once at startup.
  */
-function openAiCompat(env: Record<string, string | undefined>): { apiKey: string; baseURL: string; model: string } | null {
-  const apiKey = env.SWITCHBOARD_OPENAI_API_KEY || env.HQ_API_KEY || env.NVIDIA_API_KEY
+function openAiCompat(env: Record<string, string | undefined>): OpenAiCompat | string | null {
+  if (env.SWITCHBOARD_OPENAI_API_KEY) {
+    if (!env.SWITCHBOARD_OPENAI_MODEL) {
+      return 'SWITCHBOARD_OPENAI_API_KEY is set but SWITCHBOARD_OPENAI_MODEL is not, and there is no default model for it'
+    }
+    return {
+      apiKey: env.SWITCHBOARD_OPENAI_API_KEY,
+      baseURL: env.SWITCHBOARD_OPENAI_BASE_URL || OPENAI_BASE_URL,
+      model: env.SWITCHBOARD_OPENAI_MODEL,
+    }
+  }
+  const apiKey = env.HQ_API_KEY || env.NVIDIA_API_KEY
   if (!apiKey) return null
   return {
     apiKey,
@@ -51,6 +72,7 @@ export function resolveProvider(env: Record<string, string | undefined>): Provid
   }
 
   const compat = openAiCompat(env)
+  if (typeof compat === 'string') return { kind: 'none', reason: compat }
   if (compat) {
     return {
       kind: 'openai_compat',
@@ -99,7 +121,7 @@ export async function verifyProvider(
     })
   }
   const compat = openAiCompat(env)
-  if (compat) {
+  if (compat !== null && typeof compat !== 'string') {
     return probe(`${compat.baseURL.replace(/\/$/, '')}/models`, { authorization: `Bearer ${compat.apiKey}` })
   }
   return null
@@ -111,4 +133,12 @@ export function providerLabel(env: Record<string, string | undefined> = process.
   if (p.kind === 'none') return 'none'
   if (p.kind === 'anthropic') return `Anthropic (${p.model}, small ${p.smallModel})`
   return `OpenAI-compatible (${p.model})`
+}
+
+/** The startup banner's model line. `envFile` is where the key was loaded from, if a file. */
+export function modelBanner(env: Record<string, string | undefined>, envFile: string | null): string {
+  const p = resolveProvider(env)
+  if (p.kind !== 'none') return `model: ${providerLabel(env)}${envFile ? ` (key from ${envFile})` : ''}`
+  const fallbacks = 'adjudication, semantic conflicts and packets use their deterministic fallbacks'
+  return p.reason ? `model: none: ${p.reason}; ${fallbacks}` : `model: none — ${fallbacks}`
 }

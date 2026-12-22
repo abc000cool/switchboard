@@ -98,7 +98,7 @@ after(async () => {
 test('1. session-start registers A and B; the seed context carries board state; /healthz answers', async () => {
   const resA = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentA, fx.mainSha), agentA.token)
   assert.equal(resA.status, 200)
-  assert.match(String(resA.json.context), /Switchboard board state at session start:/)
+  assert.match(String(resA.json.context), /^Switchboard: Board state at session start:/)
   // The boot-time contract parse is already in the seed (settled contracts line).
   assert.match(String(resA.json.context), /GET \/api\/cart/)
   assert.match(String(resA.json.context), /CartItem/)
@@ -173,7 +173,7 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   const out = denyB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny')
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
+  assert.match(reason, /^Switchboard: api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /Recorded intent for that lease: Building the cart API GET route/)
   assert.match(reason, /api\/types\.ts/) // unleased sibling in the same directory
   assert.match(reason, /T-01 \(Checkout flow polish\)/) // open and unassigned
@@ -232,7 +232,7 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   const escalatedOut = escalated.json.hookSpecificOutput
   assert.equal(escalatedOut.permissionDecision, 'deny')
   const escalatedReason = String(escalatedOut.permissionDecisionReason)
-  assert.match(escalatedReason, /^api\/routes\.ts is held by Ansh's session on ansh-mbp\./)
+  assert.match(escalatedReason, /^Switchboard: api\/routes\.ts is held by Ansh's session on ansh-mbp\./)
   assert.match(escalatedReason, /adjudicated incompatible/)
   assert.match(escalatedReason, /stays with the holder's session until that lease releases/)
   assert.equal(hub.store.state.denials.length, strictDenials + 1)
@@ -296,7 +296,7 @@ test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a re
   const out = deferB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny') // spec-defer ships as deny (ARCHITECTURE §3b)
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
+  assert.match(reason, /^Switchboard: api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /T-03 depends on T-02, which is in progress\./)
   assert.match(reason, /queued behind that lease; a sequencing notice reports when the paths free/)
   assert.doesNotMatch(reason, /until \d{2}:\d{2}/)

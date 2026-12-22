@@ -10,8 +10,8 @@ import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
-import { branchHeldElsewhere, leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
-import { cleanLabel, cleanText } from './sanitize.ts'
+import { branchNotTaken, leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
+import { cleanLabel, cleanText, oneLine } from './sanitize.ts'
 import { isBranchName, isSha } from './sync/refs.ts'
 
 /**
@@ -23,7 +23,6 @@ import { isBranchName, isSha } from './sync/refs.ts'
  * board.
  */
 const SESSION_LABEL_CAP = 80
-const BRANCH_CAP = 200
 
 function label(value: unknown, cap: number): string {
   return typeof value === 'string' ? cleanLabel(value).slice(0, cap) : ''
@@ -174,21 +173,46 @@ export function hasPromptChannel(session: Session): boolean {
 const NO_BRANCH = new Set(['', 'unknown', 'HEAD'])
 
 /**
- * The live session of ANOTHER clone that is already working on `branch`, or null. The
- * branch in a registration is the caller's word, and a release squash-merges whatever is
- * on it, so accepting a peer's branch would hand over the landing of that peer's
- * unfinished work.
- *
- * A clone that already has a session on the branch keeps it: a successor in the same
- * checkout is the ordinary case (every one-shot run), and a clone must not lose its own
- * branch because somebody else registered on it while its sessions were between runs. The
- * base and live branches carry nobody's unlanded work, so they are not held by anyone.
+ * A branch name for comparing. The hub's own clone may sit on a file system that takes two
+ * spellings for one name, and then both reach the same ref: letter case, composed and
+ * decomposed accents, and characters that are ignored. Upper case first, because that is
+ * what folds a long s to an s.
  */
-function branchHolder(state: HubState, branch: string, cloneId: string): Session | null {
-  if (NO_BRANCH.has(branch) || branch === state.repo.baseBranch || branch === state.repo.liveBranch) return null
-  const onBranch = Object.values(state.sessions).filter((s) => s.sync.workBranch === branch)
-  if (onBranch.some((s) => s.cloneId === cloneId)) return null
-  return onBranch.find((s) => s.status !== 'gone') ?? null
+function foldBranch(branch: string): string {
+  return branch
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .normalize('NFC')
+    .toUpperCase()
+    .toLowerCase()
+}
+
+type BranchPlace = { workBranch: string; refused?: { branch: string; owner: Session | null } }
+
+/**
+ * The working branch a registration gets. The name in it is the caller's word, and a release
+ * squash-merges everything on that branch.
+ *
+ * `switchboard/*` branches are private: the CLI makes one per session, so another clone
+ * naming it would land work its owner has not finished. It stays with its owner for as long
+ * as the hub keeps the owner's row, ended sessions included, because their work may still be
+ * waiting to land. A session of the same clone takes it over: that is every one-shot run.
+ *
+ * Any other branch is shared, as it is in git, and people who work on one together each
+ * register on it (docs/AUTH.md says what that means for a release). The base and live
+ * branches are where everyone's work starts and lands, so no session works on them.
+ */
+function placeBranch(state: HubState, named: unknown, cloneId: string): BranchPlace {
+  // Refused rather than cleaned: a name with a character removed is another branch.
+  if (!isBranchName(named) || oneLine(named) !== named) return { workBranch: '' }
+  if (NO_BRANCH.has(named)) return { workBranch: named }
+  const folded = foldBranch(named)
+  if (folded === foldBranch(state.repo.baseBranch) || folded === foldBranch(state.repo.liveBranch)) {
+    return { workBranch: '', refused: { branch: named, owner: null } }
+  }
+  if (!folded.startsWith('switchboard/')) return { workBranch: named }
+  const onBranch = Object.values(state.sessions).filter((s) => foldBranch(s.sync.workBranch) === folded)
+  const owner = onBranch.some((s) => s.cloneId === cloneId) ? undefined : onBranch[0]
+  return owner ? { workBranch: '', refused: { branch: named, owner } } : { workBranch: named }
 }
 
 export function registerSession(
@@ -227,7 +251,18 @@ export function registerSession(
         now,
       )
     }
-    return { session: store.state.sessions[body.sessionId] as Session, authenticated: true, created: false }
+    // Asked again each time: a session refused a branch may have moved to another, or the
+    // branch may have come free. A name the CLI could not read says nothing either way.
+    const place = NO_BRANCH.has(body.workBranch) ? null : placeBranch(store.state, body.workBranch, existing.cloneId)
+    if (place && place.workBranch !== existing.sync.workBranch) {
+      store.mutate('session.branch', { sessionId: existing.id, workBranch: place.workBranch }, now)
+    }
+    return {
+      session: store.state.sessions[body.sessionId] as Session,
+      authenticated: true,
+      created: false,
+      ...(place?.refused ? { branchRefused: branchNotTaken(place.refused) } : {}),
+    }
   }
 
   const twin = sessionForClone(store.state, cloneId)
@@ -236,10 +271,9 @@ export function registerSession(
   // two names differing only by a zero-width character used to be two humans.
   const humanName = label(body.humanName, SESSION_LABEL_CAP)
   const agentKind = normalizeAgentKind(body.agentKind)
-  // Both reach git as arguments later (sync/git.ts), so neither is stored unless it is one.
-  const named = label(body.workBranch, BRANCH_CAP)
-  const branch = isBranchName(named) ? named : ''
-  const holder = branchHolder(store.state, branch, cloneId)
+  // It and the base sha reach git as arguments later (sync/git.ts), so neither is stored
+  // unless it is one.
+  const { workBranch, refused } = placeBranch(store.state, body.workBranch, cloneId)
   const session: Session = {
     id: body.sessionId,
     humanId: humanName.toLowerCase(),
@@ -255,7 +289,7 @@ export function registerSession(
     currentTaskId: null,
     color: colorFor(humanName.toLowerCase()),
     sync: {
-      workBranch: holder ? '' : branch,
+      workBranch,
       baseSha: isSha(body.baseSha) ? body.baseSha : '',
       behindLive: 0,
       lastPullAt: now,
@@ -276,13 +310,13 @@ export function registerSession(
     },
     now,
   )
-  if (holder) {
+  if (refused) {
     store.mutate(
       'activity.add',
       {
         entry: {
           at: now,
-          text: `${session.humanName}'s session on ${session.machine} named ${branch}, the working branch of ${holder.humanName}'s live session; it is registered without a working branch.`,
+          text: `${session.humanName}'s session on ${session.machine} named ${refused.branch}, ${refused.owner ? `which belongs to ${refused.owner.humanName}'s session` : 'which is nobody\'s working branch'}; it is registered without a working branch.`,
           sessionId: session.id,
           severity: 'warn',
         },
@@ -312,7 +346,7 @@ export function registerSession(
     session,
     authenticated: tokenFp !== null,
     created: true,
-    ...(holder ? { branchRefused: branchHeldElsewhere({ branch, holder }) } : {}),
+    ...(refused ? { branchRefused: branchNotTaken(refused) } : {}),
   }
 }
 

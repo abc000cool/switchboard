@@ -11,7 +11,7 @@ import type { Task } from './types.ts'
 import { ownLease } from './leases.ts'
 import { queuePrompt } from './prompts.ts'
 import { hasPromptChannel } from './sessions.ts'
-import { factLine } from './sanitize.ts'
+import { oneLine } from './sanitize.ts'
 
 export type ConductorStatus = 'off' | 'running' | 'paused'
 
@@ -37,8 +37,8 @@ export type Conductor = {
 function dispatchText(task: Task): string {
   const suggested = task.suggestedPaths.length > 0 ? ` Suggested paths: ${task.suggestedPaths.join(', ')}.` : ''
   // One line: the title and the paths are a peer's words inside a prompt that is delivered
-  // verbatim (sanitize.ts factLine).
-  return factLine(
+  // verbatim (sanitize.ts oneLine).
+  return oneLine(
     `Task ${task.id} is open and unblocked: ${task.title}.${suggested} Claim it over MCP (hub_claim_task), ` +
       `do the work, then release with hub_release_scope. If you are mid-something, finish that first — ` +
       `this is the room's task queue speaking, not a human operator.`,
@@ -121,7 +121,7 @@ export function createConductor(deps: ConductorDeps): Conductor {
 
     // queuePrompt owns the enqueue rules (unregistered/gone sessions, caps); a refusal
     // is not an error — the task simply stays eligible for a later boundary.
-    const queued = queuePrompt(store, { sessionId, text: dispatchText(pick), operator: 'conductor', at, newId })
+    const queued = queuePrompt(store, { sessionId, text: dispatchText(pick), taskId: pick.id, operator: 'conductor', at, newId })
     if (!queued.ok) return
     // One feed line per dispatch, and queuePrompt already writes it (its activity text
     // special-cases the conductor) — a second entry here would say the same thing twice.

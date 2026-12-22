@@ -15,7 +15,7 @@ import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { conflictFilesOf, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
-import { runGate } from '../src/sync/buildgate.ts'
+import { gateEnv, runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
 import { createReaper, MAX_REAP_ATTEMPTS, NUDGE_GRACE_MS, type Reaper } from '../src/sync/reap.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
@@ -841,6 +841,41 @@ test('build gate: no configured command runs nothing and says so', async () => {
 
   const blank = await runGate({ cwd: os.tmpdir(), buildCmd: '   ', testCmd: '', timeoutMs: 5000 })
   assert.equal(blank.commandsRun, 0, 'whitespace-only commands are not commands')
+})
+
+// The gate runs code from session branches: whoever wrote it reads its environment.
+test('build gate: the commands see the ordinary environment and none of the hub credentials', async () => {
+  const secret: Record<string, string> = {
+    ANTHROPIC_API_KEY: 'gate-secret',
+    ANTHROPIC_AUTH_TOKEN: 'gate-secret',
+    CLAUDE_CODE_OAUTH_TOKEN: 'gate-secret',
+    OPENAI_API_KEY: 'gate-secret',
+    AZURE_OPENAI_API_KEY: 'gate-secret',
+    HQ_API_KEY: 'gate-secret',
+    HQ_BASE_URL: 'gate-secret',
+    NVIDIA_API_KEY: 'gate-secret',
+    SWITCHBOARD_OPENAI_API_KEY: 'gate-secret',
+    SWITCHBOARD_REPO: 'https://gate-secret@example.com/a.git',
+    SWITCHBOARD_WEBHOOK: 'https://example.com/gate-secret',
+    SWITCHBOARD_JOIN_KEY: 'gate-secret',
+    switchboard_board_key: 'gate-secret',
+  }
+  const kept: Record<string, string> = { CI: 'gate-ci', NPM_TOKEN: 'gate-npm', NVIDIA_VISIBLE_DEVICES: 'gate-gpu' }
+  const env = gateEnv({ PATH: process.env.PATH, HOME: '/home/x', ...secret, ...kept })
+  assert.deepEqual(env, { PATH: process.env.PATH, HOME: '/home/x', ...kept })
+
+  const before = { ...process.env }
+  Object.assign(process.env, secret, kept)
+  try {
+    const r = await runGate({ cwd: os.tmpdir(), testCmd: 'env | grep gate-', timeoutMs: 5000 })
+    assert.doesNotMatch(r.output, /gate-secret/)
+    for (const value of Object.values(kept)) assert.match(r.output, new RegExp(value))
+  } finally {
+    for (const name of Object.keys({ ...secret, ...kept })) {
+      if (before[name] === undefined) delete process.env[name]
+      else process.env[name] = before[name]
+    }
+  }
 })
 
 test('build gate: failing command is red with the output tail', async () => {

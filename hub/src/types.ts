@@ -269,7 +269,7 @@ export type OperatorPrompt = {
   delivered: boolean
   deliveredAt?: number
   /**
-   * 'resume' is the third path (docs/MULTIPLAYER.md §7): the prompt was handed to the
+   * 'resume' is the other path (docs/MULTIPLAYER.md §7): the prompt was handed to the
    * clone's resident `switchboard serve` daemon, which runs it through
    * `claude --resume`. It is marked delivered AT HAND-OFF, which is what stops the
    * resumed run's own SessionStart from delivering the same words again as context.
@@ -363,7 +363,6 @@ export type HubState = {
   notices: Notice[]
   syncLog: SyncEvent[]
   profiles: Record<string, TeamMemberProfile>
-  repoContext: string
   activity: ActivityEntry[]
   /** Operator prompt queue, newest last, capped (docs/MULTIPLAYER.md §3). */
   prompts: OperatorPrompt[]
@@ -553,6 +552,9 @@ export type ResumerBody = {
   at: number
   /** The daemon's own pid, so a clone's resident process is nameable. */
   pid: number
+  /** The checkout it runs in: what tells a restarted daemon from a second checkout with a
+   *  copy of the same token (resumers.ts). Absent from a CLI older than the field. */
+  root?: string
   /** False when no `claude` resolved on the daemon's PATH: registered, and not wakeable. */
   claudeAvailable: boolean
   /** The session this clone is resuming right now; the beat continues throughout. */
@@ -607,6 +609,12 @@ export type ResumerResponse = {
    * the daemon is no longer running is a no-op on that side.
    */
   cancel?: { sessionId: string }
+  /**
+   * The daemon the hub regards as this clone's resumer, on every poll. One that reads a
+   * process other than itself here is running from a second checkout that holds a copy of
+   * the clone's token, and stops (cli/src/serve.ts). Work and cancels go only to this one.
+   */
+  resumer?: { pid: number; machine: string; root?: string }
   /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
   pollMs?: number
   error?: string

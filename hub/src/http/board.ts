@@ -3,7 +3,9 @@
 // hub start, through the ONE shared comparison in ./capability.ts. Snapshots are
 // sanitized: machine tokens, slow-path caches and the git remote URL never leave
 // the process. Transcripts never appear here at all — the per-session rings live
-// outside HubState (../transcripts.ts) and are served only to the control tier.
+// outside HubState (../transcripts.ts) and are served only to the control tier. What
+// people told their agents is in HubState, and reaches the control tier alone too
+// (withholdWords).
 // Of the three actions, revert alone moved to the control tier (MULTIPLAYER §5);
 // resync and note remain view-tier, so a room can still nudge without a token.
 
@@ -13,10 +15,11 @@ import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { HubState, Session } from '../types.ts'
+import type { HubState, ScopeLease, Session } from '../types.ts'
 import type { Store } from '../state.ts'
 import { dict } from '../maps.ts'
 import { capabilityKeyMatches } from './capability.ts'
+import { operatorTokenFrom } from './tiers.ts'
 
 /** First existing candidate wins; none existing falls back to the first (503s per file). */
 export function firstExistingDir(candidates: string[]): string {
@@ -98,6 +101,49 @@ export function sanitizeForBoard(state: HubState): BoardSnapshot {
   return { ...visible, repo: sanitizeRepo(repo), sessions: boardSessions }
 }
 
+/** Earlier versions quoted the prompt in the feed line, and those lines are still in the log. */
+const QUOTED_PROMPT = /^((?:Operator .+? sent a prompt to|The conductor dispatched a task to) .+?'s session): ".*$/s
+/** slowpath/strings.ts adjudicationVerdict: the verdict, then both sessions' intents. */
+const QUOTED_INTENTS = /^(Adjudication of the collision on .+?: the two workstreams are (?:incompatible|co-located, not conflicting)\.).*$/s
+
+/**
+ * The snapshot for a connection with the board key alone: everything the graph and the
+ * panels draw with, without the words anyone typed to an agent. Those are the operator
+ * prompts, and each session's recorded intent, which is the opening of what its person
+ * asked for (sessions.ts capturePrompt), or of the operator's prompt when a resumed run
+ * was started with one. An intent is copied onto leases, denials and verdict notices, so
+ * it is withheld there as well.
+ *
+ * Notices addressed to a session are blanked whole. The board draws conflict edges from
+ * their kind and ids and lists only the dashboard's own copies.
+ */
+export function withholdWords(snapshot: BoardSnapshot): BoardSnapshot {
+  const sessions = dict<BoardSession>()
+  for (const [id, s] of Object.entries(snapshot.sessions)) sessions[id] = { ...s, lastPrompt: '' }
+  const leases = dict<ScopeLease>()
+  for (const [id, lease] of Object.entries(snapshot.leases)) {
+    // A lease taken with a task carries the task's title, which the board shows anyway.
+    const title = lease.taskId ? snapshot.tasks[lease.taskId]?.title : undefined
+    leases[id] = lease.intent === title ? lease : { ...lease, intent: '' }
+  }
+  return {
+    ...snapshot,
+    sessions,
+    leases,
+    denials: snapshot.denials.map((d) => ({ ...d, deniedIntent: '', holderIntent: '' })),
+    prompts: snapshot.prompts.map(({ resume, ...p }) => {
+      if (!resume) return { ...p, text: '' }
+      const { detail: _detail, ...state } = resume
+      return { ...p, text: '', resume: state }
+    }),
+    activity: snapshot.activity.map((e) => ({ ...e, text: e.text.replace(QUOTED_PROMPT, '$1.') })),
+    notices: snapshot.notices.map((n) => ({
+      ...n,
+      message: n.toSessionId === 'dashboard' ? n.message.replace(QUOTED_INTENTS, '$1') : '',
+    })),
+  }
+}
+
 export type BoardActionBody = {
   kind: 'resync' | 'revert' | 'note'
   sessionId?: string
@@ -114,8 +160,9 @@ export type BoardDeps = {
    * Constant-time operator-token check (operators.ts): the operator's name for a valid
    * token, null otherwise. Revert moved from the board key to the control tier
    * (MULTIPLAYER §5) — it rewrites the live branch, and the board key is readable off a
-   * projector. Optional so the board routes stand alone until index.ts wires the
-   * operator registry in; while absent, revert keeps its original view-tier behavior.
+   * projector. The stream asks it too, on every frame, for whether this connection gets
+   * the words people typed (withholdWords). Optional so the board routes stand alone;
+   * while absent, revert keeps its original view-tier behavior and no stream gets them.
    */
   verifyOperator?: (opToken: string) => string | null
   actions: {
@@ -225,7 +272,8 @@ export function createBoardRoutes(deps: BoardDeps): {
     res.end(body)
   }
 
-  const handleStream = (res: ServerResponse): void => {
+  const handleStream = (req: IncomingMessage, res: ServerResponse, url: URL): void => {
+    const opToken = operatorTokenFrom(url, req.headers)
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -233,10 +281,20 @@ export function createBoardRoutes(deps: BoardDeps): {
       'x-accel-buffering': 'no',
     })
     let lastSentAt = 0
+    // A reader that stops reading (a sleeping laptop, a stalled proxy) would otherwise have
+    // every later frame held for it in this process. It keeps the one it is on, and gets
+    // the newest once it has taken that.
+    let behind = false
     const send = (): void => {
       if (res.writableEnded || res.destroyed) return
+      behind = res.writableNeedDrain
+      if (behind) return
       lastSentAt = Date.now()
-      const frame: SnapshotFrame = { at: Date.now(), snapshot: sanitizeForBoard(deps.store.state) }
+      const snapshot = sanitizeForBoard(deps.store.state)
+      // Asked per frame, not per connection: a revoked token stops working at once, and a
+      // board tab can stay open for days.
+      const control = opToken !== undefined && deps.verifyOperator?.(opToken) != null
+      const frame: SnapshotFrame = { at: Date.now(), snapshot: control ? snapshot : withholdWords(snapshot) }
       res.write(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`)
     }
     send()
@@ -263,8 +321,11 @@ export function createBoardRoutes(deps: BoardDeps): {
         send()
       }, wait)
     })
+    res.on('drain', () => {
+      if (behind) send()
+    })
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded && !res.destroyed) res.write(`: hb\n\n`)
+      if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) res.write(`: hb\n\n`)
     }, HEARTBEAT_MS)
 
     let cleaned = false
@@ -375,7 +436,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
-        handleStream(res)
+        handleStream(req, res, url)
         return true
       }
 

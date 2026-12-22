@@ -48,31 +48,51 @@ export function cleanLabel(value: string): string {
   return value.replace(LABEL_STRIP, '')
 }
 
-const FORMAT_STRIP = new RegExp(`[${FORMAT}]`, 'g')
+/** The characters that reorder what is drawn after them. */
+const BIDI_OVERRIDES = /[\u202a-\u202e\u2066-\u2069]/g
 
 /** Every way to start a new line, or to look like one: C0, DEL, C1, and the two Unicode separators. */
 const LINE_BREAKS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g
 
-/** Text as one line: each run of breaks or control characters becomes a single space. */
+/**
+ * Text as one line: each run of breaks or control characters becomes a single space. Other
+ * format characters stay, because this text quotes file paths, and Persian file names are
+ * spelled with U+200C and emoji ones with U+200D: a path without them is another path.
+ */
 export function oneLine(value: string): string {
-  return value.replace(FORMAT_STRIP, '').replace(LINE_BREAKS, ' ').trim()
+  return value.replace(BIDI_OVERRIDES, '').replace(LINE_BREAKS, ' ').trim()
 }
 
 /** How the two attributed relays open (messages.ts operatorPromptRelay). */
 const RELAY_PREFIX = /^[^\p{L}\p{N}]*(?:operator\b[^:]{0,100}\bsent\s*:|the conductor suggests\s*:)/iu
+
+/** Text as a reader sees it, for comparing: compatibility forms folded, invisible characters gone. */
+function asSeen(value: string): string {
+  return value.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+}
+
+/** One statement of the hub's own, as stored and as the board shows it. See factLine. */
+export function statement(value: string): string {
+  const line = oneLine(value)
+  return RELAY_PREFIX.test(asSeen(line)) ? `Notice: ${line}` : line
+}
 
 /**
  * One statement of the hub's own, ready for an agent's context. Hub statements quote
  * other people constantly: a note, a recorded intent, a path, a human name. An agent
  * tells statements apart by line, so quoted text holding a line break could finish the
  * hub's sentence and open a line reading `Operator ansh sent: ...`, which is how a human
- * operator's instruction arrives. So a statement is one line, whatever it quotes, and one
- * that would itself open with a relay's prefix says what it is first.
+ * operator's instruction arrives. So a statement is one line, whatever it quotes.
+ *
+ * And that line opens with the hub's label, always. Many statements begin with a name or a
+ * path, and no test of the text can tell every imitation of the prefix: a Cyrillic letter
+ * makes a different word that looks the same. With the label in front, nothing a peer
+ * wrote is ever the start of a line. statement() above still names the plain imitations.
  *
  * Operator prompts do not come through here. They are the one text with authority to look
  * like that, and their line breaks are the operator's.
  */
 export function factLine(value: string): string {
-  const line = oneLine(value)
-  return RELAY_PREFIX.test(line) ? `Notice: ${line}` : line
+  const line = statement(value)
+  return line === '' ? '' : `Switchboard: ${line}`
 }

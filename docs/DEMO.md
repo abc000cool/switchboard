@@ -118,10 +118,9 @@ The hub's log, whose path the demo prints, says which model it found. Other prov
 npx switchboard-hub demo --stop
 ```
 
-If you used `--dir`, pass it again. This stops the hub and keeps the files, so you can look around.
-Each clone may still have a small background process that waits for prompts from the board. Delete
-the folder, and they stop by themselves within a few seconds. Starting the demo again gives you a
-clean one.
+If you used `--dir`, pass it again. This stops the hub and the small background
+process that each clone may have running, and keeps the files, so you can look around. Starting the
+demo again gives you a clean one.
 
 ## With two machines
 

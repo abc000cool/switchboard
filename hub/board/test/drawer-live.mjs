@@ -102,10 +102,17 @@ fs.writeFileSync(
 sh(seed, 'git', ['add', '-A'])
 sh(seed, 'git', ['commit', '-qm', 'seed'])
 sh(seed, 'git', ['push', '-q', 'origin', 'main'])
+const baseSha = sh(seed, 'git', ['rev-parse', 'HEAD']).trim()
 
 const dataDir = path.join(ws, 'data')
+// No model: a developer's own hub/.env would otherwise have the seeded overlap judged by a
+// real provider, at a cost, and differently each time.
+const env = { ...process.env, SWITCHBOARD_ENV_FILE: path.join(ws, 'no-model.env') }
+for (const name of ['ANTHROPIC_API_KEY', 'SWITCHBOARD_OPENAI_API_KEY', 'HQ_API_KEY', 'NVIDIA_API_KEY']) delete env[name]
+// Strict leases: the refusals the panel has to show exist in no other mode without a conflict.
 const tsx = path.join(HUB_ROOT, 'node_modules', '.bin', 'tsx')
-const hub = spawn(tsx, [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir], {
+const hub = spawn(tsx, [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir, '--leases', 'strict'], {
+  env,
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 let log = ''
@@ -171,14 +178,14 @@ for (const p of [MAYA, DEV]) {
       humanName: p.human,
       cwd: path.join(ws, p.id),
       workBranch: `switchboard/${p.id.slice(5, 13)}`,
-      baseSha: 'seed0000',
+      baseSha,
       agentKind: 'claude-code',
     },
     p.token,
   )
 }
-await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] })
-await post('/v1/tasks', { title: 'Optimistic cart updates', area: 'frontend', suggestedPaths: ['src/ui/CartWidget.tsx'], dependsOn: ['T-01'] })
+await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] }, MAYA.token)
+await post('/v1/tasks', { title: 'Optimistic cart updates', area: 'frontend', suggestedPaths: ['src/ui/CartWidget.tsx'], dependsOn: ['T-01'] }, MAYA.token)
 await post('/v1/hooks/user-prompt-submit', { session_id: MAYA.id, prompt: 'Add a variantId field to the cart API payload' }, MAYA.token)
 await post('/v1/hooks/user-prompt-submit', { session_id: DEV.id, prompt: 'Make the cart count update instantly' }, DEV.token)
 
@@ -396,6 +403,26 @@ const count = (page, sel) => page.locator(sel).count()
   check('the view tier drawer carries no session controls', (await count(page, '.card-actions button')) === 0)
   check('the view tier states why the rest is absent', /view-only/.test(gate) && /operator token/.test(gate), gate.slice(0, 90))
   check('the view tier still shows the session’s facts', facts.includes('T-01') && /commits behind live/.test(facts))
+  // The prompt the operator sent above, as a view link may know it: who and when, not what.
+  check(
+    'the view tier lists a board prompt without its text',
+    /ansh · board/.test(gate) && /text shown to operators only/.test(gate) && !gate.includes('hold the cart type'),
+    gate.replace(/\n/g, ' · ').slice(-140),
+  )
+  const page1 = await page.evaluate(() => document.body.innerText)
+  check('…and what the person asked their agent is nowhere on the page', !page1.includes('Add a variantId field to the cart API payload'))
+  const wire = await fetch(`${BASE}/v1/board/stream?k=${boardKey}`).then(async (res) => {
+    const reader = res.body.getReader()
+    let frame = ''
+    while (!frame.includes('\n\n')) frame += Buffer.from((await reader.read()).value).toString('utf8')
+    await reader.cancel()
+    return frame
+  })
+  check(
+    '…nor is either on the wire a view link reads',
+    wire.includes('"operator":"ansh"') && !wire.includes('hold the cart type') && !wire.includes('variantId field to the cart'),
+  )
+  await page.screenshot({ path: path.join(ws, 'drawer-view.png') })
   // The op token is not on any wire this page uses.
   check('no request from the view tier carries an op token', page.errors.length === 0, page.errors.slice(0, 3).join(' | '))
   await page.close()

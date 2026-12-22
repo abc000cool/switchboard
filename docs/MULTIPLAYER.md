@@ -19,8 +19,9 @@ someone else's laptop must not be readable off a wall, so it needs its own crede
 Operator tokens are created on the hub machine, one per person, and every action is recorded
 under that name. [AUTH.md](AUTH.md) explains how to create and revoke them.
 
-The view tier does see the text of prompts that operators have sent, because the board
-snapshot includes the prompt queue.
+The view tier sees that a prompt was sent, by whom and what became of it, but not its text.
+It does not see what people asked their agents either. The hub removes both before the
+snapshot leaves it.
 
 ## 2. Reading the conversation
 
@@ -173,7 +174,9 @@ make this tool impossible to trust.
   says whether an ended session could be started again right now.
 - **Stream:** one `event: turn` per turn, with `?after=<seq>` to continue from a point. A
   comment line every 15 seconds keeps the connection open.
-- **Prompts** are not in either response. They are in the board snapshot, under `prompts`.
+- **Prompts** are not in either response. They are in the board snapshot, under `prompts`. The
+  text is empty unless the stream was opened with a valid operator token, which is checked
+  again for every snapshot. `GET /v1/board/stream` takes `?op=<token>` for this.
 
 ## 7. Steering a session that has ended: `switchboard serve`
 
@@ -288,11 +291,12 @@ type ResumeJob = {
    the daemon dies during the run, the prompt stays delivered with no outcome. Offering it again
    would be worse, because nobody can tell whether the agent already did the work. A report is
    accepted only from the clone that owns the session, and a final outcome is never overwritten.
-6. **Two checkouts with one token: not built on the hub.** A copied folder carries the clone
-   token with it, so two daemons can poll as one clone. The design is that the hub returns its
-   record of the current daemon as `resumer`, and a daemon that is not the one named stops. The
-   daemon does its part. The hub does not send the field yet, so with a copied clone either
-   daemon may receive a job. Run `switchboard join --force` in the copy to give it its own token.
+6. **Two checkouts with one token.** A copied folder carries the clone token with it, so two
+   daemons can poll as one clone. The first one keeps the clone while it is polling, and only it
+   gets work and cancels. Every reply names it as `resumer`, and a daemon that reads another
+   process there stops. A new process in the same checkout is a restart, and takes over at once.
+   Otherwise the next daemon gets the clone after 15 seconds of silence. Run
+   `switchboard join --force` in the copy to give it its own token.
 
 ### What is still unsupported
 

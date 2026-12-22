@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -20,7 +20,7 @@ import {
   UP_STATE_FILE,
   upReport,
 } from '../src/up.ts'
-import { demoLeases, demoSteps } from '../src/demo.ts'
+import { demoLeases, demoSteps, stopDemo } from '../src/demo.ts'
 
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'sb-up-'))
 const git = (cwd: string, ...args: string[]): void => {
@@ -207,4 +207,71 @@ test('the demo promises a refusal only from the mode that gives one', () => {
   const strict = demoSteps({ ...args, leases: 'strict' })
   assert.match(strict, /edit is refused/)
   assert.doesNotMatch(strict, /go through/)
+})
+
+/** A process that only waits, started with the arguments given: what a pidfile may name. */
+const waiting = (...args: string[]) => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { stdio: 'ignore' })
+  const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+  return { pid: child.pid as number, ended, kill: () => child.kill('SIGKILL') }
+}
+
+test("stopping the demo stops its hub and its clones' resumers, and no process it did not start", async () => {
+  const dir = tmp()
+  const elsewhere = tmp()
+  const servePid = (clone: string, pid: number): void => {
+    fs.mkdirSync(path.join(clone, '.switchboard'), { recursive: true })
+    fs.writeFileSync(path.join(clone, '.switchboard', 'serve.pid'), `${pid}\n`)
+  }
+  const hub = waiting('switchboard-hub', 'start', '--data-dir', path.join(dir, 'hub-data'))
+  const maya = waiting(path.join(dir, 'maya', '.switchboard', 'hook.mjs'), 'serve')
+  const other = waiting(path.join(elsewhere, '.switchboard', 'hook.mjs'), 'serve')
+  // A pid the system has handed to somebody else since the demo's process ended.
+  const reused = waiting('unrelated')
+  try {
+    servePid(path.join(dir, 'maya'), maya.pid)
+    servePid(path.join(dir, 'dev'), reused.pid)
+    servePid(elsewhere, other.pid)
+    fs.writeFileSync(path.join(dir, '.demo-state.json'), JSON.stringify({ hubPid: hub.pid }))
+    assert.deepEqual(await stopDemo(dir), { hub: hub.pid, resumers: [maya.pid] })
+    await Promise.all([hub.ended, maya.ended])
+    assert.ok(pidAlive(other.pid), "another checkout's resumer was stopped")
+    assert.ok(pidAlive(reused.pid), 'a process that is not a resumer was stopped')
+    assert.deepEqual(await stopDemo(dir), { hub: null, resumers: [] })
+
+    fs.writeFileSync(path.join(dir, '.demo-state.json'), JSON.stringify({ hubPid: reused.pid }))
+    assert.deepEqual(await stopDemo(dir), { hub: null, resumers: [] })
+    assert.ok(pidAlive(reused.pid))
+  } finally {
+    for (const p of [hub, maya, other, reused]) p.kill()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(elsewhere, { recursive: true, force: true })
+  }
+})
+
+test('a demo whose clones cannot enrol fails, says so, and leaves no hub running', { timeout: 60_000 }, () => {
+  const root = tmp()
+  const cli = path.join(root, 'cli.mjs')
+  fs.writeFileSync(
+    cli,
+    "import fs from 'node:fs'\nif (process.argv[2] === 'join') { console.log('enrolment refused: test'); process.exit(1) }\nfs.writeFileSync('installed', '')\n",
+  )
+  const dir = path.join(root, 'demo')
+  const port = 20_000 + Math.floor(Math.random() * 20_000)
+  const r = spawnSync(
+    process.execPath,
+    // By its own address: the demo runs its commands again from other folders.
+    ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../src/index.ts'), 'demo', '--dir', dir, '--port', String(port)],
+    {
+      encoding: 'utf8',
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, SWITCHBOARD_AGENT_CLI: cli, SWITCHBOARD_ENV_FILE: '/dev/null' },
+    },
+  )
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  assert.doesNotMatch(r.stdout, /DEMO READY/)
+  assert.match(r.stderr, /maya could not enrol: enrolment refused: test/)
+  assert.match(r.stderr, /The demo is not running/)
+  assert.equal(spawnSync('pgrep', ['-f', dir]).status, 1, 'a process of the failed demo is still running')
+  fs.rmSync(root, { recursive: true, force: true })
 })

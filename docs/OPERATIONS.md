@@ -104,7 +104,7 @@ Otherwise it prints, in this order:
 7. The conductor, webhook and replay, when they differ from the default.
 8. How many clones are enrolled, and the command that prints the join key.
 9. Which operators exist, or the command that adds one.
-10. Which model provider it found, or that it found none.
+10. Which model provider it found, or that it found none and why.
 
 The join key itself is not printed. Get it with:
 
@@ -120,8 +120,9 @@ npx switchboard-hub join-key
 | `operator add <name>` | Creates an operator token and prints it once. Names use letters, digits, dots, dashes and underscores, up to 40 characters. |
 | `operator list` / `operator revoke <name>` | Lists operators, or stops a token working at once. |
 | `report [--since 24h\|7d\|<ISO date>] [--json]` | A summary of what the room did. See [The digest](#the-digest-report-and-the-webhook). |
-| `demo [--clones 2] [--dir <dir>] [--port 7420] [--host <addr>] [--leases advisory\|strict] [--stop]` | A sample room. See [DEMO.md](DEMO.md). |
+| `demo [--clones 2] [--dir <dir>] [--port 7420] [--host <addr>] [--leases advisory\|strict] [--stop]` | A sample room. See [DEMO.md](DEMO.md). `--stop` stops its hub and the background processes of its clones. |
 
+Add `--help` to any command to list its options. Nothing else happens.
 `join-key`, `operator` and `report` need to know which hub you mean. Pass `--repo` with the same
 value the hub was started with, or `--data-dir`. With neither, `join-key` and `operator` look in
 `~/.switchboard-hub` and refuse if they find more than one hub, rather than print the wrong team's
@@ -179,6 +180,20 @@ The variables for a model are under [Model provider](#model-provider-slow-path-o
 Deleting the folder is a full reset. Every clone then has to join again. Back up the folder to
 keep the history.
 
+### What the build gate can see
+
+The gate runs your commands on code that agents wrote, as the user who runs the hub. It gets the
+hub's environment (`PATH`, `HOME`, `CI` and so on) without these:
+
+- everything that starts with `SWITCHBOARD_`, `ANTHROPIC_`, `OPENAI_`, `AZURE_OPENAI_` or `HQ_`
+- `CLAUDE_CODE_OAUTH_TOKEN`, and names such as `NVIDIA_API_KEY` that start with `NVIDIA_` and
+  contain `KEY`, `TOKEN` or `SECRET`
+
+If your build needs one of them, set it inside the command: `--test "OPENAI_API_KEY=... npm test"`.
+Other secrets in the environment, such as `NPM_TOKEN`, are passed on, because builds use them. Start
+the hub without the ones your build does not need. This is not a sandbox: see
+[AUTH.md](AUTH.md#what-is-not-protected).
+
 ### No build gate
 
 With neither `--build` nor `--test`, merges still land, because a repo with no build command is a
@@ -216,10 +231,12 @@ would have merged cleanly, and refusing them cost about four times the time and 
 Files changed by a shell command are recorded after the fact, not checked before. They count as
 overlaps like any other.
 
-**Only Claude Code's edit tools are checked today.** The hub knows them by name (`EDIT_TOOLS` in
-`hub/src/http/hooks.ts`). Edits by the edit tools of Codex (`apply_patch`), Cursor, Gemini CLI and OpenCode
-are allowed without a check and take no lease, in both modes. Their shell commands are recorded as
-above, and their work goes through the same merge and gate. [HARNESSES.md](HARNESSES.md) shows the fix.
+**Which agents' edits are checked first.** Claude Code's, Codex's, Gemini CLI's and OpenCode's. A
+patch that touches several files is refused as a whole if one of them is. Repos set up for Codex,
+Gemini CLI or OpenCode with an older version need `switchboard init --for <agent>` once more.
+**Cursor's edits are not checked:** our adapter only connects to its shell and after-edit hooks. Its
+work still goes through the same merge and gate. [HARNESSES.md](HARNESSES.md) shows how the
+translation works.
 
 The mode is printed at startup and is `leases` in `/healthz`.
 
@@ -298,12 +315,15 @@ The first provider with a key wins:
 | `ANTHROPIC_API_KEY` | none | Use Anthropic |
 | `SWITCHBOARD_MODEL` | `claude-sonnet-5` | Main Anthropic model |
 | `SWITCHBOARD_MODEL_SMALL` | `claude-haiku-4-5-20251001` | Anthropic model for small jobs |
-| `SWITCHBOARD_OPENAI_API_KEY` | none | Use any OpenAI-compatible service, when there is no Anthropic key |
-| `SWITCHBOARD_OPENAI_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Its address |
-| `SWITCHBOARD_OPENAI_MODEL` | `meta/llama-3.3-70b-instruct` | Its model |
+| `SWITCHBOARD_OPENAI_API_KEY` | none | Use OpenAI or a compatible service, when there is no Anthropic key |
+| `SWITCHBOARD_OPENAI_BASE_URL` | `https://api.openai.com/v1` | Its address |
+| `SWITCHBOARD_OPENAI_MODEL` | none, required | Its model. Without it the key is not used, and startup says so |
 | `SWITCHBOARD_MODEL_TIMEOUT_MS` | `20000` | Limit for each call, for either provider |
 
-The older names `HQ_API_KEY`, `NVIDIA_API_KEY`, `HQ_BASE_URL` and `HQ_MODEL` still work.
+The older names `HQ_API_KEY`, `NVIDIA_API_KEY`, `HQ_BASE_URL` and `HQ_MODEL` still work. A key under an
+older name goes to `https://integrate.api.nvidia.com/v1` with `meta/llama-3.3-70b-instruct` unless you
+set another address and model. With `SWITCHBOARD_OPENAI_API_KEY`, `HQ_BASE_URL` and `HQ_MODEL` are
+ignored.
 
 Without a key, or when a call fails or is too slow, each job has a fallback: overlaps get no
 verdict, conflicts between different files are not looked for, stale work is found from contracts
@@ -407,8 +427,12 @@ Then start the agent, and in Claude Code accept the workspace trust dialog.
 A clone does not join by itself. One that never ran `join` is not blocked. Its hooks get a 401 and
 let everything through, it does not appear on the board, and each session says so when it starts.
 
-`join` stores a token but does not change `.switchboard/config.json`. Hooks always use the address
-in that file. If it is wrong, run `switchboard init --hub <right address>` and commit the change.
+`join` does not change `.switchboard/config.json`, because that file is shared. If you pass a
+`--hub` other than the one in it, the address is stored for this clone only, in
+`.switchboard/local.json`, and this clone's hooks use it. The committed MCP files still name the old
+address: Claude Code gets its own entry at the next session start, but the `hub_*` tools in other
+agents stay on the committed hub. A clone that has already joined another hub needs `--force` to
+move. To move the whole repo, run `switchboard init --hub <right address>` and commit the change.
 
 When a session starts, its hook creates the branch `switchboard/<first 8 characters of the session
 id>`, installs the pre-commit guard, starts a small background process that reports the session is
@@ -428,7 +452,7 @@ This file is committed, so a setting here applies to every clone.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `hubUrl` | from `--hub` | The address every hook uses. Not `localhost`, unless you work alone |
+| `hubUrl` | from `--hub` | The address every hook uses, except in a clone that joined another hub. Not `localhost`, unless you work alone |
 | `repoKey` | the repo's name from `origin` | Helps commands find the hub's data folder on the hub machine |
 | `baseBranch` | `main` | The branch work starts from (`--base`) |
 | `liveBranch` | `switchboard/live` | The shared branch. It must match the hub's `--live` |
@@ -625,8 +649,8 @@ operator token, because history contains prompts.
 ## The board
 
 The link is `http://<hub>:7420/board#k=<key>`, and the same key works after a restart. Anyone with the
-link can view. Adding `&op=<token>` lets that person read conversations, send prompts, release, cancel
-and revert.
+link can view, without the text of prompts or what people asked their agents. Adding `&op=<token>`
+lets that person read those and the conversations, send prompts, release, cancel and revert.
 
 Sessions are circles, tasks are squares, contracts are diamonds and files are pills. Lines show claims,
 dependencies and leases. A red dashed line between two sessions marks a conflict or refusal and fades
@@ -640,11 +664,12 @@ session next finishes a turn. If the session has ended, `switchboard serve` in i
 ## Testing
 
 `npm run check` at the repo root runs everything CI runs. [CONTRIBUTING.md](../CONTRIBUTING.md) lists
-the shorter commands. Two suites are not in CI:
+the shorter commands. Three suites are not in CI:
 
 | Command | What it does | Needs |
 | --- | --- | --- |
 | `cd hub && npm run test:drawer` | Opens the board in a real browser against a real hub | Playwright |
+| `cd hub && npm run test:control` | The same for the command palette, sending prompts and the catch-up panel | Playwright |
 | `cd hub && node scripts/e2e-live.mjs` | Two real Claude Code sessions editing the same file | A signed-in `claude`. It uses your account, and takes about 5 minutes |
 
 ```bash
@@ -654,7 +679,7 @@ npm run test:drawer -- --keep     # leave the hub running and print its links
 ```
 
 `SWITCHBOARD_PLAYWRIGHT=<path>` uses a copy of Playwright you already have.
-`SWITCHBOARD_DRAWER_SKIP=1` and `SWITCHBOARD_E2E_SKIP=1` skip the suites and exit 0.
+`SWITCHBOARD_DRAWER_SKIP=1`, `SWITCHBOARD_CONTROL_SKIP=1` and `SWITCHBOARD_E2E_SKIP=1` skip the suites and exit 0.
 
 `hub/test/board.test.ts` covers the rest of the board without a browser. It renders the real
 components in a child process, because the hub's own type check has no browser types on purpose.

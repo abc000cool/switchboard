@@ -913,7 +913,7 @@ test('drain fills by priority within the hard budget, drops whole, logs, and app
   queueNotice(store, notice({ kind: 'semantic_conflict', message: `c ${big}` }), T0 + 3)
   const { context } = drainForSession(store, 'sess-a', T0 + 10)
   assert.ok(context!.length <= PUSH_BUDGET)
-  assert.match(context!, /^b F/) // blocking notice always gets through, first
+  assert.match(context!, /^Switchboard: b F/) // blocking notice always gets through, first
   assert.match(context!, /c F/) // then semantic conflict
   assert.match(context!, /additional notice(s)? pending\. hub_get_notices/)
   assert.doesNotMatch(context!, /p F/) // lowest priority dropped whole
@@ -1020,7 +1020,7 @@ test("the budget pointer and priority order hold within the 'urgent' class", () 
 
   const { context, deliveredIds } = drainForSession(store, 'sess-a', T0 + 10, 'urgent')
   assert.ok(context!.length <= PUSH_BUDGET)
-  assert.match(context!, /^b F/, 'the blocking notice fills first, same order as an all drain')
+  assert.match(context!, /^Switchboard: b F/, 'the blocking notice fills first, same order as an all drain')
   assert.match(context!, /s F/)
   assert.doesNotMatch(context!, /e F/, 'the lowest-priority urgent notice is budget-dropped whole')
   assert.match(context!, /1 additional notice pending\. hub_get_notices/, 'the pointer counts budget skips of this drain, not the waiting info')

@@ -310,13 +310,13 @@ export function peerReconnected(args: { peer: Session }): string {
   return `${args.peer.humanName}'s session on ${args.peer.machine} is active again.`
 }
 
-/**
- * Why a session is registered with no working branch: the one it named is a live session's
- * in another clone, and a release lands the whole branch.
- */
-export function branchHeldElsewhere(args: { branch: string; holder: Session }): string {
-  const { branch, holder } = args
-  return `${branch} is the working branch of ${holder.humanName}'s session on ${holder.machine}, so this session is registered without a working branch: its edits are leased as usual, and a release from it has no branch to land.`
+/** Why a session is registered with no working branch: a release lands the whole branch. */
+export function branchNotTaken(args: { branch: string; owner: Session | null }): string {
+  const { branch, owner } = args
+  const why = owner
+    ? `${branch} belongs to ${owner.humanName}'s session on ${owner.machine}`
+    : `${branch} is a branch the whole room starts from, not a session's working branch`
+  return `${why}, so this session is registered without a working branch: its edits are leased as usual, and a release from it has no branch to land. The branch is looked at again when this session resumes.`
 }
 
 export function agentErrorLine(args: { session: Session; detail: string }): string {
@@ -339,7 +339,7 @@ export function helpWanted(args: { from: Session; text: string }): string {
 }
 
 export function overflowPointer(count: number): string {
-  return `Switchboard: ${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
+  return `${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
 }
 
 /** Overflow tail for the capped SessionStart seed lists (§11): the full board stays one tool call away. */
@@ -481,7 +481,7 @@ export function operatorPromptRecord(args: { operator: string; at: number }): st
   return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)}. Its text is relayed in a hook response, attributed by name.`
 }
 
-// ---- The third delivery path: an ended session's resident resumer (§7) ----
+// ---- The other delivery path: an ended session's resident resumer (§7) ----
 
 /**
  * Why a prompt for an ended session has nowhere to go. It names `switchboard serve` as

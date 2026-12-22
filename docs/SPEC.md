@@ -389,7 +389,7 @@ Tasks carry title, area, `suggestedPaths`, `dependsOn` edges, status (`open / in
 
 With `switchboard profile`, a person pastes freeform text about their role, strengths, ownership and preferences, and one model call parses it into a structured profile. No external integrations.
 
-**Built differently:** a second field was planned for repo-level architecture and conventions. `repoContext` exists in the data model and nothing sets it.
+**Built differently:** a second field was planned for repo-level architecture and conventions. It was never built.
 
 Consumers: the **adjudicator** ("Maya owns the design system, Dev owns the API contracts" helps it judge a collision) and **help-wanted routing** (area owners). Strictly non-critical by design: every profile lookup falls back to a default on any failure, and the acceptance test is that deleting the onboarding code entirely leaves the system fully functional.
 
@@ -501,7 +501,6 @@ type HubState = {
   notices: Notice[]
   syncLog: SyncEvent[]
   profiles: Record<string, TeamMemberProfile>
-  repoContext: string
   activity: { at: number; text: string; sessionId?: string; severity: string }[]
   buildStatus: 'unknown' | 'passing' | 'failing'
   hubHealth: { lastAdjudicationMs: number; degradedSessions: string[] }

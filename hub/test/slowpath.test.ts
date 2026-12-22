@@ -11,8 +11,8 @@ import path from 'node:path'
 import { Store, emptyState } from '../src/state.ts'
 import type { Contract, Notice, NoticeKind, ScopeLease, Session, SyncEvent, Task } from '../src/types.ts'
 import { drainForSession, pendingFor } from '../src/notices.ts'
-import { resolveProvider } from '../src/model/provider.ts'
-import { ask, askJson, extractJson, lastFailure, setProvider, type AskArgs, type AskFn, type AskJsonFn } from '../src/model/ask.ts'
+import { modelBanner, providerLabel, resolveProvider, verifyProvider } from '../src/model/provider.ts'
+import { ask, askJson, extractJson, lastFailure, samplingFor, setProvider, type AskArgs, type AskFn, type AskJsonFn } from '../src/model/ask.ts'
 import { refreshContracts } from '../src/contracts/registry.ts'
 import { createSlowPath, type SlowPathDeps } from '../src/slowpath/queue.ts'
 import { runAdjudication } from '../src/slowpath/adjudicate.ts'
@@ -182,27 +182,57 @@ test('provider resolution follows the locked order with the specced defaults', (
   assert.equal(resolveProvider({ ANTHROPIC_API_KEY: 'a', HQ_API_KEY: 'h' }).kind, 'anthropic')
 })
 
-test('the documented OpenAI-compatible names work, outrank the older ones, and mix with them', () => {
-  const settings = (env: Record<string, string>) => {
-    const p = resolveProvider(env)
-    assert.ok(p.kind === 'openai_compat')
-    return [p.client.apiKey, p.client.baseURL, p.model]
-  }
-  const documented = {
-    SWITCHBOARD_OPENAI_API_KEY: 'new',
-    SWITCHBOARD_OPENAI_BASE_URL: 'https://models.example/v1',
-    SWITCHBOARD_OPENAI_MODEL: 'some-model',
-  }
+/** What an OpenAI-compatible provider would send, and where. */
+const compatOf = (env: Record<string, string>) => {
+  const p = resolveProvider(env)
+  assert.ok(p.kind === 'openai_compat', p.kind)
+  return [p.client.apiKey, p.client.baseURL, p.model]
+}
+
+test('the documented OpenAI-compatible names outrank the older ones, and each keeps its own defaults', () => {
+  const documented = { SWITCHBOARD_OPENAI_API_KEY: 'new', SWITCHBOARD_OPENAI_MODEL: 'some-model' }
+  const elsewhere = { ...documented, SWITCHBOARD_OPENAI_BASE_URL: 'https://models.example/v1' }
   const older = { HQ_API_KEY: 'old', HQ_BASE_URL: 'https://old.example/v1', HQ_MODEL: 'old-model', NVIDIA_API_KEY: 'nv' }
-  assert.deepEqual(settings(documented), ['new', 'https://models.example/v1', 'some-model'])
-  assert.deepEqual(settings(older), ['old', 'https://old.example/v1', 'old-model'])
-  assert.deepEqual(settings({ ...older, ...documented }), ['new', 'https://models.example/v1', 'some-model'])
-  assert.deepEqual(settings({ NVIDIA_API_KEY: 'nv', SWITCHBOARD_OPENAI_API_KEY: '' }), [
+  assert.deepEqual(compatOf(documented), ['new', 'https://api.openai.com/v1', 'some-model'])
+  assert.deepEqual(compatOf(elsewhere), ['new', 'https://models.example/v1', 'some-model'])
+  assert.deepEqual(compatOf(older), ['old', 'https://old.example/v1', 'old-model'])
+  assert.deepEqual(compatOf({ ...older, ...elsewhere }), ['new', 'https://models.example/v1', 'some-model'])
+  // An address left over from the older names is not where the new key was meant to go.
+  assert.deepEqual(compatOf({ ...older, ...documented }), ['new', 'https://api.openai.com/v1', 'some-model'])
+  assert.deepEqual(compatOf({ NVIDIA_API_KEY: 'nv', SWITCHBOARD_OPENAI_API_KEY: '' }), [
     'nv',
     'https://integrate.api.nvidia.com/v1',
     'meta/llama-3.3-70b-instruct',
   ])
   assert.equal(resolveProvider({ ...documented, ANTHROPIC_API_KEY: 'a' }).kind, 'anthropic')
+})
+
+test('a documented key with no model is no provider, says why, and is sent nowhere', async () => {
+  const env = { SWITCHBOARD_OPENAI_API_KEY: 'new', HQ_MODEL: 'old-model', NVIDIA_API_KEY: 'nv' }
+  const p = resolveProvider(env)
+  assert.equal(p.kind, 'none')
+  assert.match(p.kind === 'none' ? (p.reason ?? '') : '', /SWITCHBOARD_OPENAI_MODEL/)
+  assert.equal(providerLabel(env), 'none')
+  assert.match(modelBanner(env, null), /^model: none: SWITCHBOARD_OPENAI_API_KEY is set but SWITCHBOARD_OPENAI_MODEL is not/)
+  assert.doesNotMatch(modelBanner({}, null), /SWITCHBOARD_OPENAI/)
+  assert.match(modelBanner({ ANTHROPIC_API_KEY: 'k' }, '/x/.env'), /^model: Anthropic .*\(key from \/x\/\.env\)$/)
+  const real = globalThis.fetch
+  let asked = 0
+  globalThis.fetch = (async () => {
+    asked += 1
+    return new Response('{}')
+  }) as typeof fetch
+  try {
+    assert.equal(await verifyProvider(env), null)
+    assert.equal(asked, 0)
+  } finally {
+    globalThis.fetch = real
+  }
+})
+
+test("OpenAI's own endpoint is asked in the parameters its current models accept", () => {
+  assert.deepEqual(samplingFor('https://api.openai.com/v1', 700), { max_completion_tokens: 700 })
+  assert.deepEqual(samplingFor('https://models.example/v1', 700), { temperature: 0.2, top_p: 0.7, max_tokens: 700 })
 })
 
 test('ask/askJson degrade to null with provider none and record no_model', async () => {

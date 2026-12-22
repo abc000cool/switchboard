@@ -14,13 +14,16 @@ the damage each can do is different, and none can stand in for another.
 | Credential | Held by | What it allows |
 | --- | --- | --- |
 | **Board key**, `#k=` in the board link | anyone you show the board to | Read the board. Ask a session to resync, and post a note |
-| **Operator token**, `&op=` | one named person | Everything above. Also: read conversations, send prompts, force-release, cancel, revert, replay, pause the conductor, list and revoke clones |
+| **Operator token**, `&op=` | one named person | Everything above. Also: read conversations and prompts, send prompts, force-release, cancel, revert, replay, pause the conductor, list and revoke clones |
 | **Clone token** | one checkout on one machine | Act as that checkout: register sessions, take leases, report edits, create tasks, use the `hub_*` tools |
 | **Join key** | everyone you invite | Trade it for a clone token. Nothing else |
 
 **The board key** is made to be shown to a room, so nothing behind it can control an
-agent. One thing is easy to miss: the board includes the text of prompts that operators
-have sent. Conversations are not included.
+agent, and nothing people said to one is shown. The hub leaves out the text of prompts sent
+from the board, what each person asked their agent, and conversations. The board still
+shows that a prompt was sent, by whom, and what became of it. Task titles, file names, notes
+and contracts are shown to everyone. So is a model's one-sentence reason for calling two
+edits incompatible, which can paraphrase what was asked.
 
 **An operator token** belongs to one person, so each action can be recorded under a name.
 Only someone on the hub machine can create one:
@@ -51,6 +54,8 @@ switchboard join --hub <url> --key <join-key>        # in each clone
 The hub stores operator tokens and clone tokens only as sha256 hashes. They are never in
 `HubState`, the event log or a board snapshot. The board key, the join key and the key
 that signs session keys are plain files with mode 0600 in the hub's data directory.
+The hub makes that directory readable by its own user only. If the directory already exists,
+its mode is left as it is.
 Anyone who can read that directory controls the hub.
 
 ## Why the hook routes need a credential
@@ -172,6 +177,22 @@ strangers. Start it with `--no-legacy-upgrade`, or set
   resident resumer therefore checks everything it receives before running it
   ([MULTIPLAYER.md](MULTIPLAYER.md) §7).
 - **Everyone who has joined is trusted to a degree.** An enrolled clone can take leases,
-  create tasks and land its own branch.
+  create tasks and land its own branch. It can also read what other people asked their
+  agents, because agents need that to work around each other.
+- **A branch with a name of your own is shared, as it is in git.** Several people can work on
+  `feature/checkout` at once. When one of them finishes a task, or leaves with pushed work
+  that never landed, the hub lands **everything pushed to that branch**, including work the
+  others have not finished.
+- **A `switchboard/...` branch belongs to one clone, for a while.** The hub refuses it to other
+  clones as long as it remembers a session of the owner on it, which is up to 30 minutes after
+  that session ended, or longer while the hub is merging it. After that, another clone
+  can register on the branch and land what is on it, and the owner is then the one refused
+  until that clone's session is forgotten. A refused session still works and takes leases, but
+  has no branch to land. It is told so, and the hub looks again when it resumes.
+- **The build gate runs project code as the hub's user.** `--build` and `--test` run whatever
+  the merged branch contains. The hub removes its own settings and model keys from their
+  environment ([OPERATIONS.md](OPERATIONS.md#what-the-build-gate-can-see)), but this is not a
+  sandbox: that code can read any file the hub's user can, including the hub's data folder.
+  Run the hub as a separate user, or in a container, if that matters to you.
 - **There are no user accounts.** [SAAS_UPGRADE.md](SAAS_UPGRADE.md) §3 describes what they
   would take.

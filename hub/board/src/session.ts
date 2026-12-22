@@ -116,7 +116,7 @@ export function promptsFor(prompts: readonly OperatorPrompt[], sessionId: string
 
 /** What the panel states beside a prompt row: queue position or the delivery that happened. */
 export function promptStatusText(p: OperatorPrompt): string {
-  if (!p.delivered) return 'pending — delivers at the next hook'
+  if (!p.delivered) return 'pending: delivered when the agent finishes its turn'
   if (p.deliveredVia === 'stop_block') return 'delivered at a turn boundary'
   if (p.deliveredVia !== 'resume') return 'delivered as context'
   // Delivered via the resident resumer (§7). It is marked delivered at HAND-OFF, so
@@ -360,7 +360,7 @@ export function controlGate(tier: OperatorTier): string | null {
     case 'invalid':
       return 'The operator token in this link is not one this hub recognises. On the hub machine, switchboard-hub operator list names the valid operators and operator add <name> mints a new token.'
     case 'view':
-      return 'This link is view-only: it carries the board key and no operator token. The conversation, the prompt composer and the session controls unlock with one — switchboard-hub operator add <name> on the hub machine prints it, and it rides the URL hash as &op=<token>.'
+      return 'This link is view-only: it carries the board key and no operator token. The conversation, what the agent was asked, the prompt composer and the session controls need one. switchboard-hub operator add <name> on the hub machine prints it, and it goes on the end of the link as &op=<token>.'
   }
 }
 

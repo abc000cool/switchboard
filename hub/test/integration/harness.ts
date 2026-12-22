@@ -526,6 +526,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
   const board = createBoardRoutes({
     store,
     boardKey: BOARD_KEY,
+    verifyOperator: (t) => (t === OPERATOR_TOKEN ? OPERATOR_NAME : null),
     actions: {
       resync: async (sessionId: string) => {
         const at = now()

@@ -17,7 +17,7 @@ import { createElement as h } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import { SessionDrawer, TurnRow } from '../src/components/drawer.tsx'
-import { sanitizeForBoard } from '../../src/http/board.ts'
+import { sanitizeForBoard, withholdWords } from '../../src/http/board.ts'
 import { emptyState } from '../../src/state.ts'
 
 // useLayoutEffect on the server is a known no-op React warns about once per component.
@@ -121,7 +121,8 @@ const resumed = (resume) => [
 const drawer = (tier, extra = {}, sessionId = 's-maya') =>
   renderToStaticMarkup(
     h(SessionDrawer, {
-      snapshot: snapshot(extra),
+      // What the hub would send this link: only an operator's stream carries the words.
+      snapshot: tier.kind === 'control' ? snapshot(extra) : withholdWords(snapshot(extra)),
       sessionId,
       clockOffset: CLOCK_OFFSET,
       tier,

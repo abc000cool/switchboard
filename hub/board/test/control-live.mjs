@@ -1,8 +1,8 @@
 // The board as a CONTROL surface, driven in a real browser against a real hub: the
 // command palette, the optimistic prompt row, and the catch-up panel.
 //
-//   cd hub && node_modules/.bin/tsx board/test/control-live.mjs      # needs playwright + chromium
-//   SWITCHBOARD_CONTROL_SKIP=1 node_modules/.bin/tsx board/test/control-live.mjs   # states the skip, exits 0
+//   cd hub && npm run test:control            # needs playwright + chromium
+//   SWITCHBOARD_CONTROL_SKIP=1 npm run test:control   # states the skip, exits 0
 //
 // NOT part of `npm test` and NOT run in CI, for the same reason board/test/drawer-live.mjs
 // is not: it needs a browser engine CI does not carry. What only a browser can answer is
@@ -91,13 +91,19 @@ fs.writeFileSync(path.join(seed, 'src', 'ui', 'CartWidget.tsx'), 'export functio
 sh(seed, 'git', ['add', '-A'])
 sh(seed, 'git', ['commit', '-qm', 'seed'])
 sh(seed, 'git', ['push', '-q', 'origin', 'main'])
+const baseSha = sh(seed, 'git', ['rev-parse', 'HEAD']).trim()
 
 const dataDir = path.join(ws, 'data')
+// No model: a developer's own hub/.env would otherwise have the seeded overlap judged by a
+// real provider, at a cost, and differently each time.
+const env = { ...process.env, SWITCHBOARD_ENV_FILE: path.join(ws, 'no-model.env') }
+for (const name of ['ANTHROPIC_API_KEY', 'SWITCHBOARD_OPENAI_API_KEY', 'HQ_API_KEY', 'NVIDIA_API_KEY']) delete env[name]
+// Strict leases: the catch-up has a refusal to count, which the default mode would not give it.
 const tsx = path.join(HUB_ROOT, 'node_modules', '.bin', 'tsx')
 const hub = spawn(
   tsx,
-  [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir],
-  { stdio: ['ignore', 'pipe', 'pipe'] },
+  [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir, '--leases', 'strict'],
+  { env, stdio: ['ignore', 'pipe', 'pipe'] },
 )
 let log = ''
 hub.stdout.on('data', (c) => (log += c))
@@ -160,19 +166,19 @@ for (const p of [MAYA, DEV]) {
       humanName: p.human,
       cwd: path.join(ws, p.id),
       workBranch: `switchboard/${p.id.slice(5, 13)}`,
-      baseSha: 'seed0000',
+      baseSha,
       agentKind: 'claude-code',
     },
     p.token,
   )
 }
-await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] })
+await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] }, MAYA.token)
 await post('/v1/tasks', {
   title: 'Optimistic cart updates',
   area: 'frontend',
   suggestedPaths: ['src/ui/CartWidget.tsx'],
   dependsOn: ['T-01'],
-})
+}, MAYA.token)
 
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
 const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
