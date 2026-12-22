@@ -117,7 +117,9 @@ async function bootServer(provider: ReplayProvider | null): Promise<{ baseUrl: s
 
 // ---- the rebuild itself ----
 
-test('slice(at) rebuilds the room as of at — t1 lacks what happened at t2 — with bounds riding along', { skip: !sqliteAvailable }, async () => {
+test('slice(at) rebuilds the room as of at — t1 lacks what happened at t2 — with bounds riding along', {
+  skip: !sqliteAvailable,
+}, async () => {
   const { storage, store, provider } = await seeded()
   const revBefore = store.state.rev
   try {
@@ -154,7 +156,9 @@ test('slice(at) rebuilds the room as of at — t1 lacks what happened at t2 — 
   }
 })
 
-test('a slice is sanitized exactly like the live stream: no remote, no tokens, no caches', { skip: !sqliteAvailable }, async () => {
+test('a slice is sanitized exactly like the live stream: no remote, no tokens, no caches', {
+  skip: !sqliteAvailable,
+}, async () => {
   const { storage, provider } = await seeded()
   try {
     const slice = await provider.slice(T2)
@@ -171,7 +175,9 @@ test('a slice is sanitized exactly like the live stream: no remote, no tokens, n
   }
 })
 
-test('an empty event log has no history: slice answers null for bounds and instants alike', { skip: !sqliteAvailable }, async () => {
+test('an empty event log has no history: slice answers null for bounds and instants alike', {
+  skip: !sqliteAvailable,
+}, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-replay-empty-'))
   const storage = await openStorage({
     dbPath: path.join(dir, 'hub.db'),
@@ -190,7 +196,9 @@ test('an empty event log has no history: slice answers null for bounds and insta
 
 // ---- the route arm: control tier, exactly like the other control reads ----
 
-test('GET /v1/board/replay demands the operator token; the view key is not enough', { skip: !sqliteAvailable }, async () => {
+test('GET /v1/board/replay demands the operator token; the view key is not enough', {
+  skip: !sqliteAvailable,
+}, async () => {
   const { storage, provider } = await seeded()
   const hub = await bootServer(provider)
   try {

@@ -53,8 +53,7 @@ const NON_INTERACTIVE_GIT_ENV = {
 export const NO_CHANGES = 'no_changes'
 
 export type CommitResult =
-  | { ok: true; sha: string; files: string[] }
-  | { ok: false; reason: string; conflictFiles?: string[] }
+  { ok: true; sha: string; files: string[] } | { ok: false; reason: string; conflictFiles?: string[] }
 
 type ExecResult = { ok: boolean; stdout: string; stderr: string }
 
@@ -73,7 +72,8 @@ export function conflictFilesOf(r: { stdout: string; stderr: string }): string[]
     // content/add-add, and "<path> deleted|modified|renamed in <ref>…" for the
     // modify/delete and rename shapes, where the path leads.
     const m =
-      /Merge conflict in (.+)$/.exec(line) ?? /^CONFLICT \([^)]+\): (.+?) (?:deleted|modified|renamed|added) in /.exec(line)
+      /Merge conflict in (.+)$/.exec(line) ??
+      /^CONFLICT \([^)]+\): (.+?) (?:deleted|modified|renamed|added) in /.exec(line)
     if (m?.[1] && !out.includes(m[1])) out.push(m[1])
   }
   return out
@@ -110,10 +110,7 @@ export class HubRepo {
     this.timeoutMs = cfg.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
     // A caller that raises only the plumbing ceiling means the network ceiling too:
     // a network verb is never allowed less time than local plumbing gets.
-    this.networkTimeoutMs = Math.max(
-      cfg.gitNetworkTimeoutMs ?? DEFAULT_GIT_NETWORK_TIMEOUT_MS,
-      this.timeoutMs,
-    )
+    this.networkTimeoutMs = Math.max(cfg.gitNetworkTimeoutMs ?? DEFAULT_GIT_NETWORK_TIMEOUT_MS, this.timeoutMs)
     this.mergeTimeoutMs = cfg.gitMergeTimeoutMs ?? DEFAULT_GIT_MERGE_TIMEOUT_MS
   }
 

@@ -149,7 +149,10 @@ test('operator tokens: minted once, stored only as sha256 in a 0600 file, verifi
   const dup = registry.add('ansh', { at: T0 + 2 })
   assert.equal(dup.ok, false)
   assert.match((dup as { error: string }).error, /already exists/)
-  assert.deepEqual(registry.list().map((o) => o.name), ['ansh', 'maya'])
+  assert.deepEqual(
+    registry.list().map((o) => o.name),
+    ['ansh', 'maya'],
+  )
 
   // Revocation is immediate and per-name.
   assert.equal(registry.revoke('ansh'), true)
@@ -243,7 +246,10 @@ test('resolveTiers: board key proves view, operator token proves control (and su
   assert.deepEqual(resolveTiers(url('?op=wrong'), {}, deps), { view: false, operator: null })
 
   // The Authorization header carries the token where a query param is awkward.
-  assert.deepEqual(resolveTiers(url(''), { authorization: `Bearer ${OP_TOKEN}` }, deps), { view: true, operator: 'ansh' })
+  assert.deepEqual(resolveTiers(url(''), { authorization: `Bearer ${OP_TOKEN}` }, deps), {
+    view: true,
+    operator: 'ansh',
+  })
   assert.equal(operatorTokenFrom(url(''), { authorization: 'Bearer   ' }), undefined)
   assert.equal(operatorTokenFrom(url('?op=q-token'), { authorization: 'Bearer h-token' }), 'q-token')
 })
@@ -436,7 +442,10 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
     const promptView = await postJson(`${h.base}/v1/ops/prompt?k=${BOARD_KEY}`, { sessionId: sess.id, text: 'x' })
     assert.equal(promptView.status, 401)
     assert.equal(h.store.state.prompts.length, 0, 'a refused prompt was queued anyway')
-    const promptOk = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, { sessionId: sess.id, text: 'run the tests' })
+    const promptOk = await postJson(`${h.base}/v1/ops/prompt?op=${OP_TOKEN}`, {
+      sessionId: sess.id,
+      text: 'run the tests',
+    })
     assert.equal(promptOk.status, 200)
     assert.equal(((await promptOk.json()) as { ok: boolean }).ok, true)
     assert.equal(h.store.state.prompts.length, 1)
@@ -447,14 +456,22 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
     assert.equal(noText.status, 400)
 
     // POST /v1/ops (moved from the board key — docs/MULTIPLAYER.md §5).
-    const opsView = await postJson(`${h.base}/v1/ops?k=${BOARD_KEY}`, { kind: 'force_release', sessionId: sess.id, reason: 'x' })
+    const opsView = await postJson(`${h.base}/v1/ops?k=${BOARD_KEY}`, {
+      kind: 'force_release',
+      sessionId: sess.id,
+      reason: 'x',
+    })
     assert.equal(opsView.status, 401, 'the board key still reaches the escape hatches')
 
     // /v1/board/actions: note passes through to board.ts at view tier, body intact.
     const note = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, { kind: 'note', text: 'demo at 5' })
     assert.equal(note.status, 200)
     assert.deepEqual(await note.json(), { ok: true, via: 'board' })
-    assert.deepEqual(h.boardActionCalls, [{ kind: 'note', text: 'demo at 5' }], 'the replayed body reached board.ts intact')
+    assert.deepEqual(
+      h.boardActionCalls,
+      [{ kind: 'note', text: 'demo at 5' }],
+      'the replayed body reached board.ts intact',
+    )
 
     // …but REVERT is a control action now: the view tier is refused before any work.
     const revertView = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
@@ -472,7 +489,10 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
     assert.equal(revertControl.status, 200)
     assert.deepEqual(await revertControl.json(), { ok: true })
     assert.deepEqual(h.revertCalls, [['T-01', 'wrong shape', 'ansh']], 'the revert runs attributed to the operator')
-    const revertNoReason = await postJson(`${h.base}/v1/board/actions?op=${OP_TOKEN}`, { kind: 'revert', taskId: 'T-01' })
+    const revertNoReason = await postJson(`${h.base}/v1/board/actions?op=${OP_TOKEN}`, {
+      kind: 'revert',
+      taskId: 'T-01',
+    })
     assert.equal(revertNoReason.status, 400)
   } finally {
     await h.close()
@@ -539,7 +559,10 @@ test('a transcript write is accepted only from the session own clone; naming the
       'token-a',
     )
     assert.deepEqual(await resend.json(), { ok: true, accepted: 1, seq: 3 })
-    assert.deepEqual(h.transcripts.ring(a.id).map((t) => t.seq), [1, 2, 3])
+    assert.deepEqual(
+      h.transcripts.ring(a.id).map((t) => t.seq),
+      [1, 2, 3],
+    )
   } finally {
     await h.close()
   }
@@ -623,7 +646,8 @@ test('GET /v1/sessions/:id/stream: turns arrive as SSE `turn` frames; ?after rep
                 const start = Date.now()
                 const tick = (): void => {
                   if (buf.includes(needle)) return ok(buf)
-                  if (Date.now() - start > 3000) return fail(new Error(`no SSE frame containing ${needle}; got: ${buf.slice(0, 400)}`))
+                  if (Date.now() - start > 3000)
+                    return fail(new Error(`no SSE frame containing ${needle}; got: ${buf.slice(0, 400)}`))
                   setTimeout(tick, 10)
                 }
                 tick()
@@ -692,18 +716,36 @@ test('queuePrompt: refusals are factual, a queued prompt states itself to the se
 
   const blank = queuePrompt(store, { sessionId: sess.id, text: '   ', operator: 'ansh', at: T0, newId })
   assert.equal(blank.ok, false)
-  const tooLong = queuePrompt(store, { sessionId: sess.id, text: 'x'.repeat(PROMPT_TEXT_MAX + 1), operator: 'ansh', at: T0, newId })
+  const tooLong = queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'x'.repeat(PROMPT_TEXT_MAX + 1),
+    operator: 'ansh',
+    at: T0,
+    newId,
+  })
   assert.equal(tooLong.ok, false)
 
-  const queued = queuePrompt(store, { sessionId: sess.id, text: 'check the failing gate first', operator: 'ansh', at: T0 + 5, newId })
+  const queued = queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'check the failing gate first',
+    operator: 'ansh',
+    at: T0 + 5,
+    newId,
+  })
   assert.equal(queued.ok, true)
   assert.equal(pendingPrompts(store.state, sess.id).length, 1)
 
   // §4: the steered session is told, factually, operator named — and the room's feed records it.
-  const record = pendingFor(store.state, sess.id).find((n) => n.message.includes('Operator ansh sent this session a prompt'))
+  const record = pendingFor(store.state, sess.id).find((n) =>
+    n.message.includes('Operator ansh sent this session a prompt'),
+  )
   assert.ok(record, 'the session carries no record that a human steered it')
   const activity = store.state.activity.find((e) => e.text.startsWith('Operator ansh sent a prompt to'))
-  assert.equal(activity?.text, "Operator ansh sent a prompt to Maya's session.", 'the feed is the view tier\'s: no prompt text')
+  assert.equal(
+    activity?.text,
+    "Operator ansh sent a prompt to Maya's session.",
+    "the feed is the view tier's: no prompt text",
+  )
 
   // A gone session is not faked (§3): the refusal names the state.
   store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 6)
@@ -717,7 +759,13 @@ test('queuePrompt: refusals are factual, a queued prompt states itself to the se
 test('a pending prompt delivers via stopBlockReason at a turn boundary — once, attributed, never twice', () => {
   const h = makeHookHarness()
   const sess = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
-  queuePrompt(h.store, { sessionId: sess.id, text: 'run the e2e suite before finishing', operator: 'ansh', at: T0 + 1, newId })
+  queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'run the e2e suite before finishing',
+    operator: 'ansh',
+    at: T0 + 1,
+    newId,
+  })
 
   h.setNow(T0 + 2)
   const first = h.handlers.stop({ ...wire(sess.id) } as StopBody)
@@ -957,7 +1005,9 @@ test('a prompt for an ENDED session: accepted while its clone has a live resumer
 
     // §4: the ended session's own record says a human steered it, and the room's feed
     // names the operator and the daemon that will carry the words.
-    const record = pendingFor(h.store.state, sess.id).find((n) => n.message.includes('Operator ansh sent this session a prompt'))
+    const record = pendingFor(h.store.state, sess.id).find((n) =>
+      n.message.includes('Operator ansh sent this session a prompt'),
+    )
     assert.match(record?.message ?? '', /after it had ended/)
     const activity = h.store.state.activity.find((e) => e.text.startsWith('Operator ansh sent a prompt to'))
     assert.match(activity?.text ?? '', /resident switchboard serve daemon on Maya-mbp/)
@@ -1131,7 +1181,10 @@ test("the resumed run's own SessionStart does not deliver the same words a secon
   const auth = { cloneId: 'clone-sess-a', machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
   h.setNow(T0 + 100)
   h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
-  h.handlers.resumer({ cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, auth)
+  h.handlers.resumer(
+    { cloneId: 'clone-sess-a', machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true },
+    auth,
+  )
 
   const queued = queuePrompt(h.store, {
     sessionId: sess.id,
@@ -1220,7 +1273,7 @@ test('a resume report lands on the prompt and in the activity feed, naming the o
   assert.equal(feed.length, 2, 'each report is one activity entry')
   assert.match(feed[0]?.text ?? '', /resume of Maya's session on Maya-mbp with operator ansh's prompt started/)
   assert.match(feed[1]?.text ?? '', /did not complete/)
-  assert.doesNotMatch(feed[1]?.text ?? '', /no claude executable/, 'the run\'s own output stays on the prompt record')
+  assert.doesNotMatch(feed[1]?.text ?? '', /no claude executable/, "the run's own output stays on the prompt record")
   assert.match(feed[1]?.text ?? '', /Exit code 127/)
   assert.equal(feed[1]?.severity, 'warn')
 
@@ -1250,7 +1303,13 @@ test('the resume path survives the WAL: hand-off and outcome replay to the same 
   const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
   assert.ok(job)
   recordResumeOutcome(store, {
-    report: { promptIds: job.promptIds, sessionId: sess.id, outcome: 'finished', detail: 'completed in 12s', at: T0 + 4 },
+    report: {
+      promptIds: job.promptIds,
+      sessionId: sess.id,
+      outcome: 'finished',
+      detail: 'completed in 12s',
+      at: T0 + 4,
+    },
     at: T0 + 5,
   })
   wal.close()
@@ -1308,7 +1367,10 @@ test('a hand-off is capped at 32 KB and the remainder stays pending: nothing is 
 
   // Delivered means delivered: exactly the prompts in this job, and no others.
   const delivered = store.state.prompts.filter((p) => p.delivered)
-  assert.deepEqual(delivered.map((p) => p.id), job.promptIds)
+  assert.deepEqual(
+    delivered.map((p) => p.id),
+    job.promptIds,
+  )
   const stillPending = pendingPrompts(store.state, sess.id)
   assert.equal(stillPending.length, queued - job.promptIds.length)
   // The feed says so rather than leaving the remainder unexplained.
@@ -1320,7 +1382,10 @@ test('a hand-off is capped at 32 KB and the remainder stays pending: nothing is 
   // The next poll takes the rest, oldest first, and the words arrive in order.
   const second = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 101 })
   assert.ok(second)
-  assert.deepEqual(second.promptIds, stillPending.map((p) => p.id))
+  assert.deepEqual(
+    second.promptIds,
+    stillPending.map((p) => p.id),
+  )
   assert.equal(pendingPrompts(store.state, sess.id).length, 0)
   assert.ok(job.text.startsWith('Operator ansh sent: 0 '), 'the oldest prompt led the first job')
   assert.ok(second.text.includes(`Operator ansh sent: ${job.promptIds.length} `))
@@ -1345,7 +1410,12 @@ test('one session holds a bounded backlog of undelivered prompts, and delivery c
   // the next prompt is taken. The ceiling is on what is PENDING, not on what a session
   // may ever receive.
   h.setNow(T0 + 500)
-  const delivery = h.handlers.stop({ sessionId: sess.id, cloneId: sess.cloneId, machine: 'Maya-mbp', at: T0 + 500 } as StopBody)
+  const delivery = h.handlers.stop({
+    sessionId: sess.id,
+    cloneId: sess.cloneId,
+    machine: 'Maya-mbp',
+    at: T0 + 500,
+  } as StopBody)
   assert.match(delivery.stopBlockReason ?? '', /Operator ansh sent: prompt 0/)
   assert.equal(pendingPrompts(h.store.state, sess.id).length, 0)
   assert.equal(queue(PENDING_PROMPTS_PER_SESSION_MAX + 1).ok, true)
@@ -1583,7 +1653,14 @@ test('a cancel whose clone goes quiet is resolved rather than left cancelling, a
   const identity = makeIdentity(store)
   const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
   store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
-  queuePrompt(store, { sessionId: sess.id, text: 'finish the rebase', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 2,
+    newId,
+    resumable: () => true,
+  })
   const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
   assert.ok(job)
   const cancel = requestResumeCancel(store, {
@@ -1643,7 +1720,13 @@ test('a cancel is refused when no prompt is in flight, and a cancelling session 
     report: { promptIds: [store.state.prompts[0]?.id as string], sessionId: sess.id, outcome: 'finished', at: T0 + 5 },
     at: T0 + 5,
   })
-  const answered = requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 6, newId, resumer: busy })
+  const answered = requestResumeCancel(store, {
+    sessionId: sess.id,
+    operator: 'maya',
+    at: T0 + 6,
+    newId,
+    resumer: busy,
+  })
   assert.equal(answered.ok, false)
   assert.match((answered as { error: string }).error, /already carries an outcome/)
 
@@ -1651,9 +1734,16 @@ test('a cancel is refused when no prompt is in flight, and a cancelling session 
   // poll for that session hands out no work behind the kill.
   queuePrompt(store, { sessionId: sess.id, text: 'second', operator: 'ansh', at: T0 + 7, newId, resumable: () => true })
   assert.ok(takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 8 }))
-  assert.equal(requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 9, newId, resumer: busy }).ok, true)
+  assert.equal(
+    requestResumeCancel(store, { sessionId: sess.id, operator: 'maya', at: T0 + 9, newId, resumer: busy }).ok,
+    true,
+  )
   assert.deepEqual(pendingResumeCancel(store.state, sess.cloneId), { sessionId: sess.id })
-  assert.equal(pendingResumeCancel(store.state, 'clone-somebody-else'), null, "a peer clone collected another clone's cancel")
+  assert.equal(
+    pendingResumeCancel(store.state, 'clone-somebody-else'),
+    null,
+    "a peer clone collected another clone's cancel",
+  )
 
   queuePrompt(store, { sessionId: sess.id, text: 'third', operator: 'ansh', at: T0 + 10, newId, resumable: () => true })
   assert.equal(
@@ -1743,7 +1833,13 @@ test('a peer clone cannot report an outcome for a job it was never handed: the f
     await postJson(
       `${h.base}/v1/hooks/resumer`,
       busyBeat(sess.id, T0 + 106, [
-        { promptIds: [promptId], sessionId: sess.id, outcome: 'cancelled', detail: 'SIGTERM, then SIGKILL', at: T0 + 106 },
+        {
+          promptIds: [promptId],
+          sessionId: sess.id,
+          outcome: 'cancelled',
+          detail: 'SIGTERM, then SIGKILL',
+          at: T0 + 106,
+        },
       ]),
       'token-a',
     )
@@ -1754,15 +1850,25 @@ test('a peer clone cannot report an outcome for a job it was never handed: the f
   }
 })
 
-test("a report may not attach its activity entry to a session it merely names", () => {
+test('a report may not attach its activity entry to a session it merely names', () => {
   const h = makeHookHarness()
   const maya = addBoundSession(h.store, h.identity, 'sess-a', 'Maya', 'token-a')
   const dev = addBoundSession(h.store, h.identity, 'sess-b', 'Dev', 'token-b')
   const mayaAuth = { cloneId: maya.cloneId, machine: 'Maya-mbp', tokenFp: h.identity.fingerprint('token-a') }
   h.setNow(T0 + 100)
   for (const s of [maya, dev]) h.store.mutate('session.status', { sessionId: s.id, status: 'gone' }, T0 + 100)
-  h.handlers.resumer({ cloneId: maya.cloneId, machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, mayaAuth)
-  queuePrompt(h.store, { sessionId: maya.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  h.handlers.resumer(
+    { cloneId: maya.cloneId, machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true },
+    mayaAuth,
+  )
+  queuePrompt(h.store, {
+    sessionId: maya.id,
+    text: 'rebuild',
+    operator: 'ansh',
+    at: T0 + 101,
+    newId,
+    resumable: () => true,
+  })
   h.setNow(T0 + 102)
   const job = h.handlers.resumer(
     { cloneId: maya.cloneId, machine: 'Maya-mbp', at: T0 + 102, pid: 7, claudeAvailable: true },
@@ -1786,7 +1892,7 @@ test("a report may not attach its activity entry to a session it merely names", 
     mayaAuth,
   )
   const entry = h.store.state.activity.filter((e) => e.text.includes("operator ansh's prompt")).at(-1)
-  assert.equal(entry?.sessionId, maya.id, "the entry was attached to the session the body named")
+  assert.equal(entry?.sessionId, maya.id, 'the entry was attached to the session the body named')
   assert.match(entry?.text ?? '', /resume of Maya's session/)
   assert.ok(!(entry?.text ?? '').includes("Dev's session"))
 })
@@ -1806,7 +1912,14 @@ test('a terminal resume outcome is never walked backwards by a later report', ()
   h.setNow(T0 + 100)
   h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
   h.handlers.resumer(beat(), auth)
-  queuePrompt(h.store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'rebuild',
+    operator: 'ansh',
+    at: T0 + 101,
+    newId,
+    resumable: () => true,
+  })
   h.setNow(T0 + 102)
   const job = h.handlers.resumer(beat(), auth).work?.[0]
   assert.ok(job)
@@ -1838,7 +1951,14 @@ test("a report for a prompt of the clone's own session that was never handed out
   h.setNow(T0 + 100)
   h.store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 100)
   h.handlers.resumer({ cloneId: sess.cloneId, machine: 'Maya-mbp', at: T0 + 100, pid: 7, claudeAvailable: true }, auth)
-  queuePrompt(h.store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 101, newId, resumable: () => true })
+  queuePrompt(h.store, {
+    sessionId: sess.id,
+    text: 'rebuild',
+    operator: 'ansh',
+    at: T0 + 101,
+    newId,
+    resumable: () => true,
+  })
   const promptId = h.store.state.prompts[0]?.id as string
 
   // Never taken: `deliveredVia` is unset, so no resume ran with these words and there is
@@ -1878,7 +1998,14 @@ test('the hub-authored sweep still records an outcome: it carries no clone, beca
   const identity = makeIdentity(store)
   const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
   store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
-  queuePrompt(store, { sessionId: sess.id, text: 'rebuild', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'rebuild',
+    operator: 'ansh',
+    at: T0 + 2,
+    newId,
+    resumable: () => true,
+  })
   const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
   assert.ok(job)
   requestResumeCancel(store, {
@@ -1907,7 +2034,14 @@ test('the cancel path survives the WAL: the mark and the cancelled report replay
   const identity = makeIdentity(store)
   const sess = addBoundSession(store, identity, 'sess-a', 'Maya', 'token-a')
   store.mutate('session.status', { sessionId: sess.id, status: 'gone' }, T0 + 1)
-  queuePrompt(store, { sessionId: sess.id, text: 'finish the rebase', operator: 'ansh', at: T0 + 2, newId, resumable: () => true })
+  queuePrompt(store, {
+    sessionId: sess.id,
+    text: 'finish the rebase',
+    operator: 'ansh',
+    at: T0 + 2,
+    newId,
+    resumable: () => true,
+  })
   const job = takeResumeJob(store, { cloneId: sess.cloneId, at: T0 + 3 })
   assert.ok(job)
   recordResumeOutcome(store, {
@@ -1925,7 +2059,13 @@ test('the cancel path survives the WAL: the mark and the cancelled report replay
     true,
   )
   recordResumeOutcome(store, {
-    report: { promptIds: job.promptIds, sessionId: sess.id, outcome: 'cancelled', detail: 'stopped by SIGTERM', at: T0 + 6 },
+    report: {
+      promptIds: job.promptIds,
+      sessionId: sess.id,
+      outcome: 'cancelled',
+      detail: 'stopped by SIGTERM',
+      at: T0 + 6,
+    },
     at: T0 + 7,
   })
   wal.close()
@@ -2052,7 +2192,9 @@ test('bidi, zero-width and control characters are stripped from every string the
   const ZWSP = String.fromCharCode(0x200b)
   const ESC = String.fromCharCode(0x1b)
   const NUL = String.fromCharCode(0x00)
-  const BAD = new RegExp(`[${String.fromCharCode(0x00)}-${String.fromCharCode(0x1f)}\\u061c\\u200b-\\u200f\\u202a-\\u202e\\u2066-\\u2069\\ufeff]`)
+  const BAD = new RegExp(
+    `[${String.fromCharCode(0x00)}-${String.fromCharCode(0x1f)}\\u061c\\u200b-\\u200f\\u202a-\\u202e\\u2066-\\u2069\\ufeff]`,
+  )
 
   const h = makeHookHarness()
   // A name ending `safe.ts<RLO>gnp.exe` rendered as `safe.tsexe.png` in the drawer
@@ -2153,7 +2295,13 @@ test('queuePrompt refuses a watch session with the reason: no Stop hook, no deli
     },
     T0,
   )
-  const refused = queuePrompt(store, { sessionId: 'sess-w', text: 'do a thing', operator: 'ansh', at: T0, newId: () => 'p1' })
+  const refused = queuePrompt(store, {
+    sessionId: 'sess-w',
+    text: 'do a thing',
+    operator: 'ansh',
+    at: T0,
+    newId: () => 'p1',
+  })
   assert.equal(refused.ok, false)
   // The reason states the mechanism, not just a no: a prompt here would sit pending
   // forever (deliverPrompts fires on Stop alone, and watch never posts one).

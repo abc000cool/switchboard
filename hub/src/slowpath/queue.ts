@@ -111,7 +111,13 @@ async function dispatch(deps: SlowPathDeps, job: SlowJob): Promise<void> {
       const at = deps.now()
       deps.store.mutate(
         'activity.add',
-        { entry: { at, text: `Slow path received unknown job kind "${job.kind}"; the job was skipped.`, severity: 'info' } },
+        {
+          entry: {
+            at,
+            text: `Slow path received unknown job kind "${job.kind}"; the job was skipped.`,
+            severity: 'info',
+          },
+        },
         at,
       )
     }

@@ -326,8 +326,18 @@ test('conductor: mutators default the fields when applied against pre-field stat
   delete (store.state as Record<string, unknown>)['conductor']
   delete (store.state as Record<string, unknown>)['dispatches']
 
-  store.applyReplay({ rev: 1, at: T0, kind: 'conductor.set', payload: { configured: true, enabled: true, by: '--conductor', at: T0 } })
-  store.applyReplay({ rev: 2, at: T0, kind: 'conductor.dispatch', payload: { taskId: 'T-01', sessionId: 'sess-a', at: T0 } })
+  store.applyReplay({
+    rev: 1,
+    at: T0,
+    kind: 'conductor.set',
+    payload: { configured: true, enabled: true, by: '--conductor', at: T0 },
+  })
+  store.applyReplay({
+    rev: 2,
+    at: T0,
+    kind: 'conductor.dispatch',
+    payload: { taskId: 'T-01', sessionId: 'sess-a', at: T0 },
+  })
 
   assert.deepEqual(store.state.conductor, { configured: true, enabled: true })
   assert.deepEqual({ ...store.state.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })

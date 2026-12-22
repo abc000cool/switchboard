@@ -140,7 +140,7 @@ export function storeEnrolment(
 export function joinKeyMissingLines(hubUrl: string): string[] {
   return [
     `no join key was given and none was found on this machine, so nothing was sent to ${hubUrl}.`,
-    'The join key is the hub\'s shared enrolment secret: `switchboard-hub join-key` prints it on the hub machine',
+    "The join key is the hub's shared enrolment secret: `switchboard-hub join-key` prints it on the hub machine",
     `(it is stored there as <data-dir>/${JOIN_KEY_FILE}, default ~/.switchboard-hub/<repoKey>-<hash>/${JOIN_KEY_FILE}).`,
     'Pass it as --key <join-key>, or set SWITCHBOARD_JOIN_KEY.',
   ]
@@ -180,7 +180,9 @@ export async function runJoin(args: {
   const local = readLocal(root)
   const currentHub = config?.hubUrl.replace(/\/$/, '')
   if (local?.cloneToken && args.force !== true && currentHub !== undefined && currentHub !== hubUrl) {
-    console.error(`this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`)
+    console.error(
+      `this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`,
+    )
     console.error(`\`switchboard join --hub ${hubUrl} --force\` moves this clone there.`)
     return { code: 1, enrolled: false }
   }
@@ -237,13 +239,19 @@ export async function runJoin(args: {
   console.log('MCP connections from this clone now authenticate with an Authorization header.')
   if (isOverride) {
     console.log('')
-    console.log(`.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`)
-    console.log(`only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`)
+    console.log(
+      `.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`,
+    )
+    console.log(
+      `only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`,
+    )
     console.log('The committed MCP files still name the old address: Claude Code gets its own entry at the next')
     console.log('session start, but the hub_* tools in other agents stay on the committed hub.')
   }
   if (args.quiet !== true) {
-    console.log('Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.')
+    console.log(
+      'Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.',
+    )
   }
   return { code: 0, enrolled: true }
 }

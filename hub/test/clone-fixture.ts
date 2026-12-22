@@ -66,11 +66,7 @@ export function makeCloneFixture(
       ? {}
       : {
           upgradeLegacy: (token: string, at: number) =>
-            upgradeLegacyClone(
-              { store, registry, fingerprint: (t) => identity.fingerprint(t) },
-              token,
-              at,
-            ),
+            upgradeLegacyClone({ store, registry, fingerprint: (t) => identity.fingerprint(t) }, token, at),
         }),
   })
 

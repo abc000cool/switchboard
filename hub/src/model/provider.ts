@@ -107,7 +107,10 @@ export async function verifyProvider(
     try {
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
       if (res.ok) return { ok: true, detail: 'key verified' }
-      return { ok: false, detail: res.status === 401 ? 'the key was refused (401)' : `verification answered ${res.status}` }
+      return {
+        ok: false,
+        detail: res.status === 401 ? 'the key was refused (401)' : `verification answered ${res.status}`,
+      }
     } catch {
       // An unreachable endpoint says nothing about the key; claiming refusal here would
       // be its own unverified statement. The call sites treat it as unverified.

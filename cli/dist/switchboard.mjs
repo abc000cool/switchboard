@@ -1121,7 +1121,9 @@ async function serveLoop(ctx) {
           promptIds: job.promptIds,
           sessionId: job.sessionId,
           outcome: "failed",
-          detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })),
+          detail: excerpt(
+            resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })
+          ),
           at: Date.now()
         });
       }).finally(() => {
@@ -1804,13 +1806,7 @@ function startHeartbeat(root, sessionId) {
     }
   }
   rmSync9(pidFile, { force: true });
-  const pid = spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.ppid)
-  ]);
+  const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync8(pidFile, String(pid) + "\n");
 }
 function startResumer(root, config, local) {
@@ -1827,11 +1823,11 @@ function ensureMcpRegistered(root, config, local) {
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
   const credential = local.cloneToken ? ["--header", `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)] : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`];
-  const r = spawnSync5(
-    "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", ...credential],
-    { cwd: root, timeout: 8e3, stdio: "ignore" }
-  );
+  const r = spawnSync5("claude", ["mcp", "add", "--transport", "http", "--scope", "local", ...credential], {
+    cwd: root,
+    timeout: 8e3,
+    stdio: "ignore"
+  });
   if (!r.error && r.status === 0) {
     local.mcpRegistered = true;
     writeLocal(root, local);
@@ -1989,7 +1985,13 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
     ...command2 !== void 0 ? { command: command2.slice(0, 500) } : {},
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
   };
-  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/post-tool-use", body, local });
+  const res = await hubCall({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: "/v1/hooks/post-tool-use",
+    body,
+    local
+  });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
@@ -2267,9 +2269,7 @@ async function modePreCommit() {
   });
   if (violations.length === 0) process.exit(0);
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))
-    ) + "\n",
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) + "\n",
     () => process.exit(1)
   );
 }
@@ -3557,7 +3557,9 @@ function runInit(args) {
   }
   const hookBundle = findBundledHook();
   if (hookBundle === null) {
-    console.error("The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it.");
+    console.error(
+      "The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it."
+    );
     return 1;
   }
   const config = {
@@ -3576,7 +3578,9 @@ function runInit(args) {
   if (existing === null && existsSync6(settingsFile)) {
     const backupFile = `${settingsFile}.switchboard-backup`;
     copyFileSync(settingsFile, backupFile);
-    console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
+    console.log(
+      `${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`
+    );
   }
   writeJsonFile(settingsFile, mergeSettings(existing));
   const mcpFile = mcpJsonPath(root);
@@ -3632,7 +3636,13 @@ function runInit(args) {
     for (const file of block.files) console.log(`    wrote ${file}`);
     for (const note of block.notes) console.log(`    ${note}`);
   }
-  const commitFiles = [".claude/settings.json", ".mcp.json", ".switchboard/config.json", ".switchboard/hook.mjs", "CLAUDE.md"];
+  const commitFiles = [
+    ".claude/settings.json",
+    ".mcp.json",
+    ".switchboard/config.json",
+    ".switchboard/hook.mjs",
+    "CLAUDE.md"
+  ];
   if (agentsMd !== null) commitFiles.push("AGENTS.md");
   for (const block of harnessBlocks) {
     for (const file of block.files) if (!commitFiles.includes(file)) commitFiles.push(file);
@@ -3645,7 +3655,9 @@ function runInit(args) {
   console.log("       switchboard join --key <join-key>");
   console.log("     `switchboard-hub join-key` prints the key on the hub machine. A clone that skips this");
   console.log("     still works, but nothing gates it and the board does not show it.");
-  console.log(`  3. Start ${harnesses.length === 0 ? "`claude`" : "your agent"} in the clone and accept its trust prompt.`);
+  console.log(
+    `  3. Start ${harnesses.length === 0 ? "`claude`" : "your agent"} in the clone and accept its trust prompt.`
+  );
   console.log("     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.");
   if (ignoredMcp) {
     console.log("");
@@ -3796,7 +3808,9 @@ async function runJoin(args) {
   const local = readLocal(root);
   const currentHub = config?.hubUrl.replace(/\/$/, "");
   if (local?.cloneToken && args.force !== true && currentHub !== void 0 && currentHub !== hubUrl) {
-    console.error(`this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`);
+    console.error(
+      `this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`
+    );
     console.error(`\`switchboard join --hub ${hubUrl} --force\` moves this clone there.`);
     return { code: 1, enrolled: false };
   }
@@ -3850,13 +3864,19 @@ async function runJoin(args) {
   console.log("MCP connections from this clone now authenticate with an Authorization header.");
   if (isOverride) {
     console.log("");
-    console.log(`.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`);
-    console.log(`only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`);
+    console.log(
+      `.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`
+    );
+    console.log(
+      `only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`
+    );
     console.log("The committed MCP files still name the old address: Claude Code gets its own entry at the next");
     console.log("session start, but the hub_* tools in other agents stay on the committed hub.");
   }
   if (args.quiet !== true) {
-    console.log("Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.");
+    console.log(
+      "Every hook call from this clone now presents it; sessions from here appear on the board and hold leases."
+    );
   }
   return { code: 0, enrolled: true };
 }
@@ -3992,7 +4012,9 @@ async function runReset(args) {
     console.error("commit or discard them, then run reset again");
     if (own.length > 0) {
       console.error(
-        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(", ")}${own.length > 5 ? `, and ${own.length - 5} more` : ""}); reset leaves those alone and they are not what stopped it`
+        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(
+          ", "
+        )}${own.length > 5 ? `, and ${own.length - 5} more` : ""}); reset leaves those alone and they are not what stopped it`
       );
     }
     return 1;
@@ -4106,13 +4128,7 @@ function startWatchHeartbeat(hm, root, sessionId) {
     }
   }
   rmSync10(pidFile, { force: true });
-  const pid = hm.spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.pid)
-  ]);
+  const pid = hm.spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.pid)]);
   if (pid !== null) writeFileSync9(pidFile, String(pid) + "\n");
 }
 function foreignCommitPaths(root, lastHead, head) {
@@ -4229,7 +4245,9 @@ async function openWatchSession(args) {
     timeoutMs: 4500
   });
   if (reply?.status === 401) {
-    console.error(`the hub at ${config.hubUrl} refused this clone's credential \u2014 re-enrol with switchboard join --hub <url> --key <join-key>`);
+    console.error(
+      `the hub at ${config.hubUrl} refused this clone's credential \u2014 re-enrol with switchboard join --hub <url> --key <join-key>`
+    );
     return 1;
   }
   if (reply === null) {
@@ -4386,7 +4404,9 @@ async function watchCommand(argv) {
   console.log(
     `registered as ${session.name} (session ${session.sessionId.slice(0, 8)}, branch ${session.workBranch}); sweeping every ${intervalMs}ms`
   );
-  console.log("gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.");
+  console.log(
+    "gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session."
+  );
   if (session.context !== null) console.log(session.context);
   let ending = null;
   const end = () => {
@@ -4508,7 +4528,9 @@ async function cmdInit(argv) {
   }
   const harnesses = parseForFlag(flagValue3(argv, "for"));
   if (harnesses === "invalid") {
-    console.error(`--for takes a comma list of harnesses (${HARNESS_NAMES.join(", ")}), or 'all'. Claude Code is always installed.`);
+    console.error(
+      `--for takes a comma list of harnesses (${HARNESS_NAMES.join(", ")}), or 'all'. Claude Code is always installed.`
+    );
     return 1;
   }
   const root = process.cwd();
@@ -4565,7 +4587,9 @@ async function cmdProfile(argv) {
   }
   if (res.status < 200 || res.status >= 300) {
     const detail = res.body?.detail ?? res.body?.error;
-    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`);
+    console.error(
+      detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`
+    );
     return 1;
   }
   console.log(`profile stored for ${humanName}`);
@@ -4582,7 +4606,9 @@ async function cmdTask(argv) {
   }
   const title = argv.filter((_, i) => !flagIndexes.has(i)).join(" ").trim();
   if (title.length === 0) {
-    console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]');
+    console.error(
+      'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]'
+    );
     return 1;
   }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
@@ -4629,7 +4655,8 @@ async function printSessions(hubUrl, repoKey, explicitKey) {
   const snapshot = await fetchBoardSnapshot(hubUrl, resolved.key, 6e3);
   if (!snapshot.ok) {
     console.error("");
-    if (snapshot.reason === "unauthorized") console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`);
+    if (snapshot.reason === "unauthorized")
+      console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`);
     else if (snapshot.reason === "unreachable") {
       console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`);
     } else {

@@ -37,12 +37,8 @@ if (!fs.existsSync(CLI)) {
   process.exit(1)
 }
 
-const child = spawn(
-  process.execPath,
-  [TSX, path.join(HUB, 'src/index.ts'), 'demo', ...process.argv.slice(2)],
-  {
-    stdio: 'inherit',
-    env: { ...process.env, SWITCHBOARD_AGENT_CLI: CLI },
-  },
-)
+const child = spawn(process.execPath, [TSX, path.join(HUB, 'src/index.ts'), 'demo', ...process.argv.slice(2)], {
+  stdio: 'inherit',
+  env: { ...process.env, SWITCHBOARD_AGENT_CLI: CLI },
+})
 child.on('close', (code) => process.exit(code ?? 1))

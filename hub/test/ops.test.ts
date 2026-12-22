@@ -108,7 +108,10 @@ test('force release frees the paths, drains deferred edits, and returns the task
   assert.match(toHolder[0]?.message ?? '', /released from the board by operator ansh\./)
   assert.match(toHolder[0]?.message ?? '', /Reason given: the clone was powered off mid-task\./)
   assert.match(toHolder[0]?.message ?? '', /T-01 \(Cart API\) returned to the open pool\./)
-  assert.match(toHolder[0]?.message ?? '', /1 session with edits queued behind the lease received a sequencing notice\./)
+  assert.match(
+    toHolder[0]?.message ?? '',
+    /1 session with edits queued behind the lease received a sequencing notice\./,
+  )
 
   // …and so does the room, operator named.
   const toRoomCopy = noticesFor(store, waiter.id).filter((n) => n.message.includes('released from the board'))
@@ -125,11 +128,23 @@ test('force release frees the paths, drains deferred edits, and returns the task
 test('force release refuses an unknown session and a session holding nothing', () => {
   const store = freshStore()
   const session = addSession(store, 'sess-a', 'Maya')
-  const unknown = forceReleaseSession(store, { sessionId: 'nobody', reason: 'wedged', operator: OPERATOR, at: T0, newId })
+  const unknown = forceReleaseSession(store, {
+    sessionId: 'nobody',
+    reason: 'wedged',
+    operator: OPERATOR,
+    at: T0,
+    newId,
+  })
   assert.equal(unknown.ok, false)
   assert.match((unknown as { error: string }).error, /No session nobody is registered/)
 
-  const idle = forceReleaseSession(store, { sessionId: session.id, reason: 'wedged', operator: OPERATOR, at: T0, newId })
+  const idle = forceReleaseSession(store, {
+    sessionId: session.id,
+    reason: 'wedged',
+    operator: OPERATOR,
+    at: T0,
+    newId,
+  })
   assert.equal(idle.ok, false)
   assert.match((idle as { error: string }).error, /holds no lease to release/)
   assert.equal(store.state.activity.filter((e) => e.text.includes('force-released')).length, 0)
@@ -141,13 +156,22 @@ test('a force release survives a restart: the WAL replays it to the same state',
   const wal = new Wal(walPath)
   const store = freshStore(wal)
   const { holder } = wedged(store)
-  forceReleaseSession(store, { sessionId: holder.id, reason: 'operator cleanup', operator: OPERATOR, at: T0 + 10, newId })
+  forceReleaseSession(store, {
+    sessionId: holder.id,
+    reason: 'operator cleanup',
+    operator: OPERATOR,
+    at: T0 + 10,
+    newId,
+  })
   wal.close()
 
   const replayed = freshStore(null)
   await replayWal(walPath, (e) => replayed.applyReplay(e))
   assert.equal(replayed.state.tasks['T-01']?.status, 'open')
-  assert.equal(Object.values(replayed.state.leases).every((l) => l.status !== 'held'), true)
+  assert.equal(
+    Object.values(replayed.state.leases).every((l) => l.status !== 'held'),
+    true,
+  )
   assert.equal(replayed.state.rev, store.state.rev)
 })
 
@@ -157,7 +181,13 @@ test('cancel returns a claimed task to the open pool, frees its lease, and touch
   const store = freshStore()
   const { holder, waiter } = wedged(store)
 
-  const result = cancelTask(store, { taskId: 'T-01', reason: 'the requirement was dropped', operator: OPERATOR, at: T0 + 20, newId })
+  const result = cancelTask(store, {
+    taskId: 'T-01',
+    reason: 'the requirement was dropped',
+    operator: OPERATOR,
+    at: T0 + 20,
+    newId,
+  })
   assert.equal(result.ok, true)
   assert.match((result as { detail: string }).detail, /T-01 returned to the open pool; 1 path\(s\) freed/)
 
@@ -174,7 +204,10 @@ test('cancel returns a claimed task to the open pool, frees its lease, and touch
   const toClaimant = noticesFor(store, holder.id).filter((n) => n.message.includes('was cancelled from the board'))
   assert.equal(toClaimant.length, 1)
   const message = toClaimant[0]?.message ?? ''
-  assert.match(message, /T-01 \(Cart API\) was cancelled from the board by operator ansh\. Reason given: the requirement was dropped\./)
+  assert.match(
+    message,
+    /T-01 \(Cart API\) was cancelled from the board by operator ansh\. Reason given: the requirement was dropped\./,
+  )
   assert.match(message, /The task returned to the open pool from Maya's session\./)
   assert.match(message, /Its lease on src\/cart\.ts was released\./)
   assert.match(message, /No branch, commit or merge was changed by the cancellation/)
@@ -204,7 +237,13 @@ test('cancelling an unclaimed task states the facts without inventing a claimant
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')
   createTask(store, { id: 'T-07', title: 'Fixtures', area: 'tests', suggestedPaths: [] }, T0)
-  const result = cancelTask(store, { taskId: 'T-07', reason: 'superseded by T-08', operator: OPERATOR, at: T0 + 5, newId })
+  const result = cancelTask(store, {
+    taskId: 'T-07',
+    reason: 'superseded by T-08',
+    operator: OPERATOR,
+    at: T0 + 5,
+    newId,
+  })
   assert.equal(result.ok, true)
   const room = noticesFor(store, 'sess-a').filter((n) => n.message.includes('cancelled from the board'))
   assert.equal(room.length, 1)
@@ -291,8 +330,7 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: T0 + 30, newId }),
-      cancelTask: ({ taskId, reason, operator }) =>
-        cancelTask(store, { taskId, reason, operator, at: T0 + 40, newId }),
+      cancelTask: ({ taskId, reason, operator }) => cancelTask(store, { taskId, reason, operator, at: T0 + 40, newId }),
       queuePrompt: () => ({ ok: false, error: 'not under test here' }),
       cancelResume: () => ({ ok: false, error: 'not under test here' }),
     },
@@ -402,7 +440,13 @@ test('force release covers every lease a session holds, not just its newest', ()
     },
     T0,
   )
-  const result = forceReleaseSession(store, { sessionId: session.id, reason: 'cleanup', operator: OPERATOR, at: T0 + 1, newId })
+  const result = forceReleaseSession(store, {
+    sessionId: session.id,
+    reason: 'cleanup',
+    operator: OPERATOR,
+    at: T0 + 1,
+    newId,
+  })
   assert.equal(result.ok, true)
   assert.match((result as { detail: string }).detail, /Released 2 path\(s\)/)
   assert.equal(Object.values(store.state.leases).filter((l) => l.status === 'held').length, 0)

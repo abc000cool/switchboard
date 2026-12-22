@@ -85,7 +85,9 @@ function populate(store: Store): void {
   )
 }
 
-test('sqlite roundtrip: append via Store, reopen, replay to an identical state', { skip: !sqliteAvailable }, async () => {
+test('sqlite roundtrip: append via Store, reopen, replay to an identical state', {
+  skip: !sqliteAvailable,
+}, async () => {
   const dir = tempDir()
   const storage = await open(dir)
   assert.equal(storage.imported, 0)
@@ -115,7 +117,9 @@ test('sqlite roundtrip: append via Store, reopen, replay to an identical state',
   reopened.close()
 })
 
-test('a wal.jsonl imports once, byte-faithfully, and is renamed out of the way', { skip: !sqliteAvailable }, async () => {
+test('a wal.jsonl imports once, byte-faithfully, and is renamed out of the way', {
+  skip: !sqliteAvailable,
+}, async () => {
   const dir = tempDir()
   // A pre-SQLite data dir: history written by the JSONL Wal.
   const walPath = path.join(dir, 'wal.jsonl')
@@ -138,7 +142,10 @@ test('a wal.jsonl imports once, byte-faithfully, and is renamed out of the way',
   storage.close()
 
   // A wal.jsonl that appears NEXT TO existing rows is stale by definition and ignored.
-  fs.writeFileSync(walPath, JSON.stringify({ rev: 1, at: T0, kind: 'task.create', payload: { task: { id: 'T-99' } } }) + '\n')
+  fs.writeFileSync(
+    walPath,
+    JSON.stringify({ rev: 1, at: T0, kind: 'task.create', payload: { task: { id: 'T-99' } } }) + '\n',
+  )
   const again = await open(dir)
   assert.equal(again.imported, 0)
   assert.equal(again.legacyIgnored, true)
@@ -215,7 +222,11 @@ test('restore normalizes what a replay boot would also refuse to carry', { skip:
   assert.equal(restored.repo.remote, 'file:///tmp/demo-moved')
   assert.deepEqual(restored.hubHealth.fastPath, EMPTY_FAST_PATH_LATENCY)
   assert.equal(restored.sessions['sess-a']?.sync.pullRequested, undefined, 'nobody re-issued that advisory')
-  assert.equal(restored.sessions['sess-a']?.sync.behindLive, 2, 'divergence FACTS survive — a restart does not change git')
+  assert.equal(
+    restored.sessions['sess-a']?.sync.behindLive,
+    2,
+    'divergence FACTS survive — a restart does not change git',
+  )
   reopened.close()
 })
 

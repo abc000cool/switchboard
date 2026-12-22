@@ -22,12 +22,7 @@ import { createHookHandlers } from '../../src/http/hooks.ts'
 import { createServer } from '../../src/http/server.ts'
 import { createBoardRoutes, sanitizeRepo } from '../../src/http/board.ts'
 import { createMcp } from '../../src/mcp.ts'
-import {
-  createSessionIdentity,
-  deriveSessionKey,
-  fingerprintToken,
-  FIRST_KEY_EPOCH,
-} from '../../src/identity.ts'
+import { createSessionIdentity, deriveSessionKey, fingerprintToken, FIRST_KEY_EPOCH } from '../../src/identity.ts'
 import { HubRepo } from '../../src/sync/git.ts'
 import { gateCommands } from '../../src/config.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
@@ -305,9 +300,7 @@ export async function callTool(
     structuredContent?: Record<string, unknown>
     isError?: boolean
   }
-  const text = (res.content ?? [])
-    .map((c) => (c.type === 'text' ? (c.text ?? '') : ''))
-    .join('\n')
+  const text = (res.content ?? []).map((c) => (c.type === 'text' ? (c.text ?? '') : '')).join('\n')
   return { text, structured: res.structuredContent ?? {}, isError: res.isError === true }
 }
 
@@ -375,11 +368,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     session: (sessionId) => store.state.sessions[sessionId],
     now,
     upgradeLegacy: (token, at) =>
-      upgradeLegacyClone(
-        { store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) },
-        token,
-        at,
-      ),
+      upgradeLegacyClone({ store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) }, token, at),
   })
 
   const repo = new HubRepo({ remote: fx.origin, dataDir, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH })
@@ -465,7 +454,9 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     }
     const touched = contractsTouchedBy(store.state, files)
     if (touched.length > 0) {
-      lines.push(`Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`)
+      lines.push(
+        `Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`,
+      )
     }
     return lines.slice(0, 12).join('\n')
   }
@@ -547,7 +538,13 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
       note: (text: string, toSessionId?: string) => {
         const at = now()
-        const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }
+        const draft = {
+          id: newId(),
+          kind: 'info' as const,
+          severity: 'info' as const,
+          message: `Note from the board: ${text}`,
+          at,
+        }
         if (toSessionId) toSession(store, toSessionId, draft, at)
         else toRoom(store, draft, at)
       },
@@ -590,8 +587,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
-      cancelTask: ({ taskId, reason, operator }) =>
-        cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      cancelTask: ({ taskId, reason, operator }) => cancelTask(store, { taskId, reason, operator, at: now(), newId }),
       queuePrompt: ({ sessionId, text, operator }) => {
         const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result

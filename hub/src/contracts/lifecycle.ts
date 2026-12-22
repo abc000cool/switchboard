@@ -91,7 +91,13 @@ function broadcast(
   if (sent === 0) toDashboard(store, { ...base, id: newId() }, now)
 }
 
-function addActivity(store: Store, text: string, sessionId: string | undefined, severity: 'block' | 'warn' | 'info', now: number): void {
+function addActivity(
+  store: Store,
+  text: string,
+  sessionId: string | undefined,
+  severity: 'block' | 'warn' | 'info',
+  now: number,
+): void {
   store.mutate('activity.add', { entry: { at: now, text, sessionId, severity } }, now)
 }
 
@@ -159,9 +165,7 @@ function settleAdditive(
     addedMembers,
     shape: shapeText,
   })
-  const consumers = sessionsTouchingPaths(store.state, updated.consumedBy).filter(
-    (sid) => sid !== editorSessionId,
-  )
+  const consumers = sessionsTouchingPaths(store.state, updated.consumedBy).filter((sid) => sid !== editorSessionId)
   broadcast(
     store,
     consumers,
@@ -214,7 +218,12 @@ export function proposeContract(store: Store, args: ProposeContractArgs): Contra
   // read against disk would auto-settle right over the agreement, erasing a retype the
   // parties already accepted with a notice claiming nothing changed. Implementation is
   // what closes that gap, and until it lands the ceremony stands.
-  if (existing && existing.lifecycle !== 'proposed' && existing.lifecycle !== 'agreed' && (args.options?.autoAgreeAdditive ?? true)) {
+  if (
+    existing &&
+    existing.lifecycle !== 'proposed' &&
+    existing.lifecycle !== 'agreed' &&
+    (args.options?.autoAgreeAdditive ?? true)
+  ) {
     const added = additiveAddition(contractDeclaration(store, id), shape)
     if (added !== null) {
       return settleAdditive(store, existing, sessionId, added, shape.replace(/\s+/g, ' ').trim(), now, newId)
@@ -292,8 +301,7 @@ export type RespondContractArgs = {
 }
 
 export type RespondContractResult =
-  | { ok: true; contract: Contract }
-  | { ok: false; state: 'not_found' | 'not_open'; detail: string }
+  { ok: true; contract: Contract } | { ok: false; state: 'not_found' | 'not_open'; detail: string }
 
 /**
  * Consumer pushback on an open proposal (§10.3). An amendment re-broadcasts to all
@@ -507,12 +515,7 @@ export function settleSweep(store: Store, now: number, newId: () => string): Con
  * Build-gated sync landed the defining code (§10.5): agreed/proposed contracts among
  * `contractNames` flip to `implemented`, their version pinned to that sync.
  */
-export function markImplemented(
-  store: Store,
-  contractNames: string[],
-  now: number,
-  newId: () => string,
-): Contract[] {
+export function markImplemented(store: Store, contractNames: string[], now: number, newId: () => string): Contract[] {
   const wanted = new Set(contractNames)
   const flipped: Contract[] = []
   for (const contract of Object.values(store.state.contracts)) {
@@ -682,8 +685,7 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
     // party to the agreement already did the handshake, so its definer edit never
     // folds back into a new proposal. Non-parties editing an 'agreed' contract,
     // and any edit to 'implemented'/'changed' ones, still re-enter negotiation (§12).
-    const negotiatedByEditor =
-      contract.lifecycle === 'agreed' && contract.parties.includes(lease.sessionId)
+    const negotiatedByEditor = contract.lifecycle === 'agreed' && contract.parties.includes(lease.sessionId)
     const foldsBack = contract.lifecycle !== 'proposed' && !negotiatedByEditor
     // The additive comparison reads the stated declaration against the one on disk,
     // so it runs before markShapeStated below advances the stated side. Only a change
@@ -716,9 +718,7 @@ export function onDefinerLeaseGranted(store: Store, args: DefinerLeaseArgs): voi
       )
       continue
     }
-    const consumers = sessionsTouchingPaths(store.state, contract.consumedBy).filter(
-      (sid) => sid !== lease.sessionId,
-    )
+    const consumers = sessionsTouchingPaths(store.state, contract.consumedBy).filter((sid) => sid !== lease.sessionId)
     const minutesAgo = (now - lease.grantedAt) / 60_000
     for (const sid of consumers) {
       const consumerPath = consumerPathFor(store.state, sid, contract) ?? contract.consumedBy[0] ?? contract.definedIn

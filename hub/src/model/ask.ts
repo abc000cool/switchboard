@@ -57,10 +57,7 @@ export const ask: AskFn = async (args) => {
   }
 }
 
-async function askAnthropic(
-  p: Extract<Provider, { kind: 'anthropic' }>,
-  args: AskArgs,
-): Promise<string | undefined> {
+async function askAnthropic(p: Extract<Provider, { kind: 'anthropic' }>, args: AskArgs): Promise<string | undefined> {
   const res = await p.client.messages.create(
     {
       model: args.small ? p.smallModel : p.model,

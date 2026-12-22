@@ -92,7 +92,8 @@ function emitVerdict(
     b,
     intentB,
     verdict: verdict.verdict,
-    splitProposal: typeof verdict.splitProposal === 'string' && verdict.splitProposal !== '' ? verdict.splitProposal : undefined,
+    splitProposal:
+      typeof verdict.splitProposal === 'string' && verdict.splitProposal !== '' ? verdict.splitProposal : undefined,
   })
   const at = deps.now()
   // The verdict for this pair also judges the Tier-1 denial that triggered it:
@@ -120,13 +121,29 @@ function emitVerdict(
   toSession(
     deps.store,
     a.id,
-    { id: deps.newId(), kind: 'info', severity: 'info', message, relatedSessionId: b.id, relatedPaths: [payload.path], at },
+    {
+      id: deps.newId(),
+      kind: 'info',
+      severity: 'info',
+      message,
+      relatedSessionId: b.id,
+      relatedPaths: [payload.path],
+      at,
+    },
     at,
   )
   toSession(
     deps.store,
     b.id,
-    { id: deps.newId(), kind: 'info', severity: 'info', message, relatedSessionId: a.id, relatedPaths: [payload.path], at },
+    {
+      id: deps.newId(),
+      kind: 'info',
+      severity: 'info',
+      message,
+      relatedSessionId: a.id,
+      relatedPaths: [payload.path],
+      at,
+    },
     at,
   )
 }

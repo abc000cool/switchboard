@@ -166,7 +166,16 @@ function populate(store: Store): void {
   store.mutate('path.heat', { path: 'a.ts', at: T0 + 70 }, T0 + 70)
   store.mutate(
     'prompt.queue',
-    { prompt: { id: 'p-1', sessionId: 'sess-a', at: T0 + 80, operator: 'demo', text: 'check the cart tests', delivered: false } },
+    {
+      prompt: {
+        id: 'p-1',
+        sessionId: 'sess-a',
+        at: T0 + 80,
+        operator: 'demo',
+        text: 'check the cart tests',
+        delivered: false,
+      },
+    },
     T0 + 80,
   )
   store.mutate(
@@ -280,7 +289,9 @@ test('report: parseSince accepts 24h, 7d and ISO; refuses noise', () => {
   assert.equal(parseSince('yesterday-ish', now), null)
 })
 
-test('reportCommand: --data-dir + --json prints the same report; bad paths refuse', { skip: !sqliteAvailable }, async () => {
+test('reportCommand: --data-dir + --json prints the same report; bad paths refuse', {
+  skip: !sqliteAvailable,
+}, async () => {
   const dir = await seededDir()
   const logged: string[] = []
   const realLog = console.log
@@ -317,7 +328,9 @@ test('webhookText: fires on the catalog, and on nothing that carries words', () 
   assert.equal(webhookText(entryFor('task.update', { taskId: 'T-9', patch: { status: 'in_progress' } })), null)
   assert.match(
     webhookText(
-      entryFor('sync.record', { event: { kind: 'merge', files: ['a.ts', 'b.ts'], taskId: 'T-1', buildResult: 'green', sha: 'abcd12345678' } }),
+      entryFor('sync.record', {
+        event: { kind: 'merge', files: ['a.ts', 'b.ts'], taskId: 'T-1', buildResult: 'green', sha: 'abcd12345678' },
+      }),
     ) ?? '',
     /gate green.*2 files for T-1 at abcd1234/,
   )
@@ -337,7 +350,10 @@ test('webhookText: fires on the catalog, and on nothing that carries words', () 
   assert.match(
     webhookText(
       entryFor('activity.add', {
-        entry: { text: 'gone with its scope never released, so the hub ran the sync it did not run for itself.', tag: 'reap.landed' },
+        entry: {
+          text: 'gone with its scope never released, so the hub ran the sync it did not run for itself.',
+          tag: 'reap.landed',
+        },
       }),
     ) ?? '',
     /hub ran the sync/,

@@ -121,7 +121,14 @@ export function createConductor(deps: ConductorDeps): Conductor {
 
     // queuePrompt owns the enqueue rules (unregistered/gone sessions, caps); a refusal
     // is not an error — the task simply stays eligible for a later boundary.
-    const queued = queuePrompt(store, { sessionId, text: dispatchText(pick), taskId: pick.id, operator: 'conductor', at, newId })
+    const queued = queuePrompt(store, {
+      sessionId,
+      text: dispatchText(pick),
+      taskId: pick.id,
+      operator: 'conductor',
+      at,
+      newId,
+    })
     if (!queued.ok) return
     // One feed line per dispatch, and queuePrompt already writes it (its activity text
     // special-cases the conductor) — a second entry here would say the same thing twice.

@@ -180,6 +180,6 @@ export function stripCursor(root: string): string[] {
 export function cursorNotes(_config: SwitchboardConfig): string[] {
   return [
     `.cursor/mcp.json authenticates with a Bearer \${env:${CLONE_TOKEN_ENV}} template; unset, it expands empty and the hub falls back to sessionId/sessionKey identity.`,
-    '.cursor/hooks.json commands run from the project root and use the cursor-* translator modes (Cursor speaks its own hook dialect, not Claude\'s).',
+    ".cursor/hooks.json commands run from the project root and use the cursor-* translator modes (Cursor speaks its own hook dialect, not Claude's).",
   ]
 }

@@ -141,9 +141,7 @@ const deps: McpDeps = {
     syncCalls.push(args)
     if (nextSyncOutcome === 'red') return { result: 'red' }
     if (nextSyncOutcome === 'conflict') return { result: 'conflict', files: ['src/api/pricing.ts'] }
-    const lease = Object.values(store.state.leases).find(
-      (l) => l.sessionId === args.sessionId && l.status === 'held',
-    )
+    const lease = Object.values(store.state.leases).find((l) => l.sessionId === args.sessionId && l.status === 'held')
     if (lease) {
       const sess = store.state.sessions[args.sessionId]
       const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
@@ -164,7 +162,8 @@ const deps: McpDeps = {
     }
     return { result: `${args.taskId} was reverted by ${args.invoker}. Reason given: ${args.reason}.` }
   },
-  resyncSummary: async (sessionId) => `Since the last sync for session ${sessionId.slice(0, 8)}: 3 files changed, 1 contract agreed, T-09 done.`,
+  resyncSummary: async (sessionId) =>
+    `Since the last sync for session ${sessionId.slice(0, 8)}: 3 files changed, 1 contract agreed, T-09 done.`,
   boardSnapshot: () => fakeBoard,
 }
 
@@ -193,13 +192,33 @@ before(async () => {
   // authenticated as — because that binding is what a session's key is derived from.
   registerSession(
     store,
-    { sessionId: SESS_A, cloneId: 'clone-a', machine: 'mba', at: T0, humanName: 'Ansh', cwd: '/repo', workBranch: 'switchboard/aaaaaaaa', baseSha: 'abc1234', agentKind: 'claude-code' },
+    {
+      sessionId: SESS_A,
+      cloneId: 'clone-a',
+      machine: 'mba',
+      at: T0,
+      humanName: 'Ansh',
+      cwd: '/repo',
+      workBranch: 'switchboard/aaaaaaaa',
+      baseSha: 'abc1234',
+      agentKind: 'claude-code',
+    },
     T0,
     { cloneId: 'clone-a', tokenFp: sessionIdentity.fingerprint('tok-a') },
   )
   registerSession(
     store,
-    { sessionId: SESS_B, cloneId: 'clone-b', machine: 'dev-mbp', at: T0, humanName: 'Maya', cwd: '/repo', workBranch: 'switchboard/bbbbbbbb', baseSha: 'abc1234', agentKind: 'claude-code' },
+    {
+      sessionId: SESS_B,
+      cloneId: 'clone-b',
+      machine: 'dev-mbp',
+      at: T0,
+      humanName: 'Maya',
+      cwd: '/repo',
+      workBranch: 'switchboard/bbbbbbbb',
+      baseSha: 'abc1234',
+      agentKind: 'claude-code',
+    },
     T0,
     { cloneId: 'clone-b', tokenFp: sessionIdentity.fingerprint('tok-b') },
   )
@@ -249,19 +268,24 @@ test('tools/list returns exactly the 12 hub_* tools', async () => {
   const { tools } = await client.listTools()
   const names = tools.map((t) => t.name).sort()
   assert.equal(tools.length, 12)
-  assert.deepEqual(names, [
-    'hub_claim_task',
-    'hub_get_board',
-    'hub_get_contract',
-    'hub_get_notices',
-    'hub_propose_contract',
-    'hub_release_scope',
-    'hub_report_finding',
-    'hub_request_help',
-    'hub_resync',
-    'hub_revert_session_task',
-    'hub_send_note',
-  ].concat(['hub_respond_contract']).sort())
+  assert.deepEqual(
+    names,
+    [
+      'hub_claim_task',
+      'hub_get_board',
+      'hub_get_contract',
+      'hub_get_notices',
+      'hub_propose_contract',
+      'hub_release_scope',
+      'hub_report_finding',
+      'hub_request_help',
+      'hub_resync',
+      'hub_revert_session_task',
+      'hub_send_note',
+    ]
+      .concat(['hub_respond_contract'])
+      .sort(),
+  )
 })
 
 test('hub_get_board returns the board snapshot as structured content', async () => {
@@ -504,7 +528,7 @@ test('hub_resync flips health to waiting_sync and returns the compacted summary'
   assert.equal(sessionOf(SESS_A).health.state, 'waiting_sync')
 })
 
-test('hub_revert_session_task invokes the revert with this session\'s human as invoker', async () => {
+test("hub_revert_session_task invokes the revert with this session's human as invoker", async () => {
   const result = await client.callTool({
     name: 'hub_revert_session_task',
     arguments: { taskId: 'T-01', reason: 'wrong payload shape' },
@@ -580,7 +604,7 @@ test('a refused hub_claim_task runs no boundary sync and leaves the in-progress 
   assert.equal(store.state.leases['lease-red']?.status, 'held')
 })
 
-test('claiming a task whose only unmet dep is the caller\'s own in-progress task closes the boundary and succeeds', async () => {
+test("claiming a task whose only unmet dep is the caller's own in-progress task closes the boundary and succeeds", async () => {
   createTask(store, { id: 'T-NEXT', title: 'Follow-on work', area: 'backend', dependsOn: ['T-RED'] }, clockNow)
   const syncsBefore = syncCalls.length
 
@@ -672,8 +696,7 @@ test('hub_revert_session_task refuses an empty or whitespace reason before any e
   const empty = await client
     .callTool({ name: 'hub_revert_session_task', arguments: { taskId: 'T-01', reason: '' } })
     .catch((err: unknown) => err)
-  const refusedAtSchema =
-    empty instanceof Error || (empty as { isError?: boolean }).isError === true
+  const refusedAtSchema = empty instanceof Error || (empty as { isError?: boolean }).isError === true
   assert.ok(refusedAtSchema, 'an empty reason never reaches the tool body')
 
   assert.equal(revertCalls.length, callsBefore, 'no revert ran for an empty reason')
@@ -683,7 +706,17 @@ test('hub_send_note to a gone session states it is gone and lands on the dashboa
   const SESS_C = 'cccccccc-1111-2222-3333-444444444444'
   registerSession(
     store,
-    { sessionId: SESS_C, cloneId: 'clone-c', machine: 'c-mbp', at: clockNow, humanName: 'Bela', cwd: '/repo', workBranch: 'switchboard/cccccccc', baseSha: 'abc1234', agentKind: 'claude-code' },
+    {
+      sessionId: SESS_C,
+      cloneId: 'clone-c',
+      machine: 'c-mbp',
+      at: clockNow,
+      humanName: 'Bela',
+      cwd: '/repo',
+      workBranch: 'switchboard/cccccccc',
+      baseSha: 'abc1234',
+      agentKind: 'claude-code',
+    },
     clockNow,
     { cloneId: 'clone-c', tokenFp: sessionIdentity.fingerprint('tok-c') },
   )
@@ -712,8 +745,14 @@ test('hub_send_note to a gone session states it is gone and lands on the dashboa
   )
   const dashboard = store.state.notices.filter((n) => n.toSessionId === 'dashboard')
   assert.ok(dashboard.length > dashBefore)
-  assert.ok(dashboard.some((n) => /cart types/.test(n.message)), 'the note itself reached the dashboard')
-  assert.ok(store.state.activity.some((e) => /cart types/.test(e.text)), 'the exchange stays visible (§20)')
+  assert.ok(
+    dashboard.some((n) => /cart types/.test(n.message)),
+    'the note itself reached the dashboard',
+  )
+  assert.ok(
+    store.state.activity.some((e) => /cart types/.test(e.text)),
+    'the exchange stays visible (§20)',
+  )
 })
 
 test('a token-less or unknown-token connection still serves the tool list (project .mcp.json path)', async () => {
@@ -862,7 +901,9 @@ test('a token-less call resolves identity from the sessionId + sessionKey pair, 
       },
     })
     assert.deepEqual((note.structuredContent as { recipientSessionIds: string[] }).recipientSessionIds, [SESS_A])
-    const relayed = noticesFor(SESS_A).slice(noticesBefore).find((n) => /pricing fixture/.test(n.message))
+    const relayed = noticesFor(SESS_A)
+      .slice(noticesBefore)
+      .find((n) => /pricing fixture/.test(n.message))
     assert.ok(relayed)
     assert.match(relayed.message, /^Note from Maya's session: /)
   } finally {
@@ -960,7 +1001,7 @@ test('a peer session id alone takes nothing: no key, wrong key and a peer key ar
 // cancel-task, which ops.ts deliberately keeps off the agent surface and /v1/ops gates
 // behind the board key. An agent reverts what its own session completed; the board's
 // revert control (board-key gated, invoker 'the board') still reverts anything.
-test("hub_revert_session_task refuses a task another session completed and names the control that runs it", async () => {
+test('hub_revert_session_task refuses a task another session completed and names the control that runs it', async () => {
   const T_OTHER = 'T-OTHER'
   createTask(store, { id: T_OTHER, title: 'Maya work', area: 'backend' }, clockNow)
   store.mutate(
@@ -1036,7 +1077,17 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
   const SESS_GONE = 'dddddddd-1111-2222-3333-444444444444'
   registerSession(
     store,
-    { sessionId: SESS_GONE, cloneId: 'clone-d', machine: 'd-mbp', at: clockNow, humanName: 'Rui', cwd: '/repo', workBranch: 'switchboard/dddddddd', baseSha: 'abc1234', agentKind: 'claude-code' },
+    {
+      sessionId: SESS_GONE,
+      cloneId: 'clone-d',
+      machine: 'd-mbp',
+      at: clockNow,
+      humanName: 'Rui',
+      cwd: '/repo',
+      workBranch: 'switchboard/dddddddd',
+      baseSha: 'abc1234',
+      agentKind: 'claude-code',
+    },
     clockNow,
     { cloneId: 'clone-d', tokenFp: sessionIdentity.fingerprint('tok-d') },
   )

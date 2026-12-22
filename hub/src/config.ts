@@ -31,10 +31,16 @@ export function loadEnvFile(env: NodeJS.ProcessEnv = process.env, cwd: string = 
     if (trimmed.length === 0 || trimmed.startsWith('#')) continue
     const eq = trimmed.indexOf('=')
     if (eq <= 0) continue
-    const key = trimmed.slice(0, eq).trim().replace(/^export\s+/, '')
+    const key = trimmed
+      .slice(0, eq)
+      .trim()
+      .replace(/^export\s+/, '')
     if (!key || key in env) continue // an exported variable outranks the file
     let value = trimmed.slice(eq + 1).trim()
-    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+    ) {
       value = value.slice(1, -1)
     }
     env[key] = value

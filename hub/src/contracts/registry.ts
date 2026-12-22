@@ -54,7 +54,14 @@ const books = new WeakMap<Store, ShapeBook>()
 function bookOf(store: Store): ShapeBook {
   let book = books.get(store)
   if (!book) {
-    book = { shapes: new Map(), decls: new Map(), stated: new Map(), statedDecls: new Map(), prevShapes: new Map(), baselined: false }
+    book = {
+      shapes: new Map(),
+      decls: new Map(),
+      stated: new Map(),
+      statedDecls: new Map(),
+      prevShapes: new Map(),
+      baselined: false,
+    }
     books.set(store, book)
   }
   return book

@@ -158,7 +158,8 @@ export function upReport(args: {
   const [reach, ...others] = args.teammates
   const out = [`\n${line}\n  SWITCHBOARD IS UP — ${args.remote}\n${line}`]
   out.push(`\n  Board (view link):\n    ${args.base}/board#k=${args.boardKey}`)
-  if (reach !== undefined && reach !== args.base) out.push(`  From another machine:\n    ${reach}/board#k=${args.boardKey}`)
+  if (reach !== undefined && reach !== args.base)
+    out.push(`  From another machine:\n    ${reach}/board#k=${args.boardKey}`)
   if (reach === undefined) {
     out.push(
       `\n  Teammates cannot reach this hub yet: this machine has no network address besides`,
@@ -255,7 +256,9 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
     .then((r) => r.ok)
     .catch(() => false)
   if (answering) {
-    console.error(`something already answers on :${port} — if it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`)
+    console.error(
+      `something already answers on :${port} — if it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`,
+    )
     return 1
   }
 
@@ -306,7 +309,8 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   // The join key exists only once the hub has started; the enrolment below and the
   // printed join line both use it.
   const joinKey = readJoinKey(cwd, remote)
-  if (!joinKey) console.error(`  ! could not read the hub join key; \`${selfName} join-key --repo ${remote}\` prints it`)
+  if (!joinKey)
+    console.error(`  ! could not read the hub join key; \`${selfName} join-key --repo ${remote}\` prints it`)
 
   // ------------------------------------------------------------- enrol this clone
   // A clone whose repo already carries the committed hook config only needs to join;

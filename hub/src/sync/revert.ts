@@ -108,7 +108,13 @@ export async function performRevert(
     store.mutate('build.status', { status: 'failing', source: 'gate' }, at)
     store.mutate(
       'activity.add',
-      { entry: { at, text: `Build gate ${gate.result} for the revert of ${task.id}: the revert is held.`, severity: 'block' } },
+      {
+        entry: {
+          at,
+          text: `Build gate ${gate.result} for the revert of ${task.id}: the revert is held.`,
+          severity: 'block',
+        },
+      },
       at,
     )
     return { result: 'red' }

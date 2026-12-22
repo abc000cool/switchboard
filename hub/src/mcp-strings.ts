@@ -86,9 +86,7 @@ export function contractFacts(contract: Contract, definer: string | null): strin
   if (contract.definedIn) parts.push(`Defined in ${contract.definedIn}.`)
   if (definer) parts.push(`Last changed by ${definer}.`)
   parts.push(
-    contract.consumedBy.length > 0
-      ? `Consumers: ${contract.consumedBy.join(', ')}.`
-      : 'No consumers are registered.',
+    contract.consumedBy.length > 0 ? `Consumers: ${contract.consumedBy.join(', ')}.` : 'No consumers are registered.',
   )
   return parts.join(' ')
 }

@@ -78,7 +78,13 @@ function makeRepo(hubUrl: string): string {
   // the scaffolding and every paths assertion is about the fixture, not the code.
   writeFileSync(
     path.join(repo, '.gitignore'),
-    ['.switchboard/local.json', '.switchboard/*.pid', '.switchboard/cache.json', '.switchboard/transcript.lock', ''].join('\n'),
+    [
+      '.switchboard/local.json',
+      '.switchboard/*.pid',
+      '.switchboard/cache.json',
+      '.switchboard/transcript.lock',
+      '',
+    ].join('\n'),
   )
   gitOut(repo, 'add', '.gitignore', '.switchboard/config.json', '.switchboard/hook.mjs')
   gitOut(repo, 'commit', '-q', '-m', 'switchboard scaffolding')
@@ -365,8 +371,10 @@ test('cursor-edit: afterFileEdit micro-commits on the work branch and prints NOT
   await hub.close()
 })
 
-test('cursor-stop: delivery rides Claude\'s block shape, which Cursor parses as followup_message', async () => {
-  const hub = await startMockHub(new Map([['/v1/hooks/stop', { stopBlockReason: 'The conductor suggests: claim T-03.' }]]))
+test("cursor-stop: delivery rides Claude's block shape, which Cursor parses as followup_message", async () => {
+  const hub = await startMockHub(
+    new Map([['/v1/hooks/stop', { stopBlockReason: 'The conductor suggests: claim T-03.' }]]),
+  )
   const repo = makeRepo(hub.url)
 
   const r = await runHook(repo, ['cursor-stop'], {
@@ -406,16 +414,21 @@ const deny = (reason: string) => ({
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
 })
 /** A hub that refuses exactly these repo-relative files and says why. */
-const refusing = (repo: () => string, ...held: string[]) => (body: any) => {
-  const rel = path.relative(repo(), body.tool_input?.file_path ?? repo())
-  return held.includes(rel) ? deny(`${rel} is held by Maya.`) : {}
-}
+const refusing =
+  (repo: () => string, ...held: string[]) =>
+  (body: any) => {
+    const rel = path.relative(repo(), body.tool_input?.file_path ?? repo())
+    return held.includes(rel) ? deny(`${rel} is held by Maya.`) : {}
+  }
 const gated = (hub: { requests: HubRequest[] }) => hub.requests.filter((q) => q.path === GATE).map((q) => q.body)
 const patchText = (...lines: string[]) => ['*** Begin Patch', ...lines, '*** End Patch', ''].join('\n')
 const writeCacheFile = (repo: string, held: string) =>
   writeFileSync(
     path.join(repo, '.switchboard', 'cache.json'),
-    JSON.stringify({ fetchedAt: Date.now(), leases: { [held]: { humanName: 'Maya', expiresAt: Date.now() + 60_000 } } }),
+    JSON.stringify({
+      fetchedAt: Date.now(),
+      leases: { [held]: { humanName: 'Maya', expiresAt: Date.now() + 60_000 } },
+    }),
   )
 
 test('patchPaths: every file a patch writes, both ends of a move, and nothing a hunk merely quotes', () => {
@@ -510,7 +523,8 @@ test('opencode: 1.x and 2.x tool names and arguments become canonical edits, and
     session: { synthetic: async () => ({}), prompt: async () => ({}) },
     event: { subscribe: async function* () {} },
   })
-  const run1 = (tool: string, args: unknown) => v1['tool.execute.before']({ tool, sessionID: 'o1', callID: 'c' }, { args })
+  const run1 = (tool: string, args: unknown) =>
+    v1['tool.execute.before']({ tool, sessionID: 'o1', callID: 'c' }, { args })
   const run2 = (tool: string, input: unknown) => hooks['execute.before']!({ tool, sessionID: 'o2', input })
 
   const held = path.join(repo, 'src/held.ts')
@@ -536,7 +550,7 @@ test('opencode: 1.x and 2.x tool names and arguments become canonical edits, and
   await hub.close()
 })
 
-test('opencode 2.x: only this project\'s sessions register, and a prompt from the board starts a turn', async () => {
+test("opencode 2.x: only this project's sessions register, and a prompt from the board starts a turn", async () => {
   const hub = await startMockHub(
     new Map<string, unknown>([
       ['/v1/hooks/session-start', { context: 'Board state: T-01 open.' }],
@@ -574,11 +588,14 @@ test('opencode 2.x: only this project\'s sessions register, and a prompt from th
     { sessionID: 'ours', text: 'Take T-02 next.' },
   ])
   const lifecycle = hub.requests.filter((q) => /session-start|stop|session-end/.test(q.path))
-  assert.deepEqual(lifecycle.map((q) => [q.path.split('/').pop(), q.body.sessionId]), [
-    ['session-start', 'ours'],
-    ['stop', 'ours'],
-    ['session-end', 'ours'],
-  ])
+  assert.deepEqual(
+    lifecycle.map((q) => [q.path.split('/').pop(), q.body.sessionId]),
+    [
+      ['session-start', 'ours'],
+      ['stop', 'ours'],
+      ['session-end', 'ours'],
+    ],
+  )
   killPidFile(repo, 'heartbeat.pid')
   await hub.close()
 })
@@ -596,7 +613,16 @@ test('codex patch over several files: one request each, any deny refuses the who
     })
   const asked = () => gated(hub).map((b) => path.relative(repo, b.tool_input.file_path))
 
-  const lines = ['*** Add File: a.ts', '+1', '*** Update File: b.ts', '*** Move to: c.ts', '@@', '-1', '+2', '*** Delete File: d.ts']
+  const lines = [
+    '*** Add File: a.ts',
+    '+1',
+    '*** Update File: b.ts',
+    '*** Move to: c.ts',
+    '@@',
+    '-1',
+    '+2',
+    '*** Delete File: d.ts',
+  ]
   assert.deepEqual(JSON.parse((await pre(...lines)).stdout), deny('c.ts is held by Maya.'))
   assert.deepEqual(asked(), ['a.ts', 'b.ts', 'c.ts'])
 
@@ -639,13 +665,17 @@ test('a hub that is down leaves the snapshot to judge translated edits, and only
   const repo = makeRepo('http://127.0.0.1:9')
   writeCacheFile(repo, 'src/held.ts')
   const pre = async (agent: string, tool_name: string, tool_input: unknown) =>
-    (await runHook(repo, ['pre-tool-use', '--agent', agent], { session_id: 's1', cwd: repo, tool_name, tool_input })).stdout
+    (await runHook(repo, ['pre-tool-use', '--agent', agent], { session_id: 's1', cwd: repo, tool_name, tool_input }))
+      .stdout
   const held = path.join(repo, 'src/held.ts')
 
   assert.match(JSON.parse(await pre('gemini', 'write_file', { file_path: 'src/held.ts' })).reason, /src\/held\.ts/)
   const patch = { command: patchText('*** Add File: a.ts', '+1', '*** Delete File: src/held.ts') }
   assert.equal(JSON.parse(await pre('codex', 'apply_patch', patch)).hookSpecificOutput.permissionDecision, 'deny')
-  assert.equal(JSON.parse(await pre('opencode', 'edit', { filePath: held })).hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    JSON.parse(await pre('opencode', 'edit', { filePath: held })).hookSpecificOutput.permissionDecision,
+    'deny',
+  )
   assert.equal(await pre('opencode', 'edit', { filePath: path.join(repo, 'src/free.ts') }), '')
   assert.equal(await pre('opencode', 'read', { filePath: held }), '')
 })
@@ -686,10 +716,17 @@ test('post-tool-use: every file of a patch is committed and reported; ignored an
     tool_name: 'apply_patch',
     tool_input: {
       command: patchText(
-        '*** Add File: ignored.ts', '+1',
-        `*** Add File: ${path.join(repo, 'added.ts')}`, '+1',
-        '*** Update File: old.ts', '*** Move to: new.ts', '@@', '-1', '+2',
-        `*** Add File: ${outside}`, '+1',
+        '*** Add File: ignored.ts',
+        '+1',
+        `*** Add File: ${path.join(repo, 'added.ts')}`,
+        '+1',
+        '*** Update File: old.ts',
+        '*** Move to: new.ts',
+        '@@',
+        '-1',
+        '+2',
+        `*** Add File: ${outside}`,
+        '+1',
       ),
     },
     tool_response: 'Done!',
@@ -753,7 +790,7 @@ test('kindFromCommand names only kinds the hub knows', () => {
   assert.equal(kindFromCommand('some-script.sh'), 'other')
 })
 
-test('switchboard run: wraps a command in a session, reports the child\'s own commits, passes its exit code through', async () => {
+test("switchboard run: wraps a command in a session, reports the child's own commits, passes its exit code through", async () => {
   const hub = await startMockHub(
     new Map([
       ['/v1/hooks/session-start', {}],
@@ -803,7 +840,7 @@ test('switchboard run: wraps a command in a session, reports the child\'s own co
   assert.equal(reg.body.promptChannel, false)
 
   const post = hub.requests.find((q) => q.path === '/v1/hooks/post-tool-use')
-  assert.ok(post, 'the child\'s commit was reported')
+  assert.ok(post, "the child's commit was reported")
   assert.deepEqual(post.body.paths, ['child.txt'])
   // The child's history is its own: reported as it stands, never rewritten.
   assert.equal(gitOut(repo, 'log', '-1', '--pretty=%s'), 'feat: child commit')

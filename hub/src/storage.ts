@@ -155,9 +155,7 @@ export async function openStorage(opts: {
   const selectTail = db.prepare(
     'SELECT rev, at, kind, payload FROM events WHERE tenant_id = ? AND rev > ? ORDER BY rev',
   )
-  const insertSnapshot = db.prepare(
-    'INSERT OR REPLACE INTO snapshots (tenant_id, rev, at, state) VALUES (?, ?, ?, ?)',
-  )
+  const insertSnapshot = db.prepare('INSERT OR REPLACE INTO snapshots (tenant_id, rev, at, state) VALUES (?, ?, ?, ?)')
   const pruneSnapshots = db.prepare('DELETE FROM snapshots WHERE tenant_id = ? AND rev < ?')
 
   return {

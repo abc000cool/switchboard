@@ -11,7 +11,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { LeaseMode, Notice, NoticeSeverity } from '../../src/types.ts'
-import { fetchConductorLive,
+import {
+  fetchConductorLive,
   boardKey,
   fetchLeaseMode,
   fetchReplayBounds,
@@ -137,8 +138,7 @@ function nextModelChangeAt(snapshot: BoardSnapshot, at: number): number | null {
  */
 function measureInsets(bannerUp: boolean, roomUp: boolean, replayUp: boolean): Insets {
   const vw = window.innerWidth
-  const top =
-    TOP_INSET + (bannerUp ? BANNER_INSET : 0) + (roomUp ? ROOMLINE_INSET : 0) + (replayUp ? REPLAY_INSET : 0)
+  const top = TOP_INSET + (bannerUp ? BANNER_INSET : 0) + (roomUp ? ROOMLINE_INSET : 0) + (replayUp ? REPLAY_INSET : 0)
   let left = 0
   let right = 0
   for (const el of document.querySelectorAll('.panel')) {
@@ -271,10 +271,7 @@ function App() {
       setBannerUp(false)
       return
     }
-    const t = window.setTimeout(
-      () => setBannerUp(true),
-      Math.max(0, unreachableSince + BANNER_GRACE_MS - Date.now()),
-    )
+    const t = window.setTimeout(() => setBannerUp(true), Math.max(0, unreachableSince + BANNER_GRACE_MS - Date.now()))
     return () => window.clearTimeout(t)
   }, [unreachableSince])
 
@@ -304,8 +301,7 @@ function App() {
 
   // The room line only exists when there is a room: a hub nobody has joined states that
   // in the middle of the empty map instead, and the graph keeps the strip's height.
-  const roomUp =
-    shownSnapshot !== null && Object.values(shownSnapshot.sessions).some((s) => s.status !== 'gone')
+  const roomUp = shownSnapshot !== null && Object.values(shownSnapshot.sessions).some((s) => s.status !== 'gone')
 
   // Measured after commit so the panels that just mounted are the ones being measured;
   // the equality guard is what stops measure → setState → measure from looping.
@@ -347,9 +343,7 @@ function App() {
       setFrame(next)
       setAgedAt(0)
 
-      const flashable = next.snapshot.notices.filter(
-        (n) => n.toSessionId === 'dashboard' && FLASH_KINDS.has(n.kind),
-      )
+      const flashable = next.snapshot.notices.filter((n) => n.toSessionId === 'dashboard' && FLASH_KINDS.has(n.kind))
       if (seenFlashIds.current === null) {
         // First frame is history, not news: seed the seen set without flashing.
         seenFlashIds.current = new Set(flashable.map((n) => n.id))
@@ -379,10 +373,7 @@ function App() {
     () => (shownSnapshot ? buildGraph(shownSnapshot, shownAt) : EMPTY_GRAPH),
     [shownSnapshot, shownAt],
   )
-  const room = useMemo(
-    () => (shownSnapshot ? roomSummary(shownSnapshot, shownAt) : null),
-    [shownSnapshot, shownAt],
-  )
+  const room = useMemo(() => (shownSnapshot ? roomSummary(shownSnapshot, shownAt) : null), [shownSnapshot, shownAt])
 
   // The scrub → slice fetch, debounced. A fetch timer, not a model clock: it schedules
   // network work while the thumb moves and never advances a rendered instant — in
@@ -462,7 +453,14 @@ function App() {
         if (cur === null || cur.phase !== 'loading') return cur
         if (!r.ok) return { phase: 'error', error: r.error }
         // Open at the newest recorded instant: the scrub starts where "now" ends.
-        return { phase: 'on', minAt: r.bounds.minAt, maxAt: r.bounds.maxAt, at: r.bounds.maxAt, shown: null, error: null }
+        return {
+          phase: 'on',
+          minAt: r.bounds.minAt,
+          maxAt: r.bounds.maxAt,
+          at: r.bounds.maxAt,
+          shown: null,
+          error: null,
+        }
       })
     })
   }
@@ -589,9 +587,7 @@ function App() {
           onClose={() => togglePanel('catchup')}
         />
       )}
-      {panels.has('contracts') && !catchupUp && (
-        <ContractPanel snapshot={viewSnapshot} onFocusContract={revealNode} />
-      )}
+      {panels.has('contracts') && !catchupUp && <ContractPanel snapshot={viewSnapshot} onFocusContract={revealNode} />}
       {panels.has('feed') && <ActivityFeed snapshot={viewSnapshot} onFocusSession={revealNode} />}
       {panels.has('notices') && !drawerUp && (
         <NotificationsPanel

@@ -262,11 +262,7 @@ export function TopBar({
             {PANEL_LABELS[key]}
           </button>
         ))}
-        <button
-          className="toggle prio-3"
-          onClick={onAllOff}
-          title="collapse every panel — the graph goes full-bleed"
-        >
+        <button className="toggle prio-3" onClick={onAllOff} title="collapse every panel — the graph goes full-bleed">
           full-bleed
         </button>
       </div>

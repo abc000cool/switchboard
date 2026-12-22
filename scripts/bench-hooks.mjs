@@ -106,7 +106,15 @@ if (!up) {
 // the refusal path would measure the wrong thing entirely.
 const joinKey = (() => {
   try {
-    const out = sh(REPO, process.execPath, [TSX, path.join(HUB, 'src/index.ts'), 'join-key', '--repo', bare, '--data-dir', dataDir])
+    const out = sh(REPO, process.execPath, [
+      TSX,
+      path.join(HUB, 'src/index.ts'),
+      'join-key',
+      '--repo',
+      bare,
+      '--data-dir',
+      dataDir,
+    ])
     return /join key:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
   } catch {
     return ''
@@ -165,7 +173,13 @@ const post = measure(SAMPLES, (i) => {
 const bashClean = measure(SAMPLES, () =>
   runHook(
     'post-tool-use',
-    JSON.stringify({ session_id: SESSION, cwd: clone, tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: {} }),
+    JSON.stringify({
+      session_id: SESSION,
+      cwd: clone,
+      tool_name: 'Bash',
+      tool_input: { command: 'ls' },
+      tool_response: {},
+    }),
   ),
 )
 const spawnFloor = measure(SAMPLES, () => spawnSync('node', ['-e', ''], { stdio: 'ignore' }))

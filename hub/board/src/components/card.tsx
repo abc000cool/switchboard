@@ -262,8 +262,8 @@ function OverlapLine({ o, view, nowSrv }: { o: OverlapReadout; view: OverlapView
   const verdict = overlapVerdictStatement(o, view)
   return (
     <div className={`card-note${o.verdict === 'incompatible' ? ' bad' : ''}`}>
-      {overlapStatement(o, view)} ({o.editCount} edit{o.editCount === 1 ? '' : 's'}, last{' '}
-      {fmtAgo(nowSrv - o.lastAt)} ago)
+      {overlapStatement(o, view)} ({o.editCount} edit{o.editCount === 1 ? '' : 's'}, last {fmtAgo(nowSrv - o.lastAt)}{' '}
+      ago)
       {verdict !== null && <div>{verdict}</div>}
     </div>
   )
@@ -318,7 +318,10 @@ export function SessionBody({
   if (!s) return <div className="card-empty">This session is no longer in the hub snapshot.</div>
   const leases = heldLeasesFor(snapshot, sessionId, nowSrv)
   const paths = leases.flatMap((l) => l.paths)
-  const soonest = leases.reduce<number | null>((acc, l) => (acc === null ? l.expiresAt : Math.min(acc, l.expiresAt)), null)
+  const soonest = leases.reduce<number | null>(
+    (acc, l) => (acc === null ? l.expiresAt : Math.min(acc, l.expiresAt)),
+    null,
+  )
   const task = s.currentTaskId ? snapshot.tasks[s.currentTaskId] : undefined
   const degraded = snapshot.hubHealth.degradedSessions.includes(sessionId)
   const level = divergenceLevel(s)
@@ -438,7 +441,15 @@ function TaskBody({
   )
 }
 
-function ContractBody({ snapshot, contractId, nowSrv }: { snapshot: BoardSnapshot; contractId: string; nowSrv: number }) {
+function ContractBody({
+  snapshot,
+  contractId,
+  nowSrv,
+}: {
+  snapshot: BoardSnapshot
+  contractId: string
+  nowSrv: number
+}) {
   const c = snapshot.contracts[contractId]
   if (!c) return <div className="card-empty">This contract is no longer in the hub snapshot.</div>
   const changedBy = c.lastChangedBy ? snapshot.sessions[c.lastChangedBy]?.humanName : undefined
@@ -460,10 +471,7 @@ function ContractBody({ snapshot, contractId, nowSrv }: { snapshot: BoardSnapsho
       )}
       {changedBy !== undefined && <Row k="last changed by" v={changedBy} />}
       {c.parties.length > 0 && (
-        <Row
-          k="parties"
-          v={c.parties.map((p) => snapshot.sessions[p]?.humanName ?? p.slice(0, 8)).join(', ')}
-        />
+        <Row k="parties" v={c.parties.map((p) => snapshot.sessions[p]?.humanName ?? p.slice(0, 8)).join(', ')} />
       )}
       {c.proposedShape !== undefined && (
         <div className="card-packet">
@@ -474,7 +482,9 @@ function ContractBody({ snapshot, contractId, nowSrv }: { snapshot: BoardSnapsho
       {c.settlesAt !== undefined && (
         <Row
           k="settling window"
-          v={c.settlesAt > nowSrv ? `${fmtCountdown(c.settlesAt - nowSrv)} remaining` : `closed ${fmtClock(c.settlesAt)}`}
+          v={
+            c.settlesAt > nowSrv ? `${fmtCountdown(c.settlesAt - nowSrv)} remaining` : `closed ${fmtClock(c.settlesAt)}`
+          }
         />
       )}
     </>
@@ -512,9 +522,7 @@ function PathBody({
           <Row k="edits" v={`${lease.editCount}`} />
           {lease.intent !== '' && <div className="card-quote">“{truncate(lease.intent, 160)}”</div>}
           {lease.deferredEdits.length > 0 && (
-            <div className="card-note bad">
-              {lease.deferredEdits.length} edit(s) queued behind this lease.
-            </div>
+            <div className="card-note bad">{lease.deferredEdits.length} edit(s) queued behind this lease.</div>
           )}
           {overlapsOnLease(snapshot, lease).map((o) => (
             <OverlapLine key={o.otherSessionId} o={o} view="path" nowSrv={nowSrv} />
@@ -584,7 +592,9 @@ export function FloatingCard({
     const el = ref.current
     if (!el) return
     const r = el.getBoundingClientRect()
-    setSize((cur) => (Math.abs(cur.w - r.width) < 1 && Math.abs(cur.h - r.height) < 1 ? cur : { w: r.width, h: r.height }))
+    setSize((cur) =>
+      Math.abs(cur.w - r.width) < 1 && Math.abs(cur.h - r.height) < 1 ? cur : { w: r.width, h: r.height },
+    )
   })
 
   const { left, top } = placeCard({ sx, sy, sr, w: size.w, h: size.h, viewport })
@@ -612,7 +622,13 @@ export function FloatingCard({
       </div>
       <div className="card-body">
         {node.kind === 'session' && (
-          <SessionBody snapshot={snapshot} sessionId={node.refId} nowSrv={nowSrv} interactive={interactive} tier={tier} />
+          <SessionBody
+            snapshot={snapshot}
+            sessionId={node.refId}
+            nowSrv={nowSrv}
+            interactive={interactive}
+            tier={tier}
+          />
         )}
         {node.kind === 'task' && (
           <TaskBody snapshot={snapshot} taskId={node.refId} interactive={interactive} tier={tier} />

@@ -213,9 +213,7 @@ export type TranscriptBudget = {
   release(sessionId: string): void
 }
 
-export function createTranscriptBudget(
-  opts: { ringsMax?: number; bytesPerMin?: number } = {},
-): TranscriptBudget {
+export function createTranscriptBudget(opts: { ringsMax?: number; bytesPerMin?: number } = {}): TranscriptBudget {
   const ringsMax = opts.ringsMax ?? TRANSCRIPT_CLONE_RINGS_MAX
   const bytesPerMin = opts.bytesPerMin ?? TRANSCRIPT_CLONE_BYTES_PER_MIN
   const clones = new Map<string, { rings: Set<string>; windowStart: number; bytes: number }>()
@@ -316,7 +314,8 @@ export function handleTranscriptWrite(
       status: 403,
       payload: {
         ok: false,
-        error: 'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
+        error:
+          'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
       },
     }
   }

@@ -134,7 +134,10 @@ describe('overlap ledger read-models', () => {
 
   test('entries come newest-activity-first', () => {
     const s = twoSessionSnap({
-      overlaps: [overlap({ sessionId: 'sessB', lastAt: T0 - 60_000 }), overlap({ sessionId: 'sessC', humanId: 'eve', lastAt: T0 - 1_000 })],
+      overlaps: [
+        overlap({ sessionId: 'sessB', lastAt: T0 - 60_000 }),
+        overlap({ sessionId: 'sessC', humanId: 'eve', lastAt: T0 - 1_000 }),
+      ],
     })
     const out = overlapsForHolder(s, 'sessA', T0)
     assert.deepEqual(
@@ -157,7 +160,10 @@ describe('overlap wording: a single-path lease may say "this file"; a multi-path
 
   test("the holder's drawer names the file, or the lease when the file is not recorded", () => {
     assert.equal(overlapStatement(single, 'holder'), "Dev's session is also editing src/a.ts.")
-    assert.equal(overlapStatement(multi, 'holder'), "Dev's session is also editing under this session's lease on 3 files.")
+    assert.equal(
+      overlapStatement(multi, 'holder'),
+      "Dev's session is also editing under this session's lease on 3 files.",
+    )
   })
 
   test("the editor's drawer states whose lease it is editing under", () => {
@@ -179,7 +185,10 @@ describe('overlap wording: a single-path lease may say "this file"; a multi-path
   test('an incompatible verdict states the consequence the hub enforces in either mode', () => {
     const o: OverlapReadout = { ...single, verdict: 'incompatible' }
     assert.equal(overlapVerdictStatement(o, 'path'), "adjudicated: incompatible — Dev's next edit here is refused.")
-    assert.equal(overlapVerdictStatement(o, 'holder'), "adjudicated: incompatible — Dev's next edit to src/a.ts is refused.")
+    assert.equal(
+      overlapVerdictStatement(o, 'holder'),
+      "adjudicated: incompatible — Dev's next edit to src/a.ts is refused.",
+    )
     assert.equal(
       overlapVerdictStatement(o, 'editor'),
       "adjudicated: incompatible — this session's next edit to src/a.ts is refused.",
@@ -248,7 +257,10 @@ describe('the co-edit mark on path nodes', () => {
   test('an expired lease takes its mark off the map with it', () => {
     const s = twoSessionSnap({ overlaps: [overlap()], expiresAt: T0 - 1 })
     const g = buildGraph(s, T0)
-    assert.equal(g.nodes.find((n) => n.id === pathNodeId('src/a.ts')), undefined)
+    assert.equal(
+      g.nodes.find((n) => n.id === pathNodeId('src/a.ts')),
+      undefined,
+    )
   })
 
   test('a path node first created by a contract still gets the mark from its lease', () => {

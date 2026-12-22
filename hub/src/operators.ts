@@ -93,7 +93,10 @@ export function createOperatorRegistry(dataDir: string): OperatorRegistry {
       }
       const records = readOperators(dataDir)
       if (records.some((r) => r.name === name)) {
-        return { ok: false, error: `An operator named ${name} already exists. Revoking it first is what rotates a token.` }
+        return {
+          ok: false,
+          error: `An operator named ${name} already exists. Revoking it first is what rotates a token.`,
+        }
       }
       const token = args.token ?? crypto.randomBytes(24).toString('base64url')
       records.push({ name, tokenHash: hashOperatorToken(token), createdAt: args.at })

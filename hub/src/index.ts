@@ -5,7 +5,15 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gateCommands, lanAddresses, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
+import {
+  gateCommands,
+  lanAddresses,
+  loadConfig,
+  loadEnvFile,
+  loadOrCreateSecret,
+  selfInvocation,
+  shellArg,
+} from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import type { EventSink } from './wal.ts'
@@ -94,13 +102,19 @@ async function start(): Promise<void> {
     const sinceRev = restored && storage.snapshot ? storage.snapshot.rev : 0
     const replayed = storage.replay((e) => store.applyReplay(e), sinceRev)
     if (storage.imported > 0) {
-      console.log(`[hub] imported ${storage.imported} wal.jsonl entries into ${config.dbPath} (wal.jsonl.imported keeps the original)`)
+      console.log(
+        `[hub] imported ${storage.imported} wal.jsonl entries into ${config.dbPath} (wal.jsonl.imported keeps the original)`,
+      )
     }
     if (storage.legacyIgnored) {
-      console.log(`[hub] a wal.jsonl sits next to a non-empty ${config.dbPath} and was ignored — its entries are already rows`)
+      console.log(
+        `[hub] a wal.jsonl sits next to a non-empty ${config.dbPath} and was ignored — its entries are already rows`,
+      )
     }
     if (replayed > 0 || sinceRev > 0) {
-      console.log(`[hub] restored rev ${store.state.rev} (snapshot ${sinceRev > 0 ? `at rev ${sinceRev}` : 'none'} + ${replayed} events)`)
+      console.log(
+        `[hub] restored rev ${store.state.rev} (snapshot ${sinceRev > 0 ? `at rev ${sinceRev}` : 'none'} + ${replayed} events)`,
+      )
     }
     // Snapshot cadence: one per SNAPSHOT_EVERY revs, written synchronously inside
     // the mutation that crossed the line (~100KB of JSON — noise next to a git
@@ -112,7 +126,9 @@ async function start(): Promise<void> {
       lastSnapshotRev = rev
     })
   } else {
-    console.log('[hub] node:sqlite is unavailable in this runtime (engines say >=22.13) — falling back to the JSONL WAL; snapshots and the queryable audit log are off')
+    console.log(
+      '[hub] node:sqlite is unavailable in this runtime (engines say >=22.13) — falling back to the JSONL WAL; snapshots and the queryable audit log are off',
+    )
     const jsonlWal = new Wal(config.walPath)
     wal = jsonlWal
     store = new Store(emptyState(repoConfig), teeSink(jsonlWal, webhook))
@@ -208,20 +224,26 @@ async function start(): Promise<void> {
   // neither merge nor gate anything. Startup states the failure and stops.
   const cloned = await repo.ensureClone()
   if (!cloned.ok) {
-    console.error(`[hub] fatal: the clone of ${config.remote} at ${config.clonePath} could not be established: ${cloned.reason}`)
+    console.error(
+      `[hub] fatal: the clone of ${config.remote} at ${config.clonePath} could not be established: ${cloned.reason}`,
+    )
     process.exit(1)
   }
   readiness.clone = true
   const live = await repo.ensureLiveBranch()
   if (!live.ok) {
-    console.error(`[hub] fatal: ${config.liveBranch} could not be established from ${config.baseBranch} in ${config.clonePath}: ${live.reason}`)
+    console.error(
+      `[hub] fatal: ${config.liveBranch} could not be established from ${config.baseBranch} in ${config.clonePath}: ${live.reason}`,
+    )
     process.exit(1)
   }
   readiness.liveBranch = config.liveBranch
   let repoTree = await repo.listTree()
   let liveTip = await repo.tipOf(config.liveBranch)
   refreshContracts(store, config.clonePath, repoTree, now())
-  console.log(`[hub] clone ready at ${config.clonePath}; ${repoTree.length} files; ${Object.keys(store.state.contracts).length} contracts derived`)
+  console.log(
+    `[hub] clone ready at ${config.clonePath}; ${repoTree.length} files; ${Object.keys(store.state.contracts).length} contracts derived`,
+  )
 
   const slowDeps = { store, newId, now, ask, askJson, repoDir: config.clonePath }
   const slowpath = createSlowPath(slowDeps)
@@ -331,9 +353,7 @@ async function start(): Promise<void> {
     // same gated, git-locked, ledgered reap the timed window drives from the sweep
     // below, minus the REAP_AFTER_MS wait (sync/reap.ts). Off, the timed window is the
     // only trigger, which is also what a crash-shaped departure gets in both settings.
-    ...(config.landOnSessionEnd
-      ? { nudgeReap: (sessionId: string, at: number) => reaper.nudge(sessionId, at) }
-      : {}),
+    ...(config.landOnSessionEnd ? { nudgeReap: (sessionId: string, at: number) => reaper.nudge(sessionId, at) } : {}),
   })
 
   const mcp = createMcp({
@@ -408,7 +428,13 @@ async function start(): Promise<void> {
       revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
       note: (text: string, toSessionId?: string) => {
         const at = now()
-        const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }
+        const draft = {
+          id: newId(),
+          kind: 'info' as const,
+          severity: 'info' as const,
+          message: `Note from the board: ${text}`,
+          at,
+        }
         if (toSessionId) toSession(store, toSessionId, draft, at)
         else toRoom(store, draft, at)
       },
@@ -436,7 +462,11 @@ async function start(): Promise<void> {
       // route, and an operator's --build/--test line is arbitrary shell that can carry a
       // token. Whether the guarantee is on is the fact a reader needs.
       buildGate: { configured: gate.length > 0, commands: gate.length },
-      model: { provider: providerLabel() === 'none' ? 'none' : providerLabel().startsWith('Anthropic') ? 'anthropic' : 'openai_compat', keyOk: modelKeyOk },
+      model: {
+        provider:
+          providerLabel() === 'none' ? 'none' : providerLabel().startsWith('Anthropic') ? 'anthropic' : 'openai_compat',
+        keyOk: modelKeyOk,
+      },
       leases: config.leases,
       conductor: conductor ? conductor.status() : 'off',
       replay: replayProvider !== null,
@@ -516,8 +546,7 @@ async function start(): Promise<void> {
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
-      cancelTask: ({ taskId, reason, operator }) =>
-        cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      cancelTask: ({ taskId, reason, operator }) => cancelTask(store, { taskId, reason, operator, at: now(), newId }),
       // A prompt for an ENDED session is accepted when that session's clone has a
       // resident `switchboard serve` to resume it, and refused with the reason when it
       // has none (docs/MULTIPLAYER.md §7). The registry is the hooks' own — one instance,
@@ -692,7 +721,9 @@ async function start(): Promise<void> {
       console.log(`[hub] webhook: room events post to ${new URL(config.webhookUrl).host}`)
     }
     if (!replayProvider) {
-      console.log(`[hub] replay: off${config.replayEnabled ? ' (needs the SQLite event log; this runtime fell back to JSONL)' : ''}`)
+      console.log(
+        `[hub] replay: off${config.replayEnabled ? ' (needs the SQLite event log; this runtime fell back to JSONL)' : ''}`,
+      )
     }
     // The join key is not printed with the board URL on purpose: the board key is meant
     // to be shown on a wall, and this one buys write access to the lease registry.
@@ -703,7 +734,10 @@ async function start(): Promise<void> {
     console.log(
       operatorCount === 0
         ? `[hub] operators: none registered — \`${hubCommand('operator add <name>')}\` mints a control token (drives sessions from the board)`
-        : `[hub] operators: ${operators.list().map((o) => o.name).join(', ')} — control links add \`&op=<token>\` to the board URL`,
+        : `[hub] operators: ${operators
+            .list()
+            .map((o) => o.name)
+            .join(', ')} — control links add \`&op=<token>\` to the board URL`,
     )
     console.log(`[hub] ${modelBanner(process.env, envFile)}`)
     // The line above is what the CONFIG says; this asks the API whether the key works. In
@@ -715,7 +749,9 @@ async function start(): Promise<void> {
       const v = await verifyProvider()
       modelKeyOk = v === null ? null : v.ok
       if (v !== null && !v.ok) {
-        console.log(`[hub] model: ${v.detail} — adjudication, semantic conflicts and packets are running their deterministic fallbacks`)
+        console.log(
+          `[hub] model: ${v.detail} — adjudication, semantic conflicts and packets are running their deterministic fallbacks`,
+        )
       }
     })
   })
@@ -764,9 +800,13 @@ function operatorCommand(argv: string[]): number {
         console.error(`[hub] ${result.error}`)
         return 1
       }
-      console.log(`[hub] operator ${name} added (${resolved.dir}/operators.json holds the sha256 hash, never the token).`)
+      console.log(
+        `[hub] operator ${name} added (${resolved.dir}/operators.json holds the sha256 hash, never the token).`,
+      )
       console.log(`[hub] token, shown once: ${result.token}`)
-      console.log(`[hub] a control link is the board URL with \`&op=${result.token}\` appended to the #k= hash; HTTP callers may send it as an Authorization bearer header instead.`)
+      console.log(
+        `[hub] a control link is the board URL with \`&op=${result.token}\` appended to the #k= hash; HTTP callers may send it as an Authorization bearer header instead.`,
+      )
       return 0
     }
     case 'list': {
@@ -791,7 +831,9 @@ function operatorCommand(argv: string[]): number {
       return 0
     }
     default:
-      console.error(`[hub] Usage: ${selfInvocation()} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
+      console.error(
+        `[hub] Usage: ${selfInvocation()} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`,
+      )
       return 1
   }
 }

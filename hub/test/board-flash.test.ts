@@ -74,7 +74,10 @@ describe('flash queue: a burst of refusals cannot black out the projector', () =
     assert.equal(q.overflow, 3)
 
     q = retireFlash(q)
-    assert.deepEqual(q.queue.map((n) => n.id), ['notice-1', 'notice-2'])
+    assert.deepEqual(
+      q.queue.map((n) => n.id),
+      ['notice-1', 'notice-2'],
+    )
     assert.equal(q.overflow, 3, 'the count stands while the burst is still on screen')
 
     q = retireFlash(q)

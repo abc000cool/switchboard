@@ -78,10 +78,7 @@ export function excerptText(raw: string): string {
  * carries a token the hub rejected" are different facts and the top bar states which.
  */
 export type OperatorTier =
-  | { kind: 'view' }
-  | { kind: 'checking' }
-  | { kind: 'control'; operator: string }
-  | { kind: 'invalid' }
+  { kind: 'view' } | { kind: 'checking' } | { kind: 'control'; operator: string } | { kind: 'invalid' }
 
 /** The board holds the same bounded window the hub keeps per session (transcripts.ts). */
 export const TRANSCRIPT_RING = 200
@@ -242,10 +239,7 @@ const MATCH_SLOP_MS = 5_000
  * Returns the array it was given when nothing dropped, so a reconcile that changes
  * nothing cannot re-render the panel.
  */
-export function reconcilePending(
-  pending: PendingPrompt[],
-  prompts: readonly OperatorPrompt[],
-): PendingPrompt[] {
+export function reconcilePending(pending: PendingPrompt[], prompts: readonly OperatorPrompt[]): PendingPrompt[] {
   const kept = pending.filter((p) => {
     // A `failed` row is not exempt. It means the RESPONSE was lost, which is not the same
     // as the send being lost: the hub can commit the queue mutation and then have the

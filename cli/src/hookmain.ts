@@ -288,9 +288,7 @@ function normalizeHookStdin(
 /** The repo-relative files a call writes. Files outside the repo are nobody's to lease and drop out here. */
 function editedPaths(root: string, input: HookStdin, edit: CanonicalEdit | null | undefined): string[] {
   const claimed = edit === undefined ? [toolFilePath(input)] : (edit?.paths ?? [])
-  return claimed
-    .map((p) => (p === null ? null : repoRelative(root, p)))
-    .filter((rel): rel is string => rel !== null)
+  return claimed.map((p) => (p === null ? null : repoRelative(root, p))).filter((rel): rel is string => rel !== null)
 }
 
 function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | null): string[] {
@@ -722,13 +720,7 @@ function startHeartbeat(root: string, sessionId: string): void {
   // process.ppid here is the Claude process that spawned this hook. The daemon
   // tethers to it so a crash/kill -9/closed terminal — the ends SessionEnd never
   // sees — still stops the heartbeats and lets the hub's liveness ladder run.
-  const pid = spawnDetachedHook(root, [
-    'heartbeat',
-    '--session',
-    sessionId,
-    '--claude-pid',
-    String(process.ppid),
-  ])
+  const pid = spawnDetachedHook(root, ['heartbeat', '--session', sessionId, '--claude-pid', String(process.ppid)])
   if (pid !== null) writeFileSync(pidFile, String(pid) + '\n')
 }
 
@@ -791,11 +783,11 @@ function ensureMcpRegistered(root: string, config: SwitchboardConfig, local: Loc
   const credential = local.cloneToken
     ? ['--header', `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)]
     : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`]
-  const r = spawnSync(
-    'claude',
-    ['mcp', 'add', '--transport', 'http', '--scope', 'local', ...credential],
-    { cwd: root, timeout: 8000, stdio: 'ignore' },
-  )
+  const r = spawnSync('claude', ['mcp', 'add', '--transport', 'http', '--scope', 'local', ...credential], {
+    cwd: root,
+    timeout: 8000,
+    stdio: 'ignore',
+  })
   // Only a confirmed success sets the once-marker, so a missing `claude` binary
   // retries at the next session start instead of never registering.
   if (!r.error && r.status === 0) {
@@ -1037,7 +1029,13 @@ async function modePostToolUse(
     ...(command !== undefined ? { command: command.slice(0, 500) } : {}),
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? undefined,
   }
-  const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/post-tool-use', body, local })
+  const res = await hubCall<HookResponse>({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: '/v1/hooks/post-tool-use',
+    body,
+    local,
+  })
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
 
@@ -1520,9 +1518,8 @@ async function modePreCommit(): Promise<void> {
   })
   if (violations.length === 0) process.exit(0)
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt })),
-    ) + '\n',
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) +
+      '\n',
     () => process.exit(1),
   )
 }

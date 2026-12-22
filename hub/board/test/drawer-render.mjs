@@ -55,7 +55,12 @@ const session = (extra = {}) => ({
 })
 
 function snapshot(extra = {}) {
-  const state = emptyState({ name: 'demo', remote: 'file:///origin', baseBranch: 'main', liveBranch: 'switchboard/live' })
+  const state = emptyState({
+    name: 'demo',
+    remote: 'file:///origin',
+    baseBranch: 'main',
+    liveBranch: 'switchboard/live',
+  })
   state.sessions = { 's-maya': session(extra.session ?? {}) }
   state.tasks = {
     'T-01': {
@@ -98,7 +103,14 @@ function snapshot(extra = {}) {
     },
   ]
   state.prompts = extra.prompts ?? [
-    { id: 'p-1', sessionId: 's-maya', at: NOW - 10_000, operator: 'ansh', text: 'note the new shape in the summary', delivered: false },
+    {
+      id: 'p-1',
+      sessionId: 's-maya',
+      at: NOW - 10_000,
+      operator: 'ansh',
+      text: 'note the new shape in the summary',
+      delivered: false,
+    },
   ]
   return sanitizeForBoard(state)
 }
@@ -153,7 +165,10 @@ const report = {
   missing: drawer({ kind: 'control', operator: 'ansh' }, {}, 's-nobody'),
   // MULTIPLAYER §8: the four states a resume passes through, as the panel renders them.
   resumeHandedOff: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed(null) }),
-  resumeStarted: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed({ state: 'started', at: NOW - 18_000 }) }),
+  resumeStarted: drawer(
+    { kind: 'control', operator: 'ansh' },
+    { prompts: resumed({ state: 'started', at: NOW - 18_000 }) },
+  ),
   resumeCancelling: drawer(
     { kind: 'control', operator: 'ansh' },
     { prompts: resumed({ state: 'cancelling', at: NOW - 2_000, cancelledBy: 'ansh' }) },

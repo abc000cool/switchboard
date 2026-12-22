@@ -24,8 +24,7 @@ import { pidAlive } from './up.ts'
 import { shellArg } from './config.ts'
 import type { LeaseMode } from './types.ts'
 
-const git = (cwd: string, args: string[]): string =>
-  sh(cwd, { cmd: 'git', args: [] }, args)
+const git = (cwd: string, args: string[]): string => sh(cwd, { cmd: 'git', args: [] }, args)
 
 /** The demo's lease mode from its argv: advisory like the hub's own default, or null when unusable. */
 export function demoLeases(argv: string[]): LeaseMode | null {
@@ -206,7 +205,20 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
   const hub = spawn(
     self.cmd,
-    [...self.args, 'start', '--repo', bare, '--port', String(port), '--data-dir', dataDir, '--test', 'npm test', '--leases', leases],
+    [
+      ...self.args,
+      'start',
+      '--repo',
+      bare,
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--test',
+      'npm test',
+      '--leases',
+      leases,
+    ],
     { stdio, detached: true },
   )
   hub.unref()
@@ -257,7 +269,11 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
       sh(cdir, cli, ['join', '--hub', hubUrl, '--key', joinKey])
     } catch (err) {
       const e = err as { stdout?: string; message?: string }
-      console.error(`  ! ${name} could not enrol: ${String(e.stdout || e.message).trim().slice(0, 200)}`)
+      console.error(
+        `  ! ${name} could not enrol: ${String(e.stdout || e.message)
+          .trim()
+          .slice(0, 200)}`,
+      )
       refused += 1
     }
     madeClones.push({ name, dir: cdir })
@@ -267,7 +283,12 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   // --------------------------------------------------------------------- tasks
   const tasks = [
     { title: 'Add a variantId field to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.js'] },
-    { title: 'Show the variant name in the cart widget', area: 'frontend', suggestedPaths: ['src/ui/CartWidget.js'], dependsOn: ['T-01'] },
+    {
+      title: 'Show the variant name in the cart widget',
+      area: 'frontend',
+      suggestedPaths: ['src/ui/CartWidget.js'],
+      dependsOn: ['T-01'],
+    },
     { title: 'Add a loading state to the button', area: 'frontend', suggestedPaths: ['src/ui/Button.js'] },
     { title: 'Record placedAt on checkout', area: 'backend', suggestedPaths: ['src/api/checkout.js'] },
   ]
@@ -297,7 +318,9 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   // -------------------------------------------------------------------- report
   const line = '─'.repeat(72)
   console.log(`\n${line}\n  SWITCHBOARD DEMO READY\n${line}`)
-  console.log(`\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`)
+  console.log(
+    `\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`,
+  )
   if (opToken) {
     console.log(`  Control link — operator "demo". Drives agents: session drawer, live conversation,`)
     console.log(`  prompt composer, force-release, cancel, revert. Keep it off the screen:`)
@@ -317,6 +340,8 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   console.log(demoSteps({ leases, selfName, dirArg }))
   console.log(`\n  Hub log:   ${path.join(dir, 'hub.log')}`)
   console.log(`  Stop:      ${selfName} demo --stop${dirArg}`)
-  console.log(`  Reset all: ${selfName} demo${leases === 'strict' ? ' --leases strict' : ''}${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`)
+  console.log(
+    `  Reset all: ${selfName} demo${leases === 'strict' ? ' --leases strict' : ''}${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`,
+  )
   return 0
 }

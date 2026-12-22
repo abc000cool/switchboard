@@ -289,7 +289,7 @@ test('an untracked file in the hub clone cannot block a merge that tracks it', a
   fs.rmSync(fx.root, { recursive: true, force: true })
 })
 
-test('conflictFilesOf reads the file names out of git\'s own conflict lines', () => {
+test("conflictFilesOf reads the file names out of git's own conflict lines", () => {
   // Phrasings captured from a real `git merge --squash` run, not paraphrased.
   const files = conflictFilesOf({
     stdout: [
@@ -412,7 +412,10 @@ test('gated hub: a gate that actually ran is what earns passing', async () => {
   const deps = makeDeps(store, fx.repo, 'exit 0', [])
   assert.equal((await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })).result, 'green')
   assert.equal(store.state.buildStatus, 'passing')
-  assert.equal(store.state.activity.some((e) => /ungated/.test(e.text)), false)
+  assert.equal(
+    store.state.activity.some((e) => /ungated/.test(e.text)),
+    false,
+  )
 })
 
 test('revert path: green revert lands, task returns to open, room hears a finding', async () => {
@@ -487,7 +490,10 @@ test('a reverted task carries no merge bookkeeping: no liveSha, no commitRange, 
   assert.match(String(afterSync.summary), /merged to switchboard\/live/)
   store.mutate(
     'task.update',
-    { taskId: 'T-01', patch: { handoffPacket: `T-01 is done: 1 file merged to switchboard/live at ${mergedSha!.slice(0, 8)}.` } },
+    {
+      taskId: 'T-01',
+      patch: { handoffPacket: `T-01 is done: 1 file merged to switchboard/live at ${mergedSha!.slice(0, 8)}.` },
+    },
     T0,
   )
 
@@ -520,7 +526,11 @@ test('a reverted task carries no merge bookkeeping: no liveSha, no commitRange, 
   store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done' } }, T0)
   const claim = claimTask(store, 'sessB', 'T-DEP', T0, () => 'lease-dep')
   assert.equal(claim.ok, true)
-  assert.equal(claim.ok === true ? claim.handoffPacket : 'unset', undefined, 'a reverted task still handed over a packet')
+  assert.equal(
+    claim.ok === true ? claim.handoffPacket : 'unset',
+    undefined,
+    'a reverted task still handed over a packet',
+  )
 })
 
 // The bookkeeping is deleted, not set to undefined: `{liveSha: undefined}` serializes
@@ -531,7 +541,10 @@ test('the cleared merge bookkeeping stays cleared across a WAL replay', async ()
   await readyRepo(fx)
   const walPath = path.join(fx.root, 'revert-wal.jsonl')
   const wal = new Wal(walPath)
-  const store = new Store(emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }), wal)
+  const store = new Store(
+    emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    wal,
+  )
   seedBoard(store, fx)
 
   const deps = makeDeps(store, fx.repo, 'exit 0', [])
@@ -540,7 +553,10 @@ test('the cleared merge bookkeeping stays cleared across a WAL replay', async ()
   assert.equal((await performRevert(deps, { taskId: 'T-01', invoker: 'the board', reason: 'staging' })).result, 'green')
   wal.close()
 
-  const replayed = new Store(emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }), null)
+  const replayed = new Store(
+    emptyState({ name: 'fixture', remote: fx.origin, baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    null,
+  )
   await replayWal(walPath, (e) => replayed.applyReplay(e))
   const task = replayed.state.tasks['T-01']!
   assert.equal(task.status, 'open')
@@ -630,7 +646,12 @@ test('rename lands as delete+add: both paths in event.files, the old-path contra
 
   // changedFiles (resync summaries, stale checks) reports both paths too.
   const liveTipBefore = git(fx.repo.dir, 'rev-parse', `${sha}^`)
-  assert.deepEqual((await fx.repo.changedFiles(liveTipBefore, sha)).sort(), ['src/a.ts', 'src/b.ts', 'src/new.ts', 'src/old.ts'])
+  assert.deepEqual((await fx.repo.changedFiles(liveTipBefore, sha)).sort(), [
+    'src/a.ts',
+    'src/b.ts',
+    'src/new.ts',
+    'src/old.ts',
+  ])
 })
 
 test('revert push failure: the error carries the reason and an activity entry records it', async () => {
@@ -989,7 +1010,10 @@ test('freshness guard: a force-pushed session branch skips the retry stall, stat
   store.mutate('lease.commitRange', { leaseId, commitRange: { from: fx.mainSha, to: fx.branchTip } }, T0)
 
   const jobs: { kind: string; payload: unknown }[] = []
-  const deps = { ...makeDeps(store, fx.repo, 'exit 0', jobs), config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 1_500 } }
+  const deps = {
+    ...makeDeps(store, fx.repo, 'exit 0', jobs),
+    config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 1_500 },
+  }
   const started = Date.now()
   const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
   const elapsed = Date.now() - started
@@ -1028,7 +1052,10 @@ test('freshness guard: a reported sha absent from origin retries briefly, states
   store.mutate('lease.commitRange', { leaseId, commitRange: { from: fx.mainSha, to: unpushedSha } }, T0)
 
   const jobs: { kind: string; payload: unknown }[] = []
-  const deps = { ...makeDeps(store, fx.repo, 'exit 0', jobs), config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 25 } }
+  const deps = {
+    ...makeDeps(store, fx.repo, 'exit 0', jobs),
+    config: { testCmd: 'exit 0', gateTimeoutMs: 30_000, refetchDelayMs: 25 },
+  }
   const out = await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'task_done' })
   assert.equal(out.result, 'error')
   const reason = out.result === 'error' ? out.reason : ''
@@ -1332,7 +1359,10 @@ test('the sweep never waits on a reap, starts only one at a time, and the row su
   // that runs later in the same tick must not delete it out from under the merge.
   assert.equal(reaper.isReaping('sessA'), true)
   const wayPastRetention = at + SESSION_RETENTION_MS + 1
-  assert.deepEqual(pruneSessions(store, wayPastRetention, (id) => reaper.isReaping(id)), [])
+  assert.deepEqual(
+    pruneSessions(store, wayPastRetention, (id) => reaper.isReaping(id)),
+    [],
+  )
 
   await reaper.settled()
   assert.equal(calls.length, 1, 'four more ticks during the gate started no second merge of the same branch')
@@ -1394,11 +1424,7 @@ test('a reap lands what origin has even when the last reported micro-commit neve
   await readyRepo(fx)
   const store = makeStore()
   seedBoard(store, fx)
-  store.mutate(
-    'lease.commitRange',
-    { leaseId: 'lease-1', commitRange: { from: fx.mainSha, to: 'f'.repeat(40) } },
-    T0,
-  )
+  store.mutate('lease.commitRange', { leaseId: 'lease-1', commitRange: { from: fx.mainSha, to: 'f'.repeat(40) } }, T0)
   const endedAt = T0 + 60_000
   // A clean SessionEnd leaves the lease held at its natural TTL (http/hooks.ts).
   store.mutate('session.status', { sessionId: 'sessA', status: 'gone' }, endedAt)
@@ -1717,14 +1743,21 @@ test('a one-shot loop sharing a branch is never reaped between prompts (stale-nu
     gate: runGate,
     config: { testCmd: 'exit 0', gateTimeoutMs: 30_000 },
     enqueue: () => {},
-    newId: (() => { let n = 0; return () => `id-${++n}` })(),
+    newId: (() => {
+      let n = 0
+      return () => `id-${++n}`
+    })(),
     now: () => clock,
   }
   const lock = createGitLock()
   const calls: unknown[] = []
   const reaper = createReaper({
     store,
-    sync: (args) => lock(() => { calls.push({ ...args }); return performSync(deps, args) }),
+    sync: (args) =>
+      lock(() => {
+        calls.push({ ...args })
+        return performSync(deps, args)
+      }),
     newId: () => 'reap-id',
     now: () => clock,
   })
@@ -1947,7 +1980,11 @@ test('landOnSessionEnd resolves like the other flags, and a hub without the nudg
   try {
     process.env.SWITCHBOARD_LAND_ON_SESSION_END = 'off'
     assert.equal(loadConfig(base).landOnSessionEnd, false)
-    assert.equal(loadConfig([...base, '--land-on-session-end', 'on']).landOnSessionEnd, true, 'the flag outranks the env')
+    assert.equal(
+      loadConfig([...base, '--land-on-session-end', 'on']).landOnSessionEnd,
+      true,
+      'the flag outranks the env',
+    )
   } finally {
     if (previous === undefined) delete process.env.SWITCHBOARD_LAND_ON_SESSION_END
     else process.env.SWITCHBOARD_LAND_ON_SESSION_END = previous

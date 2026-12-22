@@ -139,11 +139,7 @@ export function emitSequencingNotices(
  * The log is capped (SYNC_LOG_CAP), so a landing old enough to have aged out of it is
  * back to the content check alone.
  */
-async function alreadyLandedByHub(
-  deps: SyncDeps,
-  sessionId: string,
-  branchTip: string,
-): Promise<boolean> {
+async function alreadyLandedByHub(deps: SyncDeps, sessionId: string, branchTip: string): Promise<boolean> {
   for (let i = deps.store.state.syncLog.length - 1; i >= 0; i -= 1) {
     const event = deps.store.state.syncLog[i]
     if (!event || event.kind !== 'merge' || event.sessionId !== sessionId || !event.sha) continue
@@ -451,16 +447,21 @@ export async function performSync(
     // the next boundary's freshness guard still sees it.
     const reportedNow = lease.commitRange?.to
     const keepReported =
-      reportedNow !== undefined &&
-      reportedNow !== branchTip &&
-      !(await repo.isAncestor(reportedNow, branchTip))
+      reportedNow !== undefined && reportedNow !== branchTip && !(await repo.isAncestor(reportedNow, branchTip))
     store.mutate(
       'lease.commitRange',
       { leaseId: lease.id, commitRange: { from: liveTipBefore, to: keepReported ? reportedNow : branchTip } },
       at,
     )
     const { deferredEdits } = releaseLease(store, lease.id, at)
-    emitSequencingNotices(store, deps.newId, session, task ? (store.state.tasks[task.id] ?? null) : null, deferredEdits, at)
+    emitSequencingNotices(
+      store,
+      deps.newId,
+      session,
+      task ? (store.state.tasks[task.id] ?? null) : null,
+      deferredEdits,
+      at,
+    )
   }
 
   // syncEventLine narrates a task boundary ("T-01 from Ansh's session synced…"), which
@@ -470,7 +471,15 @@ export async function performSync(
     const line = syncEventLine({ event, bySession: session, task: task ? (store.state.tasks[task.id] ?? null) : null })
     toRoom(
       store,
-      { id: deps.newId(), kind: 'sync_event', severity: 'info', message: line, relatedSessionId: sessionId, relatedPaths: files, at },
+      {
+        id: deps.newId(),
+        kind: 'sync_event',
+        severity: 'info',
+        message: line,
+        relatedSessionId: sessionId,
+        relatedPaths: files,
+        at,
+      },
       at,
       sessionId,
     )

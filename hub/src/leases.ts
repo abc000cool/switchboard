@@ -19,12 +19,7 @@ export function activeLeases(state: HubState, now: number): ScopeLease[] {
 }
 
 /** The held lease of another session covering `path`, if any. */
-export function findBlockingLease(
-  state: HubState,
-  path: string,
-  sessionId: string,
-  now: number,
-): ScopeLease | null {
+export function findBlockingLease(state: HubState, path: string, sessionId: string, now: number): ScopeLease | null {
   for (const lease of Object.values(state.leases)) {
     if (!isHeld(lease, now)) continue
     if (lease.sessionId === sessionId) continue

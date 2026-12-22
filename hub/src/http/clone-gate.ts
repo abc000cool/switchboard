@@ -80,7 +80,7 @@ export const UNKNOWN_CLONE_TOKEN =
 export const REVOKED_CLONE_TOKEN =
   'The presented clone token belongs to an enrolment this hub has revoked. Nothing was recorded for this request.'
 export const FOREIGN_SESSION =
-  'The named session was registered by a different clone. A clone token acts for its own clone\'s sessions. Nothing was recorded for this request.'
+  "The named session was registered by a different clone. A clone token acts for its own clone's sessions. Nothing was recorded for this request."
 
 /**
  * Bearer header only — never a query parameter. `?op=` exists for the board SPA because
@@ -191,8 +191,12 @@ export function createCloneGate(deps: CloneGateDeps): CloneGate {
 
     deps.registry.touch(auth.cloneId, deps.now())
     // Both spellings carry the checked id, so no handler can read a different one.
-    const { sessionId: _a, session_id: _b, clone_id: _c, ...rest } =
-      typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
+    const {
+      sessionId: _a,
+      session_id: _b,
+      clone_id: _c,
+      ...rest
+    } = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
     return {
       ok: true,
       auth,

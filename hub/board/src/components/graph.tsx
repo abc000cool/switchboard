@@ -209,7 +209,9 @@ function NodeGlyph({ node }: { node: GraphNode }) {
         {node.state === 'in_progress' && (
           <polygon points={`${-r * 0.3},${-r * 0.45} ${r * 0.5},0 ${-r * 0.3},${r * 0.45}`} fill={node.color} />
         )}
-        {node.state === 'blocked' && <rect x={-r * 0.55} y={-r * 0.14} width={r * 1.1} height={r * 0.28} fill={node.color} />}
+        {node.state === 'blocked' && (
+          <rect x={-r * 0.55} y={-r * 0.14} width={r * 1.1} height={r * 0.28} fill={node.color} />
+        )}
         {node.state === 'done' && (
           <polyline
             points={`${-r * 0.45},0 ${-r * 0.1},${r * 0.35} ${r * 0.5},${-r * 0.4}`}
@@ -676,7 +678,13 @@ export function GraphSurface({
         bow === 0
           ? `M ${x1} ${y1} L ${x2} ${y2}`
           : `M ${x1} ${y1} Q ${(x1 + x2) / 2 - uy * bow} ${(y1 + y2) / 2 + ux * bow} ${x2} ${y2}`,
-      cls: ['edge', `edge-${e.kind}`, e.flow ? 'flow' : '', faded ? 'faded' : '', hoverId === e.source || hoverId === e.target ? 'lit' : '']
+      cls: [
+        'edge',
+        `edge-${e.kind}`,
+        e.flow ? 'flow' : '',
+        faded ? 'faded' : '',
+        hoverId === e.source || hoverId === e.target ? 'lit' : '',
+      ]
         .filter(Boolean)
         .join(' '),
       marker:
@@ -741,10 +749,26 @@ export function GraphSurface({
           <pattern id="dotgrid" width={34} height={34} patternUnits="userSpaceOnUse">
             <circle cx={1.5} cy={1.5} r={1.4} className="dot" />
           </pattern>
-          <marker id="arrow-dep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <marker
+            id="arrow-dep"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto-start-reverse"
+          >
             <path d="M 0 0 L 10 5 L 0 10 z" className="arrow-dep" />
           </marker>
-          <marker id="arrow-contract" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker
+            id="arrow-contract"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
             <path d="M 0 0 L 10 5 L 0 10 z" className="arrow-contract" />
           </marker>
         </defs>
@@ -841,7 +865,14 @@ export function GraphSurface({
                   <NodeGlyph node={n} />
                   <circle r={n.radius * HIT_RADIUS_K} fill="transparent" className="hit" />
                   {b.pinned && (
-                    <circle r={n.radius + 15} fill="none" stroke={n.color} strokeWidth={1} strokeDasharray="2 5" vectorEffect="non-scaling-stroke" />
+                    <circle
+                      r={n.radius + 15}
+                      fill="none"
+                      stroke={n.color}
+                      strokeWidth={1}
+                      strokeDasharray="2 5"
+                      vectorEffect="non-scaling-stroke"
+                    />
                   )}
                 </g>
               )
@@ -887,13 +918,15 @@ export function GraphSurface({
         <div className="graph-empty">
           <div className="graph-empty-title">No sessions have registered with this hub.</div>
           <div className="graph-empty-sub">
-            This board is a live map of the coding agents working in <b>{snapshot.repo.name}</b> — who is active,
-            which files they hold, what is blocked, and what just changed. It fills in as sessions join.
+            This board is a live map of the coding agents working in <b>{snapshot.repo.name}</b> — who is active, which
+            files they hold, what is blocked, and what just changed. It fills in as sessions join.
           </div>
           <div className="graph-empty-next">
-            A teammate joins by cloning the repo and starting <code className="mono">claude</code> in it — the
-            session registers itself and appears here. (First time on a repo:{' '}
-            <code className="mono">switchboard init --hub {typeof window === 'undefined' ? '<hub-url>' : window.location.origin}</code>{' '}
+            A teammate joins by cloning the repo and starting <code className="mono">claude</code> in it — the session
+            registers itself and appears here. (First time on a repo:{' '}
+            <code className="mono">
+              switchboard init --hub {typeof window === 'undefined' ? '<hub-url>' : window.location.origin}
+            </code>{' '}
             once, committed, wires the whole team.)
           </div>
           {/* The wait is the one moment nothing is competing for the screen, so the empty

@@ -24,18 +24,38 @@ const newId = () => `id-${(idCounter += 1)}`
 
 function newStore(): Store {
   return new Store(
-    emptyState({ name: 'demo', remote: 'git@example.com:demo.git', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    emptyState({
+      name: 'demo',
+      remote: 'git@example.com:demo.git',
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+    }),
     null,
   )
 }
 function makeDeps(store: Store): SlowPathDeps {
   let clock = NOW
-  return { store, newId, now: () => (clock += 7), ask: async () => null, askJson: async () => null, repoDir: '/tmp/unused' }
+  return {
+    store,
+    newId,
+    now: () => (clock += 7),
+    ask: async () => null,
+    askJson: async () => null,
+    repoDir: '/tmp/unused',
+  }
 }
 function addSession(store: Store, id: string, humanName: string, prompt: string): Session {
   const session: Session = {
-    id, humanId: humanName.toLowerCase(), humanName, machine: `machine-${id}`, cloneId: `clone-${id}`,
-    agentKind: 'claude-code', status: 'active', lastSeen: NOW, lastPrompt: prompt, currentTaskId: null,
+    id,
+    humanId: humanName.toLowerCase(),
+    humanName,
+    machine: `machine-${id}`,
+    cloneId: `clone-${id}`,
+    agentKind: 'claude-code',
+    status: 'active',
+    lastSeen: NOW,
+    lastPrompt: prompt,
+    currentTaskId: null,
     color: '#7dd3fc',
     sync: { workBranch: `switchboard/${id}`, baseSha: 'sha0', behindLive: 0, lastPullAt: NOW, lastPullOk: true },
     health: { state: 'working' },
@@ -45,8 +65,16 @@ function addSession(store: Store, id: string, humanName: string, prompt: string)
 }
 function addSyncEvent(store: Store, id: string, args: Partial<Omit<SyncEvent, 'id'>>): SyncEvent {
   const event: SyncEvent = {
-    id, rev: 1, sessionId: 's0', taskId: 'T-00', files: [], contractsTouched: [],
-    buildResult: 'green', kind: 'merge', at: NOW, ...args,
+    id,
+    rev: 1,
+    sessionId: 's0',
+    taskId: 'T-00',
+    files: [],
+    contractsTouched: [],
+    buildResult: 'green',
+    kind: 'merge',
+    at: NOW,
+    ...args,
   }
   store.mutate('sync.record', { event }, NOW)
   return event

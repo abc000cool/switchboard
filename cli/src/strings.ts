@@ -20,9 +20,7 @@ export function l1LeaseDenied(args: { path: string; holderName: string; expiresA
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`
 }
 
-export function commitBlockedByLeases(
-  violations: { path: string; holderName: string; expiresAt: number }[],
-): string {
+export function commitBlockedByLeases(violations: { path: string; holderName: string; expiresAt: number }[]): string {
   const lines = violations.map(
     (v) =>
       `${v.path} is leased by ${v.holderName}'s session; that lease lapses at ${clock(v.expiresAt)} if no further edit refreshes it (local snapshot).`,
@@ -193,7 +191,7 @@ export function resumerNotSole(args: {
   return (
     `The hub records pid ${args.holder.pid} on ${args.holder.machine}${where} as the resumer for this clone, ` +
     `and this process is pid ${args.self.pid} on ${args.self.machine} in ${args.self.root}: ` +
-    'two checkouts hold the same clone token, so the hub distributes this clone\'s resume jobs between them and two ' +
+    "two checkouts hold the same clone token, so the hub distributes this clone's resume jobs between them and two " +
     '`claude --resume` runs could edit in parallel. This daemon stopped; the resumer the hub records is unaffected.'
   )
 }

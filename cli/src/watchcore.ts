@@ -98,13 +98,7 @@ export function startWatchHeartbeat(hm: Hookmain, root: string, sessionId: strin
     }
   }
   rmSync(pidFile, { force: true })
-  const pid = hm.spawnDetachedHook(root, [
-    'heartbeat',
-    '--session',
-    sessionId,
-    '--claude-pid',
-    String(process.pid),
-  ])
+  const pid = hm.spawnDetachedHook(root, ['heartbeat', '--session', sessionId, '--claude-pid', String(process.pid)])
   if (pid !== null) writeFileSync(pidFile, String(pid) + '\n')
 }
 
@@ -283,7 +277,9 @@ export async function openWatchSession(args: {
   // Hooks fail open on a 401 because they must never stall an agent's turn; this
   // command IS the turn, so the same answer is a refusal it can state plainly.
   if (reply?.status === 401) {
-    console.error(`the hub at ${config.hubUrl} refused this clone's credential — re-enrol with switchboard join --hub <url> --key <join-key>`)
+    console.error(
+      `the hub at ${config.hubUrl} refused this clone's credential — re-enrol with switchboard join --hub <url> --key <join-key>`,
+    )
     return 1
   }
   // The same honesty for every other non-answer: hooks shrug these off because an

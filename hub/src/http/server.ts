@@ -195,11 +195,7 @@ function clientAddress(req: http.IncomingMessage): string {
 }
 
 /** Both actions require a reason: the activity feed and the notices quote it verbatim. */
-export function handleOps(
-  ops: OpsDeps,
-  body: OpsBody,
-  operator: string,
-): { status: number; payload: OpsResponse } {
+export function handleOps(ops: OpsDeps, body: OpsBody, operator: string): { status: number; payload: OpsResponse } {
   if (!nonEmpty(body.reason)) {
     return { status: 400, payload: { ok: false, error: 'An operator action carries a non-empty reason.' } }
   }
@@ -453,7 +449,10 @@ export function createServer(deps: ServerDeps): http.Server {
       if (!url.pathname.startsWith('/v1/hooks/')) {
         const contentType = String(req.headers['content-type'] ?? '')
         if (!contentType.toLowerCase().includes('application/json')) {
-          return json(res, 415, { error: 'unsupported_media_type', detail: 'This endpoint accepts application/json bodies.' })
+          return json(res, 415, {
+            error: 'unsupported_media_type',
+            detail: 'This endpoint accepts application/json bodies.',
+          })
         }
       }
       let body = parseBody(await readRaw(req)) as never

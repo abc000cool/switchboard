@@ -206,7 +206,10 @@ test('sanitizeForBoard exposes every HubState key except the two omitted ones', 
     boardKeys,
     stateKeys.filter((k) => k !== 'machineTokens' && k !== 'caches'),
   )
-  assert.ok(stateKeys.includes('machineTokens') && stateKeys.includes('caches'), 'omission targets vanished from HubState')
+  assert.ok(
+    stateKeys.includes('machineTokens') && stateKeys.includes('caches'),
+    'omission targets vanished from HubState',
+  )
 })
 
 test('stream 401s on a bad key with a plain body', async () => {
@@ -400,11 +403,7 @@ test('SSE: snapshot on connect, another after a store mutation, never a token', 
     assert.equal(frames.length, 1)
     assert.ok(typeof frames[0]!.at === 'number')
 
-    h.store.mutate(
-      'activity.add',
-      { entry: { at: 5000, text: 'TRIGGERED-BY-MUTATION', severity: 'info' } },
-      5000,
-    )
+    h.store.mutate('activity.add', { entry: { at: 5000, text: 'TRIGGERED-BY-MUTATION', severity: 'info' } }, 5000)
     await waitFrames(2, 3000)
 
     const second = frames[1]!
@@ -854,10 +853,7 @@ test('a session holding two paths yields a path node and a holds edge per path',
     paths.map((n) => n.id).sort(),
     [pathNodeId('src/api/routes.ts'), pathNodeId('src/api/schema.ts')].sort(),
   )
-  assert.deepEqual(
-    paths.map((n) => n.label).sort(),
-    ['api/routes.ts', 'api/schema.ts'],
-  )
+  assert.deepEqual(paths.map((n) => n.label).sort(), ['api/routes.ts', 'api/schema.ts'])
   for (const p of paths) {
     assert.equal(p.state, 'held')
     assert.equal(p.badge, 'held')
@@ -898,9 +894,10 @@ test('dependsOn becomes a directed task edge, and a claim links the claimant wit
   assert.equal(depends[0]!.directed, true)
 
   const claims = graph.edges.filter((e) => e.kind === 'claims')
-  assert.deepEqual(claims.map((e) => [e.source, e.target, e.flow]), [
-    [sessionNodeId('s-1'), taskNodeId('T-02'), true],
-  ])
+  assert.deepEqual(
+    claims.map((e) => [e.source, e.target, e.flow]),
+    [[sessionNodeId('s-1'), taskNodeId('T-02'), true]],
+  )
 
   const t2 = graph.nodes.find((n) => n.id === taskNodeId('T-02'))!
   assert.equal(t2.color, '#4ade80', 'a claimed task takes its claimant’s color')
@@ -933,9 +930,10 @@ test('a contract yields define and consume edges to path nodes', () => {
   assert.equal(contract.pulse, false, 'a proposal is a state, not an event: contracts never pulse')
 
   const defines = graph.edges.filter((e) => e.kind === 'defines')
-  assert.deepEqual(defines.map((e) => [e.source, e.target]), [
-    [contractNodeId('c-1'), pathNodeId('src/api/orders.ts')],
-  ])
+  assert.deepEqual(
+    defines.map((e) => [e.source, e.target]),
+    [[contractNodeId('c-1'), pathNodeId('src/api/orders.ts')]],
+  )
   const consumes = graph.edges.filter((e) => e.kind === 'consumes')
   assert.deepEqual(
     consumes.map((e) => e.target).sort(),
@@ -994,10 +992,7 @@ test('an overlap_denied notice resolves its second party from the lease on the d
   )
   const conflicts = graph.edges.filter((e) => e.kind === 'conflict')
   assert.equal(conflicts.length, 1)
-  assert.deepEqual(
-    [conflicts[0]!.source, conflicts[0]!.target],
-    [sessionNodeId('s-1'), sessionNodeId('s-2')],
-  )
+  assert.deepEqual([conflicts[0]!.source, conflicts[0]!.target], [sessionNodeId('s-1'), sessionNodeId('s-2')])
 })
 
 test('neighborhood is the focus set: the node plus everything one edge away', () => {
@@ -1057,7 +1052,10 @@ test('coincident bodies separate deterministically, and a pinned body never move
     stepLayout(one, [], DEFAULT_PHYSICS, 1 / 60)
     stepLayout(two, [], DEFAULT_PHYSICS, 1 / 60)
   }
-  assert.deepEqual(one.map((b) => [b.x, b.y]), two.map((b) => [b.x, b.y]))
+  assert.deepEqual(
+    one.map((b) => [b.x, b.y]),
+    two.map((b) => [b.x, b.y]),
+  )
   assert.ok(Math.hypot(one[0]!.x - one[1]!.x, one[0]!.y - one[1]!.y) > 0, 'coincident bodies stayed stacked')
 
   const pinned = makeBody('pin', 260)
@@ -1127,7 +1125,13 @@ function settle(
 ): { bodies: Body[]; layout: Layout; steps: number; slept: boolean } {
   const layout = layoutFor({ count: graph.nodes.length, width, height })
   const bodies = graph.nodes.map((n) =>
-    makeBody(n.id, layout.spreadX, { session: 2.6, task: 1.5, contract: 1.3, path: 0.7 }[n.kind], n.radius + COLLIDE_PAD[n.kind], layout.spreadY),
+    makeBody(
+      n.id,
+      layout.spreadX,
+      { session: 2.6, task: 1.5, contract: 1.3, path: 0.7 }[n.kind],
+      n.radius + COLLIDE_PAD[n.kind],
+      layout.spreadY,
+    ),
   )
   const springs: Spring[] = graph.edges.map((e) => ({
     a: e.source,
@@ -1209,7 +1213,10 @@ test('resolveOverlaps separates a stack deterministically and never displaces a 
   const two = stack()
   resolveOverlaps(one, cfg)
   resolveOverlaps(two, cfg)
-  assert.deepEqual(one.map((b) => [b.x, b.y]), two.map((b) => [b.x, b.y]))
+  assert.deepEqual(
+    one.map((b) => [b.x, b.y]),
+    two.map((b) => [b.x, b.y]),
+  )
   assert.ok(minGap(one) >= -0.5, `a resolved stack still overlaps by ${(-minGap(one)).toFixed(1)}px`)
 
   const pinned = stack()
@@ -1303,9 +1310,7 @@ test('a drag pins a node and the release path hands it back to the layout', () =
 test('release-all is the way out when every node has been dragged', () => {
   // The second affordance: a double-click is a gesture with no affordance of its own, so
   // the hint rail offers a button whenever anything is pinned, and it clears all of them.
-  const bodies = new Map<string, Body>(
-    ['a', 'b', 'c'].map((id) => [id, makeBody(id, 260)] as const),
-  )
+  const bodies = new Map<string, Body>(['a', 'b', 'c'].map((id) => [id, makeBody(id, 260)] as const))
   assert.equal(pinnedCount(bodies.values()), 0)
   assert.equal(releaseAllPins(bodies.values()), 0, 'a board with no pins offered a release button')
 
@@ -1427,10 +1432,7 @@ test('a placed label never lands on another node, and never on another label', (
   for (const label of placed) {
     for (const d of discs) {
       if (d.id === label.node.id) continue
-      assert.ok(
-        !rectHitsDisc(label.box, d),
-        `label "${label.text}" was drawn over node ${d.id}`,
-      )
+      assert.ok(!rectHitsDisc(label.box, d), `label "${label.text}" was drawn over node ${d.id}`)
     }
   }
   for (let i = 0; i < placed.length; i += 1) {
@@ -1515,8 +1517,14 @@ test('a graph squeezed into a panel-narrowed column spends its pixels on names, 
   const column = { x: 440, y: 60, w: 430, h: 600 }
   const wide = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area: roomy, keepIds: new Set(), measure })
   const tight = placeLabels({ nodes: graph.nodes, pos, discs, k: 1, area: column, keepIds: new Set(), measure })
-  assert.ok(wide.some((l) => l.badge !== ''), 'a roomy board should show state words')
-  assert.ok(tight.every((l) => l.badge === ''), 'a narrow column kept the state words and lost the room')
+  assert.ok(
+    wide.some((l) => l.badge !== ''),
+    'a roomy board should show state words',
+  )
+  assert.ok(
+    tight.every((l) => l.badge === ''),
+    'a narrow column kept the state words and lost the room',
+  )
   assert.ok(
     tight.filter((l) => l.node.kind === 'path' && l.node.state === 'free').length === 0,
     'free path tags should be the first thing a narrow column drops',
@@ -1576,11 +1584,14 @@ test('the denial log reads from both ends of the refusal, and names the ones tha
   })
 
   const holder = denialsForSession(snapshot, 's-1')
-  assert.deepEqual({ denied: holder.denied, blocked: holder.blocked, coLocated: holder.coLocated }, {
-    denied: 0,
-    blocked: 2,
-    coLocated: 1,
-  })
+  assert.deepEqual(
+    { denied: holder.denied, blocked: holder.blocked, coLocated: holder.coLocated },
+    {
+      denied: 0,
+      blocked: 2,
+      coLocated: 1,
+    },
+  )
   assert.equal(holder.lastAt, GNOW + 5000, 'the newest denial either way is the one reported')
 
   // s-2 was refused twice and caused one refusal itself: both directions are stated.
@@ -1630,7 +1641,20 @@ test('a progress notice is the ambient lane, and every other kind stays news', (
 function stressSnapshot(): BoardSnapshot {
   const sessions: Record<string, Session> = {}
   const names = ['Maya', 'Dev', 'Ansh', 'Ravi', 'Nina', 'Omar', 'Priya', 'Lena', 'Kai', 'Tomas', 'Ada', 'Iris']
-  const statuses: Session['status'][] = ['active', 'active', 'active', 'active', 'active', 'active', 'active', 'idle', 'idle', 'stale', 'active', 'gone']
+  const statuses: Session['status'][] = [
+    'active',
+    'active',
+    'active',
+    'active',
+    'active',
+    'active',
+    'active',
+    'idle',
+    'idle',
+    'stale',
+    'active',
+    'gone',
+  ]
   names.forEach((name, i) => {
     const id = `s-${String(i).padStart(2, '0')}`
     sessions[id] = gSession(id, name, {
@@ -1653,7 +1677,16 @@ function stressSnapshot(): BoardSnapshot {
 
   // 8 definers + 8 consumers = 16 path nodes, plus 4 leases on paths nothing else names.
   const contracts: Record<string, Contract> = {}
-  const lifecycles: Contract['lifecycle'][] = ['proposed', 'agreed', 'implemented', 'changed', 'agreed', 'proposed', 'implemented', 'agreed']
+  const lifecycles: Contract['lifecycle'][] = [
+    'proposed',
+    'agreed',
+    'implemented',
+    'changed',
+    'agreed',
+    'proposed',
+    'implemented',
+    'agreed',
+  ]
   for (let i = 1; i <= 8; i += 1) {
     contracts[`c-${i}`] = gContract(`c-${i}`, {
       name: `Contract${i}`,
@@ -1699,10 +1732,7 @@ test('one session, one task, one lease: the smallest populated board still lays 
     }),
     GNOW,
   )
-  assert.deepEqual(
-    graph.nodes.map((n) => n.kind).sort(),
-    ['path', 'session', 'task'],
-  )
+  assert.deepEqual(graph.nodes.map((n) => n.kind).sort(), ['path', 'session', 'task'])
   const { slept, bodies } = settle(graph, 1280, 600)
   assert.equal(slept, true, 'a three-node board must reach the frame loop’s sleep')
   for (const b of bodies) assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y))
@@ -1767,7 +1797,10 @@ test('the crowded board is deterministic: the same snapshot always draws the sam
   )
   const a = settle(first, 1280, 600)
   const b = settle(second, 1280, 600)
-  assert.deepEqual(a.bodies.map((x) => [x.id, x.x, x.y]), b.bodies.map((x) => [x.id, x.x, x.y]))
+  assert.deepEqual(
+    a.bodies.map((x) => [x.id, x.x, x.y]),
+    b.bodies.map((x) => [x.id, x.x, x.y]),
+  )
 })
 
 test('the built bundle carries the operator hatches, so the controls on the cards are real', () => {
@@ -1839,10 +1872,7 @@ test('the room line states what is wrong right now, most alarming first, and say
   assert.equal(bad.ok, false)
   assert.equal(bad.state, '1 denial in the last minute · build failing · 1 task blocked')
 
-  const many = roomSummary(
-    snap({ denials: [gDenial('d-1', { at: GNOW }), gDenial('d-2', { at: GNOW - 1 })] }),
-    GNOW,
-  )
+  const many = roomSummary(snap({ denials: [gDenial('d-1', { at: GNOW }), gDenial('d-2', { at: GNOW - 1 })] }), GNOW)
   assert.deepEqual(many.troubles, ['2 denials in the last minute'], 'counts are pluralised')
 })
 
@@ -1884,7 +1914,10 @@ test('nothing on the map moves except a live session, a running task and a confl
   )
   assert.ok(graph.nodes.filter((n) => n.kind === 'path').every((n) => !n.pulse))
 
-  const flowing = graph.edges.filter((e) => e.flow).map((e) => e.kind).sort()
+  const flowing = graph.edges
+    .filter((e) => e.flow)
+    .map((e) => e.kind)
+    .sort()
   assert.deepEqual(flowing, ['claims', 'conflict'], 'only the claim on a running task and a conflict march')
   assert.ok(
     graph.edges.filter((e) => e.kind === 'claims' && !e.flow).every((e) => e.target !== taskNodeId('T-01')),
@@ -1991,11 +2024,17 @@ test('the hash carries both credentials and the parse splits them; an empty op i
 
 test('mergeTurns dedupes by seq, keeps order, and holds the same window the hub does', () => {
   const merged = mergeTurns([turn(1), turn(3)], [turn(2), turn(3, { text: 'resent differently' }), turn(4)])
-  assert.deepEqual(merged.map((t) => t.seq), [1, 2, 3, 4])
+  assert.deepEqual(
+    merged.map((t) => t.seq),
+    [1, 2, 3, 4],
+  )
   // A replayed seq is the same turn: the copy already held wins.
   assert.equal(merged[2]!.text, 'turn 3')
 
-  const flood = mergeTurns([], Array.from({ length: TRANSCRIPT_RING + 30 }, (_, i) => turn(i)))
+  const flood = mergeTurns(
+    [],
+    Array.from({ length: TRANSCRIPT_RING + 30 }, (_, i) => turn(i)),
+  )
   assert.equal(flood.length, TRANSCRIPT_RING)
   assert.equal(flood[0]!.seq, 30, 'the window drops the oldest turns, never the newest')
 })
@@ -2051,13 +2090,19 @@ test('promptsFor slices one session out of the queue in delivery order', () => {
     prompt('p-1', { at: 100, delivered: true, deliveredVia: 'stop_block' }),
     prompt('p-2', { at: 200 }),
   ]
-  assert.deepEqual(promptsFor(queue, 's-1').map((p) => p.id), ['p-1', 'p-2', 'p-3'])
+  assert.deepEqual(
+    promptsFor(queue, 's-1').map((p) => p.id),
+    ['p-1', 'p-2', 'p-3'],
+  )
   assert.deepEqual(promptsFor(queue, 's-9'), [])
 })
 
 test('a prompt row states its delivery as a fact: queued, turn boundary, or context', () => {
   assert.match(promptStatusText(prompt('p')), /pending/)
-  assert.equal(promptStatusText(prompt('p', { delivered: true, deliveredVia: 'stop_block' })), 'delivered at a turn boundary')
+  assert.equal(
+    promptStatusText(prompt('p', { delivered: true, deliveredVia: 'stop_block' })),
+    'delivered at a turn boundary',
+  )
   assert.equal(promptStatusText(prompt('p', { delivered: true, deliveredVia: 'context' })), 'delivered as context')
 })
 
@@ -2087,7 +2132,10 @@ test('a resumed prompt never claims the run happened: hand-off, run and outcome 
 test("the daemon's report is shown as its own words, cleaned and capped like any machine text", () => {
   assert.equal(promptDetailText(prompt('p')), null)
   assert.equal(promptDetailText(resumed({ state: 'started', at: 300 })), null)
-  assert.equal(promptDetailText(resumed({ state: 'failed', at: 400, detail: 'Exit 1 after 12s.' })), 'Exit 1 after 12s.')
+  assert.equal(
+    promptDetailText(resumed({ state: 'failed', at: 400, detail: 'Exit 1 after 12s.' })),
+    'Exit 1 after 12s.',
+  )
   // Control characters a terminal would have eaten never reach the panel.
   assert.equal(promptDetailText(resumed({ state: 'failed', at: 400, detail: '[31mExit 1[0m\r\n' })), 'Exit 1\n')
   // A detail that is only control characters is no detail: an empty line would imply the
@@ -2157,7 +2205,9 @@ test('operator prompts ride the board snapshot, so pending flips to delivered wi
   const store = makeStore()
   store.mutate(
     'prompt.queue',
-    { prompt: { id: 'p-1', sessionId: 's-1', at: 2000, operator: 'ansh', text: 'OPERATOR-WORDS-e2e', delivered: false } },
+    {
+      prompt: { id: 'p-1', sessionId: 's-1', at: 2000, operator: 'ansh', text: 'OPERATOR-WORDS-e2e', delivered: false },
+    },
     2000,
   )
   const sanitized = sanitizeForBoard(store.state)
@@ -2227,16 +2277,34 @@ test('readTurns carries a verbose excerpt, holds the cap itself, and leaves summ
   assert.deepEqual(verbose[0]!.tools, [{ name: 'Bash', target: 'npm test', excerpt: 'ok, 3 passed' }])
 
   // Default detail: no excerpt on the wire, and none invented here.
-  const summary = readTurns({ seq: 3, at: 30, role: 'assistant', text: 'ran it', tools: [{ name: 'Bash', target: 'npm test' }] })
+  const summary = readTurns({
+    seq: 3,
+    at: 30,
+    role: 'assistant',
+    text: 'ran it',
+    tools: [{ name: 'Bash', target: 'npm test' }],
+  })
   assert.deepEqual(summary[0]!.tools, [{ name: 'Bash', target: 'npm test' }])
 
   // The panel is the last boundary before a browser: a caller that reached the hub's
   // transcript endpoint with a megabyte of output still gets capped here.
-  const hostile = readTurns({ seq: 4, at: 40, role: 'assistant', text: '', tools: [{ name: 'Bash', excerpt: 'y'.repeat(50_000) }] })
+  const hostile = readTurns({
+    seq: 4,
+    at: 40,
+    role: 'assistant',
+    text: '',
+    tools: [{ name: 'Bash', excerpt: 'y'.repeat(50_000) }],
+  })
   assert.equal(hostile[0]!.tools[0]!.excerpt?.length, TOOL_EXCERPT_CAP)
 
   // An excerpt that is nothing but control characters is absent, not an empty disclosure.
-  const empty = readTurns({ seq: 5, at: 50, role: 'assistant', text: 'x', tools: [{ name: 'Bash', excerpt: '\u0000\u0007' }] })
+  const empty = readTurns({
+    seq: 5,
+    at: 50,
+    role: 'assistant',
+    text: 'x',
+    tools: [{ name: 'Bash', excerpt: '\u0000\u0007' }],
+  })
   assert.deepEqual(empty[0]!.tools, [{ name: 'Bash' }])
 })
 

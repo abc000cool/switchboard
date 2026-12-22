@@ -190,9 +190,7 @@ export function deniedPathFreed(args: {
   const { paths, holder, lease, task, ended, endedAt } = args
   const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
   const how =
-    ended === 'released'
-      ? `was released at ${clock(endedAt)}`
-      : `lapsed at ${clock(endedAt)} without a release`
+    ended === 'released' ? `was released at ${clock(endedAt)}` : `lapsed at ${clock(endedAt)} without a release`
   const parts = [
     `An edit from this session to ${list(paths)} was denied while ${who} held the lease. That lease ${how}; ${list(paths)} ${paths.length === 1 ? 'is' : 'are'} unleased now.`,
   ]
@@ -263,7 +261,10 @@ export function contractDrift(args: {
   minutesAgo: number
 }): string {
   const { definerPath, editor, contract, consumerPath, minutesAgo } = args
-  const ago = minutesAgo < 1 ? 'under a minute ago' : `${Math.round(minutesAgo)} minute${Math.round(minutesAgo) === 1 ? '' : 's'} ago`
+  const ago =
+    minutesAgo < 1
+      ? 'under a minute ago'
+      : `${Math.round(minutesAgo)} minute${Math.round(minutesAgo) === 1 ? '' : 's'} ago`
   return `${definerPath} was modified by ${editor.humanName}'s session ${ago}. It defines ${contract.name}, which ${consumerPath} consumes.`
 }
 
@@ -327,7 +328,12 @@ export function noteRelay(args: { from: Session; text: string }): string {
   return `Note from ${args.from.humanName}'s session: ${args.text}`
 }
 
-export function findingRelay(args: { from: Session; text: string; relatedPath?: string; contractName?: string }): string {
+export function findingRelay(args: {
+  from: Session
+  text: string
+  relatedPath?: string
+  contractName?: string
+}): string {
   const parts = [`Finding from ${args.from.humanName}'s session: ${args.text}`]
   if (args.relatedPath) parts.push(`Related path: ${args.relatedPath}.`)
   if (args.contractName) parts.push(`Related contract: ${args.contractName}.`)
@@ -442,7 +448,9 @@ export function taskCancelled(args: {
   freedPaths: string[]
 }): string {
   const { task, reason, operator, claimant, freedPaths } = args
-  const parts = [`${task.id} (${task.title}) was cancelled from the board by operator ${operator}. Reason given: ${reason}.`]
+  const parts = [
+    `${task.id} (${task.title}) was cancelled from the board by operator ${operator}. Reason given: ${reason}.`,
+  ]
   parts.push(
     claimant
       ? `The task returned to the open pool from ${claimant.humanName}'s session.`

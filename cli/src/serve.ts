@@ -866,7 +866,9 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
             promptIds: job.promptIds,
             sessionId: job.sessionId,
             outcome: 'failed',
-            detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String((err as Error).message ?? err) })),
+            detail: excerpt(
+              resumeSpawnFailed({ sessionId: job.sessionId, detail: String((err as Error).message ?? err) }),
+            ),
             at: Date.now(),
           })
         })

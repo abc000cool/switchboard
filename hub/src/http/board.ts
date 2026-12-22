@@ -104,7 +104,8 @@ export function sanitizeForBoard(state: HubState): BoardSnapshot {
 /** Earlier versions quoted the prompt in the feed line, and those lines are still in the log. */
 const QUOTED_PROMPT = /^((?:Operator .+? sent a prompt to|The conductor dispatched a task to) .+?'s session): ".*$/s
 /** slowpath/strings.ts adjudicationVerdict: the verdict, then both sessions' intents. */
-const QUOTED_INTENTS = /^(Adjudication of the collision on .+?: the two workstreams are (?:incompatible|co-located, not conflicting)\.).*$/s
+const QUOTED_INTENTS =
+  /^(Adjudication of the collision on .+?: the two workstreams are (?:incompatible|co-located, not conflicting)\.).*$/s
 
 /**
  * The snapshot for a connection with the board key alone: everything the graph and the

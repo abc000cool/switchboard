@@ -210,12 +210,12 @@ export function readResumerBeat(
   raw: unknown,
   args: { cloneId: string; at: number },
 ): { beat: ResumerBeat; results: ResumeReport[] } {
-  const body = (typeof raw === 'object' && raw !== null ? raw : {}) as Partial<ResumerBody> &
-    Record<string, unknown>
+  const body = (typeof raw === 'object' && raw !== null ? raw : {}) as Partial<ResumerBody> & Record<string, unknown>
   const machine = str(body.machine, MACHINE_CAP)
   const root = str(body.root, ROOT_CAP)
   const busySessionId = str(body.busySessionId, ID_CAP)
-  const queued = typeof body.queued === 'number' && Number.isFinite(body.queued) ? Math.max(0, Math.trunc(body.queued)) : 0
+  const queued =
+    typeof body.queued === 'number' && Number.isFinite(body.queued) ? Math.max(0, Math.trunc(body.queued)) : 0
   const results = Array.isArray(body.results)
     ? body.results
         .slice(0, REPORTS_PER_POLL_CAP)

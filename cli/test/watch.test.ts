@@ -237,7 +237,9 @@ describe('switchboard watch against a mock hub', () => {
     // The detached daemon (the committed hook bundle) beats for this session with
     // the same bearer token.
     await waitFor(() =>
-      hub.requests.some((q) => q.path === '/v1/hooks/heartbeat' && q.body?.sessionId === sid && q.auth === 'Bearer tok-watch'),
+      hub.requests.some(
+        (q) => q.path === '/v1/hooks/heartbeat' && q.body?.sessionId === sid && q.auth === 'Bearer tok-watch',
+      ),
     )
   })
 

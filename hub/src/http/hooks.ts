@@ -357,7 +357,11 @@ export function createHookHandlers(deps: HookDeps) {
           kind: 'adjudicate',
           // The overlap's OWN path, not this edit's: on a multi-path input the deny that
           // carried this overlapFirst names a different file.
-          payload: { sessionA: sessionId, sessionB: result.overlapFirst.holderSessionId, path: result.overlapFirst.path },
+          payload: {
+            sessionA: sessionId,
+            sessionB: result.overlapFirst.holderSessionId,
+            path: result.overlapFirst.path,
+          },
         })
       }
 
@@ -397,9 +401,7 @@ export function createHookHandlers(deps: HookDeps) {
       if (typeof body.prompt === 'string' && body.prompt !== '') capturePrompt(store, sessionId, body.prompt, at)
       // A submitted prompt IS a turn boundary: everything queued drains here.
       const additionalContext = drainWithCompaction(sessionId, 'all')
-      return additionalContext
-        ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } }
-        : {}
+      return additionalContext ? { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } } : {}
     },
 
     /**
@@ -529,16 +531,15 @@ export function createHookHandlers(deps: HookDeps) {
       // Bash sweeps already carry both sides in body.paths and went through the
       // no-steal retro-grant above, so only non-Bash renames add paths here.
       const renamed = Array.isArray(body.renames)
-        ? body.renames.map((r) => [r?.from, r?.to]).filter(isStringList).flat()
+        ? body.renames
+            .map((r) => [r?.from, r?.to])
+            .filter(isStringList)
+            .flat()
         : []
       if (renamed.length > 0 && body.toolName !== 'Bash') {
         const lease = ownLease(store.state, body.sessionId, at)
         if (lease) {
-          store.mutate(
-            'lease.addPaths',
-            { leaseId: lease.id, paths: renamed },
-            at,
-          )
+          store.mutate('lease.addPaths', { leaseId: lease.id, paths: renamed }, at)
         }
       }
       if (isSha(body.baseSha)) {
@@ -565,7 +566,10 @@ export function createHookHandlers(deps: HookDeps) {
                 id: newId(),
                 kind: 'agent_error',
                 severity: 'warn',
-                message: agentErrorLine({ session, detail: `3 consecutive non-zero exits, latest: ${command ?? 'command unavailable'}` }),
+                message: agentErrorLine({
+                  session,
+                  detail: `3 consecutive non-zero exits, latest: ${command ?? 'command unavailable'}`,
+                }),
                 relatedSessionId: body.sessionId,
                 at,
               },
@@ -677,7 +681,14 @@ export function createHookHandlers(deps: HookDeps) {
         revokeSessionKey(store, session, at)
         store.mutate(
           'activity.add',
-          { entry: { at, text: `${session.humanName}'s session on ${session.machine} ended.`, sessionId: session.id, severity: 'info' } },
+          {
+            entry: {
+              at,
+              text: `${session.humanName}'s session on ${session.machine} ended.`,
+              sessionId: session.id,
+              severity: 'info',
+            },
+          },
           at,
         )
         // A SessionEnd with unmerged work no longer waits out REAP_AFTER_MS: the nudge
@@ -719,12 +730,11 @@ export function createHookHandlers(deps: HookDeps) {
      *  Behind the clone gate (http/server.ts CLONE_GATED): it writes a task and an
      *  activity entry, and an unauthenticated writer to state is the thing
      *  docs/AUTH.md exists to end. */
-    taskCreate(body: {
-      title?: unknown
-      area?: unknown
-      suggestedPaths?: unknown
-      dependsOn?: unknown
-    }): { ok: boolean; taskId?: string; detail?: string } {
+    taskCreate(body: { title?: unknown; area?: unknown; suggestedPaths?: unknown; dependsOn?: unknown }): {
+      ok: boolean
+      taskId?: string
+      detail?: string
+    } {
       const at = now()
       const title = typeof body.title === 'string' ? oneLine(body.title) : ''
       if (title.length < 3 || title.length > 200) {
@@ -816,11 +826,15 @@ export function buildSessionSeed(deps: HookDeps, sessionId?: string, keyed = fal
   const settled = contracts.filter((c) => c.lifecycle === 'agreed' || c.lifecycle === 'implemented')
   const openProposals = contracts.filter((c) => c.lifecycle === 'proposed')
   if (settled.length > 0) {
-    const tail = settled.length > SEED_MAX_SETTLED ? ` ${moreOnBoard(settled.length - SEED_MAX_SETTLED, 'settled contract')}` : ''
+    const tail =
+      settled.length > SEED_MAX_SETTLED ? ` ${moreOnBoard(settled.length - SEED_MAX_SETTLED, 'settled contract')}` : ''
     lines.push(
       `Settled contracts: ${settled
         .slice(0, SEED_MAX_SETTLED)
-        .map((c) => `${c.name} v${c.version} (${c.lifecycle}${c.proposedShape ? `: ${c.proposedShape.slice(0, 80)}` : ''})`)
+        .map(
+          (c) =>
+            `${c.name} v${c.version} (${c.lifecycle}${c.proposedShape ? `: ${c.proposedShape.slice(0, 80)}` : ''})`,
+        )
         .join('; ')}.${tail}`,
     )
   }
@@ -833,7 +847,9 @@ export function buildSessionSeed(deps: HookDeps, sessionId?: string, keyed = fal
     lines.push(moreOnBoard(openProposals.length - SEED_MAX_PROPOSALS, 'proposed contract'))
   }
 
-  lines.push('The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.')
+  lines.push(
+    'The switchboard MCP tools (hub_get_board, hub_claim_task, hub_release_scope, hub_send_note, …) are the pull channel; hook notices are the push channel.',
+  )
   if (sessionId) {
     const key = keyed ? deps.identity?.keyFor(sessionId) : null
     lines.push(

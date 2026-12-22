@@ -316,7 +316,7 @@ export function registerSession(
       {
         entry: {
           at: now,
-          text: `${session.humanName}'s session on ${session.machine} named ${refused.branch}, ${refused.owner ? `which belongs to ${refused.owner.humanName}'s session` : 'which is nobody\'s working branch'}; it is registered without a working branch.`,
+          text: `${session.humanName}'s session on ${session.machine} named ${refused.branch}, ${refused.owner ? `which belongs to ${refused.owner.humanName}'s session` : "which is nobody's working branch"}; it is registered without a working branch.`,
           sessionId: session.id,
           severity: 'warn',
         },
@@ -607,9 +607,7 @@ export function pruneSessions(
     if (now - session.lastSeen <= SESSION_RETENTION_MS) continue
     if (retain(session.id)) continue
     if (Object.values(state.leases).some((l) => l.sessionId === session.id && isHeld(l, now))) continue
-    const claims = Object.values(state.tasks).some(
-      (t) => t.status === 'in_progress' && t.claimedBy === session.id,
-    )
+    const claims = Object.values(state.tasks).some((t) => t.status === 'in_progress' && t.claimedBy === session.id)
     if (claims) continue
     ids.push(session.id)
   }
@@ -642,9 +640,7 @@ export function livenessSweep(store: Store, now: number, newId: () => string): v
     if ((session.status === 'active' || session.status === 'idle') && quiet > STALE_AFTER_MS) {
       store.mutate('session.status', { sessionId: session.id, status: 'stale' }, now)
       const task = session.currentTaskId ? (store.state.tasks[session.currentTaskId] ?? null) : null
-      const lease = Object.values(store.state.leases).find(
-        (l) => l.sessionId === session.id && l.status === 'held',
-      )
+      const lease = Object.values(store.state.leases).find((l) => l.sessionId === session.id && l.status === 'held')
       const message = peerDisconnected({
         peer: session,
         sinceSeconds: Math.round(quiet / 1000),

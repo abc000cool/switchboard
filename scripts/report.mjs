@@ -29,9 +29,7 @@ if (!fs.existsSync(TSX)) {
   process.exit(1)
 }
 
-const child = spawn(
-  process.execPath,
-  [TSX, path.join(HUB, 'src/index.ts'), 'report', ...process.argv.slice(2)],
-  { stdio: 'inherit' },
-)
+const child = spawn(process.execPath, [TSX, path.join(HUB, 'src/index.ts'), 'report', ...process.argv.slice(2)], {
+  stdio: 'inherit',
+})
 child.on('close', (code) => process.exit(code ?? 1))

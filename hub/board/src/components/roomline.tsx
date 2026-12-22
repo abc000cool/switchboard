@@ -59,9 +59,7 @@ export function RoomLine({
             ) : (
               <>
                 <span className="crew-task mono">{c.taskId}</span>
-                {withTitles && c.taskTitle !== null && (
-                  <span className="crew-title">{truncate(c.taskTitle, 30)}</span>
-                )}
+                {withTitles && c.taskTitle !== null && <span className="crew-title">{truncate(c.taskTitle, 30)}</span>}
               </>
             )}
           </button>

@@ -117,7 +117,9 @@ function PromptRow({ prompt }: { prompt: OperatorPrompt }) {
       ) : (
         <div className="turn-text">{prompt.text}</div>
       )}
-      <div className="prompt-status">{promptMark(prompt)} {promptStatusText(prompt)}</div>
+      <div className="prompt-status">
+        {promptMark(prompt)} {promptStatusText(prompt)}
+      </div>
       {/* The daemon's own account of the run (MULTIPLAYER §7: nothing sits pending) —
           its words, not the board's, and escaped by React like any other machine text. */}
       {detail !== null && <div className="prompt-detail">{detail}</div>}
@@ -573,9 +575,7 @@ export function SessionDrawer({
               sessionId={sessionId}
               humanName={s.humanName}
               machine={s.machine}
-              state={
-                resumeState.kind === 'cancelling' ? 'cancelling' : resumeState.started ? 'started' : 'handed_off'
-              }
+              state={resumeState.kind === 'cancelling' ? 'cancelling' : resumeState.started ? 'started' : 'handed_off'}
             />
           )}
           {/* An ended session is not driven (MULTIPLAYER §3): the panel states the end
@@ -584,10 +584,16 @@ export function SessionDrawer({
           {ended && resumable && s !== undefined ? (
             <>
               <div className="drawer-ended">
-                This session has ended. {s.machine} runs a switchboard serve daemon, so a
-                prompt sent here wakes it with <code className="mono">claude --resume</code>.
+                This session has ended. {s.machine} runs a switchboard serve daemon, so a prompt sent here wakes it with{' '}
+                <code className="mono">claude --resume</code>.
               </div>
-              <Composer key={s.id} humanName={s.humanName} composeSeq={composeSeq} armed={composeFor === s.id} onSend={send} />
+              <Composer
+                key={s.id}
+                humanName={s.humanName}
+                composeSeq={composeSeq}
+                armed={composeFor === s.id}
+                onSend={send}
+              />
             </>
           ) : ended || s === undefined ? (
             <div className="drawer-ended">
@@ -595,13 +601,19 @@ export function SessionDrawer({
               {s !== undefined && (
                 <>
                   {' '}
-                  On {s.machine}, <code className="mono">{resumeCommand(sessionId)}</code> picks it back up,
-                  and <code className="mono">switchboard serve</code> there lets the board wake it directly.
+                  On {s.machine}, <code className="mono">{resumeCommand(sessionId)}</code> picks it back up, and{' '}
+                  <code className="mono">switchboard serve</code> there lets the board wake it directly.
                 </>
               )}
             </div>
           ) : (
-            <Composer key={s.id} humanName={s.humanName} composeSeq={composeSeq} armed={composeFor === s.id} onSend={send} />
+            <Composer
+              key={s.id}
+              humanName={s.humanName}
+              composeSeq={composeSeq}
+              armed={composeFor === s.id}
+              onSend={send}
+            />
           )}
         </>
       )}

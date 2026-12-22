@@ -1010,7 +1010,9 @@ async function serveLoop(ctx) {
           promptIds: job.promptIds,
           sessionId: job.sessionId,
           outcome: "failed",
-          detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })),
+          detail: excerpt(
+            resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })
+          ),
           at: Date.now()
         });
       }).finally(() => {
@@ -1689,13 +1691,7 @@ function startHeartbeat(root, sessionId) {
     }
   }
   rmSync2(pidFile, { force: true });
-  const pid = spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.ppid)
-  ]);
+  const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync3(pidFile, String(pid) + "\n");
 }
 function startResumer(root, config, local) {
@@ -1712,11 +1708,11 @@ function ensureMcpRegistered(root, config, local) {
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
   const credential = local.cloneToken ? ["--header", `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)] : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`];
-  const r = spawnSync3(
-    "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", ...credential],
-    { cwd: root, timeout: 8e3, stdio: "ignore" }
-  );
+  const r = spawnSync3("claude", ["mcp", "add", "--transport", "http", "--scope", "local", ...credential], {
+    cwd: root,
+    timeout: 8e3,
+    stdio: "ignore"
+  });
   if (!r.error && r.status === 0) {
     local.mcpRegistered = true;
     writeLocal(root, local);
@@ -1874,7 +1870,13 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
     ...command !== void 0 ? { command: command.slice(0, 500) } : {},
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
   };
-  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/post-tool-use", body, local });
+  const res = await hubCall({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: "/v1/hooks/post-tool-use",
+    body,
+    local
+  });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
@@ -2153,9 +2155,7 @@ async function modePreCommit() {
   });
   if (violations.length === 0) process.exit(0);
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))
-    ) + "\n",
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) + "\n",
     () => process.exit(1)
   );
 }

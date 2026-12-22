@@ -83,7 +83,12 @@ export function validateClaim(
   const conflicts: string[] = []
   for (const path of task.suggestedPaths) {
     for (const lease of Object.values(state.leases)) {
-      if (lease.status === 'held' && lease.expiresAt > now && lease.sessionId !== sessionId && lease.paths.includes(path)) {
+      if (
+        lease.status === 'held' &&
+        lease.expiresAt > now &&
+        lease.sessionId !== sessionId &&
+        lease.paths.includes(path)
+      ) {
         conflicts.push(path)
       }
     }

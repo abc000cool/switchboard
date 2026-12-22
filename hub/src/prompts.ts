@@ -176,7 +176,9 @@ export function queuePrompt(
       entry: {
         at,
         text: `${operator === 'conductor' ? `The conductor dispatched ${args.taskId ?? 'a task'} to` : `Operator ${operator} sent a prompt to`} ${session.humanName}'s session.${
-          viaResumer ? ` That session has ended; the resident switchboard serve daemon on ${session.machine} resumes it with the prompt.` : ''
+          viaResumer
+            ? ` That session has ended; the resident switchboard serve daemon on ${session.machine} resumes it with the prompt.`
+            : ''
         }`,
         sessionId,
         severity: 'info',
@@ -259,18 +261,13 @@ export function deliverPrompts(
  * spawn outright, and prompts marked delivered for a run that never started are words an
  * operator typed and nobody will ever hear. Delivery and consumption stay the same act.
  */
-export function takeResumeJob(
-  store: Store,
-  args: { cloneId: string; at: number },
-): ResumeJob | null {
+export function takeResumeJob(store: Store, args: { cloneId: string; at: number }): ResumeJob | null {
   const { cloneId, at } = args
   const state = store.state
   // A session with a cancel in flight is skipped whole (§8). The daemon is being told to
   // stop that session's run; handing it a fresh job for the same session in the same
   // breath would race the kill against a start nobody asked for.
-  const cancelling = new Set(
-    state.prompts.filter((p) => p.resume?.state === 'cancelling').map((p) => p.sessionId),
-  )
+  const cancelling = new Set(state.prompts.filter((p) => p.resume?.state === 'cancelling').map((p) => p.sessionId))
   const eligible = state.prompts.filter((p) => {
     if (p.delivered || cancelling.has(p.sessionId)) return false
     const session = state.sessions[p.sessionId]
@@ -365,8 +362,7 @@ export function recordResumeOutcome(
   // boundary that holds, because the detail lands on the prompt record and rides an
   // operator's board snapshot. It can be the last thing the agent printed, so it stays off
   // the feed, which a view link reads; what the hub itself has to say (no `cloneId`) goes on.
-  const detail =
-    typeof report.detail === 'string' ? cleanText(report.detail.slice(0, RESUME_DETAIL_MAX)) : undefined
+  const detail = typeof report.detail === 'string' ? cleanText(report.detail.slice(0, RESUME_DETAIL_MAX)) : undefined
   const named = store.state.prompts.filter((p) => report.promptIds.includes(p.id))
   const eligible = named.filter(
     (p) => !isTerminal(p) && (cloneId === undefined || reportableBy(store.state, p, cloneId)),
@@ -441,9 +437,7 @@ export type ResumeCancelResult = { ok: true; detail: string } | { ok: false; err
 
 /** The prompts a cancel would act on: handed to a resumer, and still without an answer. */
 function inFlightResumePrompts(state: HubState, sessionId: string): OperatorPrompt[] {
-  return state.prompts.filter(
-    (p) => p.sessionId === sessionId && p.deliveredVia === 'resume' && !isTerminal(p),
-  )
+  return state.prompts.filter((p) => p.sessionId === sessionId && p.deliveredVia === 'resume' && !isTerminal(p))
 }
 
 /**

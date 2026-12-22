@@ -12,7 +12,17 @@ import { Store, emptyState } from '../src/state.ts'
 import type { Contract, Notice, NoticeKind, ScopeLease, Session, SyncEvent, Task } from '../src/types.ts'
 import { drainForSession, pendingFor } from '../src/notices.ts'
 import { modelBanner, providerLabel, resolveProvider, verifyProvider } from '../src/model/provider.ts'
-import { ask, askJson, extractJson, lastFailure, samplingFor, setProvider, type AskArgs, type AskFn, type AskJsonFn } from '../src/model/ask.ts'
+import {
+  ask,
+  askJson,
+  extractJson,
+  lastFailure,
+  samplingFor,
+  setProvider,
+  type AskArgs,
+  type AskFn,
+  type AskJsonFn,
+} from '../src/model/ask.ts'
 import { refreshContracts } from '../src/contracts/registry.ts'
 import { createSlowPath, type SlowPathDeps } from '../src/slowpath/queue.ts'
 import { runAdjudication } from '../src/slowpath/adjudicate.ts'
@@ -35,7 +45,12 @@ const newId = () => `id-${(idCounter += 1)}`
 
 function newStore(): Store {
   return new Store(
-    emptyState({ name: 'demo', remote: 'git@example.com:demo.git', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+    emptyState({
+      name: 'demo',
+      remote: 'git@example.com:demo.git',
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+    }),
     null,
   )
 }
@@ -129,7 +144,13 @@ function addSyncEvent(store: Store, id: string, args: Partial<Omit<SyncEvent, 'i
   return event
 }
 
-function addNotice(store: Store, sessionId: string, kind: NoticeKind, message: string, extra: Partial<Notice> = {}): Notice {
+function addNotice(
+  store: Store,
+  sessionId: string,
+  kind: NoticeKind,
+  message: string,
+  extra: Partial<Notice> = {},
+): Notice {
   const notice: Notice = {
     id: newId(),
     toSessionId: sessionId,
@@ -192,7 +213,12 @@ const compatOf = (env: Record<string, string>) => {
 test('the documented OpenAI-compatible names outrank the older ones, and each keeps its own defaults', () => {
   const documented = { SWITCHBOARD_OPENAI_API_KEY: 'new', SWITCHBOARD_OPENAI_MODEL: 'some-model' }
   const elsewhere = { ...documented, SWITCHBOARD_OPENAI_BASE_URL: 'https://models.example/v1' }
-  const older = { HQ_API_KEY: 'old', HQ_BASE_URL: 'https://old.example/v1', HQ_MODEL: 'old-model', NVIDIA_API_KEY: 'nv' }
+  const older = {
+    HQ_API_KEY: 'old',
+    HQ_BASE_URL: 'https://old.example/v1',
+    HQ_MODEL: 'old-model',
+    NVIDIA_API_KEY: 'nv',
+  }
   assert.deepEqual(compatOf(documented), ['new', 'https://api.openai.com/v1', 'some-model'])
   assert.deepEqual(compatOf(elsewhere), ['new', 'https://models.example/v1', 'some-model'])
   assert.deepEqual(compatOf(older), ['old', 'https://old.example/v1', 'old-model'])
@@ -213,7 +239,10 @@ test('a documented key with no model is no provider, says why, and is sent nowhe
   assert.equal(p.kind, 'none')
   assert.match(p.kind === 'none' ? (p.reason ?? '') : '', /SWITCHBOARD_OPENAI_MODEL/)
   assert.equal(providerLabel(env), 'none')
-  assert.match(modelBanner(env, null), /^model: none: SWITCHBOARD_OPENAI_API_KEY is set but SWITCHBOARD_OPENAI_MODEL is not/)
+  assert.match(
+    modelBanner(env, null),
+    /^model: none: SWITCHBOARD_OPENAI_API_KEY is set but SWITCHBOARD_OPENAI_MODEL is not/,
+  )
   assert.doesNotMatch(modelBanner({}, null), /SWITCHBOARD_OPENAI/)
   assert.match(modelBanner({ ANTHROPIC_API_KEY: 'k' }, '/x/.env'), /^model: Anthropic .*\(key from \/x\/\.env\)$/)
   const real = globalThis.fetch
@@ -259,7 +288,12 @@ test('queue drains serially, survives a throwing handler, and logs unknown kinds
   const store = newStore()
   addSession(store, 's1', 'Maya')
   for (let i = 0; i < 5; i += 1) {
-    addNotice(store, 's1', (['overlap_denied', 'sync_event', 'finding', 'info', 'progress'] as const)[i] as NoticeKind, `notice ${i}`)
+    addNotice(
+      store,
+      's1',
+      (['overlap_denied', 'sync_event', 'finding', 'info', 'progress'] as const)[i] as NoticeKind,
+      `notice ${i}`,
+    )
   }
 
   const events: string[] = []
@@ -379,7 +413,9 @@ test('semantic sweep dedupes by intent-set hash and notifies both sessions', asy
   let calls = 0
   const fakeJson: AskJsonFn = async <T>(_args: AskArgs): Promise<T | null> => {
     calls += 1
-    return { conflicts: [{ sessionA: a.id, sessionB: b.id, reason: 'both mutate the same cart interaction state.' }] } as T
+    return {
+      conflicts: [{ sessionA: a.id, sessionB: b.id, reason: 'both mutate the same cart interaction state.' }],
+    } as T
   }
   const deps = makeDeps(store, { askJson: fakeJson })
 
@@ -407,7 +443,11 @@ test('stale-context deterministic pass coalesces the hits into one notice and sc
   addContract(store, 'c2', 'CartItemInput', 'api/types.ts', ['web/cart.tsx'])
   addSession(store, 's0', 'Sam') // the syncing session
   addTask(store, 'T-10', 'Cart page UI', { suggestedPaths: ['web/cart.tsx'], status: 'in_progress', claimedBy: 's1' })
-  addTask(store, 'T-11', 'Deploy pipeline', { suggestedPaths: ['infra/deploy.ts'], status: 'in_progress', claimedBy: 's2' })
+  addTask(store, 'T-11', 'Deploy pipeline', {
+    suggestedPaths: ['infra/deploy.ts'],
+    status: 'in_progress',
+    claimedBy: 's2',
+  })
   addSession(store, 's1', 'Maya', { prompt: 'building the cart page', taskId: 'T-10' })
   addSession(store, 's2', 'Dev', { prompt: 'deploy pipeline work', taskId: 'T-11' })
   const event = addSyncEvent(store, 'E1', {
@@ -618,7 +658,10 @@ test('stale-context: only the contract whose own declaration moved notifies, onc
   assert.ok(notice.message.includes('Item'))
   // None of the five same-file, unmoved contracts ride along.
   for (const untouched of ['ItemId', 'Order', 'OrderId', 'OrderLine', 'Page']) {
-    assert.ok(!notice.message.includes(untouched), `${untouched} did not change shape yet appears in: ${notice.message}`)
+    assert.ok(
+      !notice.message.includes(untouched),
+      `${untouched} did not change shape yet appears in: ${notice.message}`,
+    )
   }
   assert.ok(!IMPERATIVE.test(notice.message), `imperative tone in: ${notice.message}`)
   assert.equal(pendingFor(store.state, 's2').filter((n) => n.kind === 'stale_context').length, 0)
@@ -826,15 +869,22 @@ test('compaction bails when the drain delivers its snapshot during the model cal
   }
   // … and no duplicate undelivered notice waits for the next hook.
   assert.deepEqual(pendingFor(store.state, 's1'), [])
-  assert.equal(store.state.notices.some((n) => n.compactedFrom !== undefined), false)
+  assert.equal(
+    store.state.notices.some((n) => n.compactedFrom !== undefined),
+    false,
+  )
 })
 
 test('compaction leaves contract-keyed notices intact: settle-by-all-heard keeps its key', async () => {
   const store = newStore()
   addSession(store, 's1', 'Maya')
-  addNotice(store, 's1', 'contract_proposed', 'Contract POST /api/cart v1 proposed.', { contractName: 'POST /api/cart' })
+  addNotice(store, 's1', 'contract_proposed', 'Contract POST /api/cart v1 proposed.', {
+    contractName: 'POST /api/cart',
+  })
   for (let i = 0; i < 5; i += 1) addNotice(store, 's1', 'sync_event', `sync line ${i}`, { relatedSessionId: `r${i}` })
-  await runCompaction(makeDeps(store, { ask: async () => 'Five syncs landed on switchboard/live.' }), { sessionId: 's1' })
+  await runCompaction(makeDeps(store, { ask: async () => 'Five syncs landed on switchboard/live.' }), {
+    sessionId: 's1',
+  })
 
   const pending = pendingFor(store.state, 's1')
   const proposal = pending.find((n) => n.kind === 'contract_proposed')
@@ -850,7 +900,9 @@ test('wired flow: the hook that triggers compaction holds the pile; the next hoo
   const store = newStore()
   addSession(store, 's1', 'Maya')
   for (let i = 0; i < 6; i += 1) {
-    addNotice(store, 's1', 'sync_event', `T-0${i} synced ${i + 1} files to switchboard/live.`, { relatedSessionId: `r${i}` })
+    addNotice(store, 's1', 'sync_event', `T-0${i} synced ${i + 1} files to switchboard/live.`, {
+      relatedSessionId: `r${i}`,
+    })
   }
   let askCalls = 0
   const compactAsk: AskFn = async () => {
@@ -935,7 +987,11 @@ test('integration check caches by (rev, intent-set) and notifies affected in-fli
   let calls = 0
   const fakeJson: AskJsonFn = async <T>(_args: AskArgs): Promise<T | null> => {
     calls += 1
-    return { conflicts: [{ sessionId: 's1', reason: 'the merged debounce and the optimistic update collide at the state layer.' }] } as T
+    return {
+      conflicts: [
+        { sessionId: 's1', reason: 'the merged debounce and the optimistic update collide at the state layer.' },
+      ],
+    } as T
   }
   const deps = makeDeps(store, { askJson: fakeJson })
 
@@ -972,7 +1028,7 @@ test('context-pack failure yields the default profile; success parses fields', a
 
   // Malformed field shapes are filtered, not trusted.
   const partial: AskJsonFn = async <T>(_args: AskArgs): Promise<T | null> =>
-    ({ role: 'designer', strengths: ['figma', 42], owns: 'not-an-array' } as T)
+    ({ role: 'designer', strengths: ['figma', 42], owns: 'not-an-array' }) as T
   await runContextPack(makeDeps(store, { askJson: partial }), { humanId: 'maya', name: 'Maya', raw: 'design person' })
   assert.deepEqual(store.state.profiles['maya'], {
     humanId: 'maya',

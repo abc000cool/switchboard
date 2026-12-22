@@ -13,7 +13,20 @@ import assert from 'node:assert/strict'
 // deadline, and the pre-tool assertions have not flaked.
 if (process.env.CI) process.env.SWITCHBOARD_HUB_TIMEOUT_MS ??= '15000'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -41,7 +54,13 @@ import { CLONE_ID_HEADER, CLONE_TOKEN_HEADER, hubPostRaw } from '../src/hub.ts'
 import { PROTOCOL_VERSION } from '../src/wire.ts'
 import { decidePreL1, stagedLeaseViolations, CACHE_MAX_AGE_MS } from '../src/l1.ts'
 import { mergeMcpJson, projectMcpUrl, stripMcpJson } from '../src/mcpjson.ts'
-import { mergeLocalSettings, mergeSettings, stripLocalSettings, stripSwitchboardHooks, switchboardHookConfig } from '../src/settings.ts'
+import {
+  mergeLocalSettings,
+  mergeSettings,
+  stripLocalSettings,
+  stripSwitchboardHooks,
+  switchboardHookConfig,
+} from '../src/settings.ts'
 import {
   checkJob,
   clampPollMs,
@@ -163,7 +182,12 @@ function runCliAsyncWith(cwd: string, env: Record<string, string>, ...args: stri
  * Async spawn — spawnSync would freeze this process's event loop and with it
  * the in-test mock hub, so every hub-touching hook run must be awaited instead.
  */
-function runHook(repo: string, mode: string, stdinObj?: unknown, envExtra?: Record<string, string>): Promise<RunResult> {
+function runHook(
+  repo: string,
+  mode: string,
+  stdinObj?: unknown,
+  envExtra?: Record<string, string>,
+): Promise<RunResult> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(repo, '.switchboard', 'hook.mjs'), mode], {
       cwd: repo,
@@ -355,13 +379,11 @@ describe('settings.json generation', () => {
   })
 
   test('strip removes only switchboard groups and drops empty events', () => {
-    const merged = mergeSettings(
-      {
-        hooks: {
-          PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'my-linter', timeout: 5 }] }],
-        },
-      } as any,
-    )
+    const merged = mergeSettings({
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'my-linter', timeout: 5 }] }],
+      },
+    } as any)
     const stripped = stripSwitchboardHooks(merged)
     const hooks = stripped.hooks as any
     assert.deepEqual(Object.keys(hooks), ['PreToolUse'])
@@ -381,9 +403,10 @@ describe('settings.json generation', () => {
     assert.deepEqual(fresh.enabledMcpjsonServers, ['switchboard'])
     assert.deepEqual(fresh.permissions, { allow: ['mcp__switchboard'] })
 
-    const withOthers = mergeSettings(
-      { enabledMcpjsonServers: ['linear'], permissions: { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] } } as any,
-    )
+    const withOthers = mergeSettings({
+      enabledMcpjsonServers: ['linear'],
+      permissions: { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] },
+    } as any)
     assert.deepEqual(withOthers.enabledMcpjsonServers, ['linear', 'switchboard'])
     assert.deepEqual(withOthers.permissions, {
       allow: ['Bash(ls:*)', 'mcp__switchboard'],
@@ -696,7 +719,10 @@ describe('pre-l1 decision logic', () => {
   test('denies a fresh foreign lease with the factual local-snapshot reason', () => {
     const reason = decidePreL1({ relPath: 'src/app.ts', cache, now, ownSessionIds: ['sess-mine'] })
     assert.ok(reason !== null)
-    assert.equal(reason, `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`)
+    assert.equal(
+      reason,
+      `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`,
+    )
   })
 
   test('stays silent for own lease, expired lease, unknown path, and no path', () => {
@@ -734,10 +760,18 @@ describe('pre-l1 decision logic', () => {
       },
     }
     const reason = decidePreL1({ relPath: 'src/app.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] })
-    assert.equal(reason, `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`)
+    assert.equal(
+      reason,
+      `src/app.ts is leased by Maya's session; that lease lapses at ${clock(now + 300_000)} if no further edit refreshes it (local lease snapshot).`,
+    )
     assert.equal(decidePreL1({ relPath: 'src/mine.ts', cache: redacted, now, ownSessionIds: ['sess-mine'] }), null)
     assert.deepEqual(
-      stagedLeaseViolations({ staged: ['src/app.ts', 'src/mine.ts'], cache: redacted, now, ownSessionIds: ['sess-mine'] }),
+      stagedLeaseViolations({
+        staged: ['src/app.ts', 'src/mine.ts'],
+        cache: redacted,
+        now,
+        ownSessionIds: ['sess-mine'],
+      }),
       [{ path: 'src/app.ts', holderName: 'Maya', expiresAt: now + 300_000 }],
     )
   })
@@ -987,8 +1021,7 @@ describe('init + hook bundle against a real repo and mock hub', () => {
         { session_id: SID, cwd: repo, hook_event_name: 'SessionStart' },
         { SWITCHBOARD_SKIP_MCP: '0', PATH: `${binDir}:${process.env.PATH ?? ''}` },
       )
-    const contextOf = (r: RunResult): string =>
-      JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string
+    const contextOf = (r: RunResult): string => JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string
 
     responses.set('/v1/hooks/session-start', { context: 'Board state: T-01 open.' })
     try {
@@ -1005,7 +1038,10 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       assert.equal(readJson(localFile).mcpRegistered, undefined)
 
       // A .mcp.json pointing at some other hub is not ours: the fallback runs.
-      writeFileSync(mcpFile, JSON.stringify({ mcpServers: { switchboard: { type: 'http', url: 'http://elsewhere:1/v1/mcp' } } }))
+      writeFileSync(
+        mcpFile,
+        JSON.stringify({ mcpServers: { switchboard: { type: 'http', url: 'http://elsewhere:1/v1/mcp' } } }),
+      )
       const otherHub = await start()
       killHeartbeat(repo)
       assert.equal(contextOf(otherHub), `Board state: T-01 open.\n\n${mcpToolsFromNextSession()}`)
@@ -1316,7 +1352,10 @@ describe('init + hook bundle against a real repo and mock hub', () => {
       tool_response: { success: true },
     })
     assert.equal(pr.status, 0, pr.stderr)
-    const report = hub.requests.slice(mark).filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
+    const report = hub.requests
+      .slice(mark)
+      .filter((q) => q.path === '/v1/hooks/post-tool-use')
+      .at(-1)!
     assert.equal(report.body.commit.branch, work)
     await waitFor(() => sh(repo, 'git', ['rev-parse', '--verify', '--quiet', `origin/${work}`]).status === 0)
     assert.equal(gitOut(repo, 'rev-parse', `origin/${work}`), gitOut(repo, 'rev-parse', 'HEAD'))
@@ -1362,7 +1401,11 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     const child = spawn(
       process.execPath,
       [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(dead.pid)],
-      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+      {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' },
+      },
     )
     const exit = await new Promise<number | null>((resolve) => {
       const timer = setTimeout(() => {
@@ -1385,7 +1428,11 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     const child = spawn(
       process.execPath,
       [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(process.pid)],
-      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+      {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' },
+      },
     )
     try {
       await waitFor(() => hub.requests.slice(mark).some((q) => q.path === '/v1/hooks/session-start'))
@@ -1415,17 +1462,13 @@ describe('init + hook bundle against a real repo and mock hub', () => {
         path.join(deadRepo, '.switchboard', 'config.json'),
         JSON.stringify({ ...cfg, hubUrl: 'http://127.0.0.1:9' }), // nothing listens on port 9
       )
-      const cp = spawnSync(
-        process.execPath,
-        [path.join(repo, '.switchboard', 'hook.mjs'), 'post-tool-use'],
-        {
-          cwd: deadRepo,
-          encoding: 'utf8',
-          input: JSON.stringify({ session_id: SID, cwd: deadRepo, tool_name: 'Bash', tool_input: { command: 'ls' } }),
-          timeout: 20_000,
-          env: { ...process.env, CLAUDE_PROJECT_DIR: deadRepo, SWITCHBOARD_SKIP_MCP: '1' },
-        },
-      )
+      const cp = spawnSync(process.execPath, [path.join(repo, '.switchboard', 'hook.mjs'), 'post-tool-use'], {
+        cwd: deadRepo,
+        encoding: 'utf8',
+        input: JSON.stringify({ session_id: SID, cwd: deadRepo, tool_name: 'Bash', tool_input: { command: 'ls' } }),
+        timeout: 20_000,
+        env: { ...process.env, CLAUDE_PROJECT_DIR: deadRepo, SWITCHBOARD_SKIP_MCP: '1' },
+      })
       assert.equal(cp.status, 0, cp.stderr)
       assert.equal(cp.stdout, '')
     } finally {
@@ -1754,7 +1797,18 @@ describe('switchboard reset', () => {
   test('a fresh install is not a dirty tree: reset works before any of it is committed', () => {
     const fresh = makeRepo()
     try {
-      const installed = runCli(fresh, 'init', '--hub', 'http://127.0.0.1:9', '--base', 'main', '--build', 'true', '--test', 'true')
+      const installed = runCli(
+        fresh,
+        'init',
+        '--hub',
+        'http://127.0.0.1:9',
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(installed.status, 0, installed.stderr)
       // Everything init writes, uncommitted, exactly as it lands.
       const dirty = sh(fresh, 'git', ['status', '--porcelain']).stdout
@@ -1783,7 +1837,18 @@ describe('switchboard reset', () => {
   test('a genuinely modified file still refuses, is named, and is told apart from the install', () => {
     const fresh = makeRepo()
     try {
-      const installed = runCli(fresh, 'init', '--hub', 'http://127.0.0.1:9', '--base', 'main', '--build', 'true', '--test', 'true')
+      const installed = runCli(
+        fresh,
+        'init',
+        '--hub',
+        'http://127.0.0.1:9',
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(installed.status, 0, installed.stderr)
       writeFileSync(path.join(fresh, 'README.md'), 'seed\nwork nobody committed\n')
       const r = spawnSync(process.execPath, [distCli, 'reset', '--yes'], {
@@ -1798,7 +1863,7 @@ describe('switchboard reset', () => {
       // "commit or discard them" is advice about README.md alone; the install
       // files are named separately as what did NOT stop it.
       assert.match(r.stderr, /reset leaves those alone and they are not what stopped it/)
-      assert.ok(!/commit or discard[\s\S]*CLAUDE\.md/.test(r.stderr.split('switchboard\'s own')[0] ?? ''))
+      assert.ok(!/commit or discard[\s\S]*CLAUDE\.md/.test(r.stderr.split("switchboard's own")[0] ?? ''))
       assert.equal(readFileSync(path.join(fresh, 'README.md'), 'utf8'), 'seed\nwork nobody committed\n')
 
       // A human's own .gitignore line is theirs, even though init appends to that
@@ -1892,7 +1957,11 @@ function transcriptFixtureRecords(cwd: string, sessionId: string): Record<string
         role: 'assistant',
         model: 'claude-x',
         content: [
-          { type: 'thinking', thinking: 'THINKING-MUST-NOT-LEAVE probably bankers rounding', signature: 'EqQBCkgIBBAB==' },
+          {
+            type: 'thinking',
+            thinking: 'THINKING-MUST-NOT-LEAVE probably bankers rounding',
+            signature: 'EqQBCkgIBBAB==',
+          },
           { type: 'text', text: 'The rounding happens in cart.ts.' },
           { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: path.join(cwd, 'src', 'cart.ts') } },
         ],
@@ -1929,7 +1998,9 @@ function transcriptFixtureRecords(cwd: string, sessionId: string): Record<string
         type: 'message',
         role: 'assistant',
         model: 'claude-x',
-        content: [{ type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'npm test -- ' + 'x'.repeat(150) } }],
+        content: [
+          { type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'npm test -- ' + 'x'.repeat(150) } },
+        ],
       },
     },
     {
@@ -2008,7 +2079,10 @@ describe('transcript projection and tailing', () => {
   test('absolute paths inside a command are reduced exactly as a file_path is', () => {
     const root = '/Users/someone/work/repo'
     // In the clone: repo-relative, like the file branch.
-    assert.equal(scrubCommandPaths('npm test -- /Users/someone/work/repo/src/cart.test.ts', root), 'npm test -- src/cart.test.ts')
+    assert.equal(
+      scrubCommandPaths('npm test -- /Users/someone/work/repo/src/cart.test.ts', root),
+      'npm test -- src/cart.test.ts',
+    )
     // Outside it: the basename, and nothing about where it lives.
     assert.equal(scrubCommandPaths('cat /Users/someone/.aws/credentials', root), 'cat credentials')
     assert.equal(scrubCommandPaths('cp /etc/hosts /var/tmp/h', root), 'cp hosts h')
@@ -2374,7 +2448,11 @@ describe('transcript streaming (heartbeat daemon) and operator prompt delivery',
     return spawn(
       process.execPath,
       [path.join(repo, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', SID, '--claude-pid', String(process.pid)],
-      { cwd: repo, stdio: 'ignore', env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' } },
+      {
+        cwd: repo,
+        stdio: 'ignore',
+        env: { ...process.env, CLAUDE_PROJECT_DIR: repo, SWITCHBOARD_HEARTBEAT_MS: '100' },
+      },
     )
   }
 
@@ -2555,7 +2633,12 @@ describe('transcript streaming (heartbeat daemon) and operator prompt delivery',
   test('an already-blocked stop reports stopHookActive: true to the hub', async () => {
     responses.set('/v1/hooks/stop', {})
     const mark = hub.requests.length
-    const r = await runHook(repo, 'stop', { session_id: SID, cwd: repo, hook_event_name: 'Stop', stop_hook_active: true })
+    const r = await runHook(repo, 'stop', {
+      session_id: SID,
+      cwd: repo,
+      hook_event_name: 'Stop',
+      stop_hook_active: true,
+    })
     assert.equal(r.status, 0, r.stderr)
     assert.equal(r.stdout, '') // no block answered, normal stop
     const stop = hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/stop')!
@@ -2647,7 +2730,12 @@ describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
   })
 
   test('session-start pumps the transcript within seconds — its stdout and exit stay the platform shape', async () => {
-    writeFileSync(tfile, transcriptFixtureRecords(repo, SID).map((r) => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(
+      tfile,
+      transcriptFixtureRecords(repo, SID)
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    )
     responses.set('/v1/hooks/session-start', { context: 'Board state: T-01 open.' })
     const mark = hub.requests.length
     const r = await runHook(repo, 'session-start', {
@@ -2814,7 +2902,10 @@ describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
     try {
       // The default first: the same tool use, the same result on disk, and the
       // hub is told the tool's name and target and nothing of its output.
-      appendFileSync(tfile, toolPairLines({ id: 'toolu_sum', command: 'npm test', result: 'SECRET-OUTPUT ok' }).join('\n') + '\n')
+      appendFileSync(
+        tfile,
+        toolPairLines({ id: 'toolu_sum', command: 'npm test', result: 'SECRET-OUTPUT ok' }).join('\n') + '\n',
+      )
       let mark = hub.requests.length
       let r = await runHook(repo, 'transcript-pump')
       assert.equal(r.status, 0, r.stderr)
@@ -3070,18 +3161,22 @@ describe('switchboard join (clone enrolment)', () => {
     }
   })
 
-  test('a running heartbeat follows the clone to its new hub, and never sends one hub the other\'s token', async () => {
+  test("a running heartbeat follows the clone to its new hub, and never sends one hub the other's token", async () => {
     const other = await startAuthHub()
     const clone = installedRepo(hub.url)
     const state = { cloneId: 'c', machineToken: 'm'.repeat(32), cloneToken: 'tok-home' }
     writeLocalJson(clone, state)
     const beats = (h: typeof hub) => h.requests.filter((q) => q.path === '/v1/hooks/heartbeat')
     const from = hub.requests.length
-    const daemon = spawn(process.execPath, [path.join(clone, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', 's1'], {
-      cwd: clone,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: clone, SWITCHBOARD_HEARTBEAT_MS: '50' },
-      stdio: 'ignore',
-    })
+    const daemon = spawn(
+      process.execPath,
+      [path.join(clone, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', 's1'],
+      {
+        cwd: clone,
+        env: { ...process.env, CLAUDE_PROJECT_DIR: clone, SWITCHBOARD_HEARTBEAT_MS: '50' },
+        stdio: 'ignore',
+      },
+    )
     const until = async (ok: () => boolean) => {
       for (let i = 0; i < 200 && !ok(); i += 1) await new Promise((r) => setTimeout(r, 25))
       assert.ok(ok())
@@ -3155,7 +3250,21 @@ describe('init --key and the single-machine case', () => {
   test('--key enrols in the same pass as the install', async () => {
     const repo = makeRepo()
     try {
-      const r = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--key', 'JOINKEY', '--base', 'main', '--build', 'true', '--test', 'true')
+      const r = await runCliAsyncWith(
+        repo,
+        {},
+        'init',
+        '--hub',
+        hub.url,
+        '--key',
+        'JOINKEY',
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(r.status, 0, r.stderr)
       assert.equal(localJson(repo).cloneToken, 'tok-init')
       assert.match(r.stdout, /enrolled with/)
@@ -3172,7 +3281,19 @@ describe('init --key and the single-machine case', () => {
     mkdirSync(dataDir, { recursive: true })
     writeFileSync(path.join(dataDir, 'join.key'), 'KEY-FROM-HUB-DIR\n')
     try {
-      const r = await runCliAsyncWith(repo, { HOME: hubHome }, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+      const r = await runCliAsyncWith(
+        repo,
+        { HOME: hubHome },
+        'init',
+        '--hub',
+        hub.url,
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(r.status, 0, r.stderr)
       assert.equal(localJson(repo).cloneToken, 'tok-init')
       assert.match(r.stdout, /join key from .*join\.key/)
@@ -3200,14 +3321,40 @@ describe('init --key and the single-machine case', () => {
   test('no key: the install still succeeds and the clone is told it is unenrolled', async () => {
     const repo = makeRepo()
     try {
-      const r = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--base', 'main', '--build', 'true', '--test', 'true')
+      const r = await runCliAsyncWith(
+        repo,
+        {},
+        'init',
+        '--hub',
+        hub.url,
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(r.status, 0, 'a missing join key is never an install failure')
       assert.equal(existsSync(path.join(repo, '.switchboard', 'local.json')), false)
       assert.match(r.stderr, /no join key was given/)
       // ...but an explicit key the hub refuses IS a failure: the operator stated
       // an intent that did not happen.
       hub.routes.set('/v1/enroll', { status: 401, body: { ok: false, error: 'nope' } })
-      const refused = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--key', 'WRONG', '--base', 'main', '--build', 'true', '--test', 'true')
+      const refused = await runCliAsyncWith(
+        repo,
+        {},
+        'init',
+        '--hub',
+        hub.url,
+        '--key',
+        'WRONG',
+        '--base',
+        'main',
+        '--build',
+        'true',
+        '--test',
+        'true',
+      )
       assert.equal(refused.status, 1)
       assert.match(refused.stderr, /rejected the join key/)
       // The install itself still landed.
@@ -3466,10 +3613,7 @@ describe('unenrolled and legacy clones', () => {
     const r = await runHook(repo, 'session-start', { session_id: SID, cwd: repo, hook_event_name: 'SessionStart' })
     killHeartbeat(repo)
     assert.equal(r.status, 0, r.stderr)
-    assert.equal(
-      hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')?.auth,
-      'Bearer legacy-mt-2',
-    )
+    assert.equal(hub.requests.slice(mark).find((q) => q.path === '/v1/hooks/session-start')?.auth, 'Bearer legacy-mt-2')
     const local = localJson(repo)
     assert.equal(local.cloneToken, 'tok-exch')
     assert.equal(local.cloneId, 'clone-exch')
@@ -3657,7 +3801,11 @@ describe('resumer helpers (unit)', () => {
         )
         rmSync(at, { recursive: true, force: true })
       }
-      assert.deepEqual(worktreeState(repo), { state: 'clean' }, 'and the clone is clean again once none of them is there')
+      assert.deepEqual(
+        worktreeState(repo),
+        { state: 'clean' },
+        'and the clone is clean again once none of them is there',
+      )
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -4005,7 +4153,7 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
   const servePid = () => path.join(repo, '.switchboard', 'serve.pid')
 
   const polls = (from = 0) => hub.requests.slice(from).filter((q) => q.path === '/v1/hooks/resumer')
-  const reports = (from = 0) => polls(from).flatMap((q) => ((q.body?.results ?? []) as any[]))
+  const reports = (from = 0) => polls(from).flatMap((q) => (q.body?.results ?? []) as any[])
   const shimEvents = () =>
     (existsSync(shimLog) ? readFileSync(shimLog, 'utf8') : '')
       .split('\n')
@@ -4288,7 +4436,7 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
    * hub then hands one clone's jobs to two working trees. The hub's own record of
    * this clone's resumer is where the second one is visible.
    */
-  test('a daemon the hub does not record as this clone\'s resumer stands down', async () => {
+  test("a daemon the hub does not record as this clone's resumer stands down", async () => {
     writeLocalJson(repo, CLONE)
     rmSync(shimLog, { force: true })
     // A pid that is certainly alive and is certainly not the daemon: this test.
@@ -4301,7 +4449,7 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
       assert.match(out.text, /two checkouts hold the same clone token/)
       assert.match(out.text, /This daemon stopped/)
       assert.equal(existsSync(servePid()), false, 'and it leaves no pidfile naming a process that is gone')
-      assert.equal(shimEvents().length, 0, 'it never competes for the clone\'s jobs')
+      assert.equal(shimEvents().length, 0, "it never competes for the clone's jobs")
       // It stood down instead of polling on: the beat stops.
       const quiet = hub.requests.length
       await new Promise((res) => setTimeout(res, 400))
@@ -4349,7 +4497,7 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
     }
   })
 
-  test('a resident daemon follows `join --hub` to the other hub, with that hub\'s token', async () => {
+  test("a resident daemon follows `join --hub` to the other hub, with that hub's token", async () => {
     writeLocalJson(repo, CLONE)
     const other = await startResumerHub()
     const mark = hub.requests.length
@@ -4484,7 +4632,9 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
     writeLocalJson(repo, CLONE)
     rmSync(shimLog, { force: true })
     const mark = hub.requests.length
-    const { child } = spawnServe(serveEnv({ SHIM_EXIT_CODE: '2', SHIM_STDERR: 'Error: no conversation found to resume' }))
+    const { child } = spawnServe(
+      serveEnv({ SHIM_EXIT_CODE: '2', SHIM_STDERR: 'Error: no conversation found to resume' }),
+    )
     try {
       await waitFor(() => polls(mark).length >= 1)
       hub.offer(job({ promptIds: ['p-fail'] }))
@@ -4832,7 +4982,10 @@ describe('one-fork index and HEAD reads (post-tool-use latency)', () => {
     const pair = headShaAndBranch(repo)
     assert.ok(pair !== null)
     const sha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim()
-    const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim()
+    const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: repo,
+      encoding: 'utf8',
+    }).stdout.trim()
     assert.equal(pair.sha, sha)
     assert.equal(pair.branch, branch)
   })
@@ -5118,7 +5271,13 @@ describe('pushSessionBranch after a rebase rewrites the branch', () => {
     assert.equal(pushSessionBranch(clone, branch).state, 'pushed')
 
     const counts = (): { ahead: number; behind: number } => {
-      const [a, b] = gitOut(clone, 'rev-list', '--left-right', '--count', `refs/heads/${branch}...refs/remotes/origin/${branch}`)
+      const [a, b] = gitOut(
+        clone,
+        'rev-list',
+        '--left-right',
+        '--count',
+        `refs/heads/${branch}...refs/remotes/origin/${branch}`,
+      )
         .split(/\s+/)
         .map(Number)
       return { ahead: a as number, behind: b as number }
@@ -5207,7 +5366,13 @@ describe('a stop that pulls says nothing about divergence', () => {
 
   /** Counts the branch against this clone's copy of origin's ref, locally. */
   function counts(): { ahead: number; behind: number } {
-    const [a, b] = gitOut(repo, 'rev-list', '--left-right', '--count', `refs/heads/${branch}...refs/remotes/origin/${branch}`)
+    const [a, b] = gitOut(
+      repo,
+      'rev-list',
+      '--left-right',
+      '--count',
+      `refs/heads/${branch}...refs/remotes/origin/${branch}`,
+    )
       .split(/\s+/)
       .map(Number)
     return { ahead: a as number, behind: b as number }

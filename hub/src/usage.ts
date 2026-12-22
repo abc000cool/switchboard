@@ -72,11 +72,7 @@ const COMMANDS: Record<string, Help> = {
   report: {
     lines: ['report [options]'],
     about: 'Summarises what the room did.',
-    flags: [
-      ['--since 24h|7d|<ISO date>', 'how far back to look (24h)'],
-      ['--json', 'print it as JSON'],
-      ...WHICH_HUB,
-    ],
+    flags: [['--since 24h|7d|<ISO date>', 'how far back to look (24h)'], ['--json', 'print it as JSON'], ...WHICH_HUB],
   },
 }
 

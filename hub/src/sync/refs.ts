@@ -21,10 +21,6 @@ const BRANCH_REFUSED = /[\u0000-\u0020\u007f~^:?*[\\]|\.\.|@\{|\/\/|^[-/.]|\/\.|
 
 export function isBranchName(value: unknown): value is string {
   return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= 200 &&
-    value !== '@' &&
-    !BRANCH_REFUSED.test(value)
+    typeof value === 'string' && value.length > 0 && value.length <= 200 && value !== '@' && !BRANCH_REFUSED.test(value)
   )
 }

@@ -123,17 +123,26 @@ test('pidAlive: this process yes; 0/-1 never probed; an exited child no', () => 
 
 test('passthroughArgs forwards exactly the start flags up owns, with values', () => {
   const argv = [
-    '--port', '7421', // up's own, never forwarded
-    '--build', 'npm run build',
-    '--test', 'npm test',
-    '--leases', 'strict',
-    '--public-url', 'https://hub.example.com',
+    '--port',
+    '7421', // up's own, never forwarded
+    '--build',
+    'npm run build',
+    '--test',
+    'npm test',
+    '--leases',
+    'strict',
+    '--public-url',
+    'https://hub.example.com',
   ]
   assert.deepEqual(passthroughArgs(argv), [
-    '--build', 'npm run build',
-    '--test', 'npm test',
-    '--leases', 'strict',
-    '--public-url', 'https://hub.example.com',
+    '--build',
+    'npm run build',
+    '--test',
+    'npm test',
+    '--leases',
+    'strict',
+    '--public-url',
+    'https://hub.example.com',
   ])
 })
 
@@ -261,7 +270,16 @@ test('a demo whose clones cannot enrol fails, says so, and leaves no hub running
   const r = spawnSync(
     process.execPath,
     // By its own address: the demo runs its commands again from other folders.
-    ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../src/index.ts'), 'demo', '--dir', dir, '--port', String(port)],
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      path.resolve(import.meta.dirname, '../src/index.ts'),
+      'demo',
+      '--dir',
+      dir,
+      '--port',
+      String(port),
+    ],
     {
       encoding: 'utf8',
       cwd: path.resolve(import.meta.dirname, '..'),

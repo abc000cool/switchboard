@@ -120,11 +120,7 @@ function knownSession(snapshot: BoardSnapshot, id: string | undefined): string |
  * points at the other; `overlap_denied` is addressed to the dashboard and names only the
  * denied session, so the second party is resolved from whoever leases the denied path.
  */
-export function conflictPair(
-  snapshot: BoardSnapshot,
-  notice: Notice,
-  nowSrv: number,
-): { a: string; b: string } | null {
+export function conflictPair(snapshot: BoardSnapshot, notice: Notice, nowSrv: number): { a: string; b: string } | null {
   if (notice.kind !== 'semantic_conflict' && notice.kind !== 'overlap_denied') return null
   if (nowSrv - notice.at > CONFLICT_WINDOW_MS) return null
   const a = knownSession(snapshot, notice.relatedSessionId)

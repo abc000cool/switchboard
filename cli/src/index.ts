@@ -113,7 +113,9 @@ async function cmdInit(argv: string[]): Promise<number> {
   }
   const harnesses = parseForFlag(flagValue(argv, 'for'))
   if (harnesses === 'invalid') {
-    console.error(`--for takes a comma list of harnesses (${HARNESS_NAMES.join(', ')}), or 'all'. Claude Code is always installed.`)
+    console.error(
+      `--for takes a comma list of harnesses (${HARNESS_NAMES.join(', ')}), or 'all'. Claude Code is always installed.`,
+    )
     return 1
   }
   const root = process.cwd()
@@ -184,7 +186,11 @@ async function cmdProfile(argv: string[]): Promise<number> {
   }
   if (res.status < 200 || res.status >= 300) {
     const detail = res.body?.detail ?? res.body?.error
-    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`)
+    console.error(
+      detail
+        ? `the hub did not accept the profile: ${detail}`
+        : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`,
+    )
     return 1
   }
   console.log(`profile stored for ${humanName}`)
@@ -205,7 +211,9 @@ async function cmdTask(argv: string[]): Promise<number> {
     .join(' ')
     .trim()
   if (title.length === 0) {
-    console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]')
+    console.error(
+      'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]',
+    )
     return 1
   }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
@@ -216,8 +224,14 @@ async function cmdTask(argv: string[]): Promise<number> {
   const body = {
     title,
     area: flagValue(argv, 'area'),
-    suggestedPaths: (flagValue(argv, 'paths') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
-    dependsOn: (flagValue(argv, 'depends') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
+    suggestedPaths: (flagValue(argv, 'paths') ?? '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean),
+    dependsOn: (flagValue(argv, 'depends') ?? '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean),
   }
   const res = await hubPostRaw<{ ok?: boolean; taskId?: string; detail?: string; error?: string }>(
     hubUrl,
@@ -264,7 +278,8 @@ async function printSessions(hubUrl: string, repoKey: string, explicitKey?: stri
     // differently-named repo, board.key resolves by fallback, and the operator
     // can only tell a wrong-key from a down-hub if the source is on screen.
     console.error('')
-    if (snapshot.reason === 'unauthorized') console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`)
+    if (snapshot.reason === 'unauthorized')
+      console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`)
     else if (snapshot.reason === 'unreachable') {
       console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`)
     } else {
