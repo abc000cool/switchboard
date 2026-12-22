@@ -1,161 +1,177 @@
-# Authentication — design contract
+# Authentication
 
-Switchboard began as a hackathon demo whose stated posture was "the hook surface
-trusts the LAN" (ARCHITECTURE §3b, spec §21). That is no longer the bar. This
-document is the contract for closing it, and it is what the hub and CLI both
-build against.
+Who can do what to a hub, which credential proves it, and what is not protected.
 
-## What was actually open
+Every route and the credential it needs is listed in
+[ARCHITECTURE.md](../ARCHITECTURE.md) §4. This file explains the credentials. To
+report a security problem, see [SECURITY.md](../SECURITY.md).
 
-`/v1/hooks/*` accepted any caller. The consequences were not theoretical:
+## The credentials
 
-- **Self-enrolment.** Anyone who could reach the port could POST `session-start`
-  with an invented session id and appear on the board as a session.
-- **Lease griefing.** That fake session could then take leases through
-  `pre-tool-use` — denying real agents edits to real files. The lease registry is
-  the product; an unauthenticated writer to it is the whole ball game.
-- **Board pollution.** Fake sessions, fake intents, fake activity.
+There are three, plus the join key that creates one of them. They are separate because
+the damage each can do is different, and none can stand in for another.
 
-Two separate audits closed *impersonation of an existing session*. Neither closed
-*creating a session in the first place*.
-
-## The model
-
-A **clone** is the unit of identity — one checkout on one machine. A clone holds a
-token; every hook call proves it.
-
-```
-hub machine:   switchboard-hub join-key            # prints the shared enrolment key
-teammate:      switchboard join --hub <url> --key <join-key>
-```
-
-`switchboard-hub` is a command only after the one-time `cd hub && npm install &&
-npm run build && npm link` in README — `hub/dist/` is gitignored, so a fresh clone
-does not have it. Without that step the same subcommand is `cd <switchboard>/hub &&
-npx tsx src/index.ts join-key`, which is what the running hub prints for itself at
-startup, with its own data dir already filled in.
-
-`join` exchanges the join key for a **clone token** unique to that checkout,
-written to `.switchboard/local.json` (gitignored, mode 0600). The join key is a
-one-time-use-per-clone shared secret; the clone token is the durable credential.
-
-Three credentials now exist, with different blast radii, and none is a substitute
-for another:
-
-| Credential | Held by | Grants |
+| Credential | Held by | What it allows |
 | --- | --- | --- |
-| board key (`#k=`) | anyone shown the projector | read the board |
-| operator token (`&op=`) | a named human | drive agents, force-release, cancel, revert |
-| clone token | one checkout on one machine | act **as that clone's sessions** on the hook surface |
+| **Board key**, `#k=` in the board link | anyone you show the board to | Read the board. Ask a session to resync, and post a note |
+| **Operator token**, `&op=` | one named person | Everything above. Also: read conversations, send prompts, force-release, cancel, revert, replay, pause the conductor, list and revoke clones |
+| **Clone token** | one checkout on one machine | Act as that checkout: register sessions, take leases, report edits, create tasks, use the `hub_*` tools |
+| **Join key** | everyone you invite | Trade it for a clone token. Nothing else |
 
-## Enforcement, without breaking the fail-open guarantee
+**The board key** is made to be shown to a room, so nothing behind it can control an
+agent. One thing is easy to miss: the board includes the text of prompts that operators
+have sent. Conversations are not included.
 
-Spec §21 is not negotiable: a coordination plane in the write path of every edit
-must never be able to brick a team. So:
+**An operator token** belongs to one person, so each action can be recorded under a name.
+Only someone on the hub machine can create one:
 
-- **Every `/v1/hooks/*` request must present a valid clone token.** No token, or an
-  unknown one, is `401` — the hub records nothing and creates nothing.
-- **So must `POST /v1/tasks` and `POST /v1/profile`.** Both predate this document and
-  were left open by it, which contradicted the thesis above: an unauthenticated POST
-  created a task *and* an activity entry, and an unauthenticated `/v1/profile` upserted a
-  `TeamMemberProfile` keyed by the body's `humanName` — overwriting any human's `owns[]`,
-  which is what `areaOwnerHumanId` reads to route `hub_request_help`. They are things a
-  participating checkout does, so they take the checkout's credential. They are not in
-  the write path of an edit, so there is nothing to fail open *from*: `switchboard task`
-  and `switchboard profile` print the refusal and exit non-zero.
-  What the clone token establishes here is that the caller is an enrolled checkout, not
-  that it is the named human — any enrolled clone can still write any name. Binding the
-  name would break the case the command is used in most, a fresh checkout that has not
-  yet started a session for the hub to know a name from.
-- **A 401 never blocks an edit.** The hook fails open exactly as a network error
-  does today. An unenrolled clone is simply *ungated and invisible*: its agent
-  works normally, takes no leases, and appears nowhere on the board.
-- The CLI states that plainly at session start, so an unenrolled clone is an
-  obvious, diagnosable condition rather than a silent one.
+```sh
+switchboard-hub operator add <name>      # prints the token once
+switchboard-hub operator list
+switchboard-hub operator revoke <name>
+```
 
-The honest trade this makes: enforcement is opt-in per clone, and a clone that
-never joins is unprotected. That is strictly better than today, where a clone that
-never joins can *attack* the hub.
+The hub re-reads its operator file on every check, so a revoked token stops working
+immediately.
+
+**A clone token** identifies a checkout, not a person. The hub gives it out once, when the
+clone joins. The clone keeps it in two gitignored files: `.switchboard/local.json` for the
+hooks, and `.claude/settings.local.json` for MCP.
+
+**The join key** is one shared secret for the whole hub. It can be used any number of
+times. The hub reads it from disk on each attempt, so rotating it takes effect at once.
+Rotating it does not affect clones that have already joined. To cut one off, revoke it.
+
+```sh
+switchboard-hub join-key                             # on the hub machine
+switchboard-hub join-key --rotate
+switchboard join --hub <url> --key <join-key>        # in each clone
+```
+
+The hub stores operator tokens and clone tokens only as sha256 hashes. They are never in
+`HubState`, the event log or a board snapshot. The board key, the join key and the key
+that signs session keys are plain files with mode 0600 in the hub's data directory.
+Anyone who can read that directory controls the hub.
+
+## Why the hook routes need a credential
+
+The first version of the hub accepted any caller on `/v1/hooks/*`. Anyone who could reach
+the port could register a made-up session, take leases with it, and so deny real agents
+edits to real files. The lease registry is the core of the product, so an anonymous writer
+to it could undo all of it.
+
+Now a hook request without a valid clone token gets 401, and nothing is recorded. A
+request that names a session belonging to another clone gets 403. The hub takes the
+clone's identity from the token. A `cloneId` in a request body is a claim. The hub replaces it
+with the one the token belongs to.
+
+`POST /v1/tasks` and `POST /v1/profile` need the same token, because they also write to
+shared state: a profile decides who is asked for help. The token proves that the caller is
+an enrolled checkout. It does not prove which person is typing, so any enrolled clone can
+write a profile under any name.
+
+## A refusal never blocks an edit
+
+A coordination tool in the path of every edit must not be able to stop a team from working
+(spec §21). So a 401 on a hook is treated like an unreachable hub, and the agent's edit goes
+ahead. The hook's local lease snapshot can still deny it, under the rules in
+[ARCHITECTURE.md](../ARCHITECTURE.md) §5.
+
+A clone that has not joined works normally. It takes no leases and does not appear on the
+board. SessionStart says so to the agent, and `switchboard status` says so to the person.
+
+This is a trade. Coordination is opt-in per clone, and a clone that never joins is not
+coordinated. It also cannot interfere with those that did. `switchboard task` and
+`switchboard profile` are not in the path of an edit, so they print the refusal and exit
+with an error.
 
 ## The PreToolUse hook has to change shape
 
-The gating hook is currently two hooks in parallel: a native `http` hook to the
-hub (L0) and a `command` hook reading the local cache (L1). The `http` hook cannot
-carry a secret — `.claude/settings.json` is committed, and header interpolation
-needs an env var we cannot guarantee.
+This heading is quoted in the code. It records why the hook is built the way it is.
 
-So **L0 and L1 merge into one command hook** that does both: it reads the clone
-token from `local.json`, calls the hub with it, and falls back to the local lease
-snapshot when the hub is unreachable. Tier precedence is preserved inside one
-process instead of across two.
+The hook used to be two hooks running in parallel: a native `http` hook that called the hub,
+and a `command` hook that read the local lease snapshot. The `http` hook could not carry a
+credential. `.claude/settings.json` is committed, and a header filled in from an environment
+variable needs a variable we cannot count on.
 
-This costs nothing measurable. Today PreToolUse is `max(23ms spawn, 0.3ms http)`;
-merged it is one spawn plus the same hub call — about 23ms either way, and one
-fewer process.
+So both became one `command` hook. It reads the clone token from `local.json`, calls the
+hub, and uses the snapshot only if the hub does not answer. `UserPromptSubmit` became a
+`command` hook for the same reason. The cost was one process start, about 23 ms when we
+measured it, which the parallel version was already paying.
 
-`UserPromptSubmit` moves from `http` to `command` for the same reason.
+## The MCP surface presents the same credential
 
-## The MCP surface presents the same credential (2026-08-11)
+The committed `.mcp.json` holds a template, not a secret:
+`Authorization: Bearer ${SWITCHBOARD_CLONE_TOKEN:-}`. `switchboard join` writes the real
+value into `.claude/settings.local.json`, and Claude Code fills it in when it connects.
 
-MCP connections now authenticate with the clone token as an `Authorization:
-Bearer` header, the same shape as every hook call. The committed project-scope
-`.mcp.json` still carries no secret: its header is the template
-`Bearer ${SWITCHBOARD_CLONE_TOKEN:-}`, and `switchboard join` writes the real
-token as that env var into `.claude/settings.local.json` (gitignored alongside
-`local.json` — it carries the same secret). Claude Code expands the template at
-connection time, so an enrolled clone's **first** session presents the strong
-credential — before this, the first connection was always token-less.
+An environment variable was rejected for hooks and is acceptable here, because the failure
+is different. A hook with no credential has nothing to fall back on. An MCP call does: the
+session id together with its session key ([ARCHITECTURE.md](../ARCHITECTURE.md) §5b). The
+`:-` is there because Claude Code skips a server whose variable has no value and no default,
+and that would take the tools away from a teammate who has not joined yet.
 
-Header interpolation was rejected for hooks above ("an env var we cannot
-guarantee"), and that reasoning still holds there; it is acceptable here because
-the failure mode differs. A hook without its credential has nothing to fall back
-to but ungated invisibility. An MCP connection whose env var is missing expands
-to an empty bearer — deliberately `${VAR:-}`, because a bare `${VAR}` makes
-Claude Code skip the server outright with a warning, which would take the
-`hub_*` tools away from exactly the un-joined teammate who still needs them —
-and the hub reads an empty bearer as no token at all, landing on the
-`sessionId` + `sessionKey` pair, which is a real possession check
-(`identity.ts`), not an open door. Verified against a live session 2026-08-11:
-the settings `env` map feeds the expansion, and the unset case degrades exactly
-this way.
+The hub checks, in this order:
 
-Precedence on the hub (`mcp.ts`): a presented bearer outranks the legacy `?t=`
-query; the query is still read when no bearer arrives, because clones
-initialised before the header template registered a local-scope URL that way
-(those now re-register with a `--header` flag when their SessionStart falls back
-to `claude mcp add`). The sessionId fallback and `?t=` both retire only once
-every clone in a fleet has re-joined — SAAS_UPGRADE §3 tracks that.
+1. The bearer token.
+2. A `?t=<token>` query. Clones set up before the header existed still send it.
+3. The `sessionId` and `sessionKey` arguments of the tool call.
+
+A session key is bound to the clone token through a fingerprint, so the two agree about
+which clone is calling. It stops working when the session ends.
 
 ## Wire
 
 ```
 POST /v1/enroll            { joinKey, machine, cloneHint? }
-     → 200 { cloneId, cloneToken }        (token shown once, stored hashed)
-     → 401 when the join key is wrong
+     200 { ok, cloneId, cloneToken }      the token is shown once
+     400 malformed, 401 wrong key, 429 too many attempts
 
 every /v1/hooks/*          Authorization: Bearer <cloneToken>
-     → 401 { ok:false, error } when absent/unknown; the CLI treats it as fail-open
-
-ALL  /v1/mcp               Authorization: Bearer <cloneToken>   (expanded from the
-     committed .mcp.json template; legacy ?t=<token> read when no bearer presents)
-     → never 401: an absent/unknown token falls to the sessionId+sessionKey path,
-       whose refusals arrive as readable tool results
-
 POST /v1/tasks             Authorization: Bearer <cloneToken>
 POST /v1/profile           Authorization: Bearer <cloneToken>
-     → 401 { ok:false, error } when absent/unknown; `switchboard task|profile` print it
+     401 { ok: false, error }             absent, unknown or revoked
+     403 { ok: false, error }             the session belongs to another clone
+     400 { ok: false, error }             the ids in the body are malformed or disagree
 
-GET  /v1/enrolments        control tier — list clones, last seen, revoke
-POST /v1/enrolments/revoke control tier — { cloneId }
+ALL  /v1/mcp               Authorization: Bearer <cloneToken>
+     never 401: a refusal is a tool result the agent can read
+
+GET  /v1/enrolments        operator: { enrolments: [...] }
+POST /v1/enrolments/revoke operator: { cloneId }
+     200 { ok, cloneId, sessionsWoundDown }
 ```
 
-Clone tokens are stored sha256-hashed in the hub data dir, never in `HubState`,
-never in a snapshot. The existing per-session key derivation (`identity.ts`) keeps
-working and now derives from the clone token's fingerprint, so the two mechanisms
-agree on what a clone is.
+The clone token is accepted only as a header. A query parameter ends up in proxy logs. The
+operator token may also travel as `?op=`, because a browser's `EventSource` cannot set
+headers.
+
+Enrolment is limited per network address: 10 failures or 30 attempts in 15 minutes. The
+address is that of the socket. `X-Forwarded-For` is ignored, because a caller can write
+anything there. Behind a reverse proxy, all callers therefore share one limit.
+
+Revoking a clone ends its sessions, frees their leases and returns their tasks to the pool.
 
 ## Compatibility
 
-An existing checkout that predates this has a `machineToken` in `local.json`. On
-first contact after upgrading, the CLI presents it and the hub accepts it once,
-upgrading it in place to a clone token. No teammate has to re-clone.
+Clones set up before enrolment existed have a `machineToken` in `local.json` and no clone
+token. When such a clone starts a session, the hub accepts the old token once, exchanges it
+for a clone token, and the CLI saves it. This happens only at session start and only for a
+token the hub already knew.
+
+A hub that ran without authentication on an open network may have recorded tokens from
+strangers. Start it with `--no-legacy-upgrade`, or set
+`SWITCHBOARD_NO_LEGACY_UPGRADE=1`, to turn the exchange off.
+
+## What is not protected
+
+- **Traffic is plain HTTP.** Tokens and code paths can be read by anyone on the network
+  path. Use a private network such as Tailscale, or put TLS in front.
+  [OPERATIONS.md](OPERATIONS.md) covers remote teams.
+- **The hub does not prove itself to a clone.** A clone trusts the URL in its config. The
+  resident resumer therefore checks everything it receives before running it
+  ([MULTIPLAYER.md](MULTIPLAYER.md) §7).
+- **Everyone who has joined is trusted to a degree.** An enrolled clone can take leases,
+  create tasks and land its own branch.
+- **There are no user accounts.** [SAAS_UPGRADE.md](SAAS_UPGRADE.md) §3 describes what they
+  would take.
