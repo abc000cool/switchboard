@@ -24,6 +24,7 @@ import {
 } from './files.ts'
 import { currentBranch, git } from './git.ts'
 import { GITIGNORE_LINES } from './init.ts'
+import { forgetLeftOut, leftOutBySomeSession } from './leftout.ts'
 import { removeLocalMcpRegistration } from './mcpjson.ts'
 
 /**
@@ -204,7 +205,15 @@ export async function runReset(args: {
     console.error('git status failed here; reset needs a readable working tree and changed nothing')
     return 1
   }
-  const { own, foreign } = splitStatusEntries(parsePorcelainZ(status.stdout ?? ''), () => gitignoreIsOnlyOurs(root))
+  // A file the hooks left out is still untracked. Reset does not touch it, and stopping
+  // for it would ask somebody to commit a file they were just protected from publishing.
+  const isLeftOut = leftOutBySomeSession(root)
+  const entries = parsePorcelainZ(status.stdout ?? '')
+  const leftOut = entries.filter((e) => e.status === '??' && isLeftOut(e.path))
+  const { own, foreign } = splitStatusEntries(
+    entries.filter((e) => !leftOut.includes(e)),
+    () => gitignoreIsOnlyOurs(root),
+  )
   if (foreign.length > 0) {
     console.error('the working tree has uncommitted changes, so reset stopped before touching anything:')
     for (const e of foreign.slice(0, 10)) console.error(`  ${describeEntry(e)}`)
@@ -242,6 +251,15 @@ export async function runReset(args: {
     console.log(`uncommitted switchboard install files left alone (${shown}${more})`)
   }
 
+  if (leftOut.length > 0) {
+    const shown = leftOut
+      .map((e) => e.path)
+      .slice(0, 5)
+      .join(', ')
+    const more = leftOut.length > 5 ? `, and ${leftOut.length - 5} more` : ''
+    console.log(`untracked files that Switchboard does not commit, left alone (${shown}${more})`)
+  }
+
   const heartbeatPid = killPidFile(heartbeatPidPath(root))
   console.log(heartbeatPid !== null ? `stopped heartbeat daemon (pid ${heartbeatPid})` : 'no heartbeat pidfile')
   const bgSyncPid = killPidFile(bgSyncPidPath(root))
@@ -252,6 +270,7 @@ export async function runReset(args: {
   const servePid = killPidFile(servePidPath(root))
   console.log(servePid !== null ? `stopped serve daemon (pid ${servePid})` : 'no serve pidfile')
   rmSync(transcriptLockPath(root), { force: true })
+  forgetLeftOut(root)
 
   // The enrolment survives a reset. It is clone identity, not session state: this
   // checkout is still the same clone the hub minted a token for, and dropping it

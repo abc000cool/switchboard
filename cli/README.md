@@ -87,7 +87,8 @@ switchboard uninstall                             # remove Switchboard from this
   `SWITCHBOARD_BOARD_KEY`. On the hub's own computer it is found for you.
 - `task` takes `--area backend|frontend|infra|tests`, `--paths a.ts,b.ts` and `--depends T-01`.
 - `reset` goes back to the base branch and deletes this clone's `switchboard/...` branches. It keeps the
-  clone's token, so there is no need to join again. It refuses if you have uncommitted changes.
+  clone's token, so there is no need to join again. It refuses if you have uncommitted changes, other than
+  files that Switchboard [leaves out of commits](#what-gets-committed).
 - `uninstall` removes the hooks, the settings and the token. It leaves the lines in `.gitignore`, and any
   `switchboard/...` branches.
 
@@ -155,6 +156,38 @@ Both need a clone that has joined. They refuse to start in a clone where another
 so use a second clone. Aider skips git hooks by default. Start it with `--git-commit-verify` to keep the
 pre-commit check.
 
+## What gets committed
+
+After each edit or shell command, the hooks commit what changed to the session's own branch and push it.
+`run` and `watch` do the same every few seconds. These files are left out:
+
+- **Files that were in no commit when the session started.** Resuming a session counts as a start. A file
+  like this is committed once the agent changes it by name with an edit tool. A shell command that
+  changes it does not count.
+- **New files that look like secrets**, whoever makes them and however they are made:
+  - `.env` and `.env.*`, except names ending in `.example`, `.sample`, `.template` or `.dist`
+  - `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `*.kdbx`
+  - `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`
+  - `.netrc`, `_netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `.aws/credentials`,
+    `credentials.json`, `service-account.json`
+
+The agent is told once which files were left out and why. With `run` and `watch` it is printed. Renaming a
+file does not change this. To share one of them, commit it yourself with git.
+
+**What is still committed:**
+
+- A new file with an ordinary name, even if there is a password in it. Only the name is checked.
+- A copy of a left-out file, if the copy has an ordinary name.
+- Files that are in a commit already, `.env` included.
+- Your own uncommitted changes to files that are in a commit already.
+- A file you add by hand while a session is running, at its next shell command.
+- Anything you or the agent commit with git. The hooks push that too.
+
+So keep secrets in `.gitignore`. This is a second line of defence, not the first.
+
+If the hooks are upgraded while a session is running, that session takes everything untracked at its next
+command as having been there before.
+
 ## What it writes in your repo
 
 | File | Commit it? | What it is |
@@ -168,7 +201,12 @@ pre-commit check.
 | `.switchboard/local.json` | **never** | **This clone's token**, and its session data. Readable only by you |
 | `.claude/settings.local.json` | **never** | **The same token**, so that Claude Code can fill in the header above. Readable only by you |
 | `.switchboard/cache.json` | no | Which files others hold, for when the hub is down |
+| `.switchboard/untracked-*.pid` | no | The names of the files that a session [leaves out of commits](#what-gets-committed) |
 | `.switchboard/*.pid`, `.switchboard/transcript.lock` | no | Background processes |
+
+Running `init` again updates these files. In `.switchboard/config.json` it changes only what you give a flag
+for, and keeps every other setting. A `SWITCHBOARD_HUB` variable counts as `--hub`. Files for other agents
+are updated only if you name them in `--for`.
 
 If `.gitignore` already hides `.mcp.json`, `init` says so. Add it with `git add -f .mcp.json`. If
 `.claude/settings.json` is not valid JSON, it is copied to `.claude/settings.json.switchboard-backup` first.

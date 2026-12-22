@@ -41,14 +41,15 @@ import {
   headShaAndBranch,
   mergeBaseWithLive,
   pushSessionBranch,
+  stagedChanges,
   stagedFiles,
-  stagedSummary,
 } from './git.ts'
 import { translateEdit } from './harness/tooluse.ts'
 import type { CanonicalEdit } from './harness/tooluse.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
+import { commitIndex, recordUntracked, stageEdit, stageSweep, takeLeftOutNotice } from './leftout.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
 import { pidAlive, readPid } from './pid.ts'
 import { runServe } from './serve.ts'
@@ -119,6 +120,8 @@ type HookStdin = {
   tool_name?: string
   tool_input?: Record<string, unknown>
   tool_response?: unknown
+  /** SessionStart only: `startup`, `resume`, `clear` or `compact`, from the harnesses that say. */
+  source?: string
   /** UserPromptSubmit only: the human's prompt text, forwarded for intent capture. */
   prompt?: string
   /** The session's own JSONL — present on every hook event; persisted at session start. */
@@ -896,6 +899,8 @@ async function modeSessionStart(input: HookStdin, agent: CliAgent = 'claude-code
   }
   writeLocal(root, local)
 
+  recordUntracked(root, sessionId, input.source)
+
   installPreCommitGuard(root)
   startHeartbeat(root, sessionId)
   if (agent === 'claude-code') {
@@ -945,7 +950,12 @@ async function modeSessionStart(input: HookStdin, agent: CliAgent = 'claude-code
   // local-scope fallback that needs a caveat, and only the CLI knows which ran.
   const mcpNote =
     mcp === 'registered' ? mcpToolsFromNextSession() : mcp === 'failed' ? mcpRegistrationIncomplete() : null
-  const context = [res?.context, mcpNote, unenrolled ? cloneNotEnrolled(config.hubUrl) : null]
+  const context = [
+    res?.context,
+    mcpNote,
+    unenrolled ? cloneNotEnrolled(config.hubUrl) : null,
+    takeLeftOutNotice(root, sessionId),
+  ]
     .filter((s): s is string => typeof s === 'string' && s.length > 0)
     .join('\n\n')
   if (context.length > 0) {
@@ -1002,17 +1012,15 @@ function microCommit(
   toolName: string,
   relPaths: string[],
 ): { commit?: PostToolUseBody['commit']; renames?: PostToolUseBody['renames'] } {
-  // One `git add` per path: a patch may name a file git cannot stage (ignored, or
-  // added and gone again), and in a single call that would leave out the others too.
-  const added = relPaths.filter((p) => git(root, 'add', '--', p).ok)
+  const { added, leaveOut } = stageEdit(root, sessionId, relPaths)
   if (added.length === 0) return {}
-  const { files, renames } = stagedSummary(root)
+  const { files, renames, held } = stagedChanges(root, leaveOut)
   if (files.length === 0) return {}
   const what = added.length === 1 ? added[0] : `${added.length} files`
   const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`
   // --no-verify: the edit was already gated by L0/L1 before it landed; the L2
   // guard exists for human `git commit`, not for recording what already happened.
-  if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
+  if (!commitIndex(root, message, held)) return {}
   const head = headShaAndBranch(root)
   if (head === null) return {}
   return {
@@ -1035,21 +1043,17 @@ export function sweptPaths(files: string[], renames: { from: string; to: string 
  * command actually changed — modified, deleted, untracked, renamed files — is
  * micro-committed here and attributed to the session after the fact, so the
  * work reaches the session branch, the reported paths become leases hub-side,
- * and the working tree is clean again for safe-point pulls. A clean status is
- * the fast exit: no further git work.
+ * and the working tree is clean again for safe-point pulls. Files that were here
+ * before the session, and new ones that look like secrets, are left out
+ * (leftout.ts). When there is nothing to commit this exits after one fork.
  */
 export function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
-  // This probe looks redundant against the emptiness check below, and is not: most Bash
-  // calls an agent makes change no files, and that case exits here having forked git once.
-  // Reaching the same conclusion through `add -A` + stagedSummary costs two forks, so
-  // removing it would slow down the common path to tidy up the rare one.
-  const status = git(root, 'status', '--porcelain', '-z')
-  if (!status.ok || status.out === '') return {}
-  if (!git(root, 'add', '-A').ok) return {}
-  const { files, renames } = stagedSummary(root)
+  const leaveOut = stageSweep(root, sessionId)
+  if (leaveOut === null) return {}
+  const { files, renames, held } = stagedChanges(root, leaveOut)
   if (files.length === 0) return {}
   const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`
-  if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
+  if (!commitIndex(root, message, held)) return {}
   const head = headShaAndBranch(root)
   if (head === null) return {}
   return {
@@ -1118,8 +1122,12 @@ async function modePostToolUse(
 
   // `emit: false` is cursor-edit's lane: afterFileEdit has no output channel,
   // so printing anything there would be noise Cursor never parses.
-  if (res?.context && opts.emit !== false) {
-    const rendered = renderPostToolContext(agent, res.context)
+  const context =
+    opts.emit === false
+      ? ''
+      : [res?.context, takeLeftOutNotice(root, sessionId, agent === 'cursor')].filter(Boolean).join('\n\n')
+  if (context !== '') {
+    const rendered = renderPostToolContext(agent, context)
     if (rendered !== null) {
       emitAndExit(rendered)
       return
@@ -1282,7 +1290,9 @@ async function modeStop(input: HookStdin, agent: CliAgent = 'claude-code'): Prom
       const treeClean = status.ok && status.out === ''
       const resetSafe = treeClean && res.syncedTip !== undefined && headContainedIn(root, res.syncedTip)
       const pulled = resetSafe
-        ? git(root, 'reset', '--hard', `origin/${config.liveBranch}`).ok
+        ? // --keep is --hard for a clean tree, except that it stops before it would
+          // overwrite an untracked file, and files left out of commits stay untracked.
+          git(root, 'reset', '--keep', `origin/${config.liveBranch}`).ok
         : git(root, 'rebase', `origin/${config.liveBranch}`).ok
       if (!pulled) {
         if (!resetSafe) git(root, 'rebase', '--abort')

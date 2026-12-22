@@ -576,6 +576,8 @@ test("opencode 2.x: only this project's sessions register, and a prompt from the
   const repo = makeRepo(hub.url)
   const file = path.join(repo, 'plugin.mjs')
   writeFileSync(file, opencodePluginSource())
+  gitOut(repo, 'add', '.')
+  gitOut(repo, 'commit', '-m', 'plugin')
   const { default: plugin } = await import(pathToFileURL(file).href)
   const sent: unknown[] = []
   let finished = () => {}

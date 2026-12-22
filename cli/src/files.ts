@@ -177,7 +177,11 @@ export function readLocal(root: string): LocalState | null {
 export function writeLocal(root: string, state: LocalState): void {
   const file = localPath(root)
   mkdirSync(path.dirname(file), { recursive: true })
-  const text = JSON.stringify(state, null, 2) + '\n'
+  writePrivate(file, JSON.stringify(state, null, 2) + '\n')
+}
+
+/** The write that writeLocal describes: 0600, in one step. The folder must exist. */
+export function writePrivate(file: string, text: string): void {
   const temp = `${file}.${process.pid}.pid`
   try {
     writeFileSync(temp, text, { mode: 0o600 })

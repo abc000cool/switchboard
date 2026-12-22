@@ -38,6 +38,55 @@ export function commitBlockedByLeases(violations: { path: string; holderName: st
 }
 
 /**
+ * Why a file is left out: it was in no commit when the session started; the same, as
+ * far as a session with no record can tell; its name; or it is a left-out file moved.
+ */
+export type LeftOutReason = 'before' | 'unsure' | 'secret' | 'moved'
+
+const LEFT_OUT_NAMED = 5
+
+/** A file name comes from disk, so it cannot be allowed to add lines to an agent's context. */
+function quoted(name: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this removes
+  const plain = name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029`]/g, '?')
+  return `\`${plain.length > 120 ? `${plain.slice(0, 117)}...` : plain}\``
+}
+
+/** What the hooks' own commits leave out, said once per file. */
+export function leftOutOfCommits(files: { file: string; reason: LeftOutReason }[]): string {
+  const part = (reason: LeftOutReason, why: (one: boolean) => string): string | null => {
+    const names = files.filter((f) => f.reason === reason).map((f) => f.file)
+    if (names.length === 0) return null
+    const more = names.length - LEFT_OUT_NAMED
+    const list = names.slice(0, LEFT_OUT_NAMED).map(quoted).join(', ')
+    const rest = more > 0 ? ` and ${more.toLocaleString('en-US')} more` : ''
+    return `Left out of Switchboard's automatic commits: ${list}${rest}. ${why(names.length === 1)}`
+  }
+  const byName = 'A file like this is committed from the moment an edit tool changes it by name.'
+  return [
+    part('before', (one) => `${one ? 'It was' : 'They were'} not in any commit when this session started. ${byName}`),
+    part(
+      'unsure',
+      (one) =>
+        `${one ? 'It was' : 'They were'} in no commit when Switchboard began to keep track in this session, ` +
+        `so ${one ? 'it' : 'they'} may be older than the session. ${byName}`,
+    ),
+    part(
+      'moved',
+      (one) => (one ? 'It is the new name of a file' : 'They are the new names of files') + ' left out earlier.',
+    ),
+    part(
+      'secret',
+      (one) =>
+        `${one ? 'Its name looks like that of a file' : 'Their names look like those of files'} holding a secret. ` +
+        'Commits made with git directly are not affected.',
+    ),
+  ]
+    .filter((s): s is string => s !== null)
+    .join('\n')
+}
+
+/**
  * SessionStart addendum for the session whose own start performed the one-time
  * MCP registration. The hub's seed text names the hub_* tools as present; in
  * this particular session they are not, because Claude Code reads its MCP

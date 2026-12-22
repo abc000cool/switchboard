@@ -1,6 +1,6 @@
 {
   "name": "switchboard-agent",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Switchboard agent-side CLI — installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
   "license": "MIT",
   "author": "Ansh Pathak (https://www.anshpathak.us)",

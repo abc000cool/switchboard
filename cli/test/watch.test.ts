@@ -283,3 +283,41 @@ describe('switchboard watch against a mock hub', () => {
     w = null
   })
 })
+
+describe('files that were here before', () => {
+  test('watch and run leave them and new secrets out, and print which', async () => {
+    const hub = await startMockHub(new Map())
+    const repo = makeRepo()
+    let w: WatchChild | null = null
+    try {
+      installSwitchboard(repo, hub.url)
+      writeFileSync(path.join(repo, 'private.txt'), 'mine\n')
+      const files = () => gitOut(repo, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')
+
+      const make = "const fs=require('fs');fs.writeFileSync('ran.txt','x');fs.writeFileSync('.env','KEY=1')"
+      const ran = await new Promise<string>((resolve) => {
+        const child = spawn(process.execPath, [cliBin, 'run', '--', process.execPath, '-e', make], { cwd: repo })
+        let out = ''
+        child.stdout.on('data', (d: Buffer) => (out += d.toString()))
+        child.on('close', () => resolve(out))
+      })
+      assert.match(ran, /`private\.txt`/)
+      assert.match(ran, /`\.env`/)
+      assert.ok(files().includes('ran.txt'))
+
+      w = spawnWatch(repo, ['--interval', '200'])
+      await waitFor(() => w!.stdout().includes('`private.txt`'))
+      writeFileSync(path.join(repo, 'watched.txt'), 'x')
+      writeFileSync(path.join(repo, 'server.pem'), 'x')
+      await waitFor(() => files().includes('watched.txt') && w!.stdout().includes('`server.pem`'))
+      await new Promise((r) => setTimeout(r, 700))
+      assert.equal(w.stdout().split('`server.pem`').length, 2, 'said once')
+      for (const f of ['private.txt', '.env', 'server.pem']) assert.ok(!files().includes(f), f)
+    } finally {
+      w?.proc.kill('SIGTERM')
+      await w?.exit
+      await hub.close()
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})

@@ -7,6 +7,41 @@ The two packages have separate version numbers. The format follows
 
 ## Unreleased
 
+### Hub 2.3.2
+
+**Security. Everyone who runs a hub should upgrade.**
+
+- **Security:** a board link without an operator token can no longer change anything. It could post
+  notes that every agent reads, and ask a session to resync. Both now need an operator token and
+  name the person who sent them.
+- **Security:** the hub's own git commands never run git hooks and no longer receive the hub's
+  model keys, so code on a branch cannot use a hook to read them.
+- A global git hook, husky, or personal merge and signing settings no longer make every merge fail.
+- Logs saved by `up` and `demo` leave out the board key, and startup output hides a password in the
+  repo URL. Older logs still contain the key: remove everything after `#k=` before you share one.
+
+### Agent 2.2.2
+
+**Security. Everyone should upgrade: update the package, run `switchboard init` in the repo, and commit
+the result.**
+
+- **Security:** files that were untracked before a session started are no longer committed and pushed
+  after a shell command. An `.env.local` that git did not ignore could reach the shared repository this
+  way, without anybody touching it. New files that look like secrets are now left out whoever makes
+  them. The agent, or the terminal for `run` and `watch`, is told which files were left out.
+  [What is and is not committed](cli/README.md#what-gets-committed). To see whether it happened to you,
+  run `git log --all --oneline -- '*.env*' '*.pem' '*.key'`. Replace any key you find: deleting the
+  file does not take it out of the history.
+- **Security:** running `init` again keeps the settings in `.switchboard/config.json`. It used to drop
+  `"transcripts": false`, `"resume": false` and every other optional setting, which turned sharing
+  conversations back on for the whole team, and to reset `--base`, `--build` and `--test` when they were
+  left out. **If your team had turned one of these off and has run `init` again since, check the file.**
+- `init` says whether conversations are shared, and which other agents need `--for` to be updated.
+  `--hub` is optional when the repo has an address already.
+- `init` stops if `.switchboard/config.json` is not valid JSON, instead of replacing it.
+- Pulling the team's work no longer overwrites an untracked file of the same name. The pull is skipped.
+- `switchboard reset` no longer refuses because of files that Switchboard leaves out of commits.
+
 ## Hub 2.3.1 and Agent 2.2.1 (2026-12-22)
 
 ### Hub 2.3.1
