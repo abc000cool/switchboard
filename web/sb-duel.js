@@ -1,5 +1,5 @@
 /* sb-duel.js — two MacBooks, two agents, one file.
-   A scripted, looping terminal scene: Maya (Claude Code) and Dev (Cursor) both edit
+   A scripted, looping terminal scene: Maya (Claude Code) and Dev (Codex CLI) both edit
    src/auth/session.ts. Switchboard leases the first edit silently, lets the second
    through with the facts, refuses the third only once a verdict says the two changes
    contradict each other, and lands both green in the end. Sleeps off-screen;
@@ -7,7 +7,7 @@
    a macOS-style desktop; the hub sits between the machines and narrates. */
 (function () {
   if (customElements.get('sb-duel')) return;
-  const G = '#35F096', R = '#FF5C5C', CY = '#3DC8F5', AM = '#F5B83D', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#707070';
+  const G = '#35F096', R = '#FF5C5C', CY = '#3DC8F5', AM = '#F5B83D', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#808080';
   const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   const CSS = `
   .sbd{display:grid;grid-template-columns:1fr 208px 1fr;gap:22px;align-items:center}
@@ -112,7 +112,7 @@
       this.innerHTML = '';
       const grid = this._el('div', 'sbd');
       this._a = this._mac('a', 'maya@studio', 'MacBook Pro', 'Claude Code', 'maya · claude · sb_7f3a');
-      this._b = this._mac('b', 'dev@laptop', 'MacBook Air', 'Cursor', 'dev · cursor-agent · sb_9d21');
+      this._b = this._mac('b', 'dev@laptop', 'MacBook Air', 'Codex CLI', 'dev · codex · sb_9d21');
       const hub = this._el('div', 'sbd-hub');
       hub.appendChild(this._el('div', 'sbd-ring', LOGO));
       hub.appendChild(this._el('div', 'sbd-hub-t', 'SWITCHBOARD'));
@@ -232,8 +232,8 @@
         await S(900); if (!ok()) return;
         this._tool(b, 'edit', 'src/auth/session.ts');
         await S(200);
-        this._sb(b, 'deny · src/auth/session.ts · evidence: verdict incompatible with maya@studio\'s rename · expires in 30m · free: src/auth/cookie.ts', 'r');
-        this._hub('deny · src/auth/session.ts → dev@laptop · cites verdict v_18c2 · 30m', 'r');
+        this._sb(b, 'deny · held by maya@studio · intents adjudicated incompatible · stays until that lease releases', 'r');
+        this._hub('deny · src/auth/session.ts → dev@laptop · cites the verdict · until maya\'s lease releases', 'r');
         await S(1300); if (!ok()) return;
         this._agent(b, 'moving the flag into src/auth/cookie.ts; will call verifySession once the rename lands');
         await S(1000); if (!ok()) return;
@@ -276,13 +276,13 @@
       this._line(b, `<span style="color:${G}">dev</span><span style="color:${DIM}"> ❯ </span><span style="color:${HI}">add a remember-me flag to the session cookie</span>`);
       this._tool(b, 'edit', 'src/auth/session.ts', 12, 3);
       this._sb(b, 'overlap · maya@studio is in this file (renaming validateSession) · you both continue', 'am');
-      this._sb(b, 'deny · src/auth/session.ts · evidence: verdict incompatible with maya@studio\'s rename · expires in 30m · free: src/auth/cookie.ts', 'r');
+      this._sb(b, 'deny · held by maya@studio · intents adjudicated incompatible · stays until that lease releases', 'r');
       this._tool(b, 'edit', 'src/auth/cookie.ts', 19, 0);
       this._sb(b, 'synced @ b7e21d9 · verifySession is the name now · the denial has lifted', 'cy');
       this._sb(b, 'task done · gate: build green · landed on switchboard/live @ c31a0e4', 'g');
       this._hub('merge · dev@laptop → switchboard/live @ c31a0e4 · gate green · 0 lost work', 'g');
       this._hub('merge · maya@studio → switchboard/live @ b7e21d9 · gate green', 'g');
-      this._hub('deny · src/auth/session.ts → dev@laptop · cites verdict v_18c2 · 30m', 'r');
+      this._hub('deny · src/auth/session.ts → dev@laptop · cites the verdict · until maya\'s lease releases', 'r');
     }
   }
   customElements.define('sb-duel', SBDuel);

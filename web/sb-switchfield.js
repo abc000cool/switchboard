@@ -6,7 +6,7 @@
   if (customElements.get('sb-switchfield')) return;
   const MONO = '"JetBrains Mono", ui-monospace, monospace';
   const W = 1140, H = 620;
-  const G = '#35F096', R = '#FF5C5C', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#5C5C5C';
+  const G = '#35F096', R = '#FF5C5C', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#808080';
   const rowY = (i) => 168 + i * 60;
   class SBSwitchfield extends HTMLElement {
     connectedCallback() {
@@ -144,7 +144,7 @@
       /* left: session labels + jacks */
       this.ses.forEach((s) => {
         this._eng(g, s.id, 56, s.y - 3, 12.5, s.ghost ? DIM : HI, 'left', .8, 700);
-        this._eng(g, s.mach, 56, s.y + 13, 9, s.ghost ? '#4A4A4A' : DIM, 'left', .4);
+        this._eng(g, s.mach, 56, s.y + 13, 9, DIM, 'left', .4);
         this._jack(g, 230, s.y, 9, true, s.ghost);
       });
       /* cables in */
@@ -189,7 +189,7 @@
       this._eng(g, 'OUT', 692, 268, 7.5, 'rgba(255,255,255,.3)', 'center', 1.2);
       /* deny cell */
       this._eng(g, 'DENY · EVIDENCE ONLY', 676, 472, 7.5, 'rgba(255,92,92,.6)', 'right', 1);
-      this._eng(g, 'MERGES LANDED', 468, 508, 7.5, '#4A4A4A', 'left', 1.4);
+      this._eng(g, 'MERGES LANDED', 468, 508, 7.5, DIM, 'left', 1.4);
       g.restore();
       /* trunk out */
       this._cable(g, this.trunk.pts, false);
@@ -198,7 +198,7 @@
       this._jack(g, 976, 300, 13, true);
       this._eng(g, 'switchboard/live', 976, 346, 12, HI, 'center', .5, 700);
       this._eng(g, 'GREEN BY CONSTRUCTION', 976, 364, 8, DIM, 'center', 1.6);
-      this._eng(g, 'gate: build must pass', 976, 380, 8, '#4A4A4A', 'center', .5);
+      this._eng(g, 'gate: build must pass', 976, 380, 8, DIM, 'center', .5);
       this._static = c;
     }
     _frame(tms) {

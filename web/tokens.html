@@ -3,8 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Switchboard · design tokens (/design)</title>
-<meta name="description" content="The Switchboard release identity as a port contract: palette roles, type, spacing, motion, node shapes, product laws.">
+<title>Switchboard · design tokens</title>
+<meta name="description" content="The Switchboard design reference for contributors: palette roles, type, spacing, motion, node shapes and product laws.">
+<link rel="canonical" href="https://www.switchboardhq.us/tokens">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Switchboard · design tokens">
+<meta property="og:description" content="The design reference for contributors: palette, type, spacing, motion, node shapes and product laws.">
+<meta property="og:url" content="https://www.switchboardhq.us/tokens">
+<meta property="og:image" content="https://www.switchboardhq.us/assets/og.png">
+<meta property="og:image:alt" content="Switchboard. Several people, several coding agents, one repo. Three live sessions connected to one hub.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0A0A'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2335F096' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2335F096'/%3E%3Cg stroke='%2335F096' stroke-width='3'%3E%3Cline x1='43' y1='21' x2='49' y2='15'/%3E%3Cline x1='21' y1='43' x2='15' y2='49'/%3E%3Cline x1='43' y1='43' x2='49' y2='49'/%3E%3C/g%3E%3Cg fill='%2335F096'%3E%3Ccircle cx='51' cy='13' r='3.4'/%3E%3Ccircle cx='13' cy='51' r='3.4'/%3E%3Ccircle cx='51' cy='51' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
@@ -22,7 +30,7 @@
   .swatch .role { display: block; font-size: 11.5px; line-height: 1.5; color: #A3A3A3; }
   .step { text-align: center; }
   .step .box { background: rgba(53,240,150,.16); border: 1px solid rgba(53,240,150,.45); border-radius: 2px; max-width: 96px; max-height: 96px; }
-  .step .n { margin-top: 6px; font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #5C5C5C; }
+  .step .n { margin-top: 6px; font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #808080; }
   .mrow { display: grid; grid-template-columns: 150px 190px 1fr; gap: 14px; padding: 11px 16px; border-bottom: 1px solid rgba(31,31,31,.5); font-family: 'JetBrains Mono', monospace; font-size: 11px; align-items: baseline; }
   .mrow .n { color: #35F096; }
   .mrow .v { color: #EDEDED; }
@@ -30,6 +38,12 @@
   .srow { display: grid; grid-template-columns: 56px 150px 1fr 210px; gap: 14px; padding: 12px 16px; border-bottom: 1px solid rgba(31,31,31,.5); align-items: center; font-size: 12.5px; color: #A3A3A3; }
   .srow .sp { font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #EDEDED; }
   .srow .an { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; }
+  @media (max-width: 720px) {
+    .mrow { grid-template-columns: 1fr; gap: 3px; }
+    .srow { grid-template-columns: 40px 1fr; gap: 4px 12px; }
+    .srow > :nth-child(n+3) { grid-column: 2; }
+    .srow-head { display: none !important; }
+  }
 </style>
 <script defer src="https://cdn.vercel-insights.com/v1/script.js"></script>
 </head>
@@ -38,22 +52,22 @@
   <header style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding-bottom:22px;border-bottom:1px solid #1F1F1F">
     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
     <span style="font-weight:800;font-size:13px;letter-spacing:.15em">SWITCHBOARD</span>
-    <span style="font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C">/design · release identity, as a port contract</span>
+    <span style="font-family:'JetBrains Mono',monospace;font-size:11px;color:#808080">/tokens · design reference for contributors</span>
     <span style="flex:1"></span>
-    <nav style="display:flex;gap:16px;font-family:'JetBrains Mono',monospace;font-size:11px"><a href="/">site</a><a href="board">board</a></nav>
+    <nav style="display:flex;gap:16px;font-family:'JetBrains Mono',monospace;font-size:11px"><a href="/">site</a><a href="docs">docs</a><a href="board">board</a><a href="https://github.com/abc000cool/switchboard">github</a></nav>
   </header>
-  <p style="margin:22px 0 0;max-width:70ch;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">These are the actual values both surfaces are built from. The board will be ported by hand into a canvas-based production renderer · treat every value on this page as normative, including the animation and liveness laws at the bottom.</p>
+  <p style="margin:22px 0 0;max-width:70ch;font-size:14.5px;line-height:1.7;color:#A3A3A3;text-wrap:pretty">This is the design reference for anyone contributing to Switchboard. These are the values this site and the demo board use, plus the animation and liveness laws the board keeps. The board that ships with the hub keeps its own copy of the palette in <a href="https://github.com/abc000cool/switchboard/blob/main/hub/board/src/board.css">hub/board/src/board.css</a>.</p>
 
   <h2 style="margin:44px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em">Palette</h2>
-  <p style="margin:0 0 18px;font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C">shape identifies a species; color reinforces it · never color alone</p>
+  <p style="margin:0 0 18px;font-family:'JetBrains Mono',monospace;font-size:11px;color:#808080">shape identifies a species; color reinforces it · never color alone</p>
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:10px">
-    <div class="swatch"><span class="chip" style="background:#0A0A0A"></span><span style="min-width:0"><span class="hex">#0A0A0A</span><span class="name">bg0 · deep space</span><span class="role">page + map background, boot screen</span></span></div>
-    <div class="swatch"><span class="chip" style="background:#101010"></span><span style="min-width:0"><span class="hex">#101010</span><span class="name">bg1 · panel</span><span class="role">cards, drawers, rail chips</span></span></div>
-    <div class="swatch"><span class="chip" style="background:#161616"></span><span style="min-width:0"><span class="hex">#161616</span><span class="name">bg2 · raised</span><span class="role">hover states, raised surfaces</span></span></div>
-    <div class="swatch"><span class="chip" style="background:#1F1F1F"></span><span style="min-width:0"><span class="hex">#1F1F1F</span><span class="name">line</span><span class="role">hairline borders, scrollbars</span></span></div>
+    <div class="swatch"><span class="chip" style="background:#0A0A0A"></span><span style="min-width:0"><span class="hex">#0A0A0A</span><span class="name">bg0 · deep space</span><span class="role">page + map background</span></span></div>
+    <div class="swatch"><span class="chip" style="background:#101010"></span><span style="min-width:0"><span class="hex">#101010</span><span class="name">bg1 · panel</span><span class="role">denial card, docs tables · board panels are rgb(14,14,14) at 94%</span></span></div>
+    <div class="swatch"><span class="chip" style="background:#0F0F10"></span><span style="min-width:0"><span class="hex">#0F0F10</span><span class="name">card · site</span><span class="role">cards on the home page</span></span></div>
+    <div class="swatch"><span class="chip" style="background:#1F1F1F"></span><span style="min-width:0"><span class="hex">#1F1F1F</span><span class="name">line</span><span class="role">hairline borders, scrollbars · home page cards use white at 8% and 14%</span></span></div>
     <div class="swatch"><span class="chip" style="background:#EDEDED"></span><span style="min-width:0"><span class="hex">#EDEDED</span><span class="name">text-hi</span><span class="role">primary text · neutral terminal white</span></span></div>
     <div class="swatch"><span class="chip" style="background:#A3A3A3"></span><span style="min-width:0"><span class="hex">#A3A3A3</span><span class="name">text-mid</span><span class="role">secondary text, body copy</span></span></div>
-    <div class="swatch"><span class="chip" style="background:#5C5C5C"></span><span style="min-width:0"><span class="hex">#5C5C5C</span><span class="name">text-dim</span><span class="role">kickers, captions, metadata</span></span></div>
+    <div class="swatch"><span class="chip" style="background:#808080"></span><span style="min-width:0"><span class="hex">#808080</span><span class="name">text-dim</span><span class="role">kickers, captions, metadata</span></span></div>
     <div class="swatch"><span class="chip" style="background:#35F096"></span><span style="min-width:0"><span class="hex">#35F096</span><span class="name">signal · accent</span><span class="role">alive things: live sessions, leases, merges, build green, CTAs</span></span></div>
     <div class="swatch"><span class="chip" style="background:#F5B83D"></span><span style="min-width:0"><span class="hex">#F5B83D</span><span class="name">sem · task / warn</span><span class="role">tasks, overlaps, stale + build-unknown warnings</span></span></div>
     <div class="swatch"><span class="chip" style="background:#3DC8F5"></span><span style="min-width:0"><span class="hex">#3DC8F5</span><span class="name">sem · contract</span><span class="role">contracts, async intelligence, verdict text</span></span></div>
@@ -65,20 +79,20 @@
   <h2 style="margin:44px 0 14px;font-size:22px;font-weight:700;letter-spacing:-.01em">Type</h2>
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">
     <div style="border:1px solid #1F1F1F;border-radius:8px;padding:20px;background:#101010">
-      <div style="font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#5C5C5C;margin-bottom:12px">UI &amp; DISPLAY · SCHIBSTED GROTESK</div>
-      <div style="font-size:34px;font-weight:800;letter-spacing:-.02em;line-height:1.1">Always green,<br>by construction.</div>
-      <div style="margin-top:12px;font-size:14px;line-height:1.65;color:#A3A3A3">Body 400 · headings 700 to 800 · tracking −0.015em to −0.022em on display sizes. Wordmark: 800, +0.15em, all caps.</div>
+      <div style="font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#808080;margin-bottom:12px">UI &amp; DISPLAY · SCHIBSTED GROTESK</div>
+      <div style="font-size:34px;font-weight:600;letter-spacing:-.03em;line-height:1.1">Always green,<br>by construction.</div>
+      <div style="margin-top:12px;font-size:14px;line-height:1.65;color:#A3A3A3">Body 400 · headings 600 to 700 · tracking −0.01em to −0.04em on display sizes. Wordmark: 800, +0.14em to +0.16em, all caps.</div>
     </div>
     <div style="border:1px solid #1F1F1F;border-radius:8px;padding:20px;background:#101010">
-      <div style="font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#5C5C5C;margin-bottom:12px">DATA · JETBRAINS MONO</div>
-      <div style="font-family:'JetBrains Mono',monospace;font-size:13px;line-height:2;color:#EDEDED">sb_7f3a · maya@studio<br>src/payments/refunds.ts<br><span style="color:#35F096">fast path p95 8.4ms</span> · <span style="color:#FF5C5C">deny · 30m</span></div>
-      <div style="margin-top:12px;font-size:14px;line-height:1.65;color:#A3A3A3">Everything that is a fact wears the mono: session ids, paths, numbers, feeds, verdict text, kickers (uppercase, +0.18em to +0.26em).</div>
+      <div style="font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#808080;margin-bottom:12px">DATA · JETBRAINS MONO</div>
+      <div style="font-family:'JetBrains Mono',monospace;font-size:13px;line-height:2;color:#EDEDED">sb_7f3a · maya@studio<br>src/payments/refunds.ts<br><span style="color:#35F096">fast path p95 8.4ms</span> · <span style="color:#FF5C5C">deny · cites a conflict</span></div>
+      <div style="margin-top:12px;font-size:14px;line-height:1.65;color:#A3A3A3">Everything that is a fact wears the mono: session ids, paths, numbers, feeds, verdict text, kickers (uppercase, +0.14em to +0.26em).</div>
     </div>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;font-family:'JetBrains Mono',monospace;font-size:11px;color:#A3A3A3">
-    <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">scale px · 9.5 · 10.5 · 11.5 · 13 · 15 · 19 · 26 · 40 · clamp(38→80) hero</span>
+    <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">scale px · mono 9.5 · 10.5 · 11.5 · text 13 · 14.5 · 15 · display 26 · clamp(30→46) section · clamp(30→98) hero</span>
     <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">map labels · 10/9 px mono, ×1.2 in projector posture</span>
-    <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">status glyphs · ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ spinner (120ms/step, live) · ▮░ progress cells · ·─┼─·╌ rule ornament (#2E2E2E)</span>
+    <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">status glyphs · ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ spinner (120ms/step, live) · ▮ event marker</span>
     <span style="border:1px solid #1F1F1F;border-radius:4px;padding:5px 10px;background:#101010">display · Unbounded 800 · wordmark reveal &amp; hero statements only · letter-spacing .01em · chromatic reveal ±4px red/cyan → 0</span>
   </div>
 
@@ -93,28 +107,27 @@
     <div class="step"><div class="box" style="width:48px;height:48px"></div><div class="n">48</div></div>
     <div class="step"><div class="box" style="width:64px;height:64px"></div><div class="n">64</div></div>
     <div class="step"><div class="box" style="width:96px;height:96px"></div><div class="n">96</div></div>
-    <div style="font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.9;color:#A3A3A3;margin-left:14px">radius 4 · chips, buttons, inputs<br>radius 6 · cards, code blocks<br>radius 8 to 10 · panels, drawers, framed views</div>
+    <div style="font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.9;color:#A3A3A3;margin-left:14px">board + docs · 4 chips, inputs · 6 cards, code · 8 panels, drawers<br>home page · 14 code, steps · 22 cards<br>home page buttons + nav · full pill</div>
   </div>
 
   <h2 style="margin:44px 0 14px;font-size:22px;font-weight:700;letter-spacing:-.01em">Motion</h2>
   <div style="border:1px solid #1F1F1F;border-radius:8px;background:#101010;overflow:hidden">
-    <div class="mrow"><span class="n">fast</span><span class="v">120ms ease</span><span class="u">hover cards, chip toggles</span></div>
-    <div class="mrow"><span class="n">standard</span><span class="v">240ms cubic-bezier(.3,0,.1,1)</span><span class="u">drawers, denial overlay in/out</span></div>
-    <div class="mrow"><span class="n">slow</span><span class="v">480ms ease</span><span class="u">boot fade, centerpiece cards</span></div>
-    <div class="mrow"><span class="n">ring breathe</span><span class="v">~3.9s sine, ±5% scale</span><span class="u">live session ring (one of the three)</span></div>
+    <div class="mrow"><span class="n">fast</span><span class="v">120ms ease</span><span class="u">board hover card</span></div>
+    <div class="mrow"><span class="n">standard</span><span class="v">240ms ease</span><span class="u">denial overlay in/out</span></div>
+    <div class="mrow"><span class="n">reveal</span><span class="v">550ms cubic-bezier(.2,0,.1,1)</span><span class="u">home page sections on scroll; off when reduced-motion</span></div>
+    <div class="mrow"><span class="n">ring breathe</span><span class="v">~5.3s sine, ±6% scale</span><span class="u">live session ring (one of the three)</span></div>
     <div class="mrow"><span class="n">task arc</span><span class="v">~4.0s / revolution</span><span class="u">running task arc (one of the three)</span></div>
     <div class="mrow"><span class="n">denial edge</span><span class="v">dash march · TTL 25s · fade last 5s</span><span class="u">overlap/denial edge (one of the three)</span></div>
     <div class="mrow"><span class="n">denial takeover</span><span class="v">3000ms hold, then quiet</span><span class="u">map dims to rgba(10,10,10,.78), card centered</span></div>
-    <div class="mrow"><span class="n">desaturate (stale)</span><span class="v">lerp .04/frame → 85% mix to #5A5A5A</span><span class="u">stale + unreachable map</span></div>
-    <div class="mrow"><span class="n">camera scrub</span><span class="v">lerp .075/frame (site)</span><span class="u">scroll-driven camera; 1.0 when reduced-motion</span></div>
+    <div class="mrow"><span class="n">desaturate (stale)</span><span class="v">lerp .04/frame → 85% mix to #5A5A5A</span><span class="u">stale map; an unreachable hub darkens it instead</span></div>
   </div>
 
   <h2 style="margin:44px 0 14px;font-size:22px;font-weight:700;letter-spacing:-.01em">Node species</h2>
   <div style="border:1px solid #1F1F1F;border-radius:8px;background:#101010;overflow:hidden">
-    <div style="display:grid;grid-template-columns:56px 150px 1fr 210px;gap:14px;padding:10px 16px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em;color:#5C5C5C"><span></span><span>SPECIES</span><span>SHAPE + COLOR</span><span>ANIMATION RULE</span></div>
+    <div class="srow-head" style="display:grid;grid-template-columns:56px 150px 1fr 210px;gap:14px;padding:10px 16px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:9.5px;letter-spacing:.16em;color:#808080"><span></span><span>SPECIES</span><span>SHAPE + COLOR</span><span>ANIMATION RULE</span></div>
     <div class="srow">
       <svg width="30" height="30" viewBox="0 0 30 30"><circle cx="15" cy="15" r="8" fill="#0E1A16" stroke="#35F096" stroke-width="1.5"></circle><circle cx="15" cy="15" r="12.5" fill="none" stroke="rgba(53,240,150,.45)" stroke-width="1.2"></circle><circle cx="15" cy="15" r="2.4" fill="#35F096"></circle></svg>
-      <span class="sp">session</span><span>circle + outer ring · #35F096 · label: id + machine</span><span class="an">ring breathes (~3.9s sine) while live</span>
+      <span class="sp">session</span><span>circle + outer ring · #35F096 · label: id + machine</span><span class="an">ring breathes (~5.3s sine) while live</span>
     </div>
     <div class="srow">
       <svg width="30" height="30" viewBox="0 0 30 30"><circle cx="15" cy="15" r="10" fill="none" stroke="#4A4A4A" stroke-width="1.5" stroke-dasharray="4 4"></circle></svg>
@@ -122,11 +135,11 @@
     </div>
     <div class="srow">
       <svg width="30" height="30" viewBox="0 0 30 30"><rect x="8" y="8" width="14" height="14" fill="#101010" stroke="#F5B83D" stroke-width="1.5" transform="rotate(45 15 15)"></rect></svg>
-      <span class="sp">task</span><span>diamond · #F5B83D running / #5C5C5C queued / #35F096 merged (filled)</span><span class="an">60&deg; arc orbits (~4.0s/rev) while running</span>
+      <span class="sp">task</span><span>diamond · #F5B83D running / #808080 queued / #35F096 merged (filled)</span><span class="an">108&deg; arc orbits (~4.0s/rev) while running</span>
     </div>
     <div class="srow">
       <svg width="30" height="30" viewBox="0 0 30 30"><polygon points="15,4 25,9.5 25,20.5 15,26 5,20.5 5,9.5" fill="#0B181D" stroke="#3DC8F5" stroke-width="1.5"></polygon></svg>
-      <span class="sp">contract</span><span>hexagon · #3DC8F5 · settled turns ring #35F096</span><span class="an">outer arc depletes with settling window (static per frame)</span>
+      <span class="sp">contract</span><span>hexagon · #3DC8F5 · outer ring only while settling</span><span class="an">outer arc depletes with settling window (static per frame)</span>
     </div>
     <div class="srow">
       <svg width="30" height="30" viewBox="0 0 30 30"><rect x="10.5" y="10.5" width="9" height="9" fill="#8FA8B8"></rect></svg>
@@ -137,17 +150,17 @@
       <span class="sp">denial edge</span><span>dashed line · #FF5C5C · session ↔ file</span><span class="an">dash marches; lives 25s, fades over last 5s</span>
     </div>
   </div>
-  <div style="margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:10.5px;line-height:1.8;color:#5C5C5C">edges · lease rgba(53,240,150,.16) solid · assignment rgba(245,184,61,.20) solid · contract→consumer rgba(61,200,245,.20) dash 2/5 · defines rgba(61,200,245,.12) dash 1/4</div>
+  <div style="margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:10.5px;line-height:1.8;color:#808080">edges · lease rgba(53,240,150,.16) solid · assignment rgba(245,184,61,.20) solid · contract→consumer rgba(61,200,245,.20) dash 2/5 · defines rgba(61,200,245,.12) dash 1/4</div>
 
-  <h2 style="margin:44px 0 14px;font-size:22px;font-weight:700;letter-spacing:-.01em">Product laws the renderer must keep</h2>
+  <h2 style="margin:44px 0 14px;font-size:22px;font-weight:700;letter-spacing:-.01em">Product laws the board must keep</h2>
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
-    <div style="border:1px solid #1F1F1F;border-radius:8px;padding:18px;background:#101010;font-size:13px;line-height:1.7;color:#A3A3A3"><span style="display:block;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#35F096;margin-bottom:8px">THREE ANIMATIONS</span>Only a live session&rsquo;s ring, a running task&rsquo;s arc, and a denial edge may move. No badges, no ambient shimmer. A denial dims the map and takes the center for 3s, in the agent&rsquo;s own words.</div>
+    <div style="border:1px solid #1F1F1F;border-radius:8px;padding:18px;background:#101010;font-size:13px;line-height:1.7;color:#A3A3A3"><span style="display:block;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#35F096;margin-bottom:8px">THREE ANIMATIONS</span>On the map, only a live session&rsquo;s ring, a running task&rsquo;s arc, and a denial edge may move. No badges, no ambient shimmer. A denial dims the map and takes the center for 3s, with its evidence.</div>
     <div style="border:1px solid #1F1F1F;border-radius:8px;padding:18px;background:#101010;font-size:13px;line-height:1.7;color:#A3A3A3"><span style="display:block;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#F5B83D;margin-bottom:8px">SILENCE IS A WARNING</span>A frozen board must never look calm. Liveness is always visible (&ldquo;live · updated 2s ago&rdquo;); after 60s without model updates the board reads stale and the map desaturates toward #5A5A5A (85% mix).</div>
     <div style="border:1px solid #1F1F1F;border-radius:8px;padding:18px;background:#101010;font-size:13px;line-height:1.7;color:#A3A3A3"><span style="display:block;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#3DC8F5;margin-bottom:8px">SLEEP AT REST</span>A settled board schedules 0 animation frames · wake on model change or input only. State changes may render single on-demand frames.</div>
     <div style="border:1px solid #1F1F1F;border-radius:8px;padding:18px;background:#101010;font-size:13px;line-height:1.7;color:#A3A3A3"><span style="display:block;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#FF5C5C;margin-bottom:8px">NEVER CLAIM AN UNRUN CHECK</span>No gate configured → <span style="font-family:'JetBrains Mono',monospace">build: unknown</span>, in amber. Hub unreachable → fail-open message; the map darkens, the fleet does not stop.</div>
   </div>
 
-  <footer style="margin-top:50px;padding-top:18px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;color:#5C5C5C">glyph: tether-ring · a hub, its ring, three tethered nodes · favicon + OG assets ship with both surfaces · © 2026 switchboard</footer>
+  <footer style="margin-top:50px;padding-top:18px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;color:#808080">glyph: tether-ring · a hub, its ring, three tethered nodes · favicon + OG assets ship with both surfaces · © 2026 switchboard · <a href="https://github.com/abc000cool/switchboard">source on GitHub</a></footer>
 </div>
 </body>
 </html>
