@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work the way the docs say it does.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please remove board keys (`#k=`), operator tokens (`&op=`), join keys and clone tokens from anything you paste.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part?
+      options:
+        - Hub (leases, sync, contracts, MCP)
+        - Board
+        - Agent CLI or hooks
+        - A harness adapter (Codex, Cursor, Gemini CLI, OpenCode)
+        - Docs or website
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, starting from `npx switchboard-hub demo` if you can reproduce it there.
+      placeholder: |
+        1. npx switchboard-hub demo
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: switchboard-hub and switchboard-agent versions (or the commit), `node -v`, and your OS.
+      placeholder: hub 2.3.0, agent 2.2.0, Node 22.13.0, macOS 15
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Coding agent and version
+      placeholder: Claude Code 2.x
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The end of the hub log and the output of `curl http://<hub>:7420/healthz`.
+      render: text
