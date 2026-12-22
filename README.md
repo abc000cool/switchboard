@@ -13,7 +13,8 @@ others are editing, and finished work lands on a shared branch only after your b
 and tests pass.
 
 It works with Claude Code, Codex CLI, Cursor, Gemini CLI and OpenCode. Anything else
-that edits files, such as aider, a script or a person, can join through a wrapper.
+that edits files, such as aider, a script or a person, can join through a wrapper. Some
+agents have limits; the [table](cli/README.md#other-agents) shows what works with each one.
 
 ![The Switchboard board: sessions, tasks, contracts and files drawn as a live graph](docs/assets/board.png)
 

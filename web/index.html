@@ -281,7 +281,7 @@
         <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 24H2V0h20zM17 4.8H7v14.4h10z"/></svg><span>OpenCode</span></li>
         <li class="logo-text"><span class="mono">&gt;_</span><span>aider</span></li>
       </ul>
-      <p class="logos-foot">The first five join through their own hooks, so their work is swept and landed like any other member's. Two have limits: Cursor is gated on shell commands only, and Gemini CLI cannot be steered from the board. Anything else (aider, a script, a person with an editor) is wrapped by <code>switchboard run</code>. <a href="docs#harnesses">How each harness fits&nbsp;→</a></p>
+      <p class="logos-foot">The first five join through their own hooks, so their work is swept and landed like any other member's. Two have limits: Cursor's edits are recorded afterwards, not checked first, and Gemini CLI cannot be steered from the board. Anything else (aider, a script, a person with an editor) is wrapped by <code>switchboard run</code>. <a href="docs#harnesses">How each harness fits&nbsp;→</a></p>
     </div>
   </section>
 
@@ -448,7 +448,7 @@
             <tbody>
               <tr><td>Claude Code</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>Codex CLI</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
-              <tr><td>Cursor</td><td class="ok">shell commands</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
+              <tr><td>Cursor</td><td class="no">no, recorded afterwards</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>Gemini CLI</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="no">no: its hooks have no way in, so the board says so instead of pretending</td></tr>
               <tr><td>OpenCode</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>aider, scripts, people</td><td class="no">printed, not enforced</td><td class="ok">yes</td><td class="ok">printed in the terminal</td><td class="no">no</td></tr>

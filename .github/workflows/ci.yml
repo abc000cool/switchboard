@@ -89,6 +89,9 @@ jobs:
           cache: npm
           cache-dependency-path: cli/package-lock.json
       - run: npm ci
+      # One CLI test starts the real hub, so it needs the hub's packages too.
+      - run: npm ci
+        working-directory: hub
       - run: npm run typecheck
       - run: npm test
       # cli/dist is committed because `switchboard init` copies it into other repos.
