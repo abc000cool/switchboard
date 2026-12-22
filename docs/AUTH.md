@@ -35,7 +35,9 @@ switchboard-hub operator revoke <name>
 ```
 
 The hub re-reads its operator file on every check, so a revoked token stops working
-immediately.
+immediately. That includes pages already open: a conversation being watched gets nothing
+more, and its connection is closed within 15 seconds. The board stays open on its board key,
+without the text of prompts.
 
 **A clone token** identifies a checkout, not a person. The hub gives it out once, when the
 clone joins. The clone keeps it in two gitignored files: `.switchboard/local.json` for the
@@ -128,8 +130,8 @@ which clone is calling. It stops working when the session ends.
 ## Wire
 
 ```
-POST /v1/enroll            { joinKey, machine, cloneHint? }
-     200 { ok, cloneId, cloneToken }      the token is shown once
+POST /v1/enroll            { joinKey, machine, cloneHint?, replaces? }
+     200 { ok, cloneId, cloneToken, replaced? }   the token is shown once
      400 malformed, 401 wrong key, 429 too many attempts
 
 every /v1/hooks/*          Authorization: Bearer <cloneToken>
@@ -156,6 +158,15 @@ address is that of the socket. `X-Forwarded-For` is ignored, because a caller ca
 anything there. Behind a reverse proxy, all callers therefore share one limit.
 
 Revoking a clone ends its sessions, frees their leases and returns their tasks to the pool.
+Its `switchboard/...` branches then belong to nobody, and the next clone to work on one owns
+it.
+
+`replaces` is for a checkout that joins again. It carries the clone token the checkout held
+until now. If that token belongs to a live clone, the hub revokes that clone as above, gives
+its `switchboard/...` branches to the new one, and answers `replaced: true`. Holding the old
+token is the proof, so a clone id is not accepted. Any other value replaces nothing, and the
+checkout is enrolled as usual. A session that was running at the time has ended: the hub
+answers 403 if the new clone names it again, so start a new one.
 
 ## Compatibility
 
@@ -184,10 +195,12 @@ strangers. Start it with `--no-legacy-upgrade`, or set
   that never landed, the hub lands **everything pushed to that branch**, including work the
   others have not finished.
 - **A `switchboard/...` branch belongs to one clone, for a while.** The hub refuses it to other
-  clones as long as it remembers a session of the owner on it, which is up to 30 minutes after
-  that session ended, or longer while the hub is merging it. After that, another clone
+  clones as long as it remembers a session of the owner that has worked on it, even if that
+  session has moved to another branch since. That is up to 30 minutes after the session ended,
+  or longer while the hub is merging it. After that, or once the owner is revoked, another clone
   can register on the branch and land what is on it, and the owner is then the one refused
-  until that clone's session is forgotten. A refused session still works and takes leases, but
+  until that clone's session is forgotten. A checkout that joins again without `replaces` is
+  another clone here too. A refused session still works and takes leases, but
   has no branch to land. It is told so, and the hub looks again when it resumes.
 - **The build gate runs project code as the hub's user.** `--build` and `--test` run whatever
   the merged branch contains. The hub removes its own settings and model keys from their

@@ -5,14 +5,14 @@
 
 import type { AgentKind, HubState, Session, SessionStartBody } from './types.ts'
 import { AGENT_KINDS } from './types.ts'
-import type { Store } from './state.ts'
+import { branchOwner, type Store } from './state.ts'
 import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
 import { branchNotTaken, leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
 import { cleanLabel, cleanText, oneLine } from './sanitize.ts'
-import { isBranchName, isSha } from './sync/refs.ts'
+import { foldBranch, isBranchName, isPrivateBranch, isSha } from './sync/refs.ts'
 
 /**
  * Caps on the identity strings a registration supplies. They are rendered on the graph,
@@ -172,20 +172,6 @@ export function hasPromptChannel(session: Session): boolean {
 /** What the CLI sends when it could not read a branch name; nobody's branch. */
 const NO_BRANCH = new Set(['', 'unknown', 'HEAD'])
 
-/**
- * A branch name for comparing. The hub's own clone may sit on a file system that takes two
- * spellings for one name, and then both reach the same ref: letter case, composed and
- * decomposed accents, and characters that are ignored. Upper case first, because that is
- * what folds a long s to an s.
- */
-function foldBranch(branch: string): string {
-  return branch
-    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
-    .normalize('NFC')
-    .toUpperCase()
-    .toLowerCase()
-}
-
 type BranchPlace = { workBranch: string; refused?: { branch: string; owner: Session | null } }
 
 /**
@@ -195,7 +181,9 @@ type BranchPlace = { workBranch: string; refused?: { branch: string; owner: Sess
  * `switchboard/*` branches are private: the CLI makes one per session, so another clone
  * naming it would land work its owner has not finished. It stays with its owner for as long
  * as the hub keeps the owner's row, ended sessions included, because their work may still be
- * waiting to land. A session of the same clone takes it over: that is every one-shot run.
+ * waiting to land. That goes for every private branch the owner has worked on, not only the
+ * one it is on now. A session of the same clone takes it over: that is every one-shot run.
+ * A revoked clone owns nothing, and one that enrolled again owns what it had (retireClone).
  *
  * Any other branch is shared, as it is in git, and people who work on one together each
  * register on it (docs/AUTH.md says what that means for a release). The base and live
@@ -209,9 +197,13 @@ function placeBranch(state: HubState, named: unknown, cloneId: string): BranchPl
   if (folded === foldBranch(state.repo.baseBranch) || folded === foldBranch(state.repo.liveBranch)) {
     return { workBranch: '', refused: { branch: named, owner: null } }
   }
-  if (!folded.startsWith('switchboard/')) return { workBranch: named }
-  const onBranch = Object.values(state.sessions).filter((s) => foldBranch(s.sync.workBranch) === folded)
-  const owner = onBranch.some((s) => s.cloneId === cloneId) ? undefined : onBranch[0]
+  if (!isPrivateBranch(named)) return { workBranch: named }
+  const owners = Object.values(state.sessions).filter(
+    (s) =>
+      branchOwner(s) !== null &&
+      [s.sync.workBranch, ...(s.branchClaim?.held ?? [])].some((b) => foldBranch(b) === folded),
+  )
+  const owner = owners.some((s) => branchOwner(s) === cloneId) ? undefined : owners[0]
   return owner ? { workBranch: '', refused: { branch: named, owner } } : { workBranch: named }
 }
 
@@ -416,7 +408,7 @@ function inheritCloneLeases(store: Store, session: Session, now: number): void {
 function inheritCloneSyncPoint(store: Store, session: Session, now: number): void {
   let donor: Session | null = null
   for (const other of Object.values(store.state.sessions)) {
-    if (other.id === session.id || other.cloneId !== session.cloneId) continue
+    if (other.id === session.id || branchOwner(other) !== session.cloneId) continue
     if (!other.sync.syncedTip) continue
     if (!donor || other.lastSeen > donor.lastSeen) donor = other
   }
@@ -534,6 +526,35 @@ export function windDownSession(store: Store, session: Session, now: number, new
 }
 
 /**
+ * End everything a clone has going: its enrolment was revoked, or replaced by a new one.
+ * Its sessions stop holding the team's files, not merely their next hook: leases free,
+ * in-progress tasks return to the pool, and the board says so. Without this its leases would
+ * block peers for their full TTL with no one able to refresh or release them. Its private
+ * branches go to the heir, the enrolment that replaced it, or with none to whoever asks
+ * first. Returns how many sessions were still open.
+ */
+export function retireClone(
+  store: Store,
+  args: { cloneId: string; heir: string | null; at: number; newId: () => string },
+): number {
+  const { cloneId, heir, at, newId } = args
+  let wound = 0
+  for (const session of Object.values(store.state.sessions)) {
+    if (session.cloneId !== cloneId || session.status === 'gone') continue
+    windDownSession(store, session, at, newId)
+    wound += 1
+  }
+  releaseBranches(store, cloneId, heir, at)
+  return wound
+}
+
+/** Quiet when the clone owns nothing, so a boot can ask it of every revoked enrolment. */
+export function releaseBranches(store: Store, cloneId: string, heir: string | null, at: number): void {
+  if (!Object.values(store.state.sessions).some((s) => branchOwner(s) === cloneId)) return
+  store.mutate('clone.branches', { cloneId, owner: heir }, at)
+}
+
+/**
  * Sessions whose branch the hub should try to land, newest departure first
  * (sync/reap.ts owns the attempt; this owns the eligibility and the order).
  *
@@ -566,9 +587,12 @@ export function sessionsAwaitingReap(
   now: number,
   nudged: (sessionId: string) => boolean = () => false,
 ): Session[] {
-  const clonesWithLiveSession = new Set<string>()
+  const clonesWithLiveSession = new Set<string | null>()
+  const privateInUse = new Set<string>()
   for (const session of Object.values(state.sessions)) {
-    if (session.status !== 'gone') clonesWithLiveSession.add(session.cloneId)
+    if (session.status === 'gone') continue
+    clonesWithLiveSession.add(session.cloneId)
+    if (isPrivateBranch(session.sync.workBranch)) privateInUse.add(foldBranch(session.sync.workBranch))
   }
   const out: Session[] = []
   for (const session of Object.values(state.sessions)) {
@@ -577,7 +601,10 @@ export function sessionsAwaitingReap(
     // is no ref to merge and no name to state one by.
     if (!session.sync.workBranch) continue
     if (now - session.lastSeen < REAP_AFTER_MS && !nudged(session.id)) continue
-    if (clonesWithLiveSession.has(session.cloneId)) continue
+    // The successor may be in another clone: one that replaced this enrolment, or took up a
+    // branch a revoked one let go of.
+    if (clonesWithLiveSession.has(branchOwner(session))) continue
+    if (privateInUse.has(foldBranch(session.sync.workBranch))) continue
     out.push(session)
   }
   out.sort((a, b) => b.lastSeen - a.lastSeen)

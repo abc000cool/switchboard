@@ -24,6 +24,7 @@ import type {
 } from './types.ts'
 import { HEAT_TTL_MS } from './types.ts'
 import { dict, stringsOf } from './maps.ts'
+import { isPrivateBranch } from './sync/refs.ts'
 import type { SessionKeyBinding } from './identity.ts'
 import type { EventSink } from './wal.ts'
 
@@ -74,6 +75,12 @@ export function normalizeTask(task: Task): Task {
   return task
 }
 
+/** The clone a session's private branches belong to; null when that clone was revoked. */
+export function branchOwner(session: Session): string | null {
+  const owner = session.branchClaim?.owner
+  return owner === undefined ? session.cloneId : owner
+}
+
 type Mutator = (s: HubState, p: never) => void
 
 // Volatile kinds mutate state but skip the WAL: they are high-frequency liveness noise
@@ -122,7 +129,20 @@ const mutators = {
   },
   'session.branch': (s: HubState, p: { sessionId: string; workBranch: string }) => {
     const sess = s.sessions[p.sessionId]
-    if (sess) sess.sync.workBranch = p.workBranch
+    if (!sess) return
+    // Leaving a private branch is not letting go of it: its work may still have to land.
+    const left = sess.sync.workBranch
+    const held = sess.branchClaim?.held ?? []
+    if (left !== p.workBranch && isPrivateBranch(left) && !held.includes(left)) {
+      sess.branchClaim = { ...sess.branchClaim, held: [...held, left] }
+    }
+    sess.sync.workBranch = p.workBranch
+  },
+  /** Hand every branch that belongs to one clone to another, or to nobody (null). */
+  'clone.branches': (s: HubState, p: { cloneId: string; owner: string | null }) => {
+    for (const sess of Object.values(s.sessions)) {
+      if (branchOwner(sess) === p.cloneId) sess.branchClaim = { ...sess.branchClaim, owner: p.owner }
+    }
   },
   'session.task': (s: HubState, p: { sessionId: string; taskId: string | null }) => {
     const sess = s.sessions[p.sessionId]

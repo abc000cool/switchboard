@@ -24,3 +24,22 @@ export function isBranchName(value: unknown): value is string {
     typeof value === 'string' && value.length > 0 && value.length <= 200 && value !== '@' && !BRANCH_REFUSED.test(value)
   )
 }
+
+/**
+ * A branch name for comparing. The hub's own clone may sit on a file system that takes two
+ * spellings for one name, and then both reach the same ref: letter case, composed and
+ * decomposed accents, and characters that are ignored. Upper case first, because that is
+ * what folds a long s to an s.
+ */
+export function foldBranch(branch: string): string {
+  return branch
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .normalize('NFC')
+    .toUpperCase()
+    .toLowerCase()
+}
+
+/** The CLI makes one of these per session; any other branch is shared, as it is in git. */
+export function isPrivateBranch(branch: string): boolean {
+  return foldBranch(branch).startsWith('switchboard/')
+}

@@ -26,7 +26,14 @@ import { upCommand } from './up.ts'
 import { reportCommand } from './report.ts'
 import { createServer } from './http/server.ts'
 import { expireLeases, pruneLeases } from './leases.ts'
-import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync, windDownSession } from './sessions.ts'
+import {
+  clampLivenessToBoot,
+  livenessSweep,
+  pruneSessions,
+  releaseBranches,
+  requestResync,
+  retireClone,
+} from './sessions.ts'
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
 import { statement } from './sanitize.ts'
@@ -177,6 +184,10 @@ async function start(): Promise<void> {
   // Every /v1/hooks/* request presents one — without this the lease registry has an
   // unauthenticated writer, which is the whole ball game.
   const clones = createCloneRegistry(config.dataDir)
+  // Revoked before hubs kept track of this, or in the moment before one stopped.
+  for (const enrolment of clones.list()) {
+    if (enrolment.revokedAt !== undefined) releaseBranches(store, enrolment.cloneId, null, now())
+  }
   const enrolLimiter = createEnrolLimiter()
   const cloneGate = createCloneGate({
     registry: clones,
@@ -501,6 +512,11 @@ async function start(): Promise<void> {
             // Read per attempt, so a rotation on the hub machine needs no restart.
             joinKey: () => loadOrCreateSecret(config.dataDir, JOIN_KEY_FILE),
             limiter: enrolLimiter,
+            retire: ({ cloneId, heir, at }) => {
+              const wound = retireClone(store, { cloneId, heir, at, newId })
+              const text = `Clone ${cloneId.slice(0, 8)} joined again as ${heir.slice(0, 8)}; ${wound} of its sessions were wound down and its old clone token no longer authenticates.`
+              store.mutate('activity.add', { entry: { at, text, severity: 'info' } }, at)
+            },
           },
           body as Record<string, unknown>,
           { address: ctx.address, at: now() },
@@ -517,16 +533,7 @@ async function start(): Promise<void> {
             },
           }
         }
-        // Cutting a checkout off means its sessions stop holding the team's files, not
-        // merely that its next hook is refused: leases free, in-progress tasks return to
-        // the pool, and the board says so. Without this a revoked clone's leases would
-        // block peers for their full TTL with no one able to refresh or release them.
-        let wound = 0
-        for (const session of Object.values(store.state.sessions)) {
-          if (session.cloneId !== cloneId || session.status === 'gone') continue
-          windDownSession(store, session, at, newId)
-          wound += 1
-        }
+        const wound = retireClone(store, { cloneId, heir: null, at, newId })
         store.mutate(
           'activity.add',
           {
@@ -597,7 +604,7 @@ async function start(): Promise<void> {
           writer,
         ),
       ring: (sessionId) => transcripts.ring(sessionId),
-      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+      stream: (sessionId, res, opts) => streamTranscript(transcripts, sessionId, res, opts),
     },
     // The board panel's revert is control-gated in http/server.ts; the operator's name
     // rides into the sync engine so the revert lands attributed like every control action.

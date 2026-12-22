@@ -365,7 +365,7 @@ async function bootHttp(): Promise<HttpHarness> {
           writer,
         ),
       ring: (sessionId) => transcripts.ring(sessionId),
-      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+      stream: (sessionId, res, opts) => streamTranscript(transcripts, sessionId, res, opts),
     },
     sessionResumable: (sessionId) => {
       const session = store.state.sessions[sessionId]

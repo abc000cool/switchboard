@@ -44,7 +44,7 @@ import {
   handleTranscriptWrite,
   streamTranscript,
 } from '../../src/transcripts.ts'
-import { requestResync, windDownSession } from '../../src/sessions.ts'
+import { requestResync, retireClone } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 import {
   createCloneRegistry,
@@ -609,7 +609,12 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     enrolments: {
       enrol: (body, ctx) =>
         handleEnrol(
-          { registry: clones, joinKey: () => JOIN_KEY, limiter: enrolLimiter },
+          {
+            registry: clones,
+            joinKey: () => JOIN_KEY,
+            limiter: enrolLimiter,
+            retire: (args) => void retireClone(store, { ...args, newId }),
+          },
           body as Record<string, unknown>,
           { address: ctx.address, at: now() },
         ),
@@ -619,12 +624,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
         if (!clones.revoke(cloneId, at)) {
           return { status: 409, payload: { ok: false, error: `No live enrolment has clone id ${cloneId}.` } }
         }
-        let wound = 0
-        for (const session of Object.values(store.state.sessions)) {
-          if (session.cloneId !== cloneId || session.status === 'gone') continue
-          windDownSession(store, session, at, newId)
-          wound += 1
-        }
+        const wound = retireClone(store, { cloneId, heir: null, at, newId })
         return { status: 200, payload: { ok: true, cloneId, sessionsWoundDown: wound } }
       },
     },
@@ -641,7 +641,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
           writer,
         ),
       ring: (sessionId) => transcripts.ring(sessionId),
-      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+      stream: (sessionId, res, opts) => streamTranscript(transcripts, sessionId, res, opts),
     },
     boardRevert: (taskId, reason, operator) => doRevert({ taskId, invoker: `operator ${operator}`, reason }),
   })

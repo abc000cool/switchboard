@@ -107,7 +107,11 @@ export type TranscriptDeps = {
     writer: TranscriptWriter | null,
   ) => { status: number; payload: Record<string, unknown> }
   ring: TranscriptStore['ring']
-  stream: (sessionId: string, res: http.ServerResponse, after?: number) => void
+  stream: (
+    sessionId: string,
+    res: http.ServerResponse,
+    opts: { allowed: () => boolean; after?: number | undefined },
+  ) => void
 }
 
 /**
@@ -416,9 +420,10 @@ export function createServer(deps: ServerDeps): http.Server {
         }
         const sessionRoute = SESSION_ROUTE.exec(url.pathname)
         if (sessionRoute) {
-          if (!deps.control || !deps.transcripts) return json(res, 404, { error: 'not_found' })
-          const { operator } = resolveTiers(url, req.headers, deps.control)
-          if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
+          const { control } = deps
+          if (!control || !deps.transcripts) return json(res, 404, { error: 'not_found' })
+          const allowed = (): boolean => resolveTiers(url, req.headers, control).operator !== null
+          if (!allowed()) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
           const sessionId = decodeSegment(sessionRoute[1] as string)
           if (sessionRoute[2] === 'transcript') {
             return json(res, 200, {
@@ -428,7 +433,7 @@ export function createServer(deps: ServerDeps): http.Server {
             })
           }
           const after = url.searchParams.get('after')
-          deps.transcripts.stream(sessionId, res, after === null ? undefined : Number(after))
+          deps.transcripts.stream(sessionId, res, { allowed, after: after === null ? undefined : Number(after) })
           return
         }
       }

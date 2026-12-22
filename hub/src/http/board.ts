@@ -58,7 +58,7 @@ export type BoardRepo = Pick<HubState['repo'], 'name' | 'baseBranch' | 'liveBran
  * sessions share a checkout. Nothing in the board renders it, and the epoch beside it is
  * only meaningful together with it, so the whole binding stays behind.
  */
-export type BoardSession = Omit<Session, 'keyBinding'>
+export type BoardSession = Omit<Session, 'keyBinding' | 'branchClaim'>
 
 /**
  * What the board is allowed to see: HubState minus credentials and model caches. This is
@@ -85,7 +85,7 @@ export function sanitizeRepo(repo: HubState['repo']): BoardRepo {
 
 /** The one redaction of a session, by rest-destructure so a renamed field cannot slip past. */
 export function sanitizeSession(session: Session): BoardSession {
-  const { keyBinding: _keyBinding, ...visible } = session
+  const { keyBinding: _keyBinding, branchClaim: _branchClaim, ...visible } = session
   return visible
 }
 
@@ -103,9 +103,31 @@ export function sanitizeForBoard(state: HubState): BoardSnapshot {
 
 /** Earlier versions quoted the prompt in the feed line, and those lines are still in the log. */
 const QUOTED_PROMPT = /^((?:Operator .+? sent a prompt to|The conductor dispatched a task to) .+?'s session): ".*$/s
+/**
+ * messages.ts resumeOutcomeLine: the outcome, then what earlier versions put after it, the
+ * daemon's own words about the run, which can be the last thing the agent printed.
+ */
+const RESUME_OUTCOME =
+  /^(The resume of .+? with operator .+?'s prompt (?:started|finished|did not complete|stopped(?:, cancelled by operator [\w.-]+?)?)\.)(?: (.*))?$/s
+/** All that may follow it on a view link: what the hub itself puts there. */
+const HUB_SENTENCES = [
+  // messages.ts resumeCancelUnanswered
+  /(?:Operator [\w.-]+'s cancel|The cancel) of the resume of [^\n]+? was never collected: the resident switchboard serve daemon on [^\n]+? stopped beating with this hub before its next poll took the cancel, so whether the run stopped is not something this hub observed\./,
+  /Exit code -?\d+\./,
+  /The resumed run reported session id [\w-]+; its history is a separate row on this board\./,
+]
+const RESUME_FACTS = new RegExp('^(?:(?:' + HUB_SENTENCES.map((s) => s.source).join('|') + ')(?: |$))+$')
 /** slowpath/strings.ts adjudicationVerdict: the verdict, then both sessions' intents. */
 const QUOTED_INTENTS =
   /^(Adjudication of the collision on .+?: the two workstreams are (?:incompatible|co-located, not conflicting)\.).*$/s
+
+function withholdFeedWords(text: string): string {
+  return text
+    .replace(QUOTED_PROMPT, '$1.')
+    .replace(RESUME_OUTCOME, (line, outcome: string, rest?: string) =>
+      rest === undefined || RESUME_FACTS.test(rest) ? line : outcome,
+    )
+}
 
 /**
  * The snapshot for a connection with the board key alone: everything the graph and the
@@ -137,7 +159,7 @@ export function withholdWords(snapshot: BoardSnapshot): BoardSnapshot {
       const { detail: _detail, ...state } = resume
       return { ...p, text: '', resume: state }
     }),
-    activity: snapshot.activity.map((e) => ({ ...e, text: e.text.replace(QUOTED_PROMPT, '$1.') })),
+    activity: snapshot.activity.map((e) => ({ ...e, text: withholdFeedWords(e.text) })),
     notices: snapshot.notices.map((n) => ({
       ...n,
       message: n.toSessionId === 'dashboard' ? n.message.replace(QUOTED_INTENTS, '$1') : '',

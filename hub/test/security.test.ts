@@ -18,7 +18,7 @@ import path from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { emptyState, Store } from '../src/state.ts'
 import { openStorage, restoreSnapshotState } from '../src/storage.ts'
-import { Wal } from '../src/wal.ts'
+import { replayWal, Wal } from '../src/wal.ts'
 import { createSessionIdentity } from '../src/identity.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
 import { createServer } from '../src/http/server.ts'
@@ -28,7 +28,17 @@ import { createConductor } from '../src/conductor.ts'
 import { decidePreToolUse } from '../src/fastpath.ts'
 import { cancelTask, forceReleaseSession } from '../src/ops.ts'
 import { queuePrompt, requestResumeCancel } from '../src/prompts.ts'
-import { pruneSessions, requestResync, SESSION_RETENTION_MS, windDownSession } from '../src/sessions.ts'
+import {
+  pruneSessions,
+  REAP_AFTER_MS,
+  registerSession,
+  requestResync,
+  retireClone,
+  SESSION_RETENTION_MS,
+  sessionsAwaitingReap,
+  windDownSession,
+} from '../src/sessions.ts'
+import { resumeCancelUnanswered, resumeOutcomeLine } from '../src/messages.ts'
 import { factLine } from '../src/sanitize.ts'
 import { toRoom, toSession } from '../src/routing.ts'
 import { HubRepo } from '../src/sync/git.ts'
@@ -140,7 +150,7 @@ async function boot(opts: { leases?: LeaseMode; conductor?: boolean } = {}) {
           writer,
         ),
       ring: (sessionId) => transcripts.ring(sessionId),
-      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+      stream: (sessionId, res, opts) => streamTranscript(transcripts, sessionId, res, opts),
     },
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -947,6 +957,158 @@ test(
   }),
 )
 
+test(
+  'a session keeps every private branch it has held, wherever it has moved to since',
+  onHub({}, async (h) => {
+    // Through one more branch, then onto the base branch, which is no session's own.
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/one' })
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/two' })
+    await h.join('maya', 'sess-a', { workBranch: 'main' })
+    assert.equal(branchOf(h, 'sess-a'), '')
+    for (const [i, workBranch] of ['switchboard/one', 'Switchboard/TWO'].entries()) {
+      const res = await h.join('dev', `sess-d${i}`, { workBranch })
+      assert.equal(branchOf(h, `sess-d${i}`), '', workBranch)
+      assert.match(String(res.json.context), /belongs to maya's session/)
+    }
+    // Being refused a branch is not having held it.
+    await h.join('dev', 'sess-d0', { workBranch: 'switchboard/dev' })
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/one' })
+    assert.equal(branchOf(h, 'sess-a'), 'switchboard/one')
+    // The board has no use for the list, so it is not on the wire.
+    const view = await h.watch(`?k=${BOARD_KEY}&op=${OP_TOKEN}`)
+    assert.ok(!JSON.stringify((await view.next()).sessions).includes('switchboard/two'))
+    view.close()
+  }),
+)
+
+const startAs = (h: Hub, token: string, sessionId: string, workBranch: string): Promise<Reply> =>
+  h.post(
+    '/v1/hooks/session-start',
+    { sessionId, humanName: 'maya', machine: 'maya-mbp', workBranch, baseSha: SHA, agentKind: 'claude-code', at: T0 },
+    token,
+  )
+const enrolAs = async (h: Hub, body: Record<string, unknown>): Promise<Reply & { token: string }> => {
+  const res = await h.post('/v1/enroll', { joinKey: h.clones.joinKey, machine: 'maya-mbp', ...body })
+  return { ...res, token: String(res.json.cloneToken) }
+}
+
+test(
+  'a revoked clone owns no branch: the person who joins again gets theirs back',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/one' })
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/two' })
+    const revoked = await h.post(`/v1/enrolments/revoke?op=${OP_TOKEN}`, { cloneId: 'clone-maya' })
+    assert.deepEqual([revoked.status, revoked.json.sessionsWoundDown], [200, 1])
+    const again = await enrolAs(h, {})
+    for (const [i, branch] of ['switchboard/one', 'switchboard/two'].entries()) {
+      await startAs(h, again.token, `sess-n${i}`, branch)
+      assert.equal(branchOf(h, `sess-n${i}`), branch)
+    }
+    await h.join('dev', 'sess-d', { workBranch: 'switchboard/one' })
+    assert.equal(branchOf(h, 'sess-d'), '', 'and then it is theirs again')
+  }),
+)
+
+test(
+  'joining again with the old clone token hands its branches over, and to nobody else',
+  onHub({ leases: 'strict' }, async (h) => {
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/one' })
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/two' })
+    await h.edit('maya', 'sess-a', 'src/a.ts')
+    const next = await enrolAs(h, { replaces: 'token-maya' })
+    assert.deepEqual([next.status, next.json.replaced], [200, true])
+
+    // The old enrolment is over: its token, its session and that session's leases.
+    assert.equal((await h.edit('maya', 'sess-a', 'src/a.ts')).status, 401)
+    assert.equal(h.store.state.sessions['sess-a']?.status, 'gone')
+    assert.ok(Object.values(h.store.state.leases).every((l) => l.status !== 'held'))
+
+    // Handed over, not let go: another clone is refused before the new one has started.
+    await h.join('dev', 'sess-d', { workBranch: 'switchboard/one' })
+    assert.equal(branchOf(h, 'sess-d'), '')
+    await startAs(h, next.token, 'sess-n', 'switchboard/one')
+    assert.equal(branchOf(h, 'sess-n'), 'switchboard/one')
+
+    // And again from there, though the new clone never worked on the second branch.
+    const third = await enrolAs(h, { replaces: next.token })
+    await startAs(h, third.token, 'sess-m', 'switchboard/two')
+    assert.equal(branchOf(h, 'sess-m'), 'switchboard/two')
+  }),
+)
+
+test(
+  'only a live clone token proves a replacement; anything else enrols and replaces nothing',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a', { workBranch: 'switchboard/one' })
+    await h.join('gone', 'sess-g', { workBranch: 'switchboard/gone' })
+    h.clones.registry.revoke('clone-gone', T0)
+    const claims = ['clone-maya', 'token-gone', 'constructor', '', 42, null, ['token-maya'], { token: 'token-maya' }]
+    for (const replaces of claims) {
+      const res = await enrolAs(h, { replaces })
+      assert.deepEqual([res.status, res.json.replaced], [200, undefined], JSON.stringify(replaces))
+    }
+    // The token alone is not enough either: enrolling takes the join key.
+    const keyless = await enrolAs(h, { joinKey: 'wrong', replaces: 'token-maya' })
+    assert.equal(keyless.status, 401)
+    assert.equal((await h.edit('maya', 'sess-a', 'src/a.ts')).status, 200)
+    assert.equal(h.store.state.sessions['sess-a']?.status, 'active')
+  }),
+)
+
+const register = (store: Store, sessionId: string, workBranch: string, cloneId: string): string | undefined => {
+  const body = {
+    sessionId,
+    cloneId,
+    machine: 'maya-mbp',
+    at: T0,
+    humanName: 'maya',
+    cwd: '/r',
+    workBranch,
+    baseSha: SHA,
+  }
+  registerSession(store, { ...body, agentKind: 'claude-code' }, T0, { cloneId, tokenFp: `fp-${cloneId}` })
+  return store.state.sessions[sessionId]?.sync.workBranch
+}
+
+test('who owns a branch survives a restart, from the log and from a snapshot', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-branches-'))
+  try {
+    const log = path.join(dir, 'wal.jsonl')
+    const written = new Store(emptyState({ ...REPO }), new Wal(log))
+    register(written, 'a', 'switchboard/one', 'clone-1')
+    register(written, 'a', 'feature/x', 'clone-1')
+    retireClone(written, { cloneId: 'clone-1', heir: 'clone-2', at: T0, newId })
+
+    const replayed = new Store(emptyState({ ...REPO }), null)
+    await replayWal(log, (entry) => replayed.applyReplay(entry))
+    const snapshot = restoreSnapshotState(JSON.parse(JSON.stringify(written.state)), { ...REPO })
+    assert.ok(snapshot)
+    const restored = new Store(snapshot, null)
+    for (const store of [replayed, restored]) {
+      assert.equal(register(store, 'b', 'switchboard/one', 'clone-3'), '')
+      assert.equal(register(store, 'c', 'switchboard/one', 'clone-2'), 'switchboard/one')
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("an ended session's branch is not landed while the clone it was handed to works on it", () => {
+  const store = new Store(emptyState({ ...REPO }), null)
+  const start = (sessionId: string, cloneId: string) => register(store, sessionId, 'switchboard/one', cloneId)
+  const waiting = () => sessionsAwaitingReap(store.state, T0 + REAP_AFTER_MS + 1).map((s) => s.id)
+  start('a', 'clone-1')
+  retireClone(store, { cloneId: 'clone-1', heir: 'clone-2', at: T0, newId })
+  assert.deepEqual(waiting(), ['a'], 'nobody is on it: what was pushed still lands')
+  start('b', 'clone-2')
+  assert.deepEqual(waiting(), [])
+
+  // The same when a revoke let the branch go and someone new is on it.
+  retireClone(store, { cloneId: 'clone-2', heir: null, at: T0, newId })
+  start('c', 'clone-3')
+  assert.deepEqual(waiting(), [])
+})
+
 // ---- 8. files at rest ----
 
 const modeOf = (file: string): string => (fs.statSync(file).mode & 0o777).toString(8)
@@ -1108,6 +1270,127 @@ test(
   }),
 )
 
+const transcriptTurn = (seq: number) => ({ seq, at: T0, role: 'assistant' as const, text: `turn ${seq}`, tools: [] })
+
+test(
+  'an operator revoked while a conversation is open gets no more of it, and the stream ends',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a')
+    const say = (seq: number) =>
+      h.post('/v1/hooks/transcript', { sessionId: 'sess-a', turns: [transcriptTurn(seq)] }, 'token-maya')
+    await say(1)
+    const abort = AbortSignal.timeout(5_000)
+    const res = await fetch(`${h.base}/v1/sessions/sess-a/stream?op=${OP_TOKEN}&after=0`, { signal: abort })
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader()
+    assert.match(new TextDecoder().decode((await reader.read()).value), /turn 1/)
+    operators.delete(OP_TOKEN)
+    try {
+      assert.equal((await say(2)).status, 200)
+      assert.deepEqual(await reader.read(), { done: true, value: undefined })
+    } finally {
+      operators.set(OP_TOKEN, 'ansh')
+    }
+  }),
+)
+
+test('every write on a conversation stream asks again: catching up, draining and the heartbeat', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const open = () => {
+    const transcripts = createTranscriptStore()
+    const sent: string[] = []
+    const res = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      destroyed: false,
+      writableNeedDrain: false,
+      writeHead: () => {},
+      write: (chunk: string) => sent.push(chunk),
+      end: () => {
+        res.writableEnded = true
+      },
+      destroy: () => {
+        res.destroyed = true
+      },
+    })
+    return { transcripts, sent, res, access: { ok: true } }
+  }
+  const connect = (c: ReturnType<typeof open>, after?: number) =>
+    streamTranscript(c.transcripts, 'sess-a', c.res as never, { allowed: () => c.access.ok, after })
+
+  const idle = open()
+  connect(idle)
+  t.mock.timers.tick(15_000)
+  assert.equal(idle.sent.length, 1)
+  idle.access.ok = false
+  t.mock.timers.tick(15_000)
+  assert.deepEqual([idle.sent.length, idle.res.writableEnded], [1, true])
+
+  const stalled = open()
+  connect(stalled)
+  stalled.transcripts.append('sess-a', [transcriptTurn(1)])
+  stalled.res.writableNeedDrain = true
+  stalled.transcripts.append('sess-a', [transcriptTurn(2)])
+  stalled.access.ok = false
+  stalled.res.writableNeedDrain = false
+  stalled.res.emit('drain')
+  assert.deepEqual([stalled.sent.length, stalled.res.writableEnded], [1, true])
+
+  // A reader that never reads would hold an ordinary end open for ever.
+  const asleep = open()
+  connect(asleep)
+  asleep.res.writableNeedDrain = true
+  asleep.access.ok = false
+  t.mock.timers.tick(15_000)
+  assert.equal(asleep.res.destroyed, true)
+
+  const late = open()
+  late.transcripts.append('sess-a', [transcriptTurn(1), transcriptTurn(2)])
+  late.access.ok = false
+  connect(late, 0)
+  assert.deepEqual([late.sent.length, late.res.writableEnded], [0, true])
+})
+
+test(
+  'what an older hub stored in the feed about a failed resume is kept from a view link',
+  onHub({}, async (h) => {
+    await h.join('maya', 'sess-a')
+    const session = h.store.state.sessions['sess-a'] as Session
+    const add = (text: string) =>
+      h.store.mutate('activity.add', { entry: { at: T0, text, sessionId: 'sess-a', severity: 'warn' } }, T0)
+    const base = { session, sessionId: 'sess-a', operator: 'ansh' }
+    // The template an older hub filled in with the daemon's own words.
+    for (const outcome of ['started', 'finished', 'failed', 'cancelled'] as const)
+      add(resumeOutcomeLine({ ...base, outcome, detail: 'hush-4e2\nExit code 9.', exitCode: 1, resumedSessionId: 'x' }))
+    add(resumeOutcomeLine({ ...base, outcome: 'cancelled', cancelledBy: 'jo.b', detail: 'hush-4e2' }))
+    add(resumeOutcomeLine({ ...base, session: null, outcome: 'failed', detail: 'hush-4e2' }))
+    // What the hub itself has to say stays.
+    const unanswered = resumeCancelUnanswered({ session, machine: 'maya-mbp', operator: 'ansh' })
+    add(resumeOutcomeLine({ ...base, outcome: 'failed', detail: unanswered }))
+    add(resumeOutcomeLine({ ...base, outcome: 'failed', exitCode: 1, resumedSessionId: 'sess-b' }))
+
+    const feed = async (query: string): Promise<string[]> => {
+      const stream = await h.watch(query)
+      const frame = await stream.next()
+      stream.close()
+      return frame.activity.map((e) => e.text)
+    }
+    const view = await feed(`?k=${BOARD_KEY}`)
+    assert.ok(!view.join().includes('hush-4e2'), view.join('\n'))
+    const head = "The resume of maya's session on maya-mbp with operator ansh's prompt"
+    for (const line of [
+      `${head} started.`,
+      `${head} finished.`,
+      `${head} did not complete.`,
+      `${head} stopped.`,
+      `${head} stopped, cancelled by operator jo.b.`,
+      "The resume of session sess-a with operator ansh's prompt did not complete.",
+      `${head} did not complete. ${unanswered}`,
+      `${head} did not complete. Exit code 1. The resumed run reported session id sess-b; its history is a separate row on this board.`,
+    ])
+      assert.ok(view.includes(line), `${line}\n${view.join('\n')}`)
+    assert.ok((await feed(`?k=${BOARD_KEY}&op=${OP_TOKEN}`)).join().includes('hush-4e2'))
+  }),
+)
+
 test(
   'a failed resume keeps what the run printed off the feed; the operator reads it on the prompt',
   onHub({}, async (h) => {
@@ -1240,7 +1523,7 @@ test('a stalled transcript reader is caught up from the ring, not from memory he
     writeHead: () => {},
     write: (chunk: string) => sent.push(chunk),
   })
-  streamTranscript(transcripts, 'sess-a', res as never)
+  streamTranscript(transcripts, 'sess-a', res as never, { allowed: () => true })
   transcripts.append('sess-a', [turn(1)])
   res.writableNeedDrain = true
   transcripts.append('sess-a', [turn(2), turn(3)])

@@ -173,7 +173,8 @@ make this tool impossible to trust.
 - **Transcript:** `{ sessionId, turns: TranscriptTurn[], resumable?: boolean }`. `resumable`
   says whether an ended session could be started again right now.
 - **Stream:** one `event: turn` per turn, with `?after=<seq>` to continue from a point. A
-  comment line every 15 seconds keeps the connection open.
+  comment line every 15 seconds keeps the connection open. The operator token is checked
+  before every write, and the connection closes once it has been revoked.
 - **Prompts** are not in either response. They are in the board snapshot, under `prompts`. The
   text is empty unless the stream was opened with a valid operator token, which is checked
   again for every snapshot. `GET /v1/board/stream` takes `?op=<token>` for this.

@@ -18,7 +18,7 @@ import {
 } from '../src/clones.ts'
 import { createCloneGate, type CloneGate } from '../src/http/clone-gate.ts'
 import { upgradeLegacyClone } from '../src/upgrade.ts'
-import { windDownSession } from '../src/sessions.ts'
+import { retireClone } from '../src/sessions.ts'
 import type { EnrolmentDeps } from '../src/http/server.ts'
 
 /**
@@ -78,22 +78,23 @@ export function makeCloneFixture(
     gate,
     enrolments: {
       enrol: (body, ctx) =>
-        handleEnrol({ registry, joinKey: () => joinKey, limiter }, body as Record<string, unknown>, {
-          address: ctx.address,
-          at: now(),
-        }),
+        handleEnrol(
+          {
+            registry,
+            joinKey: () => joinKey,
+            limiter,
+            retire: (args) => void retireClone(store, { ...args, newId }),
+          },
+          body as Record<string, unknown>,
+          { address: ctx.address, at: now() },
+        ),
       list: () => registry.list(),
       revoke: (cloneId) => {
         const at = now()
         if (!registry.revoke(cloneId, at)) {
           return { status: 409, payload: { ok: false, error: `No live enrolment has clone id ${cloneId}.` } }
         }
-        let wound = 0
-        for (const session of Object.values(store.state.sessions)) {
-          if (session.cloneId !== cloneId || session.status === 'gone') continue
-          windDownSession(store, session, at, newId)
-          wound += 1
-        }
+        const wound = retireClone(store, { cloneId, heir: null, at, newId })
         return { status: 200, payload: { ok: true, cloneId, sessionsWoundDown: wound } }
       },
     },

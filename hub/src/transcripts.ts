@@ -333,51 +333,66 @@ export function handleTranscriptWrite(
 const STREAM_HEARTBEAT_MS = 15_000
 
 /**
- * SSE of new turns as `event: turn` frames. `?after=<seq>` replays ring turns above
- * that mark first, so a panel that fetched the ring and then connected misses nothing
- * in between; without it the stream is live-only.
+ * SSE of new turns as `event: turn` frames. `after` replays ring turns above that mark
+ * first, so a panel that fetched the ring and then connected misses nothing in between;
+ * without it the stream is live-only.
+ *
+ * `allowed` is asked before every write, not once per connection: a conversation can stay
+ * open for days, and an operator's token can be revoked while it is. A no ends the stream.
  */
 export function streamTranscript(
   transcripts: TranscriptStore,
   sessionId: string,
   res: ServerResponse,
-  after?: number,
+  opts: { allowed: () => boolean; after?: number | undefined },
 ): void {
+  const { allowed, after } = opts
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
   })
-  // A reader that stops reading misses turns here rather than having them held for it in
-  // memory; the ring has them when it drains.
-  let missedFrom: number | null = null
-  const send = (turn: TranscriptTurn): void => {
-    if (res.writableEnded || res.destroyed) return
-    if (res.writableNeedDrain) missedFrom ??= turn.seq
-    else res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
-  }
-  const replay = (wanted: (turn: TranscriptTurn) => boolean): void => {
-    for (const turn of transcripts.ring(sessionId)) if (wanted(turn)) send(turn)
-  }
-  if (after !== undefined && Number.isFinite(after)) replay((turn) => turn.seq > after)
-  res.on('drain', () => {
-    const from = missedFrom
-    missedFrom = null
-    if (from !== null) replay((turn) => turn.seq >= from)
-  })
-  const unsubscribe = transcripts.subscribe(sessionId, send)
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) res.write(`: hb\n\n`)
-  }, STREAM_HEARTBEAT_MS)
-
   let cleaned = false
+  let unsubscribe = (): void => {}
+  let heartbeat: NodeJS.Timeout | undefined
   const cleanup = (): void => {
     if (cleaned) return
     cleaned = true
     unsubscribe()
     clearInterval(heartbeat)
   }
+  const mayWrite = (): boolean => {
+    if (cleaned || res.writableEnded || res.destroyed) return false
+    if (allowed()) return true
+    cleanup()
+    // An ordinary end waits for a reader that has stopped reading.
+    if (res.writableNeedDrain) res.destroy()
+    else res.end()
+    return false
+  }
+  // A reader that stops reading misses turns here rather than having them held for it in
+  // memory; the ring has them when it drains.
+  let missedFrom: number | null = null
+  const send = (turn: TranscriptTurn): void => {
+    if (!mayWrite()) return
+    if (res.writableNeedDrain) missedFrom ??= turn.seq
+    else res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
+  }
+  const replay = (wanted: (turn: TranscriptTurn) => boolean): void => {
+    for (const turn of transcripts.ring(sessionId)) if (wanted(turn)) send(turn)
+  }
   res.on('close', cleanup)
   res.on('error', cleanup)
+  if (after !== undefined && Number.isFinite(after)) replay((turn) => turn.seq > after)
+  if (cleaned) return
+  res.on('drain', () => {
+    const from = missedFrom
+    missedFrom = null
+    if (from !== null) replay((turn) => turn.seq >= from)
+  })
+  unsubscribe = transcripts.subscribe(sessionId, send)
+  heartbeat = setInterval(() => {
+    if (mayWrite() && !res.writableNeedDrain) res.write(`: hb\n\n`)
+  }, STREAM_HEARTBEAT_MS)
 }

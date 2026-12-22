@@ -104,6 +104,16 @@ export type Session = {
    * has no key. The key itself is never stored, here or anywhere else in HubState.
    */
   keyBinding?: SessionKeyBinding
+  /**
+   * Which private branches are this session's besides the one it is on, and whose they are
+   * (sessions.ts placeBranch). Never on a board snapshot: nothing there reads it.
+   */
+  branchClaim?: {
+    /** Every other `switchboard/*` branch it has worked on. */
+    held?: string[]
+    /** The clone they belong to now: absent for its own, null once that clone is revoked. */
+    owner?: string | null
+  }
   status: SessionStatus
   lastSeen: number
   lastPrompt: string

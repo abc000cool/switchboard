@@ -317,7 +317,7 @@ test('handleEnrol reads the join key per attempt, so a rotation lands without a 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-rotate-'))
   const registry = createCloneRegistry(dir)
   let key = 'first-key'
-  const deps = { registry, joinKey: () => key, limiter: createEnrolLimiter() }
+  const deps = { registry, joinKey: () => key, limiter: createEnrolLimiter(), retire: () => {} }
 
   assert.equal(handleEnrol(deps, { joinKey: 'first-key', machine: 'a' }, { address: '1.1.1.1', at: T0 }).status, 200)
   key = 'second-key'
