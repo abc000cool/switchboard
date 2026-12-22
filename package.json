@@ -1,0 +1,23 @@
+{
+  "name": "switchboard",
+  "private": true,
+  "description": "Shortcuts and tools for working on Switchboard. The published packages are in hub/ and cli/.",
+  "license": "MIT",
+  "scripts": {
+    "setup": "npm ci && npm ci --prefix hub && npm ci --prefix cli",
+    "build": "npm run build:board --prefix hub && npm run build --prefix hub && npm run build --prefix cli",
+    "format": "biome format --write",
+    "format:check": "biome format",
+    "typecheck": "npm run typecheck --prefix hub && npm run typecheck --prefix cli",
+    "test": "npm test --prefix hub && npm run test:integration --prefix hub && npm test --prefix cli",
+    "check": "npm run format:check && npm run typecheck && npm test",
+    "demo": "node scripts/demo.mjs",
+    "bench": "node scripts/bench-hooks.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

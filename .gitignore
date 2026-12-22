@@ -1,14 +1,15 @@
 node_modules/
-.env
-.env.local
-.env.local*
+.npm-cache/
 *.log
 .DS_Store
-.npm-cache/
-.vercel
-hub/dist/
-.switchboard/local.json
 
-# Migration scratch env holding the new project service_role key
-.env.local.new-project
-roster/
+# Local settings and secrets
+.env
+.env.local*
+.vercel
+
+# Build output (cli/dist and hub/board/dist are committed on purpose)
+hub/dist/
+
+# Per-clone Switchboard state
+.switchboard/local.json
