@@ -39,7 +39,12 @@ the result.**
 - `init` says whether conversations are shared, and which other agents need `--for` to be updated.
   `--hub` is optional when the repo has an address already.
 - `init` stops if `.switchboard/config.json` is not valid JSON, instead of replacing it.
-- Pulling the team's work no longer overwrites an untracked file of the same name. The pull is skipped.
+- Pulling the team's work no longer overwrites an untracked file of the same name. When a pull is
+  skipped, for this or any other reason, the agent is told why.
+- Files with unresolved merge conflicts are no longer committed and pushed, markers included. Commits
+  wait until the conflicts are resolved, and the agent is told.
+- One path that git cannot add, such as a folder that is a repository with no commits, no longer stops
+  every other change from being committed. It is named instead, and so is the reason when a commit fails.
 - `switchboard reset` no longer refuses because of files that Switchboard leaves out of commits.
 
 ## Hub 2.3.1 and Agent 2.2.1 (2026-12-22)

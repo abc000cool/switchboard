@@ -172,12 +172,18 @@ After each edit or shell command, the hooks commit what changed to the session's
     `credentials.json`, `service-account.json`
 
 The agent is told once which files were left out and why. With `run` and `watch` it is printed. Renaming a
-file does not change this. To share one of them, commit it yourself with git.
+file does not change this. To share one of them, commit it yourself with git. Staging one with `git add` is not
+enough: it stays staged, and nothing else is held up by it.
+
+Nothing is committed while a file has unresolved merge conflicts. When a commit or a pull does not happen, the
+agent is told why.
 
 **What is still committed:**
 
 - A new file with an ordinary name, even if there is a password in it. Only the name is checked.
-- A copy of a left-out file, if the copy has an ordinary name.
+- A copy of a left-out file, if the copy has an ordinary name. Git and the hooks cannot tell these from a copy:
+  a file that is replaced and renamed before the hooks run again (`sed -i` and then `mv`, for example), and one
+  that goes through `git stash`, `git stash pop` and a rename.
 - Files that are in a commit already, `.env` included.
 - Your own uncommitted changes to files that are in a commit already.
 - A file you add by hand while a session is running, at its next shell command.

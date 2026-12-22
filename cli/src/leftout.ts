@@ -21,7 +21,9 @@ import path from 'node:path'
 
 import { switchboardDir, writePrivate } from './files.ts'
 import { git, gitRaw } from './git.ts'
-import { leftOutOfCommits } from './strings.ts'
+import type { GitResult } from './git.ts'
+import { gitDir, isMidway, restoreIndex, setAside } from './heldindex.ts'
+import { commitBlockedByConflicts, commitRefused, leftOutOfCommits, notStaged, pullSkipped } from './strings.ts'
 import type { LeftOutReason } from './strings.ts'
 
 /* ------------------------------ what is secret ----------------------------- */
@@ -76,6 +78,10 @@ type Entry = {
   isNew: boolean
   /** Staged as another name for a file that is in a commit. */
   renamed: boolean
+  /** Has conflicts that nobody has resolved yet. */
+  unmerged: boolean
+  /** Added with `git add -N`, so the index holds its name and no content. */
+  intentOnly: boolean
   /** Gone from the working tree but still in the index. */
   deleted: boolean
   /** The working tree has something the index does not. */
@@ -83,22 +89,26 @@ type Entry = {
 }
 
 /** One fork, whatever the tree looks like. Null when git cannot say. */
-function readStatus(root: string): Entry[] | null {
-  const r = gitRaw(root, ['status', '--porcelain', '-z', '--untracked-files=all', '--find-renames'])
+function readStatus(root: string, untracked: 'all' | 'no' = 'all'): Entry[] | null {
+  const r = gitRaw(root, ['status', '--porcelain', '-z', `--untracked-files=${untracked}`, '--find-renames'])
   if (!r.ok) return null
   const tokens = r.out.split('\0')
   const entries: Entry[] = []
+  const isTheirs = otherSide(root)
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i] as string
     if (token.length < 4) continue
     const [x, y] = token
     const code = token.slice(0, 2)
     const unmerged = x === 'U' || y === 'U' || code === 'AA' || code === 'DD'
+    const file = token.slice(3)
     const renamed = /[RC]/.test(code)
     entries.push({
-      file: token.slice(3),
-      isNew: code === '??' || (!unmerged && (x === 'A' || y === 'A')),
-      renamed,
+      file,
+      isNew: code === '??' || (!unmerged && (x === 'A' || y === 'A') && !isTheirs(file)),
+      renamed: renamed && !isTheirs(file),
+      unmerged,
+      intentOnly: code === ' A',
       deleted: y === 'D',
       unstaged: y !== ' ',
     })
@@ -107,19 +117,57 @@ function readStatus(root: string): Entry[] | null {
   return entries
 }
 
+/**
+ * During a merge or a cherry-pick, whether a staged file is in the commit being brought
+ * in. It looks new here, but somebody has committed it already. Costs a fork only when
+ * one is under way and there is a file to ask about.
+ */
+function otherSide(root: string): (file: string) => boolean {
+  const heads = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REBASE_HEAD'].flatMap((name) => {
+    try {
+      return readFileSync(path.join(gitDir(root), name), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+    } catch {
+      return []
+    }
+  })
+  let names: Set<string> | null = null
+  return (file) => {
+    if (heads.length === 0) return false
+    names ??= new Set(heads.flatMap((sha) => [...filesIn(root, sha)]))
+    return names.has(file)
+  }
+}
+
+function filesIn(root: string, commit: string): Set<string> {
+  const r = gitRaw(root, ['ls-tree', '-r', '-z', '--name-only', commit])
+  return new Set(r.ok ? r.out.split('\0').filter(Boolean) : [])
+}
+
 /* -------------------------------- the record ------------------------------- */
 
 /**
  * `files` maps every file left out so far to an identity that survives a rename.
- * `untold` holds the ones no message has named yet.
+ * `untold` holds the ones no message has named yet. `folders` holds when each of their
+ * folders last changed, which is how a file replaced by an editor is noticed.
  */
-type LeftOutRecord = { files: Map<string, string>; untold: Map<string, LeftOutReason> }
-type StoredRecord = { v: 1; files: Record<string, string>; untold: Record<string, LeftOutReason> }
+type LeftOutRecord = {
+  files: Map<string, string>
+  untold: Map<string, LeftOutReason>
+  folders: Map<string, number>
+}
+type StoredRecord = {
+  v: 1
+  files: Record<string, string>
+  untold: Record<string, LeftOutReason>
+  folders?: Record<string, number>
+}
 
 const RECORD_FILE = /^untracked-.*\.pid$/
 const RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
-/** Above this many files the identities are not refreshed after the start: one lstat each, on every command. */
-const REFRESH_MAX = 200
+/** Filesystems record times in steps, so a folder that changed this recently may change again unseen. */
+const FOLDER_SETTLED_MS = 50
 /** Above this many new files, a session start does not hash them to look for moved ones. */
 const MOVED_MAX = 1000
 
@@ -132,7 +180,11 @@ function parseRecord(file: string): LeftOutRecord | null {
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as StoredRecord
     if (stored.v !== 1) return null
-    return { files: new Map(Object.entries(stored.files)), untold: new Map(Object.entries(stored.untold)) }
+    return {
+      files: new Map(Object.entries(stored.files)),
+      untold: new Map(Object.entries(stored.untold)),
+      folders: new Map(Object.entries(stored.folders ?? {})),
+    }
   } catch {
     return null
   }
@@ -149,6 +201,7 @@ function save(root: string, sessionId: string, record: LeftOutRecord): void {
     v: 1,
     files: Object.fromEntries(record.files),
     untold: Object.fromEntries(record.untold),
+    folders: Object.fromEntries(record.folders),
   }
   try {
     mkdirSync(path.dirname(file), { recursive: true })
@@ -166,10 +219,13 @@ function load(root: string, sessionId: string): LeftOutRecord | null {
   return record
 }
 
+const onDisk = (root: string, file: string): Buffer =>
+  Buffer.concat([Buffer.from(`${root}/`), Buffer.from(file, 'latin1')])
+
 /** Inode, birth time, last change, size. Empty when the file is gone. */
 function identity(root: string, file: string): string {
   try {
-    const s = lstatSync(Buffer.concat([Buffer.from(`${root}/`), Buffer.from(file, 'latin1')]))
+    const s = lstatSync(onDisk(root, file))
     return `${s.ino}:${s.birthtimeMs}:${s.mtimeMs}:${s.size}`
   } catch {
     return ''
@@ -178,15 +234,47 @@ function identity(root: string, file: string): string {
 
 /**
  * The same file under another name. The inode alone is not enough, because some
- * filesystems reuse one as soon as it is free. A birth time settles it where there
- * is one; elsewhere it reads as 0 or changes with the name, and then an unchanged
- * file still matches on its content's age and size.
+ * filesystems reuse one as soon as it is free. The birth time settles it. Where there
+ * is none it reads as 0, and then a reused inode is taken for the private file: wrong
+ * in the direction that publishes nothing.
  */
 function sameFile(a: string, b: string): boolean {
   const [ino, birth, mtime, size] = a.split(':')
   const [ino2, birth2, mtime2, size2] = b.split(':')
   if (ino === '' || ino !== ino2) return false
-  return (Number(birth) > 0 && birth === birth2) || (mtime === mtime2 && size === size2)
+  return birth === birth2 || (mtime === mtime2 && size === size2)
+}
+
+/**
+ * An editor that saves by replacing the file gives it a new inode, which has to be
+ * known before the file is renamed. Replacing a file changes its folder, so this asks
+ * only for the files in folders that changed: one stat per folder, not per file.
+ */
+function refreshIdentities(root: string, record: LeftOutRecord): boolean {
+  const changed = new Set<string>()
+  const seen = new Set<string>()
+  const folderOf = (file: string) => file.slice(0, Math.max(0, file.lastIndexOf('/', file.length - 2)))
+  for (const file of record.files.keys()) {
+    const folder = folderOf(file)
+    if (seen.has(folder)) continue
+    seen.add(folder)
+    let mtime = -1
+    try {
+      mtime = statSync(onDisk(root, folder)).mtimeMs
+    } catch {
+      // Gone, and its files with it. The old identities still say where they went.
+    }
+    if (mtime === record.folders.get(folder)) continue
+    changed.add(folder)
+    record.folders.set(folder, Date.now() - mtime < FOLDER_SETTLED_MS ? 0 : mtime)
+  }
+  if (changed.size === 0) return false
+  for (const file of record.files.keys()) {
+    if (!changed.has(folderOf(file))) continue
+    const id = identity(root, file)
+    if (id !== '') record.files.set(file, id)
+  }
+  return true
 }
 
 /**
@@ -213,14 +301,19 @@ function snapshot(
   except: Set<string> = new Set(),
 ): LeftOutRecord {
   const known = load(root, sessionId)
-  const record: LeftOutRecord = { files: new Map(known?.files), untold: new Map(known?.untold) }
+  const record: LeftOutRecord = {
+    files: new Map(known?.files),
+    untold: new Map(known?.untold),
+    folders: new Map(),
+  }
   const moved = movedBefore(root, entries)
   for (const { file, isNew, renamed } of entries) {
     const secret = looksSecret(file)
     if (!(isNew || (renamed && secret)) || isOwnState(file) || except.has(file) || moved.has(file)) continue
     if (!record.files.has(file)) record.untold.set(file, secret ? 'secret' : reason)
-    record.files.set(file, identity(root, file))
+    record.files.set(file, '')
   }
+  refreshIdentities(root, record)
   save(root, sessionId, record)
   return record
 }
@@ -233,6 +326,7 @@ function snapshot(
  * would be taken for somebody else's.
  */
 export function recordUntracked(root: string, sessionId: string, source?: string): void {
+  restoreIndex(root)
   if (source === 'compact' && load(root, sessionId) !== null) return
   forgetLeftOut(root, RECORD_MAX_AGE_MS)
   const entries = readStatus(root)
@@ -251,7 +345,11 @@ export function recordUntracked(root: string, sessionId: string, source?: string
  * record that was not needed holds nothing new. `fromEarlier` reads it anyway, for a
  * harness where the hook that leaves a file out has no way to say so.
  */
-export function takeLeftOutNotice(root: string, sessionId: string, fromEarlier = false): string | null {
+export function takeNotice(root: string, sessionId: string, fromEarlier = false): string | null {
+  return [takeLeftOut(root, sessionId, fromEarlier), takeNotes(root, sessionId)].filter(Boolean).join('\n') || null
+}
+
+function takeLeftOut(root: string, sessionId: string, fromEarlier: boolean): string | null {
   const file = recordPath(root, sessionId)
   const record = fromEarlier ? load(root, sessionId) : loaded?.file === file ? loaded.record : null
   if (record === null || record.untold.size === 0) return null
@@ -261,7 +359,97 @@ export function takeLeftOutNotice(root: string, sessionId: string, fromEarlier =
   return text
 }
 
+/* ---------------------------- what did not happen --------------------------- */
+
+/**
+ * A commit or a pull that did not happen, one of each kind. A text is told once and
+ * told again only if it changes; success clears it. The file sits next to the record
+ * and is cleaned up with it.
+ */
+type Notes = Partial<Record<'stage' | 'commit' | 'pull', { text: string; told: boolean }>>
+
+function notesPath(root: string, sessionId: string): string {
+  return recordPath(root, sessionId).replace(/\.pid$/, '.notes.pid')
+}
+
+function readNotes(file: string): Notes {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as Notes
+  } catch {
+    return {}
+  }
+}
+
+function writeNotes(file: string, notes: Notes): void {
+  try {
+    writePrivate(file, JSON.stringify(notes))
+  } catch {
+    // Unwritable .switchboard: the note is lost, and nothing else is.
+  }
+}
+
+export function setNote(root: string, sessionId: string, kind: keyof Notes, text: string | null): void {
+  const file = notesPath(root, sessionId)
+  if (text === null && !existsSync(file)) return
+  const notes = readNotes(file)
+  if (notes[kind]?.text === (text ?? undefined)) return
+  if (text === null) delete notes[kind]
+  else notes[kind] = { text, told: false }
+  writeNotes(file, notes)
+}
+
+/** The notes nobody has heard yet, or null. Asking marks them as told. */
+function takeNotes(root: string, sessionId: string): string | null {
+  const file = notesPath(root, sessionId)
+  if (!existsSync(file)) return null
+  const notes = readNotes(file)
+  const fresh = Object.values(notes).filter((n) => !n.told)
+  if (fresh.length === 0) return null
+  for (const note of fresh) note.told = true
+  writeNotes(file, notes)
+  return fresh.map((n) => n.text).join('\n')
+}
+
 /* -------------------------------- committing ------------------------------- */
+
+/** Another git process has the index. The next hook finds the same changes. */
+const isLocked = (out: string): boolean => /\.lock\b/.test(out)
+
+/** At most this many tries to find the paths that cannot be staged. */
+const STAGE_TRIES = 64
+
+/**
+ * Stages these paths. `git update-index` stops at the first one it cannot take and
+ * stages nothing, so a failing list is split until the bad ones stand alone. Returns
+ * those, or null when the index is locked.
+ */
+function stage(root: string, files: string[]): string[] | null {
+  const failed: string[] = []
+  const queue = [files]
+  for (let tries = 0; queue.length > 0; tries += 1) {
+    const part = queue.shift() as string[]
+    if (part.length === 0) continue
+    if (tries >= STAGE_TRIES) {
+      failed.push(...part)
+      continue
+    }
+    // A repository inside this one is listed with a slash that update-index refuses.
+    const input = part.map((f) => `${f.replace(/\/$/, '')}\0`).join('')
+    const r = gitRaw(root, ['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], { input })
+    if (r.ok) continue
+    if (isLocked(r.out)) return null
+    if (part.length === 1) failed.push(...part)
+    else queue.push(part.slice(0, part.length >> 1), part.slice(part.length >> 1))
+  }
+  return failed
+}
+
+/** Commits the markers in a file with conflicts if it is staged, so nothing is until there are none. */
+function blockedByConflicts(root: string, sessionId: string, entries: Entry[]): boolean {
+  const files = entries.filter((e) => e.unmerged).map((e) => decode(e.file))
+  if (files.length > 0) setNote(root, sessionId, 'commit', commitBlockedByConflicts(files))
+  return files.length > 0
+}
 
 /** Which of these changes stay out. Adds new ones to the record. */
 function findLeftOut(root: string, sessionId: string, entries: Entry[]): Set<string> {
@@ -292,16 +480,7 @@ function findLeftOut(root: string, sessionId: string, entries: Entry[]): Set<str
       if (byInode.get(id.slice(0, id.indexOf(':')))?.some((known) => sameFile(known, id))) add(file, 'moved', id)
     }
   }
-  // An editor that saves by replacing the file gives it a new inode.
-  if (record.files.size <= REFRESH_MAX) {
-    for (const file of out) {
-      const id = record.files.has(file) ? identity(root, file) : ''
-      if (id === '' || id === record.files.get(file)) continue
-      record.files.set(file, id)
-      changed = true
-    }
-  }
-  if (changed) save(root, sessionId, record)
+  if (refreshIdentities(root, record) || changed) save(root, sessionId, record)
   return out
 }
 
@@ -315,24 +494,29 @@ export type LeaveOut = (rawPath: string) => boolean
  * only left-out files remain.
  */
 export function stageSweep(root: string, sessionId: string): LeaveOut | null {
+  restoreIndex(root)
   const entries = readStatus(root)
   if (entries === null) return null
   if (entries.length === 0) {
     // Nothing was here, so the next command's files are its own.
     if (!existsSync(recordPath(root, sessionId))) snapshot(root, sessionId, entries, 'unsure')
+    setNote(root, sessionId, 'stage', null)
+    setNote(root, sessionId, 'commit', null)
     return null
   }
   const out = findLeftOut(root, sessionId, entries)
+  if (blockedByConflicts(root, sessionId, entries)) return null
   const rest = entries.filter((e) => !out.has(e.file))
-  if (rest.length === 0) return null
-  // A repository inside this one is listed with a slash that update-index refuses.
-  const files = rest.filter((e) => e.unstaged).map((e) => e.file.replace(/\/$/, ''))
-  if (files.length > 0) {
-    const input = files.map((f) => `${f}\0`).join('')
-    const staged = gitRaw(root, ['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], { input })
-    if (!staged.ok) return null
+  const files = rest.filter((e) => e.unstaged).map((e) => e.file)
+  const failed = files.length === 0 ? [] : stage(root, files)
+  if (failed === null) return null
+  setNote(root, sessionId, 'stage', failed.length === 0 ? null : notStaged(failed.map(decode)))
+  if (rest.length === failed.length) {
+    if (rest.length === 0) setNote(root, sessionId, 'commit', null)
+    return null
   }
-  return (file) => out.has(file) || looksSecret(file) || isOwnState(file)
+  const isTheirs = otherSide(root)
+  return (file) => out.has(file) || ((looksSecret(file) || isOwnState(file)) && !isTheirs(file))
 }
 
 /**
@@ -344,12 +528,23 @@ export function stageEdit(
   sessionId: string,
   relPaths: string[],
 ): { added: string[]; leaveOut: LeaveOut } {
+  restoreIndex(root)
   const named = new Set(relPaths.map(encode))
-  if (!existsSync(recordPath(root, sessionId))) {
-    const entries = readStatus(root)
-    if (entries !== null) snapshot(root, sessionId, entries, 'unsure', named)
-  }
+  const isTheirs = otherSide(root)
   const added: string[] = []
+  const leaveOut: LeaveOut = (file) =>
+    !named.has(file) &&
+    (looksSecret(file) || isOwnState(file) || (load(root, sessionId)?.files.has(file) ?? false)) &&
+    !isTheirs(file)
+  const noRecord = !existsSync(recordPath(root, sessionId))
+  // `git add` marks a file with conflicts as resolved, markers or not. A stash that was
+  // applied leaves no other trace than the markers.
+  const mayConflict = isMidway(root) || relPaths.some((p) => hasMarkers(path.join(root, p)))
+  if (noRecord || mayConflict) {
+    const entries = readStatus(root)
+    if (entries !== null && noRecord) snapshot(root, sessionId, entries, 'unsure', named)
+    if (entries !== null && blockedByConflicts(root, sessionId, entries)) return { added, leaveOut }
+  }
   for (const relPath of relPaths) {
     const file = encode(relPath)
     if ((looksSecret(file) || isOwnState(file)) && !git(root, 'cat-file', '-e', `HEAD:${relPath}`).ok) {
@@ -367,11 +562,15 @@ export function stageEdit(
     // added and gone again), and in a single call that would leave out the others too.
     if (git(root, 'add', '--', relPath).ok) added.push(relPath)
   }
-  return {
-    added,
-    // The commit takes the whole index, and the agent may have staged something else.
-    leaveOut: (file) =>
-      !named.has(file) && (looksSecret(file) || isOwnState(file) || (load(root, sessionId)?.files.has(file) ?? false)),
+  // The commit takes the whole index, and the agent may have staged something else.
+  return { added, leaveOut }
+}
+
+function hasMarkers(file: string): boolean {
+  try {
+    return /^<{7} /m.test(readFileSync(file, 'utf8'))
+  } catch {
+    return false
   }
 }
 
@@ -379,27 +578,101 @@ export function stageEdit(
  * Commits the index except `held`, which stays staged exactly as it was: the index
  * belongs to the person or agent who staged it. The commit is made from a copy.
  */
-export function commitIndex(root: string, message: string, held: string[]): boolean {
+export function commitIndex(root: string, sessionId: string, message: string, held: string[]): boolean {
+  const r = commitWithout(root, message, held)
+  if (r.ok) setNote(root, sessionId, 'commit', null)
+  else if (!isLocked(r.out)) setNote(root, sessionId, 'commit', commitRefused(r.out))
+  return r.ok
+}
+
+function commitWithout(root: string, message: string, held: string[]): GitResult {
   const commit = ['commit', '--no-verify', '-m', message]
-  if (held.length === 0) return git(root, ...commit).ok
-  const paths = git(root, 'rev-parse', '--git-path', 'index', '--git-path', 'MERGE_HEAD').out.split('\n')
-  const [index, mergeHead] = paths.map((p) => path.resolve(root, p))
-  // In a merge the held file may be the other side's, and leaving it out would delete it.
-  if (index === undefined || mergeHead === undefined || existsSync(mergeHead)) return false
+  if (held.length === 0) return git(root, ...commit)
+  const index = path.join(gitDir(root), 'index')
   const copy = `${index}.switchboard-${process.pid}`
   const env = { GIT_INDEX_FILE: copy }
   try {
     copyFileSync(index, copy)
     const input = held.map((f) => `${f}\0`).join('')
-    return (
-      gitRaw(root, ['update-index', '--force-remove', '-z', '--stdin'], { input, env }).ok &&
-      gitRaw(root, commit, { env }).ok
-    )
-  } catch {
-    return false
+    const removed = gitRaw(root, ['update-index', '--force-remove', '-z', '--stdin'], { input, env })
+    return removed.ok ? gitRaw(root, commit, { env }) : removed
+  } catch (err) {
+    return { ok: false, out: String(err) }
   } finally {
     rmSync(copy, { force: true })
   }
+}
+
+/* ---------------------------------- pulling -------------------------------- */
+
+export type PullStart = {
+  /** Nothing uncommitted that git would lose, once the left-out files are out of the way. */
+  treeClean: boolean
+  /** Why the pull cannot go ahead at all, already noted for the agent. */
+  blocked: boolean
+  /** Puts the index back. `failure` is git's output when the pull did not work. */
+  finish(failure: string | null): void
+}
+
+/**
+ * Prepares this clone for a rebase or reset onto `upstream`. Left-out files that are
+ * staged would make git refuse, so they leave the index until `finish`. While they
+ * are out of it git would overwrite one that is also ignored without asking, so a
+ * file of the same name in the commits ahead stops the pull first.
+ */
+export function startPull(root: string, sessionId: string, upstream: string): PullStart {
+  restoreIndex(root)
+  const live = upstream.replace(/^origin\//, '')
+  const skip = (text: string | null) => setNote(root, sessionId, 'pull', text)
+  const midway = isMidway(root)
+  const entries = readStatus(root, 'no')
+  const record = load(root, sessionId)
+  const isHeld = (e: Entry) =>
+    (e.isNew || e.renamed) && (record?.files.has(e.file) || looksSecret(e.file) || isOwnState(e.file))
+  const held = entries?.filter(isHeld) ?? []
+  const dirty = entries?.filter((e) => !isHeld(e)).map((e) => decode(e.file)) ?? []
+  const treeClean = entries !== null && dirty.length === 0
+  let setAsideNow = false
+  if (held.length > 0 && treeClean && !midway) {
+    const clash = clashes(
+      root,
+      upstream,
+      held.map((e) => e.file),
+    )
+    setAsideNow = clash.length === 0 && setAside(root, held)
+    if (!setAsideNow) {
+      skip(pullSkipped(live, clash.length > 0 ? { clash } : { git: 'the index could not be changed' }))
+      return { treeClean, blocked: true, finish: () => undefined }
+    }
+  }
+  return {
+    treeClean,
+    blocked: false,
+    finish(failure) {
+      if (setAsideNow) restoreIndex(root)
+      if (failure === null) return skip(null)
+      if (midway) return skip(pullSkipped(live, 'midway'))
+      if (dirty.length > 0) return skip(pullSkipped(live, { dirty }))
+      const fresh = (readStatus(root) ?? []).filter((e) => e.isNew).map((e) => e.file)
+      const clash = clashes(root, upstream, fresh)
+      skip(pullSkipped(live, clash.length > 0 ? { clash } : /^CONFLICT/m.test(failure) ? 'conflict' : { git: failure }))
+    },
+  }
+}
+
+/** Which of these files a pull would write to: a commit on either side has the same path, or a folder there. */
+function clashes(root: string, upstream: string, files: string[]): string[] {
+  if (files.length === 0) return []
+  const taken = filesIn(root, upstream)
+  // The commits that a rebase replays can hold a file that neither end has.
+  const ours = gitRaw(root, ['log', '--name-only', '--pretty=format:', '-z', `${upstream}..HEAD`])
+  for (const name of ours.ok ? ours.out.split(/[\0\n]/) : []) taken.add(name)
+  const folders = new Set<string>()
+  for (const name of taken) {
+    for (let i = name.indexOf('/'); i > 0; i = name.indexOf('/', i + 1)) folders.add(name.slice(0, i))
+  }
+  const above = (file: string) => file.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/'))
+  return files.filter((f) => folders.has(f) || above(f).some((p) => taken.has(p))).map(decode)
 }
 
 /* ----------------------------------- reset --------------------------------- */
@@ -417,13 +690,14 @@ export function forgetLeftOut(root: string, maxAgeMs = 0): void {
   }
 }
 
-/** Whether any session in this clone leaves this untracked file out. */
+/** Whether any session in this clone leaves this untracked or newly staged file out. */
 export function leftOutBySomeSession(root: string): (relPath: string) => boolean {
   const dir = switchboardDir(root)
   const names = existsSync(dir) ? readdirSync(dir).filter((n) => RECORD_FILE.test(n)) : []
   const records = names.map((n) => parseRecord(path.join(dir, n)))
+  const isTheirs = otherSide(root)
   return (relPath) => {
     const file = encode(relPath)
-    return looksSecret(file) || records.some((r) => r?.files.has(file))
+    return (looksSecret(file) || records.some((r) => r?.files.has(file))) && !isTheirs(file)
   }
 }

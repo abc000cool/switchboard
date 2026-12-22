@@ -205,11 +205,11 @@ export async function runReset(args: {
     console.error('git status failed here; reset needs a readable working tree and changed nothing')
     return 1
   }
-  // A file the hooks left out is still untracked. Reset does not touch it, and stopping
-  // for it would ask somebody to commit a file they were just protected from publishing.
+  // A file the hooks left out is still untracked, or staged at most. A checkout carries
+  // both along or refuses, and stopping for it would ask somebody to commit a file they were just protected from publishing.
   const isLeftOut = leftOutBySomeSession(root)
   const entries = parsePorcelainZ(status.stdout ?? '')
-  const leftOut = entries.filter((e) => e.status === '??' && isLeftOut(e.path))
+  const leftOut = entries.filter((e) => /^(\?\?|A[ MD]| A)$/.test(e.status) && isLeftOut(e.path))
   const { own, foreign } = splitStatusEntries(
     entries.filter((e) => !leftOut.includes(e)),
     () => gitignoreIsOnlyOurs(root),

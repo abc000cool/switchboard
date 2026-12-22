@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   appendFileSync,
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -19,11 +20,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import { setAside } from '../src/heldindex.ts'
 import { looksSecret } from '../src/leftout.ts'
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -611,4 +614,263 @@ test('end to end: the key never reaches a bare origin, and the work does', async
     const [sha, type] = line.split(' ') as [string, string]
     if (type === 'blob') assert.doesNotMatch(g(origin, 'cat-file', 'blob', sha), /do-not-publish/)
   }
+})
+
+/** A hub that advises a pull at every stop, with a repo whose live branch holds `live`. */
+async function pulling(live: Record<string, string>, run: (t: Pulling) => Promise<void>): Promise<void> {
+  const stops: { pullOk?: boolean; pullFailed?: boolean }[] = []
+  const state = { syncedTip: undefined as string | undefined }
+  const server = http.createServer((req, res) => {
+    let text = ''
+    req.on('data', (d: Buffer) => (text += d.toString()))
+    req.on('end', () => {
+      const stop = req.url === '/v1/hooks/stop'
+      if (stop) stops.push(JSON.parse(text))
+      res.end(JSON.stringify(stop ? { pullAdvised: true, syncedTip: state.syncedTip } : {}))
+    })
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  try {
+    const { repo } = makeRepo({ origin: true, hubUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
+    g(repo, 'checkout', '-q', '-b', 'live')
+    for (const [rel, text] of Object.entries(live)) put(repo, rel, text)
+    g(repo, 'add', '-f', '--', ...Object.keys(live))
+    g(repo, 'commit', '-qm', 'theirs')
+    g(repo, 'push', '-q', 'origin', 'live:switchboard/live')
+    g(repo, 'checkout', '-q', 'main')
+    const stop = async () => said(await hook(repo, ['stop'], { session_id: SID, cwd: repo }))
+    await run({ repo, stops, stop, synced: () => (state.syncedTip = g(repo, 'rev-parse', 'HEAD')) })
+  } finally {
+    server.close()
+  }
+}
+type Pulling = {
+  repo: string
+  stops: { pullOk?: boolean; pullFailed?: boolean }[]
+  stop: () => Promise<string>
+  /** Everything here has landed on live, so the pull is a reset and not a rebase. */
+  synced: () => void
+}
+
+describe('pulling while a left-out file is staged', () => {
+  for (const way of ['reset', 'rebase'] as const) {
+    test(`a ${way} brings the work in and leaves the file and its staged content alone`, async () => {
+      await pulling({ 'theirs.ts': 'theirs\n' }, async ({ repo, stops, stop, synced }) => {
+        put(repo, 'my notes é.txt', 'staged\n')
+        put(repo, 'later.txt', 'mine\n')
+        await start(repo)
+        g(repo, 'add', 'my notes é.txt')
+        g(repo, 'add', '-N', 'later.txt')
+        put(repo, 'my notes é.txt', 'staged, then changed\n')
+        if (way === 'rebase') put(repo, 'made.ts')
+        await bash(repo)
+        if (way === 'reset') synced()
+        const before = g(repo, 'status', '--porcelain')
+
+        assert.equal(await stop(), '')
+        assert.equal(stops.at(-1)?.pullOk, true)
+        assert.ok(has(repo, 'theirs.ts'))
+        assert.equal(g(repo, 'status', '--porcelain'), before)
+        assert.equal(g(repo, 'show', ':my notes é.txt'), 'staged')
+        assert.equal(readFileSync(path.join(repo, 'my notes é.txt'), 'utf8'), 'staged, then changed\n')
+        assert.ok(!has(repo, 'my notes é.txt'))
+      })
+    })
+  }
+
+  test('a file of the same name on live stops the pull, and the agent hears why, once', async () => {
+    await pulling({ 'notes.txt': 'theirs\n', '.env': 'THEIRS=1\n' }, async ({ repo, stops, stop, synced }) => {
+      // Git overwrites an ignored file without asking, so .env is the harder one.
+      put(repo, '.gitignore', `${OLD_IGNORE.join('\n')}\n.env\n`)
+      g(repo, 'commit', '-qam', 'ignore')
+      put(repo, 'notes.txt', 'mine\n')
+      put(repo, '.env', KEY)
+      await start(repo)
+      g(repo, 'add', '-f', 'notes.txt', '.env')
+      synced()
+      const told = await stop()
+      assert.match(told, /`notes\.txt`/)
+      assert.match(told, /switchboard\/live/)
+      assert.equal(stops.at(-1)?.pullFailed, true)
+      assert.equal(readFileSync(path.join(repo, '.env'), 'utf8'), KEY)
+      assert.equal(readFileSync(path.join(repo, 'notes.txt'), 'utf8'), 'mine\n')
+      assert.equal(g(repo, 'diff', '--cached', '--name-only'), '.env\nnotes.txt')
+      assert.equal(await stop(), '')
+    })
+  })
+
+  test('a pull that fails halfway puts the index back, and says why', async () => {
+    await pulling({ 'README.md': 'theirs\n' }, async ({ repo, stops, stop }) => {
+      put(repo, 'notes.txt', 'staged\n')
+      await start(repo)
+      g(repo, 'add', 'notes.txt')
+      put(repo, 'README.md', 'mine\n')
+      await bash(repo)
+      const told = await stop()
+      assert.match(told, /conflict/)
+      assert.equal(stops.at(-1)?.pullFailed, true)
+      assert.equal(g(repo, 'status', '--porcelain'), 'A  notes.txt')
+      assert.equal(g(repo, 'show', 'HEAD:README.md'), 'mine')
+    })
+  })
+
+  test('uncommitted changes that stop a pull are named', async () => {
+    await pulling({ 'theirs.ts': 'x\n' }, async ({ repo, stop }) => {
+      await start(repo)
+      put(repo, 'README.md', 'by hand\n')
+      assert.match(await stop(), /`README\.md`/)
+      assert.equal(readFileSync(path.join(repo, 'README.md'), 'utf8'), 'by hand\n')
+    })
+  })
+
+  test('a hook killed during a pull loses nothing: the next one restores the index', async () => {
+    const { repo } = makeRepo()
+    put(repo, 'notes.txt', 'staged\n')
+    await start(repo)
+    g(repo, 'add', 'notes.txt')
+    put(repo, 'notes.txt', 'changed\n')
+    assert.equal(setAside(repo, [{ file: 'notes.txt', intentOnly: false }]), true)
+    assert.equal(g(repo, 'status', '--porcelain'), '?? notes.txt')
+
+    await bash(repo)
+    assert.equal(g(repo, 'status', '--porcelain'), '?? notes.txt', 'the owner is still running')
+    const journal = path.join(repo, '.switchboard', 'held-index.pid')
+    assert.equal(g(repo, 'check-ignore', '.switchboard/held-index.pid'), '.switchboard/held-index.pid')
+    writeFileSync(journal, JSON.stringify({ ...JSON.parse(readFileSync(journal, 'utf8')), pid: 2 ** 22 + 1 }))
+    await bash(repo)
+    assert.equal(g(repo, 'show', ':notes.txt'), 'staged')
+    assert.equal(readFileSync(path.join(repo, 'notes.txt'), 'utf8'), 'changed\n')
+    assert.ok(!existsSync(journal))
+  })
+})
+
+describe('merges', () => {
+  /** A branch `other` that adds other.key and changes README.md. */
+  const withOther = (): string => {
+    const { repo } = makeRepo()
+    g(repo, 'checkout', '-q', '-b', 'other')
+    put(repo, 'other.key', 'theirs\n')
+    put(repo, 'README.md', 'other\n')
+    g(repo, 'add', '-f', '.')
+    g(repo, 'commit', '-qm', 'other')
+    g(repo, 'checkout', '-q', 'main')
+    return repo
+  }
+
+  test('a file from the other side is committed already, and nothing blocks', async () => {
+    const repo = withOther()
+    put(repo, 'notes.txt')
+    await start(repo)
+    g(repo, 'merge', '-q', '--no-commit', '--no-ff', 'other')
+    g(repo, 'add', 'notes.txt')
+    assert.equal(await bash(repo), '')
+    assert.ok(has(repo, 'other.key'))
+    assert.ok(!has(repo, 'notes.txt'))
+    assert.equal(g(repo, 'rev-list', '--parents', '-1', 'HEAD').split(' ').length, 3)
+    assert.equal(g(repo, 'status', '--porcelain'), 'A  notes.txt')
+    put(repo, 'made.ts')
+    await bash(repo)
+    assert.ok(has(repo, 'made.ts'))
+  })
+
+  test('a session that starts during one does not hold its files either', async () => {
+    const repo = withOther()
+    g(repo, 'checkout', '-q', '-b', 'work')
+    g(repo, 'merge', '-q', '--no-commit', '--no-ff', 'other')
+    assert.equal(await start(repo), '')
+    await bash(repo)
+    assert.ok(has(repo, 'other.key'))
+  })
+
+  test('nothing is committed while a file has conflicts, by a command or an edit', async () => {
+    const repo = withOther()
+    await start(repo)
+    put(repo, 'README.md', 'ours\n')
+    await bash(repo)
+    const head = g(repo, 'rev-parse', 'HEAD')
+    assert.notEqual(spawnSync('git', ['merge', '-q', 'other'], { cwd: repo }).status, 0)
+    put(repo, 'made.ts')
+    const told = await bash(repo)
+    assert.match(told, /`README\.md`/)
+    assert.match(told, /conflict/)
+    assert.equal(await bash(repo), '')
+    // Half of the work of resolving it, by name.
+    appendFileSync(path.join(repo, 'README.md'), 'more\n')
+    await edit(repo, 'README.md')
+    await edit(repo, 'made.ts')
+    assert.equal(g(repo, 'rev-parse', 'HEAD'), head)
+    assert.match(g(repo, 'status', '--porcelain'), /UU README\.md/)
+
+    put(repo, 'README.md', 'resolved\n')
+    g(repo, 'add', 'README.md')
+    await bash(repo)
+    assert.equal(g(repo, 'show', 'HEAD:README.md'), 'resolved')
+    assert.ok(has(repo, 'made.ts') && has(repo, 'other.key'))
+  })
+
+  test('nor while a stash has conflicts, which leaves no merge behind', async () => {
+    const { repo } = makeRepo()
+    await start(repo)
+    put(repo, 'README.md', 'stashed\n')
+    const stash = g(repo, 'stash', 'create')
+    put(repo, 'README.md', 'ours\n')
+    await bash(repo)
+    const head = g(repo, 'rev-parse', 'HEAD')
+    spawnSync('git', ['stash', 'apply', stash], { cwd: repo })
+    assert.match(g(repo, 'status', '--porcelain'), /UU README\.md/)
+    assert.match(await edit(repo, 'README.md'), /conflict/)
+    assert.equal(await bash(repo), '')
+    assert.equal(g(repo, 'rev-parse', 'HEAD'), head)
+  })
+})
+
+describe('when git cannot commit', () => {
+  test('one path that cannot be staged is named, and the rest is committed', async () => {
+    const { repo } = makeRepo()
+    await start(repo)
+    mkdirSync(path.join(repo, 'nested'))
+    g(path.join(repo, 'nested'), 'init', '-q')
+    put(repo, 'nested/file.ts')
+    const bad = ['`nested/`']
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      put(repo, 'locked.txt')
+      chmodSync(path.join(repo, 'locked.txt'), 0)
+      bad.push('`locked.txt`')
+    }
+    for (let i = 0; i < 30; i += 1) put(repo, `made/${i}.ts`)
+    const told = await bash(repo)
+    for (const name of bad) assert.ok(told.includes(name), told)
+    assert.equal(committed(repo).filter((f) => f.startsWith('made/')).length, 30)
+    put(repo, 'made2.ts')
+    assert.equal(await bash(repo), '')
+    assert.ok(has(repo, 'made2.ts'))
+  })
+
+  test('a commit that git refuses is reported with its reason', async () => {
+    const { repo } = makeRepo()
+    await start(repo)
+    g(repo, 'config', 'commit.gpgsign', 'true')
+    g(repo, 'config', 'gpg.program', 'false')
+    put(repo, 'made.ts')
+    assert.match(await bash(repo), /not committed.*sign/s)
+    assert.equal(await bash(repo), '')
+    g(repo, 'config', 'commit.gpgsign', 'false')
+    await bash(repo)
+    assert.ok(has(repo, 'made.ts'))
+  })
+})
+
+test('a private file that was replaced and then renamed stays out among hundreds', async () => {
+  const { repo } = makeRepo()
+  for (let i = 0; i < 300; i += 1) put(repo, `data/${i % 7}/${i}.txt`, String(i))
+  await start(repo)
+  await new Promise((r) => setTimeout(r, 60))
+  put(repo, 'data/saved.tmp', 'saved by an editor\n')
+  renameSync(path.join(repo, 'data/saved.tmp'), path.join(repo, 'data/3/10.txt'))
+  await bash(repo)
+  renameSync(path.join(repo, 'data/3/10.txt'), path.join(repo, 'plan.txt'))
+  put(repo, 'made.ts')
+  assert.match(await bash(repo), /`plan\.txt`/)
+  assert.ok(has(repo, 'made.ts'))
+  assert.ok(!has(repo, 'plan.txt'))
 })

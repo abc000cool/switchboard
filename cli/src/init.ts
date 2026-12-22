@@ -134,6 +134,8 @@ export function runInit(args: {
   }
   const kept = (value: unknown): string | undefined =>
     typeof value === 'string' && value.length > 0 ? value : undefined
+  // A repo with nothing to build or test says so with an empty command.
+  const keptCommand = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
   const hubUrl = args.hubUrl ?? kept(before?.hubUrl)
   if (hubUrl === undefined) {
     console.error('init needs --hub <url> (or SWITCHBOARD_HUB in the environment)')
@@ -145,8 +147,8 @@ export function runInit(args: {
     repoKey: kept(before?.repoKey) ?? deriveRepoKey(root),
     baseBranch: args.baseBranch ?? kept(before?.baseBranch) ?? 'main',
     liveBranch: kept(before?.liveBranch) ?? 'switchboard/live',
-    buildCmd: args.buildCmd ?? kept(before?.buildCmd) ?? 'npm run build',
-    testCmd: args.testCmd ?? kept(before?.testCmd) ?? 'npm test',
+    buildCmd: args.buildCmd ?? keptCommand(before?.buildCmd) ?? 'npm run build',
+    testCmd: args.testCmd ?? keptCommand(before?.testCmd) ?? 'npm test',
   }
   const earlier = HARNESS_NAMES.filter((name) => !harnesses.includes(name) && isSetUp(root, name))
   writeJsonFile(configPath(root), config)

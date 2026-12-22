@@ -1772,6 +1772,7 @@ describe('switchboard reset', () => {
     const record = path.join(repo, '.switchboard', 'untracked-s1.pid')
     writeFileSync(notes, 'mine\n')
     writeFileSync(env, 'KEY=1\n')
+    gitOut(repo, 'add', 'private notes.txt')
     const files = { 'private notes.txt': '1:1:1:1' }
     writeFileSync(record, JSON.stringify({ v: 1, files, untold: {} }))
     try {
@@ -1780,7 +1781,9 @@ describe('switchboard reset', () => {
       assert.match(r.stdout, /left alone \(.*private notes\.txt/)
       assert.ok(existsSync(notes) && existsSync(env))
       assert.ok(!existsSync(record))
+      assert.equal(gitOut(repo, 'diff', '--cached', '--name-only'), 'private notes.txt')
     } finally {
+      gitOut(repo, 'rm', '-q', '--cached', 'private notes.txt')
       rmSync(notes, { force: true })
       rmSync(env, { force: true })
     }
@@ -3303,6 +3306,15 @@ describe('init in a repo that is already set up', () => {
     assert.equal(r.status, 0, r.stderr)
     assert.deepEqual(readJson(file), { ...team, hubUrl: 'http://10.0.0.9:7420', testCmd: 'npm run check' })
     assert.match(r.stdout, /hub: +http:\/\/10\.0\.0\.9:7420 {2}\(was http:\/\/10\.0\.0\.5:7420\)/)
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('an empty command stays empty', () => {
+    const { repo, file } = setUp({ ...team, buildCmd: undefined, testCmd: undefined })
+    assert.equal(init(repo, '--hub', HUB, '--build', '', '--test', '').status, 0)
+    assert.equal(init(repo, '--hub', HUB).status, 0)
+    const { buildCmd, testCmd } = readJson(file)
+    assert.deepEqual([buildCmd, testCmd], ['', ''])
     rmSync(repo, { recursive: true, force: true })
   })
 

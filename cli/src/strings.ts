@@ -52,15 +52,61 @@ function quoted(name: string): string {
   return `\`${plain.length > 120 ? `${plain.slice(0, 117)}...` : plain}\``
 }
 
+/** Up to five names, and how many more there are. */
+function nameSome(names: string[]): string {
+  const more = names.length - LEFT_OUT_NAMED
+  const rest = more > 0 ? ` and ${more.toLocaleString('en-US')} more` : ''
+  return names.slice(0, LEFT_OUT_NAMED).map(quoted).join(', ') + rest
+}
+
+export function commitBlockedByConflicts(files: string[]): string {
+  return (
+    `Switchboard has not committed the latest changes: ${nameSome(files)} ${files.length === 1 ? 'has' : 'have'} ` +
+    'unresolved merge conflicts. Commits resume once git lists no conflicts; `git add` marks a file as resolved.'
+  )
+}
+
+/** The line where git says what went wrong, out of everything it printed. */
+function gitReason(out: string): string {
+  const lines = out.split('\n').filter((l) => l.trim().length > 0)
+  return quoted(lines.find((l) => /^(fatal|error):/.test(l)) ?? lines[0] ?? 'no reason given')
+}
+
+export function commitRefused(out: string): string {
+  return `The latest changes were not committed, so nobody else has them yet. Git's reason: ${gitReason(out)}.`
+}
+
+export function notStaged(files: string[]): string {
+  return (
+    `Git could not add ${nameSome(files)}, so ${files.length === 1 ? 'it is' : 'they are'} not in Switchboard's ` +
+    'commits. The usual causes are a file that cannot be read and a folder that is a git repository with no commits.'
+  )
+}
+
+export function pullSkipped(
+  live: string,
+  why: 'midway' | 'conflict' | { dirty: string[] } | { clash: string[] } | { git: string },
+): string {
+  const reason =
+    why === 'midway'
+      ? 'a merge, rebase or cherry-pick is unfinished here.'
+      : why === 'conflict'
+        ? `commits in this clone conflict with ${live}.`
+        : 'dirty' in why
+          ? `uncommitted changes in ${nameSome(why.dirty)}.`
+          : 'clash' in why
+            ? `${live} has a file at the same path as ${nameSome(why.clash)}, which ${why.clash.length === 1 ? 'is' : 'are'} ` +
+              'in no commit here and would be overwritten.'
+            : `${gitReason(why.git)}.`
+  return `The team's latest work on ${live} was not pulled into this clone: ${reason} The pull is tried again at a later stop.`
+}
+
 /** What the hooks' own commits leave out, said once per file. */
 export function leftOutOfCommits(files: { file: string; reason: LeftOutReason }[]): string {
   const part = (reason: LeftOutReason, why: (one: boolean) => string): string | null => {
     const names = files.filter((f) => f.reason === reason).map((f) => f.file)
     if (names.length === 0) return null
-    const more = names.length - LEFT_OUT_NAMED
-    const list = names.slice(0, LEFT_OUT_NAMED).map(quoted).join(', ')
-    const rest = more > 0 ? ` and ${more.toLocaleString('en-US')} more` : ''
-    return `Left out of Switchboard's automatic commits: ${list}${rest}. ${why(names.length === 1)}`
+    return `Left out of Switchboard's automatic commits: ${nameSome(names)}. ${why(names.length === 1)}`
   }
   const byName = 'A file like this is committed from the moment an edit tool changes it by name.'
   return [

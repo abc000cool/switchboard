@@ -38,7 +38,8 @@ export function gitRaw(
     ...(opts.input !== undefined ? { input: Buffer.from(opts.input, 'latin1') } : {}),
     ...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
   })
-  return { ok: !r.error && r.status === 0, out: r.stdout?.toString('latin1') ?? '' }
+  if (r.error || r.status !== 0) return { ok: false, out: `${r.stderr ?? ''}${r.stdout ?? ''}`.trim() }
+  return { ok: true, out: r.stdout.toString('latin1') }
 }
 
 export function currentBranch(root: string): string | null {
