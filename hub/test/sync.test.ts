@@ -2176,6 +2176,8 @@ test("nothing a gate leaves in the hub's clone runs as a git hook or sees the hu
       `git config diff.spy.command "${spy} diff-command"`,
       `git config diff.spy.textconv "${spy} textconv"`,
       `git config gpg.program ${spy}`,
+      `git config remote.origin.uploadpack "${spy} uploadpack"`,
+      `git config remote.origin.receivepack "${spy} receivepack"`,
       'git config commit.gpgSign true',
       `git config core.editor "${spy} editor"`,
       `git config core.pager "${spy} pager"`,

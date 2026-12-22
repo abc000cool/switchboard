@@ -374,9 +374,20 @@ export function loadConfig(argv: string[]): HubConfig {
   }
 }
 
-/** A repo URL as it may be printed: `https://<token>@host/…` is a common way to give a hub access. */
+/**
+ * A repo URL as it may be printed: `https://<token>@host/…` is a common way to give a hub access.
+ * When there is a user part it is cut at the last `@`, because a password pasted in without
+ * encoding can hold a `/` or an `@`. The query goes too: some hosts take the token there.
+ */
 export function withoutUrlPassword(remote: string): string {
-  return remote.replace(/^(https?:\/\/)[^/@]*@/i, '$1').replace(/^([a-z][a-z0-9+.-]*:\/\/[^/@:]*):[^/@]*@/i, '$1@')
+  const url = /^([a-z][a-z0-9+.-]*:\/\/)([^/]*)/i.exec(remote)
+  if (url === null) return remote
+  const [, scheme = '', authority = ''] = url
+  const plain = remote.replace(/[?#].*$/s, '')
+  // `host:7420` is an address; `user:something` is not.
+  if (!authority.includes('@') && !/:(?!\d*$)/.test(authority)) return plain
+  const user = /^http/i.test(scheme) ? '' : /^[^:@]*/.exec(authority)?.[0]
+  return `${scheme}${user ? `${user}@` : ''}${plain.slice(plain.lastIndexOf('@') + 1)}`
 }
 
 /**

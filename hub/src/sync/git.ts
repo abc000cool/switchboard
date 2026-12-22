@@ -65,6 +65,7 @@ const HUB_GIT_CONFIG = [
   'core.hooksPath=/dev/null',
   'core.fsmonitor=false',
   'core.attributesFile=/dev/null',
+  'diff.ignoreSubmodules=none',
   'commit.gpgSign=false',
   'push.gpgSign=false',
   'push.recurseSubmodules=no',
@@ -75,6 +76,13 @@ const HUB_GIT_CONFIG = [
   'merge.directoryRenames=conflict',
   'merge.renormalize=false',
 ].flatMap((setting) => ['-c', setting])
+
+/**
+ * The program git starts at the other end, which for a local path is this machine. These
+ * have to be arguments: for this setting git keeps the first value it reads, the clone's.
+ */
+const FETCH_PROGRAM = '--upload-pack=git-upload-pack'
+const PUSH_PROGRAM = '--receive-pack=git-receive-pack'
 
 /** squashMergeToLive failure reason when the branch adds nothing over live. */
 export const NO_CHANGES = 'no_changes'
@@ -199,7 +207,7 @@ export class HubRepo {
   async ensureClone(): Promise<{ ok: true } | { ok: false; reason: string }> {
     if (fs.existsSync(path.join(this.dir, '.git'))) {
       await this.ensureIdentity()
-      const f = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
+      const f = await this.exec(['fetch', FETCH_PROGRAM, 'origin', '--prune'], this.dir, this.networkTimeoutMs)
       return f.ok ? { ok: true } : { ok: false, reason: reasonOf(f) }
     }
     ensurePrivateDir(this.dataDir)
@@ -210,7 +218,7 @@ export class HubRepo {
   }
 
   async fetch(): Promise<boolean> {
-    const r = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
+    const r = await this.exec(['fetch', FETCH_PROGRAM, 'origin', '--prune'], this.dir, this.networkTimeoutMs)
     return r.ok
   }
 
@@ -236,7 +244,11 @@ export class HubRepo {
     if (!base.ok) return { ok: false, reason: `origin/${this.baseBranch} not found` }
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.baseBranch}`])
     if (!co.ok) return { ok: false, reason: reasonOf(co) }
-    const push = await this.exec(['push', '-u', 'origin', this.liveBranch], this.dir, this.networkTimeoutMs)
+    const push = await this.exec(
+      ['push', PUSH_PROGRAM, '-u', 'origin', this.liveBranch],
+      this.dir,
+      this.networkTimeoutMs,
+    )
     if (!push.ok) return { ok: false, reason: reasonOf(push) }
     return { ok: true, sha: base.stdout.trim(), created: true }
   }
@@ -336,7 +348,11 @@ export class HubRepo {
 
   async push(branch: string): Promise<boolean> {
     if (!isBranchName(branch)) return false
-    const r = await this.exec(['push', '--end-of-options', 'origin', branch], this.dir, this.networkTimeoutMs)
+    const r = await this.exec(
+      ['push', PUSH_PROGRAM, '--end-of-options', 'origin', branch],
+      this.dir,
+      this.networkTimeoutMs,
+    )
     return r.ok
   }
 

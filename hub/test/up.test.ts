@@ -353,6 +353,19 @@ test("up prints the board link and keeps the board key out of the hub's log", { 
   }
 })
 
+test('a repo URL is printed without its password, however it was written', () => {
+  const cases: [string, string][] = [
+    ['https://ghp_abc@example.com/a/b.git', 'https://example.com/a/b.git'],
+    ['https://me:pa/s@s@example.com/a/b.git', 'https://example.com/a/b.git'],
+    ['https://example.com/a/b.git?token=abc', 'https://example.com/a/b.git'],
+    ['ssh://git:p/w@d@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
+    ['ssh://git@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
+    ['git@example.com:a/b.git', 'git@example.com:a/b.git'],
+    ['/srv/git/what?#.git', '/srv/git/what?#.git'],
+  ]
+  for (const [given, printed] of cases) assert.equal(withoutUrlPassword(given), printed)
+})
+
 test('a hub started by hand still prints the link with its key, and never a password in the repo URL', () => {
   const lines = (saved: boolean) =>
     boardLinkLines({ port: 7420, publicUrl: undefined, boardKey: 'bk', dataDir: '/d', lan: ['10.0.0.5'], saved })
