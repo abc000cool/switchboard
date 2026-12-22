@@ -28,7 +28,8 @@ the result.**
 - **Security:** files that were untracked before a session started are no longer committed and pushed
   after a shell command. An `.env.local` that git did not ignore could reach the shared repository this
   way, without anybody touching it. New files that look like secrets are now left out whoever makes
-  them. The agent, or the terminal for `run` and `watch`, is told which files were left out.
+  them, and so are files that git ignored when the session started, even if a command changes
+  `.gitignore`. The agent, or the terminal for `run` and `watch`, is told which files were left out.
   [What is and is not committed](cli/README.md#what-gets-committed). To see whether it happened to you,
   run `git log --all --oneline -- '*.env*' '*.pem' '*.key'`. Replace any key you find: deleting the
   file does not take it out of the history.
@@ -39,6 +40,8 @@ the result.**
 - `init` says whether conversations are shared, and which other agents need `--for` to be updated.
   `--hub` is optional when the repo has an address already.
 - `init` stops if `.switchboard/config.json` is not valid JSON, instead of replacing it.
+- A rebase, merge, cherry-pick or revert that you have in progress is left alone. The end of an agent's
+  turn used to abort a rebase, and the conflicts you had resolved were lost.
 - Pulling the team's work no longer overwrites an untracked file of the same name. When a pull is
   skipped, for this or any other reason, the agent is told why.
 - Files with unresolved merge conflicts are no longer committed and pushed, markers included. Commits

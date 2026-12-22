@@ -2,8 +2,9 @@
 // tool call and the branch is pushed, so anything it stages is published without
 // anybody having decided that. Two kinds of file stay out:
 //
-//  - files that were in no commit when the session started. The person may never
-//    have meant to share them, and the session did not make them;
+//  - files that were in no commit when the session started, those that git ignored
+//    included. The person may never have meant to share them, and the session did not
+//    make them;
 //  - new files whose name says they hold a secret, whoever made them.
 //
 // A file already in HEAD is the team's own decision and is never affected.
@@ -22,7 +23,7 @@ import path from 'node:path'
 import { switchboardDir, writePrivate } from './files.ts'
 import { git, gitRaw } from './git.ts'
 import type { GitResult } from './git.ts'
-import { gitDir, isMidway, restoreIndex, setAside } from './heldindex.ts'
+import { abortOwnRebase, gitDir, isMidway, restoreIndex, setAside } from './heldindex.ts'
 import { commitBlockedByConflicts, commitRefused, leftOutOfCommits, notStaged, pullSkipped } from './strings.ts'
 import type { LeftOutReason } from './strings.ts'
 
@@ -76,6 +77,8 @@ type Entry = {
   file: string
   /** In no commit: untracked, or only staged. */
   isNew: boolean
+  /** Only when asked for. A folder that is ignored as a whole ends in a slash and stands for all of it. */
+  ignored: boolean
   /** Staged as another name for a file that is in a commit. */
   renamed: boolean
   /** Has conflicts that nobody has resolved yet. */
@@ -89,8 +92,9 @@ type Entry = {
 }
 
 /** One fork, whatever the tree looks like. Null when git cannot say. */
-function readStatus(root: string, untracked: 'all' | 'no' = 'all'): Entry[] | null {
-  const r = gitRaw(root, ['status', '--porcelain', '-z', `--untracked-files=${untracked}`, '--find-renames'])
+function readStatus(root: string, untracked: 'all' | 'no' = 'all', ignored: 'matching' | 'no' = 'no'): Entry[] | null {
+  const which = [`--untracked-files=${untracked}`, `--ignored=${ignored}`]
+  const r = gitRaw(root, ['status', '--porcelain', '-z', '--find-renames', ...which])
   if (!r.ok) return null
   const tokens = r.out.split('\0')
   const entries: Entry[] = []
@@ -107,10 +111,11 @@ function readStatus(root: string, untracked: 'all' | 'no' = 'all'): Entry[] | nu
       file,
       isNew: code === '??' || (!unmerged && (x === 'A' || y === 'A') && !isTheirs(file)),
       renamed: renamed && !isTheirs(file),
+      ignored: code === '!!',
       unmerged,
       intentOnly: code === ' A',
       deleted: y === 'D',
-      unstaged: y !== ' ',
+      unstaged: y !== ' ' && code !== '!!',
     })
     if (renamed) i += 1 // the old name follows
   }
@@ -150,10 +155,12 @@ function filesIn(root: string, commit: string): Set<string> {
 /**
  * `files` maps every file left out so far to an identity that survives a rename.
  * `untold` holds the ones no message has named yet. `folders` holds when each of their
- * folders last changed, which is how a file replaced by an editor is noticed.
+ * folders last changed, which is how a file replaced by an editor is noticed. `ignored` is what
+ * git ignored at the start: nothing to report, unless it stops ignoring it.
  */
 type LeftOutRecord = {
   files: Map<string, string>
+  ignored: Set<string>
   untold: Map<string, LeftOutReason>
   folders: Map<string, number>
 }
@@ -162,6 +169,7 @@ type StoredRecord = {
   files: Record<string, string>
   untold: Record<string, LeftOutReason>
   folders?: Record<string, number>
+  ignored?: string[]
 }
 
 const RECORD_FILE = /^untracked-.*\.pid$/
@@ -184,6 +192,7 @@ function parseRecord(file: string): LeftOutRecord | null {
       files: new Map(Object.entries(stored.files)),
       untold: new Map(Object.entries(stored.untold)),
       folders: new Map(Object.entries(stored.folders ?? {})),
+      ignored: new Set(stored.ignored),
     }
   } catch {
     return null
@@ -202,6 +211,7 @@ function save(root: string, sessionId: string, record: LeftOutRecord): void {
     files: Object.fromEntries(record.files),
     untold: Object.fromEntries(record.untold),
     folders: Object.fromEntries(record.folders),
+    ignored: [...record.ignored],
   }
   try {
     mkdirSync(path.dirname(file), { recursive: true })
@@ -293,21 +303,43 @@ function movedBefore(root: string, entries: Entry[]): Set<string> {
   return new Set(fresh.filter((_, i) => blobs.has(hash[i])))
 }
 
+/** The file itself or the folder above it that git ignored when the session started. */
+function ignoredAtStart(record: LeftOutRecord, file: string): string | null {
+  if (record.ignored.size === 0) return null
+  if (record.ignored.has(file)) return file
+  for (let i = file.indexOf('/'); i >= 0; i = file.indexOf('/', i + 1)) {
+    const folder = file.slice(0, i + 1)
+    if (record.ignored.has(folder)) return folder
+  }
+  return null
+}
+
+const wasHere = (record: LeftOutRecord | null, file: string): boolean =>
+  record !== null && (record.files.has(file) || ignoredAtStart(record, file) !== null)
+
+/** Null, and no record, when git cannot list the files. No record beats a wrong one. */
 function snapshot(
   root: string,
   sessionId: string,
-  entries: Entry[],
   reason: 'before' | 'unsure',
   except: Set<string> = new Set(),
-): LeftOutRecord {
+): LeftOutRecord | null {
+  const entries = readStatus(root, 'all', 'matching')
+  if (entries === null) {
+    rmSync(recordPath(root, sessionId), { force: true })
+    loaded = null
+    return null
+  }
   const known = load(root, sessionId)
   const record: LeftOutRecord = {
     files: new Map(known?.files),
     untold: new Map(known?.untold),
     folders: new Map(),
+    ignored: new Set(known?.ignored),
   }
   const moved = movedBefore(root, entries)
-  for (const { file, isNew, renamed } of entries) {
+  for (const { file, isNew, renamed, ignored } of entries) {
+    if (ignored && !isOwnState(file)) record.ignored.add(file)
     const secret = looksSecret(file)
     if (!(isNew || (renamed && secret)) || isOwnState(file) || except.has(file) || moved.has(file)) continue
     if (!record.files.has(file)) record.untold.set(file, secret ? 'secret' : reason)
@@ -329,14 +361,7 @@ export function recordUntracked(root: string, sessionId: string, source?: string
   restoreIndex(root)
   if (source === 'compact' && load(root, sessionId) !== null) return
   forgetLeftOut(root, RECORD_MAX_AGE_MS)
-  const entries = readStatus(root)
-  if (entries === null) {
-    // No record beats a wrong one: the next commit takes the safe side.
-    rmSync(recordPath(root, sessionId), { force: true })
-    loaded = null
-    return
-  }
-  snapshot(root, sessionId, entries, 'before')
+  snapshot(root, sessionId, 'before')
 }
 
 /**
@@ -452,8 +477,9 @@ function blockedByConflicts(root: string, sessionId: string, entries: Entry[]): 
 }
 
 /** Which of these changes stay out. Adds new ones to the record. */
-function findLeftOut(root: string, sessionId: string, entries: Entry[]): Set<string> {
-  const record = load(root, sessionId) ?? snapshot(root, sessionId, entries, 'unsure')
+function findLeftOut(root: string, sessionId: string, entries: Entry[]): Set<string> | null {
+  const record = load(root, sessionId) ?? snapshot(root, sessionId, 'unsure')
+  if (record === null) return null
   const out = new Set<string>()
   const strangers: string[] = []
   let changed = false
@@ -465,9 +491,15 @@ function findLeftOut(root: string, sessionId: string, entries: Entry[]): Set<str
   }
   for (const { file, isNew, renamed } of entries) {
     if (!isNew && !renamed) continue
+    const ignored = ignoredAtStart(record, file)
     if (isOwnState(file) || record.files.has(file)) out.add(file)
     else if (looksSecret(file)) add(file, 'secret', identity(root, file))
-    else strangers.push(file)
+    else if (ignored === file && !file.endsWith('/')) add(file, 'ignored', identity(root, file))
+    else if (ignored !== null) {
+      // The folder is named and not its files, which can be all of node_modules.
+      out.add(file)
+      if (!record.files.has(ignored)) add(ignored, 'ignored', '')
+    } else strangers.push(file)
   }
   if (strangers.length > 0 && record.files.size > 0) {
     const byInode = new Map<string, string[]>()
@@ -499,12 +531,13 @@ export function stageSweep(root: string, sessionId: string): LeaveOut | null {
   if (entries === null) return null
   if (entries.length === 0) {
     // Nothing was here, so the next command's files are its own.
-    if (!existsSync(recordPath(root, sessionId))) snapshot(root, sessionId, entries, 'unsure')
+    if (!existsSync(recordPath(root, sessionId))) snapshot(root, sessionId, 'unsure')
     setNote(root, sessionId, 'stage', null)
     setNote(root, sessionId, 'commit', null)
     return null
   }
   const out = findLeftOut(root, sessionId, entries)
+  if (out === null) return null
   if (blockedByConflicts(root, sessionId, entries)) return null
   const rest = entries.filter((e) => !out.has(e.file))
   const files = rest.filter((e) => e.unstaged).map((e) => e.file)
@@ -534,15 +567,15 @@ export function stageEdit(
   const added: string[] = []
   const leaveOut: LeaveOut = (file) =>
     !named.has(file) &&
-    (looksSecret(file) || isOwnState(file) || (load(root, sessionId)?.files.has(file) ?? false)) &&
+    (looksSecret(file) || isOwnState(file) || wasHere(load(root, sessionId), file)) &&
     !isTheirs(file)
   const noRecord = !existsSync(recordPath(root, sessionId))
   // `git add` marks a file with conflicts as resolved, markers or not. A stash that was
   // applied leaves no other trace than the markers.
   const mayConflict = isMidway(root) || relPaths.some((p) => hasMarkers(path.join(root, p)))
   if (noRecord || mayConflict) {
-    const entries = readStatus(root)
-    if (entries !== null && noRecord) snapshot(root, sessionId, entries, 'unsure', named)
+    if (noRecord) snapshot(root, sessionId, 'unsure', named)
+    const entries = mayConflict ? readStatus(root) : null
     if (entries !== null && blockedByConflicts(root, sessionId, entries)) return { added, leaveOut }
   }
   for (const relPath of relPaths) {
@@ -621,19 +654,24 @@ export type PullStart = {
  * file of the same name in the commits ahead stops the pull first.
  */
 export function startPull(root: string, sessionId: string, upstream: string): PullStart {
+  abortOwnRebase(root)
   restoreIndex(root)
   const live = upstream.replace(/^origin\//, '')
   const skip = (text: string | null) => setNote(root, sessionId, 'pull', text)
-  const midway = isMidway(root)
+  // Somebody is in the middle of something, and git would refuse anyway.
+  if (isMidway(root)) {
+    skip(pullSkipped(live, 'midway'))
+    return { treeClean: false, blocked: true, finish: () => undefined }
+  }
   const entries = readStatus(root, 'no')
   const record = load(root, sessionId)
   const isHeld = (e: Entry) =>
-    (e.isNew || e.renamed) && (record?.files.has(e.file) || looksSecret(e.file) || isOwnState(e.file))
+    (e.isNew || e.renamed) && (wasHere(record, e.file) || looksSecret(e.file) || isOwnState(e.file))
   const held = entries?.filter(isHeld) ?? []
   const dirty = entries?.filter((e) => !isHeld(e)).map((e) => decode(e.file)) ?? []
   const treeClean = entries !== null && dirty.length === 0
   let setAsideNow = false
-  if (held.length > 0 && treeClean && !midway) {
+  if (held.length > 0 && treeClean) {
     const clash = clashes(
       root,
       upstream,
@@ -651,7 +689,6 @@ export function startPull(root: string, sessionId: string, upstream: string): Pu
     finish(failure) {
       if (setAsideNow) restoreIndex(root)
       if (failure === null) return skip(null)
-      if (midway) return skip(pullSkipped(live, 'midway'))
       if (dirty.length > 0) return skip(pullSkipped(live, { dirty }))
       const fresh = (readStatus(root) ?? []).filter((e) => e.isNew).map((e) => e.file)
       const clash = clashes(root, upstream, fresh)
@@ -660,19 +697,26 @@ export function startPull(root: string, sessionId: string, upstream: string): Pu
   }
 }
 
+/** Macs and Windows open the same file whatever its case, and Macs whatever way its accents are written. */
+function samePathKey(file: string): string {
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return file
+  return decode(file).toUpperCase().toLowerCase().normalize('NFC')
+}
+
 /** Which of these files a pull would write to: a commit on either side has the same path, or a folder there. */
 function clashes(root: string, upstream: string, files: string[]): string[] {
   if (files.length === 0) return []
-  const taken = filesIn(root, upstream)
+  const taken = new Set([...filesIn(root, upstream)].map(samePathKey))
   // The commits that a rebase replays can hold a file that neither end has.
   const ours = gitRaw(root, ['log', '--name-only', '--pretty=format:', '-z', `${upstream}..HEAD`])
-  for (const name of ours.ok ? ours.out.split(/[\0\n]/) : []) taken.add(name)
+  for (const name of ours.ok ? ours.out.split(/[\0\n]/) : []) taken.add(samePathKey(name))
   const folders = new Set<string>()
   for (const name of taken) {
     for (let i = name.indexOf('/'); i > 0; i = name.indexOf('/', i + 1)) folders.add(name.slice(0, i))
   }
   const above = (file: string) => file.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/'))
-  return files.filter((f) => folders.has(f) || above(f).some((p) => taken.has(p))).map(decode)
+  const isTaken = (key: string) => folders.has(key) || above(key).some((p) => taken.has(p))
+  return files.filter((f) => isTaken(samePathKey(f))).map(decode)
 }
 
 /* ----------------------------------- reset --------------------------------- */
@@ -698,6 +742,6 @@ export function leftOutBySomeSession(root: string): (relPath: string) => boolean
   const isTheirs = otherSide(root)
   return (relPath) => {
     const file = encode(relPath)
-    return (looksSecret(file) || records.some((r) => r?.files.has(file))) && !isTheirs(file)
+    return (looksSecret(file) || records.some((r) => wasHere(r, file))) && !isTheirs(file)
   }
 }

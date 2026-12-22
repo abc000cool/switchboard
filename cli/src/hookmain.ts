@@ -46,6 +46,7 @@ import {
 } from './git.ts'
 import { translateEdit } from './harness/tooluse.ts'
 import type { CanonicalEdit } from './harness/tooluse.ts'
+import { abortOwnRebase, ownRebase } from './heldindex.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
@@ -550,6 +551,8 @@ async function modePreToolUse(
   const root = resolveRoot(input)
   const config = readConfig(root)
   const local = readLocal(root)
+  // Undoing it later would take the changes of this tool call with it.
+  abortOwnRebase(root)
   const targets = editTargets(root, input, edit, leasedIn)
   const asked = edit ?? respelled(root, input, targets)
   if (asked) return gateTargets({ root, input, agent, edit: asked, targets })
@@ -710,6 +713,7 @@ async function modeUserPromptSubmit(input: HookStdin): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   if (config === null) process.exit(0)
+  abortOwnRebase(root)
   const answer = platformAnswer(
     await hubCallRaw<Record<string, unknown>>({
       root,
@@ -875,6 +879,8 @@ async function modeSessionStart(input: HookStdin, agent: CliAgent = 'claude-code
   const sessionId = input.session_id
   if (config === null || !sessionId) process.exit(0)
 
+  // Before the branch is looked at: during a rebase there is none.
+  abortOwnRebase(root)
   const local = ensureLocal(root, sessionId)
   // Re-registration (reRegisterSession) happens in a hook that no longer knows
   // which harness registered — the kind is a session fact, so it lives with the
@@ -1301,8 +1307,12 @@ async function modeStop(input: HookStdin, agent: CliAgent = 'claude-code'): Prom
             // overwrite an untracked file, and files left out of commits stay untracked.
             git(root, 'reset', '--keep', `origin/${config.liveBranch}`)
           : // No gc: it could drop the staged content of a file that is out of the index.
-            git(root, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'rebase', `origin/${config.liveBranch}`)
-      if (!result.ok && !resetSafe && !pull.blocked) git(root, 'rebase', '--abort')
+            git(
+              root,
+              ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'],
+              ...['rebase', ...ownRebase(), `origin/${config.liveBranch}`],
+            )
+      if (!result.ok) abortOwnRebase(root)
       if (!pull.blocked) pull.finish(result.ok ? null : result.out)
       if (!result.ok) {
         await hubCall<HookResponse>({

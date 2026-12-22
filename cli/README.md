@@ -164,6 +164,9 @@ After each edit or shell command, the hooks commit what changed to the session's
 - **Files that were in no commit when the session started.** Resuming a session counts as a start. A file
   like this is committed once the agent changes it by name with an edit tool. A shell command that
   changes it does not count.
+- **Files that git ignored when the session started**, even if `.gitignore` changes later. If it ignored a
+  whole folder, that covers everything in it, including files the session makes there. Changing one by name
+  with an edit tool lets that file in.
 - **New files that look like secrets**, whoever makes them and however they are made:
   - `.env` and `.env.*`, except names ending in `.example`, `.sample`, `.template` or `.dist`
   - `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `*.kdbx`
@@ -184,6 +187,7 @@ agent is told why.
 - A copy of a left-out file, if the copy has an ordinary name. Git and the hooks cannot tell these from a copy:
   a file that is replaced and renamed before the hooks run again (`sed -i` and then `mv`, for example), and one
   that goes through `git stash`, `git stash pop` and a rename.
+- An ignored file or folder that is moved to a name git does not ignore.
 - Files that are in a commit already, `.env` included.
 - Your own uncommitted changes to files that are in a commit already.
 - A file you add by hand while a session is running, at its next shell command.

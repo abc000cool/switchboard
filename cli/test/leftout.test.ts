@@ -26,7 +26,7 @@ import path from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { setAside } from '../src/heldindex.ts'
+import { ownRebase, setAside } from '../src/heldindex.ts'
 import { looksSecret } from '../src/leftout.ts'
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -276,6 +276,59 @@ describe('files that were here before the session', () => {
     assert.ok(has(repo, 'g[1]*.txt'))
     assert.ok(has(repo, ' lead.txt'))
     assert.equal(g(repo, 'status', '--porcelain'), '')
+  })
+})
+
+describe('files that git ignored when the session started', () => {
+  const ignoring = (...lines: string[]): string => {
+    const { repo } = makeRepo()
+    appendFileSync(path.join(repo, '.gitignore'), lines.join('\n') + '\n')
+    g(repo, 'commit', '-qam', 'ignore')
+    return repo
+  }
+  const unignore = (repo: string) => put(repo, '.gitignore', OLD_IGNORE.join('\n') + '\n')
+
+  test('stay out when a command stops ignoring them, and a folder is named once', async () => {
+    const repo = ignoring('settings.local', 'deps/', '*.log')
+    put(repo, 'settings.local', 'password\n')
+    put(repo, 'logs/a.log')
+    for (let i = 0; i < 20; i += 1) put(repo, `deps/pkg${i}/index.js`)
+    assert.equal(await start(repo), '', 'they are no news at the start')
+    unignore(repo)
+    put(repo, 'deps/made-by-the-session.js')
+    put(repo, 'logs/made.txt')
+    const told = await bash(repo)
+    for (const name of ['`settings.local`', '`deps/`', '`logs/a.log`']) assert.ok(told.includes(name), told)
+    assert.ok(!told.includes('index.js') && !told.includes('made-by'), told)
+    assert.match(told, /ignored/)
+    put(repo, 'deps/later.js')
+    assert.equal(await bash(repo), '')
+    assert.ok(has(repo, 'logs/made.txt'))
+    assert.ok(!committed(repo).some((f) => f.startsWith('deps/') || f === 'settings.local' || f === 'logs/a.log'))
+    assert.equal(g(repo, 'show', 'HEAD:.gitignore'), OLD_IGNORE.join('\n'))
+
+    put(repo, 'deps/pkg1/index.js', 'patched\n')
+    await edit(repo, 'deps/pkg1/index.js')
+    assert.ok(has(repo, 'deps/pkg1/index.js'), 'an edit tool lets one in')
+    assert.ok(!has(repo, 'deps/pkg2/index.js'))
+  })
+
+  test('the same with .git/info/exclude, staging, and a rename afterwards', async () => {
+    const { repo } = makeRepo()
+    const exclude = path.join(repo, '.git', 'info', 'exclude')
+    writeFileSync(exclude, 'private.txt\nvault/\n')
+    put(repo, 'private.txt')
+    put(repo, 'vault/k.txt')
+    await start(repo)
+    writeFileSync(exclude, '')
+    g(repo, 'add', '-A')
+    put(repo, 'made.ts')
+    await bash(repo)
+    await edit(repo, 'made.ts')
+    renameSync(path.join(repo, 'private.txt'), path.join(repo, 'renamed.txt'))
+    await bash(repo)
+    assert.ok(has(repo, 'made.ts'))
+    for (const f of ['private.txt', 'renamed.txt', 'vault/k.txt']) assert.ok(!has(repo, f), f)
   })
 })
 
@@ -711,6 +764,88 @@ describe('pulling while a left-out file is staged', () => {
       assert.equal(stops.at(-1)?.pullFailed, true)
       assert.equal(g(repo, 'status', '--porcelain'), 'A  notes.txt')
       assert.equal(g(repo, 'show', 'HEAD:README.md'), 'mine')
+    })
+  })
+
+  for (const kind of ['rebase', 'merge', 'cherry-pick', 'revert'] as const) {
+    test(`a ${kind} the person has in progress is left alone, and named`, async () => {
+      await pulling({ 'theirs.ts': 'x\n' }, async ({ repo, stops, stop }) => {
+        await start(repo)
+        put(repo, 'README.md', 'one\n')
+        g(repo, 'commit', '-qam', 'one')
+        g(repo, 'checkout', '-q', '-b', 'mine', 'main')
+        put(repo, 'README.md', 'two\n')
+        g(repo, 'commit', '-qam', 'two')
+        put(repo, 'README.md', 'three\n')
+        g(repo, 'commit', '-qam', 'three')
+        const onto = kind === 'revert' ? 'HEAD~1' : `switchboard/${SID.slice(0, 8)}`
+        const options = kind === 'revert' ? ['--no-edit'] : []
+        const r = spawnSync('git', [kind, ...options, onto], { cwd: repo })
+        assert.notEqual(r.status, 0)
+        put(repo, 'README.md', 'resolved\n')
+        g(repo, 'add', 'README.md')
+
+        const told = await stop()
+        assert.match(told, /rebase/)
+        assert.match(told, /unfinished here/)
+        assert.equal(stops.at(-1)?.pullFailed, true)
+        assert.equal(g(repo, 'show', ':README.md'), 'resolved')
+        const left = kind === 'rebase' ? 'rebase-merge' : `${kind.toUpperCase().replace('-', '_')}_HEAD`
+        assert.ok(existsSync(path.join(repo, '.git', left)), 'it is still in progress')
+      })
+    })
+  }
+
+  test('a rebase left by a killed hook is undone before the agent does anything else', async () => {
+    await pulling({ 'README.md': 'theirs\n' }, async ({ repo, stops, stop }) => {
+      await start(repo)
+      put(repo, 'README.md', 'mine\n')
+      await bash(repo)
+      const head = g(repo, 'rev-parse', 'HEAD')
+      const leave = (pid: number) => {
+        g(repo, 'fetch', '-q', 'origin')
+        assert.notEqual(
+          spawnSync('git', ['rebase', ...ownRebase(pid), 'origin/switchboard/live'], { cwd: repo }).status,
+          0,
+        )
+      }
+      const pre = () =>
+        hook(repo, ['pre-tool-use'], { session_id: SID, cwd: repo, tool_name: 'Bash', tool_input: { command: 'ls' } })
+      const dead = 2 ** 22 + 1
+
+      leave(process.pid)
+      await pre()
+      assert.ok(existsSync(path.join(repo, '.git', 'rebase-merge')), 'its owner is still running')
+      g(repo, 'rebase', '--abort')
+
+      for (const recover of [pre, () => start(repo), stop]) {
+        leave(dead)
+        await recover()
+        assert.ok(!existsSync(path.join(repo, '.git', 'rebase-merge')))
+        assert.equal(g(repo, 'rev-parse', 'HEAD'), head)
+        assert.equal(g(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), `switchboard/${SID.slice(0, 8)}`)
+      }
+      assert.equal(stops.at(-1)?.pullFailed, true)
+    })
+  })
+
+  test('on a Mac or Windows, a name that differs in case or accents is the same file', async (t) => {
+    if (process.platform !== 'darwin' && process.platform !== 'win32') return t.skip()
+    await pulling({ 'config.local': 'theirs\n', 'priv.local': 'x\n' }, async ({ repo, stops, stop, synced }) => {
+      put(repo, '.gitignore', `${OLD_IGNORE.join('\n')}\nConfig.local\nPriv.local/\n`)
+      g(repo, 'config', 'core.ignorecase', 'true')
+      g(repo, 'commit', '-qam', 'ignore')
+      put(repo, 'Config.local', 'mine\n')
+      put(repo, 'Priv.local/k', 'mine\n')
+      await start(repo)
+      g(repo, 'add', '-f', 'Config.local', 'Priv.local/k')
+      synced()
+      const told = await stop()
+      assert.match(told, /same path/)
+      assert.ok(told.includes('`Config.local`') && told.includes('`Priv.local/k`'), told)
+      assert.equal(stops.at(-1)?.pullFailed, true)
+      assert.equal(readFileSync(path.join(repo, 'Config.local'), 'utf8'), 'mine\n')
+      assert.equal(readFileSync(path.join(repo, 'Priv.local/k'), 'utf8'), 'mine\n')
     })
   })
 

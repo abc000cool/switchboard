@@ -345,6 +345,124 @@ function translateEdit(args) {
   return { toolName: tool.toolName, paths: [...new Set(paths)] };
 }
 
+// src/heldindex.ts
+import { existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync } from "node:fs";
+import path4 from "node:path";
+
+// src/pid.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+function readPid(file) {
+  try {
+    const n = Number(readFileSync2(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// src/heldindex.ts
+var OWNER_MAX_AGE_MS = 10 * 60 * 1e3;
+function journalPath(root) {
+  return path4.join(switchboardDir(root), "held-index.pid");
+}
+function gitDir(root) {
+  const dotGit = path4.join(root, ".git");
+  try {
+    if (statSync(dotGit).isDirectory()) return dotGit;
+    return path4.resolve(
+      root,
+      readFileSync3(dotGit, "utf8").replace(/^gitdir: /, "").trim()
+    );
+  } catch {
+    return dotGit;
+  }
+}
+function isRebasing(root) {
+  return ["rebase-merge", "rebase-apply"].some((name) => existsSync2(path4.join(gitDir(root), name)));
+}
+function isMidway(root) {
+  const traces = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
+  return isRebasing(root) || traces.some((name) => existsSync2(path4.join(gitDir(root), name)));
+}
+function stagedLines(root) {
+  const r = gitRaw(root, ["ls-files", "--stage", "-z"]);
+  return r.ok ? r.out.split("\0").filter((line) => line.length > 0) : null;
+}
+var pathOf = (line) => line.slice(line.indexOf("	") + 1);
+function setAside(root, files) {
+  if (!restoreIndex(root)) return false;
+  const lines = stagedLines(root);
+  if (lines === null) return false;
+  const intent = files.filter((f) => f.intentOnly).map((f) => f.file);
+  const staged = new Set(files.filter((f) => !f.intentOnly).map((f) => f.file));
+  const journal = {
+    pid: process.pid,
+    at: Date.now(),
+    lines: lines.filter((l) => staged.has(pathOf(l))),
+    intent
+  };
+  try {
+    writePrivate(journalPath(root), JSON.stringify(journal));
+  } catch {
+    return false;
+  }
+  const input = files.map((f) => `${f.file}\0`).join("");
+  if (gitRaw(root, ["update-index", "--force-remove", "-z", "--stdin"], { input }).ok) return true;
+  rmSync2(journalPath(root), { force: true });
+  return false;
+}
+function restoreIndex(root) {
+  const file = journalPath(root);
+  if (!existsSync2(file)) return true;
+  let journal;
+  try {
+    journal = JSON.parse(readFileSync3(file, "utf8"));
+  } catch {
+    return false;
+  }
+  const ownerRuns = journal.pid !== process.pid && pidAlive(journal.pid) && Date.now() - journal.at < OWNER_MAX_AGE_MS;
+  if (ownerRuns || isRebasing(root)) return false;
+  const current = stagedLines(root);
+  if (current === null) return false;
+  const present = new Set(current.map(pathOf));
+  const lines = journal.lines.filter((line) => !present.has(pathOf(line)));
+  const intent = journal.intent.filter((f) => !present.has(f));
+  if (lines.length > 0) {
+    const input = lines.map((line) => `${line}\0`).join("");
+    if (!gitRaw(root, ["update-index", "-z", "--index-info"], { input }).ok) return false;
+  }
+  for (const f of intent) {
+    gitRaw(root, ["--literal-pathspecs", "add", "-f", "-N", "--", Buffer.from(f, "latin1").toString("utf8")]);
+  }
+  rmSync2(file, { force: true });
+  return true;
+}
+function ownRebase(pid = process.pid) {
+  const seconds = Math.floor(Date.now() / 1e3);
+  return ["-X", `rename-threshold=50.000000${String(pid).padStart(10, "0")}${String(seconds).padStart(10, "0")}%`];
+}
+function abortOwnRebase(root) {
+  let options;
+  try {
+    options = readFileSync3(path4.join(gitDir(root), "rebase-merge", "strategy_opts"), "utf8");
+  } catch {
+    return;
+  }
+  const mark = /rename-threshold=50\.000000(\d{10})(\d{10})%/.exec(options);
+  if (mark === null) return;
+  const pid = Number(mark[1]);
+  const ownerRuns = pid !== process.pid && pidAlive(pid) && Date.now() - Number(mark[2]) * 1e3 < OWNER_MAX_AGE_MS;
+  if (!ownerRuns) gitRaw(root, ["rebase", "--abort"]);
+}
+
 // src/hub.ts
 import http from "node:http";
 
@@ -470,7 +588,7 @@ function notStaged(files) {
   return `Git could not add ${nameSome(files)}, so ${files.length === 1 ? "it is" : "they are"} not in Switchboard's commits. The usual causes are a file that cannot be read and a folder that is a git repository with no commits.`;
 }
 function pullSkipped(live, why) {
-  const reason = why === "midway" ? "a merge, rebase or cherry-pick is unfinished here." : why === "conflict" ? `commits in this clone conflict with ${live}.` : "dirty" in why ? `uncommitted changes in ${nameSome(why.dirty)}.` : "clash" in why ? `${live} has a file at the same path as ${nameSome(why.clash)}, which ${why.clash.length === 1 ? "is" : "are"} in no commit here and would be overwritten.` : `${gitReason(why.git)}.`;
+  const reason = why === "midway" ? "a merge, rebase, cherry-pick or revert is unfinished here." : why === "conflict" ? `commits in this clone conflict with ${live}.` : "dirty" in why ? `uncommitted changes in ${nameSome(why.dirty)}.` : "clash" in why ? `${live} has a file at the same path as ${nameSome(why.clash)}, which ${why.clash.length === 1 ? "is" : "are"} in no commit here and would be overwritten.` : `${gitReason(why.git)}.`;
   return `The team's latest work on ${live} was not pulled into this clone: ${reason} The pull is tried again at a later stop.`;
 }
 function leftOutOfCommits(files) {
@@ -486,6 +604,7 @@ function leftOutOfCommits(files) {
       "unsure",
       (one) => `${one ? "It was" : "They were"} in no commit when Switchboard began to keep track in this session, so ${one ? "it" : "they"} may be older than the session. ${byName}`
     ),
+    part("ignored", (one) => `Git ignored ${one ? "it" : "them"} when this session started. ${byName}`),
     part(
       "moved",
       (one) => (one ? "It is the new name of a file" : "They are the new names of files") + " left out earlier."
@@ -597,109 +716,6 @@ function stagedLeaseViolations(args) {
 // src/leftout.ts
 import { copyFileSync, existsSync as existsSync3, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, rmSync as rmSync3, statSync as statSync2 } from "node:fs";
 import path5 from "node:path";
-
-// src/heldindex.ts
-import { existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync } from "node:fs";
-import path4 from "node:path";
-
-// src/pid.ts
-import { readFileSync as readFileSync2 } from "node:fs";
-function readPid(file) {
-  try {
-    const n = Number(readFileSync2(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// src/heldindex.ts
-var OWNER_MAX_AGE_MS = 10 * 60 * 1e3;
-function journalPath(root) {
-  return path4.join(switchboardDir(root), "held-index.pid");
-}
-function gitDir(root) {
-  const dotGit = path4.join(root, ".git");
-  try {
-    if (statSync(dotGit).isDirectory()) return dotGit;
-    return path4.resolve(
-      root,
-      readFileSync3(dotGit, "utf8").replace(/^gitdir: /, "").trim()
-    );
-  } catch {
-    return dotGit;
-  }
-}
-function isRebasing(root) {
-  return ["rebase-merge", "rebase-apply"].some((name) => existsSync2(path4.join(gitDir(root), name)));
-}
-function isMidway(root) {
-  const heads = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
-  return isRebasing(root) || heads.some((name) => existsSync2(path4.join(gitDir(root), name)));
-}
-function stagedLines(root) {
-  const r = gitRaw(root, ["ls-files", "--stage", "-z"]);
-  return r.ok ? r.out.split("\0").filter((line) => line.length > 0) : null;
-}
-var pathOf = (line) => line.slice(line.indexOf("	") + 1);
-function setAside(root, files) {
-  if (!restoreIndex(root)) return false;
-  const lines = stagedLines(root);
-  if (lines === null) return false;
-  const intent = files.filter((f) => f.intentOnly).map((f) => f.file);
-  const staged = new Set(files.filter((f) => !f.intentOnly).map((f) => f.file));
-  const journal = {
-    pid: process.pid,
-    at: Date.now(),
-    lines: lines.filter((l) => staged.has(pathOf(l))),
-    intent
-  };
-  try {
-    writePrivate(journalPath(root), JSON.stringify(journal));
-  } catch {
-    return false;
-  }
-  const input = files.map((f) => `${f.file}\0`).join("");
-  if (gitRaw(root, ["update-index", "--force-remove", "-z", "--stdin"], { input }).ok) return true;
-  rmSync2(journalPath(root), { force: true });
-  return false;
-}
-function restoreIndex(root) {
-  const file = journalPath(root);
-  if (!existsSync2(file)) return true;
-  let journal;
-  try {
-    journal = JSON.parse(readFileSync3(file, "utf8"));
-  } catch {
-    return false;
-  }
-  const ownerRuns = journal.pid !== process.pid && pidAlive(journal.pid) && Date.now() - journal.at < OWNER_MAX_AGE_MS;
-  if (ownerRuns || isRebasing(root)) return false;
-  const current = stagedLines(root);
-  if (current === null) return false;
-  const present = new Set(current.map(pathOf));
-  const lines = journal.lines.filter((line) => !present.has(pathOf(line)));
-  const intent = journal.intent.filter((f) => !present.has(f));
-  if (lines.length > 0) {
-    const input = lines.map((line) => `${line}\0`).join("");
-    if (!gitRaw(root, ["update-index", "-z", "--index-info"], { input }).ok) return false;
-  }
-  for (const f of intent) {
-    gitRaw(root, ["--literal-pathspecs", "add", "-f", "-N", "--", Buffer.from(f, "latin1").toString("utf8")]);
-  }
-  rmSync2(file, { force: true });
-  return true;
-}
-
-// src/leftout.ts
 var SECRET_NAMES = /* @__PURE__ */ new Set([
   ".env",
   "id_rsa",
@@ -730,8 +746,9 @@ function isOwnState(file) {
 }
 var decode = (raw) => Buffer.from(raw, "latin1").toString("utf8");
 var encode = (text) => Buffer.from(text.normalize("NFC"), "utf8").toString("latin1");
-function readStatus(root, untracked = "all") {
-  const r = gitRaw(root, ["status", "--porcelain", "-z", `--untracked-files=${untracked}`, "--find-renames"]);
+function readStatus(root, untracked = "all", ignored = "no") {
+  const which = [`--untracked-files=${untracked}`, `--ignored=${ignored}`];
+  const r = gitRaw(root, ["status", "--porcelain", "-z", "--find-renames", ...which]);
   if (!r.ok) return null;
   const tokens = r.out.split("\0");
   const entries = [];
@@ -748,10 +765,11 @@ function readStatus(root, untracked = "all") {
       file,
       isNew: code === "??" || !unmerged && (x === "A" || y === "A") && !isTheirs(file),
       renamed: renamed && !isTheirs(file),
+      ignored: code === "!!",
       unmerged,
       intentOnly: code === " A",
       deleted: y === "D",
-      unstaged: y !== " "
+      unstaged: y !== " " && code !== "!!"
     });
     if (renamed) i += 1;
   }
@@ -790,7 +808,8 @@ function parseRecord(file) {
     return {
       files: new Map(Object.entries(stored.files)),
       untold: new Map(Object.entries(stored.untold)),
-      folders: new Map(Object.entries(stored.folders ?? {}))
+      folders: new Map(Object.entries(stored.folders ?? {})),
+      ignored: new Set(stored.ignored)
     };
   } catch {
     return null;
@@ -804,7 +823,8 @@ function save(root, sessionId, record) {
     v: 1,
     files: Object.fromEntries(record.files),
     untold: Object.fromEntries(record.untold),
-    folders: Object.fromEntries(record.folders)
+    folders: Object.fromEntries(record.folders),
+    ignored: [...record.ignored]
   };
   try {
     mkdirSync2(path5.dirname(file), { recursive: true });
@@ -870,15 +890,33 @@ function movedBefore(root, entries) {
   const hash = hashes.out.split("\n");
   return new Set(fresh.filter((_, i) => blobs.has(hash[i])));
 }
-function snapshot(root, sessionId, entries, reason, except = /* @__PURE__ */ new Set()) {
+function ignoredAtStart(record, file) {
+  if (record.ignored.size === 0) return null;
+  if (record.ignored.has(file)) return file;
+  for (let i = file.indexOf("/"); i >= 0; i = file.indexOf("/", i + 1)) {
+    const folder = file.slice(0, i + 1);
+    if (record.ignored.has(folder)) return folder;
+  }
+  return null;
+}
+var wasHere = (record, file) => record !== null && (record.files.has(file) || ignoredAtStart(record, file) !== null);
+function snapshot(root, sessionId, reason, except = /* @__PURE__ */ new Set()) {
+  const entries = readStatus(root, "all", "matching");
+  if (entries === null) {
+    rmSync3(recordPath(root, sessionId), { force: true });
+    loaded = null;
+    return null;
+  }
   const known = load(root, sessionId);
   const record = {
     files: new Map(known?.files),
     untold: new Map(known?.untold),
-    folders: /* @__PURE__ */ new Map()
+    folders: /* @__PURE__ */ new Map(),
+    ignored: new Set(known?.ignored)
   };
   const moved = movedBefore(root, entries);
-  for (const { file, isNew, renamed } of entries) {
+  for (const { file, isNew, renamed, ignored } of entries) {
+    if (ignored && !isOwnState(file)) record.ignored.add(file);
     const secret = looksSecret(file);
     if (!(isNew || renamed && secret) || isOwnState(file) || except.has(file) || moved.has(file)) continue;
     if (!record.files.has(file)) record.untold.set(file, secret ? "secret" : reason);
@@ -892,13 +930,7 @@ function recordUntracked(root, sessionId, source) {
   restoreIndex(root);
   if (source === "compact" && load(root, sessionId) !== null) return;
   forgetLeftOut(root, RECORD_MAX_AGE_MS);
-  const entries = readStatus(root);
-  if (entries === null) {
-    rmSync3(recordPath(root, sessionId), { force: true });
-    loaded = null;
-    return;
-  }
-  snapshot(root, sessionId, entries, "before");
+  snapshot(root, sessionId, "before");
 }
 function takeNotice(root, sessionId, fromEarlier = false) {
   return [takeLeftOut(root, sessionId, fromEarlier), takeNotes(root, sessionId)].filter(Boolean).join("\n") || null;
@@ -974,7 +1006,8 @@ function blockedByConflicts(root, sessionId, entries) {
   return files.length > 0;
 }
 function findLeftOut(root, sessionId, entries) {
-  const record = load(root, sessionId) ?? snapshot(root, sessionId, entries, "unsure");
+  const record = load(root, sessionId) ?? snapshot(root, sessionId, "unsure");
+  if (record === null) return null;
   const out = /* @__PURE__ */ new Set();
   const strangers = [];
   let changed = false;
@@ -986,9 +1019,14 @@ function findLeftOut(root, sessionId, entries) {
   };
   for (const { file, isNew, renamed } of entries) {
     if (!isNew && !renamed) continue;
+    const ignored = ignoredAtStart(record, file);
     if (isOwnState(file) || record.files.has(file)) out.add(file);
     else if (looksSecret(file)) add(file, "secret", identity(root, file));
-    else strangers.push(file);
+    else if (ignored === file && !file.endsWith("/")) add(file, "ignored", identity(root, file));
+    else if (ignored !== null) {
+      out.add(file);
+      if (!record.files.has(ignored)) add(ignored, "ignored", "");
+    } else strangers.push(file);
   }
   if (strangers.length > 0 && record.files.size > 0) {
     const byInode = /* @__PURE__ */ new Map();
@@ -1009,12 +1047,13 @@ function stageSweep(root, sessionId) {
   const entries = readStatus(root);
   if (entries === null) return null;
   if (entries.length === 0) {
-    if (!existsSync3(recordPath(root, sessionId))) snapshot(root, sessionId, entries, "unsure");
+    if (!existsSync3(recordPath(root, sessionId))) snapshot(root, sessionId, "unsure");
     setNote(root, sessionId, "stage", null);
     setNote(root, sessionId, "commit", null);
     return null;
   }
   const out = findLeftOut(root, sessionId, entries);
+  if (out === null) return null;
   if (blockedByConflicts(root, sessionId, entries)) return null;
   const rest = entries.filter((e) => !out.has(e.file));
   const files = rest.filter((e) => e.unstaged).map((e) => e.file);
@@ -1033,12 +1072,12 @@ function stageEdit(root, sessionId, relPaths) {
   const named2 = new Set(relPaths.map(encode));
   const isTheirs = otherSide(root);
   const added = [];
-  const leaveOut = (file) => !named2.has(file) && (looksSecret(file) || isOwnState(file) || (load(root, sessionId)?.files.has(file) ?? false)) && !isTheirs(file);
+  const leaveOut = (file) => !named2.has(file) && (looksSecret(file) || isOwnState(file) || wasHere(load(root, sessionId), file)) && !isTheirs(file);
   const noRecord = !existsSync3(recordPath(root, sessionId));
   const mayConflict = isMidway(root) || relPaths.some((p) => hasMarkers(path5.join(root, p)));
   if (noRecord || mayConflict) {
-    const entries = readStatus(root);
-    if (entries !== null && noRecord) snapshot(root, sessionId, entries, "unsure", named2);
+    if (noRecord) snapshot(root, sessionId, "unsure", named2);
+    const entries = mayConflict ? readStatus(root) : null;
     if (entries !== null && blockedByConflicts(root, sessionId, entries)) return { added, leaveOut };
   }
   for (const relPath of relPaths) {
@@ -1088,18 +1127,22 @@ function commitWithout(root, message, held) {
   }
 }
 function startPull(root, sessionId, upstream) {
+  abortOwnRebase(root);
   restoreIndex(root);
   const live = upstream.replace(/^origin\//, "");
   const skip = (text) => setNote(root, sessionId, "pull", text);
-  const midway = isMidway(root);
+  if (isMidway(root)) {
+    skip(pullSkipped(live, "midway"));
+    return { treeClean: false, blocked: true, finish: () => void 0 };
+  }
   const entries = readStatus(root, "no");
   const record = load(root, sessionId);
-  const isHeld = (e) => (e.isNew || e.renamed) && (record?.files.has(e.file) || looksSecret(e.file) || isOwnState(e.file));
+  const isHeld = (e) => (e.isNew || e.renamed) && (wasHere(record, e.file) || looksSecret(e.file) || isOwnState(e.file));
   const held = entries?.filter(isHeld) ?? [];
   const dirty = entries?.filter((e) => !isHeld(e)).map((e) => decode(e.file)) ?? [];
   const treeClean = entries !== null && dirty.length === 0;
   let setAsideNow = false;
-  if (held.length > 0 && treeClean && !midway) {
+  if (held.length > 0 && treeClean) {
     const clash = clashes(
       root,
       upstream,
@@ -1117,7 +1160,6 @@ function startPull(root, sessionId, upstream) {
     finish(failure) {
       if (setAsideNow) restoreIndex(root);
       if (failure === null) return skip(null);
-      if (midway) return skip(pullSkipped(live, "midway"));
       if (dirty.length > 0) return skip(pullSkipped(live, { dirty }));
       const fresh = (readStatus(root) ?? []).filter((e) => e.isNew).map((e) => e.file);
       const clash = clashes(root, upstream, fresh);
@@ -1125,17 +1167,22 @@ function startPull(root, sessionId, upstream) {
     }
   };
 }
+function samePathKey(file) {
+  if (process.platform !== "darwin" && process.platform !== "win32") return file;
+  return decode(file).toUpperCase().toLowerCase().normalize("NFC");
+}
 function clashes(root, upstream, files) {
   if (files.length === 0) return [];
-  const taken = filesIn(root, upstream);
+  const taken = new Set([...filesIn(root, upstream)].map(samePathKey));
   const ours = gitRaw(root, ["log", "--name-only", "--pretty=format:", "-z", `${upstream}..HEAD`]);
-  for (const name of ours.ok ? ours.out.split(/[\0\n]/) : []) taken.add(name);
+  for (const name of ours.ok ? ours.out.split(/[\0\n]/) : []) taken.add(samePathKey(name));
   const folders = /* @__PURE__ */ new Set();
   for (const name of taken) {
     for (let i = name.indexOf("/"); i > 0; i = name.indexOf("/", i + 1)) folders.add(name.slice(0, i));
   }
   const above = (file) => file.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"));
-  return files.filter((f) => folders.has(f) || above(f).some((p) => taken.has(p))).map(decode);
+  const isTaken = (key) => folders.has(key) || above(key).some((p) => taken.has(p));
+  return files.filter((f) => isTaken(samePathKey(f))).map(decode);
 }
 function forgetLeftOut(root, maxAgeMs = 0) {
   const dir = switchboardDir(root);
@@ -2338,6 +2385,7 @@ async function modePreToolUse(input, agent = "claude-code", edit) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
+  abortOwnRebase(root);
   const targets = editTargets(root, input, edit, leasedIn);
   const asked = edit ?? respelled(root, input, targets);
   if (asked) return gateTargets({ root, input, agent, edit: asked, targets });
@@ -2441,6 +2489,7 @@ async function modeUserPromptSubmit(input) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   if (config === null) process.exit(0);
+  abortOwnRebase(root);
   const answer = platformAnswer(
     await hubCallRaw({
       root,
@@ -2533,6 +2582,7 @@ async function modeSessionStart(input, agent = "claude-code") {
   const config = readConfig(root);
   const sessionId = input.session_id;
   if (config === null || !sessionId) process.exit(0);
+  abortOwnRebase(root);
   const local = ensureLocal(root, sessionId);
   local.agentKind = agent;
   const workBranch = ensureWorkBranch(root, config, sessionId);
@@ -2775,9 +2825,13 @@ async function modeStop(input, agent = "claude-code") {
         git(root, "reset", "--keep", `origin/${config.liveBranch}`)
       ) : (
         // No gc: it could drop the staged content of a file that is out of the index.
-        git(root, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "rebase", `origin/${config.liveBranch}`)
+        git(
+          root,
+          ...["-c", "gc.auto=0", "-c", "maintenance.auto=false"],
+          ...["rebase", ...ownRebase(), `origin/${config.liveBranch}`]
+        )
       );
-      if (!result.ok && !resetSafe && !pull.blocked) git(root, "rebase", "--abort");
+      if (!result.ok) abortOwnRebase(root);
       if (!pull.blocked) pull.finish(result.ok ? null : result.out);
       if (!result.ok) {
         await hubCall({

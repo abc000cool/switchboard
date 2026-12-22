@@ -39,9 +39,10 @@ export function commitBlockedByLeases(violations: { path: string; holderName: st
 
 /**
  * Why a file is left out: it was in no commit when the session started; the same, as
- * far as a session with no record can tell; its name; or it is a left-out file moved.
+ * far as a session with no record can tell; git ignored it at that point, or its whole
+ * folder; its name; or it is a left-out file moved.
  */
-export type LeftOutReason = 'before' | 'unsure' | 'secret' | 'moved'
+export type LeftOutReason = 'before' | 'unsure' | 'ignored' | 'secret' | 'moved'
 
 const LEFT_OUT_NAMED = 5
 
@@ -89,7 +90,7 @@ export function pullSkipped(
 ): string {
   const reason =
     why === 'midway'
-      ? 'a merge, rebase or cherry-pick is unfinished here.'
+      ? 'a merge, rebase, cherry-pick or revert is unfinished here.'
       : why === 'conflict'
         ? `commits in this clone conflict with ${live}.`
         : 'dirty' in why
@@ -117,6 +118,7 @@ export function leftOutOfCommits(files: { file: string; reason: LeftOutReason }[
         `${one ? 'It was' : 'They were'} in no commit when Switchboard began to keep track in this session, ` +
         `so ${one ? 'it' : 'they'} may be older than the session. ${byName}`,
     ),
+    part('ignored', (one) => `Git ignored ${one ? 'it' : 'them'} when this session started. ${byName}`),
     part(
       'moved',
       (one) => (one ? 'It is the new name of a file' : 'They are the new names of files') + ' left out earlier.',

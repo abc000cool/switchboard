@@ -47,8 +47,9 @@ function isRebasing(root: string): boolean {
 
 /** A merge, rebase, cherry-pick or revert that somebody still has to finish. */
 export function isMidway(root: string): boolean {
-  const heads = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']
-  return isRebasing(root) || heads.some((name) => existsSync(path.join(gitDir(root), name)))
+  // `sequencer` is what is left between two commits of a longer cherry-pick or revert.
+  const traces = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer']
+  return isRebasing(root) || traces.some((name) => existsSync(path.join(gitDir(root), name)))
 }
 
 function stagedLines(root: string): string[] | null {
@@ -111,4 +112,35 @@ export function restoreIndex(root: string): boolean {
   }
   rmSync(file, { force: true })
   return true
+}
+
+/* ------------------------------- our own rebase ----------------------------- */
+
+/**
+ * Options that mark a rebase as this process's own. Git keeps the options of a rebase in
+ * its state folder for as long as it lasts, so the mark cannot outlive it or be taken for
+ * one that somebody starts later. The digits are this pid and the time in seconds, far
+ * behind the point of a rename threshold of 50%, which is git's default.
+ */
+export function ownRebase(pid = process.pid): string[] {
+  const seconds = Math.floor(Date.now() / 1000)
+  return ['-X', `rename-threshold=50.000000${String(pid).padStart(10, '0')}${String(seconds).padStart(10, '0')}%`]
+}
+
+/**
+ * Undoes a rebase that a hook started and did not finish, this one or one that was
+ * killed. Anybody else's is theirs to finish. Costs one failed read when there is none.
+ */
+export function abortOwnRebase(root: string): void {
+  let options: string
+  try {
+    options = readFileSync(path.join(gitDir(root), 'rebase-merge', 'strategy_opts'), 'utf8')
+  } catch {
+    return
+  }
+  const mark = /rename-threshold=50\.000000(\d{10})(\d{10})%/.exec(options)
+  if (mark === null) return
+  const pid = Number(mark[1])
+  const ownerRuns = pid !== process.pid && pidAlive(pid) && Date.now() - Number(mark[2]) * 1000 < OWNER_MAX_AGE_MS
+  if (!ownerRuns) gitRaw(root, ['rebase', '--abort'])
 }
