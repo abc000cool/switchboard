@@ -31,8 +31,10 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import { ensurePrivateDir, ensurePrivateFile, tightenFiles } from './private-files.ts'
 import type { HubState, WalEntry } from './types.ts'
-import { EMPTY_FAST_PATH_LATENCY } from './state.ts'
+import { EMPTY_FAST_PATH_LATENCY, normalizeTask } from './state.ts'
+import { dict } from './maps.ts'
 import { replayWal } from './wal.ts'
 
 /** Cold-start budget: one snapshot per this many revs keeps the tail this short. */
@@ -78,7 +80,11 @@ export async function openStorage(opts: {
     return null
   }
 
-  fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true })
+  ensurePrivateDir(path.dirname(opts.dbPath))
+  ensurePrivateFile(opts.dbPath)
+  // A previous run's leftovers keep the modes they were made with: SQLite reuses them.
+  const importedWalPath = `${opts.legacyWalPath}.imported`
+  tightenFiles(`${opts.dbPath}-wal`, `${opts.dbPath}-shm`, opts.legacyWalPath, importedWalPath)
   const db = new DatabaseSync(opts.dbPath)
   // WAL mode: appends are a single fsync-light write and readers never block the
   // fast path's writer. NORMAL is durable to application-crash and loses at most
@@ -130,7 +136,7 @@ export async function openStorage(opts: {
         db.exec('ROLLBACK')
         throw err
       }
-      fs.renameSync(opts.legacyWalPath, `${opts.legacyWalPath}.imported`)
+      fs.renameSync(opts.legacyWalPath, importedWalPath)
     }
   }
 
@@ -193,7 +199,7 @@ export async function openStorage(opts: {
  * like one — a snapshot is an accelerator, and a malformed one falls back to a
  * full replay rather than deciding anything.
  *
- * Three normalizations, each restoring an invariant a full replay provides:
+ * Four normalizations, each restoring an invariant a full replay provides:
  *  - `repo` is configuration, not history. Mutators never touch it, so replay
  *    always leaves the CURRENT config's value; the snapshot's copy is whatever
  *    the config said when it was written.
@@ -202,6 +208,8 @@ export async function openStorage(opts: {
  *  - `session.sync.pullRequested` is a one-shot advisory consumed by the next
  *    hook response; a copy that survived a restart would deliver a pull advisory
  *    nobody issued.
+ *  - every keyed collection is rebuilt without a prototype (maps.ts), and every task
+ *    with string lists: JSON.parse returns ordinary objects holding whatever was written.
  * The other volatile-written fields (`lastSeen`, the divergence counters) are
  * deliberately KEPT: they are facts about clones' git state that a restart does
  * not change, `clampLivenessToBoot` already fences `lastSeen`, and the next hook
@@ -219,7 +227,20 @@ export function restoreSnapshotState(raw: unknown, repo: HubState['repo']): HubS
   // as an old-WAL replay into a fresh emptyState() would give them.
   state.dropped ??= { notices: 0, prompts: 0 }
   state.conductor ??= { configured: false, enabled: false }
-  state.dispatches ??= {}
+  state.sessions = dict(state.sessions)
+  state.leases = dict(state.leases)
+  state.tasks = dict(state.tasks)
+  state.contracts = dict(state.contracts)
+  state.profiles = dict(state.profiles)
+  state.pathHeat = dict(state.pathHeat)
+  state.dispatches = dict(state.dispatches)
+  state.machineTokens = dict(state.machineTokens)
+  state.caches = {
+    adjudication: dict(state.caches?.adjudication),
+    semantic: dict(state.caches?.semantic),
+    integration: dict(state.caches?.integration),
+  }
+  for (const task of Object.values(state.tasks)) normalizeTask(task)
   for (const session of Object.values(state.sessions)) {
     if (session.sync?.pullRequested !== undefined) delete session.sync.pullRequested
   }

@@ -25,7 +25,7 @@ import { fetchConductorLive,
   type SnapshotFrame,
 } from './model.ts'
 import { fmtReplayStamp, readConductor } from './replaymodel.ts'
-import { buildGraph, nextGraphChangeAt, sessionNodeId, type Graph } from './graph.ts'
+import { buildGraph, nextGraphChangeAt, type Graph } from './graph.ts'
 import { GraphSurface, type Insets, type Reveal } from './components/graph.tsx'
 import { TopBar, type PanelKey } from './components/topbar.tsx'
 import { Legend } from './components/legend.tsx'

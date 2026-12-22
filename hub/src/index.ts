@@ -3,10 +3,9 @@
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gateCommands, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
+import { gateCommands, lanAddresses, loadConfig, loadEnvFile, loadOrCreateSecret, selfInvocation, shellArg } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import type { EventSink } from './wal.ts'
@@ -22,6 +21,8 @@ import { expireLeases, pruneLeases } from './leases.ts'
 import { clampLivenessToBoot, livenessSweep, pruneSessions, requestResync, windDownSession } from './sessions.ts'
 import { leaseExpired, resyncRequestedFromBoard, syncEventLine } from './messages.ts'
 import { queueNotice } from './notices.ts'
+import { factLine } from './sanitize.ts'
+import { createGuard } from './timers.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
 import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
 import { queuePrompt, requestResumeCancel, sweepResumeCancels } from './prompts.ts'
@@ -52,17 +53,6 @@ import { demoCommand } from './demo.ts'
 import { createCloneGate } from './http/clone-gate.ts'
 import { createCloneRegistry, createEnrolLimiter, handleEnrol, JOIN_KEY_FILE } from './clones.ts'
 import { upgradeLegacyClone } from './upgrade.ts'
-
-/** Non-internal IPv4 addresses, so the banner can print a URL another machine can use. */
-function lanAddresses(): string[] {
-  const out: string[] = []
-  for (const entries of Object.values(os.networkInterfaces())) {
-    for (const e of entries ?? []) {
-      if (e.family === 'IPv4' && !e.internal) out.push(e.address)
-    }
-  }
-  return out
-}
 
 async function start(): Promise<void> {
   // Before anything reads process.env: model keys live in a gitignored .env so a
@@ -321,7 +311,7 @@ async function start(): Promise<void> {
         `Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`,
       )
     }
-    return lines.slice(0, 12).join('\n')
+    return lines.slice(0, 12).map(factLine).join('\n')
   }
 
   const hooks = createHookHandlers({
@@ -594,54 +584,63 @@ async function start(): Promise<void> {
     store.mutate('hubHealth.fastPath', { stats }, at)
   }
 
+  const guard = createGuard()
   const timers = [
+    // Each step under its own guard: a session record one step chokes on must not stop
+    // the others from expiring leases or landing work.
     setInterval(() => {
       const at = now()
-      publishFastPathStats(at)
+      guard('fast-path stats', () => publishFastPathStats(at))
       // expireLeases drains each expired lease's deferredEdits into sequencing
       // notices itself (the defer promise survives a TTL lapse); this loop adds
       // the dashboard bookkeeping line.
-      for (const lease of expireLeases(store, at, newId)) {
-        const holder = store.state.sessions[lease.sessionId] ?? null
-        const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
-        queueNotice(
-          store,
-          {
-            id: newId(),
-            toSessionId: 'dashboard',
-            kind: 'info',
-            severity: 'info',
-            message: leaseExpired({ lease, holder, task }),
-            relatedSessionId: lease.sessionId,
-            relatedPaths: lease.paths,
+      guard('lease expiry', () => {
+        for (const lease of expireLeases(store, at, newId)) {
+          const holder = store.state.sessions[lease.sessionId] ?? null
+          const task = lease.taskId ? (store.state.tasks[lease.taskId] ?? null) : null
+          queueNotice(
+            store,
+            {
+              id: newId(),
+              toSessionId: 'dashboard',
+              kind: 'info',
+              severity: 'info',
+              message: leaseExpired({ lease, holder, task }),
+              relatedSessionId: lease.sessionId,
+              relatedPaths: lease.paths,
+              at,
+              delivered: false,
+            },
             at,
-            delivered: false,
-          },
-          at,
-        )
-      }
-      livenessSweep(store, at, newId)
+          )
+        }
+      })
+      guard('liveness sweep', () => livenessSweep(store, at, newId))
       // A session's work is not landed by its leases being freed. Without this call the
       // 'gone' transition above is wired to nothing, and a session that ends mid-edit
       // takes every commit it made with it (sync/reap.ts).
-      reaper.sweep(at)
+      guard('reap sweep', () => reaper.sweep(at))
       // A cancel whose clone stopped polling is resolved rather than left as an
       // intention: the daemon that owed the answer is gone, and §8's `cancelling` is not
       // a state a prompt may rest in (prompts.ts states what is and is not observed).
-      sweepResumeCancels(store, { at, resident: (cloneId) => hooks.resumers.resident(cloneId, at) })
+      guard('resume-cancel sweep', () =>
+        sweepResumeCancels(store, { at, resident: (cloneId) => hooks.resumers.resident(cloneId, at) }),
+      )
       // Nothing else in the model shrinks: without this, every departed session and
       // every ended lease rides the board payload, the SSE frames and the WAL replay
       // forever. Tasks are kept on purpose — they are the board's memory.
       // A pruned session takes its transcript ring with it: the ring is keyed by a
       // session the hub no longer knows, so nothing else would ever free it.
-      for (const sessionId of pruneSessions(store, at, (id) => reaper.isReaping(id))) {
-        transcripts.drop(sessionId)
-        transcriptBudget.release(sessionId)
-      }
-      pruneLeases(store, at)
+      guard('prune', () => {
+        for (const sessionId of pruneSessions(store, at, (id) => reaper.isReaping(id))) {
+          transcripts.drop(sessionId)
+          transcriptBudget.release(sessionId)
+        }
+        pruneLeases(store, at)
+      })
     }, 5_000),
-    setInterval(() => settleSweep(store, now(), newId), 1_000),
-    setInterval(() => void updateDivergence(store, repo, now()), 30_000),
+    setInterval(() => guard('settle sweep', () => settleSweep(store, now(), newId)), 1_000),
+    setInterval(() => guard('divergence', () => updateDivergence(store, repo, now())), 30_000),
   ]
   for (const t of timers) t.unref()
 
@@ -714,7 +713,8 @@ async function start(): Promise<void> {
     // adjudication silently fell back while the operator believed a model was on. The
     // verification never blocks startup, and an unreachable API is reported as
     // unverified rather than as a refusal.
-    void verifyProvider().then((v) => {
+    guard('model check', async () => {
+      const v = await verifyProvider()
       modelKeyOk = v === null ? null : v.ok
       if (v !== null && !v.ok) {
         console.log(`[hub] model: ${v.detail} — adjudication, semantic conflicts and packets are running their deterministic fallbacks`)
@@ -861,12 +861,19 @@ if (cmd === 'start') {
       process.exit(1)
     })
 } else {
+  // Asked for, the usage is the answer: stdout, exit 0. Printed because the command was
+  // not one, it is an error: stderr, exit 1.
+  const asked = cmd === undefined || ['help', '--help', '-h'].includes(cmd)
   const self = selfInvocation()
-  console.log(`Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`)
-  console.log(`       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`)
-  console.log(`       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`)
-  console.log(`       ${self} demo [--clones 2] [--dir <dir>] [--port 7420] [--stop]`)
-  console.log(`       ${self} up [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--stop]   (run at your repo root)`)
-  console.log(`       ${self} report [--repo <url> | --data-dir <dir>] [--since 24h|7d|<ISO>] [--json]`)
-  process.exit(cmd ? 1 : 0)
+  const usage = [
+    `Usage: ${self} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--data-dir <dir>] [--no-legacy-upgrade]`,
+    `       ${self} operator add <name>|list|revoke <name> [--repo <url> | --data-dir <dir>]`,
+    `       ${self} join-key [--rotate] [--repo <url> | --data-dir <dir>]`,
+    `       ${self} demo [--clones 2] [--dir <dir>] [--port 7420] [--leases advisory|strict] [--stop]`,
+    `       ${self} up [--port 7420] [--public-url <url>] [--build "<cmd>"] [--test "<cmd>"] [--leases advisory|strict] [--stop]   (run at your repo root)`,
+    `       ${self} report [--repo <url> | --data-dir <dir>] [--since 24h|7d|<ISO>] [--json]`,
+  ].join('\n')
+  if (asked) console.log(usage)
+  else console.error(`[hub] Unknown command: ${cmd}\n${usage}`)
+  process.exit(asked ? 0 : 1)
 }

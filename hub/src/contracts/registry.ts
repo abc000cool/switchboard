@@ -4,6 +4,7 @@
 
 import type { Contract, HubState } from '../types.ts'
 import type { Store } from '../state.ts'
+import { dict } from '../maps.ts'
 import { parseContractsWithShapes } from './parser.ts'
 
 // Shape book: the digest of every contract's own declaration at the most recent parse,
@@ -142,7 +143,7 @@ export function refreshContracts(store: Store, repoDir: string, tree: string[], 
   book.baselined = true
 
   const prev = store.state.contracts
-  const next: Record<string, Contract> = {}
+  const next = dict<Contract>()
   for (const c of parsed) {
     const existing = prev[c.id]
     next[c.id] = existing

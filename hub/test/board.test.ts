@@ -1165,7 +1165,7 @@ test('layoutFor sizes the force field to the target rectangle and to the populat
   assert.ok(wide.physics.boundY > small.physics.boundY, 'a taller viewport must heighten the box')
   assert.ok(wide.spacing > small.spacing, 'more room per node means more spacing')
 
-  // The whole point of defect 1: the field has to know how many nodes share it.
+  // The whole point: the field has to know how many nodes share it.
   const crowded = layoutFor({ count: 56, width: 1280, height: 600 })
   assert.ok(crowded.spacing < small.spacing, 'four times the nodes must not keep the same spacing')
   assert.ok(crowded.physics.repulsion < small.physics.repulsion)
@@ -1523,7 +1523,7 @@ test('a graph squeezed into a panel-narrowed column spends its pixels on names, 
   )
 })
 
-// ---- the wave-2 read-models the rail and the cards state (board/src/readouts.ts) ----
+// ---- the read-models the rail and the cards state (board/src/readouts.ts) ----
 
 test('the fast-path readout states the measured p95, and says so plainly when nothing is measured', () => {
   const empty = fastPathReadout({ count: 0, total: 0, p50: 0, p95: 0, max: 0 })

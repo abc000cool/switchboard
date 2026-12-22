@@ -66,6 +66,7 @@ import type { LeaseMode } from '../../src/types.ts'
 // the resolved provider to what a key-free environment yields — 'none'. Every slow-path
 // handler must run on its deterministic fallback.
 delete process.env.ANTHROPIC_API_KEY
+delete process.env.SWITCHBOARD_OPENAI_API_KEY
 delete process.env.HQ_API_KEY
 delete process.env.NVIDIA_API_KEY
 setProvider(resolveProvider(process.env))

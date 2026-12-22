@@ -182,6 +182,29 @@ test('provider resolution follows the locked order with the specced defaults', (
   assert.equal(resolveProvider({ ANTHROPIC_API_KEY: 'a', HQ_API_KEY: 'h' }).kind, 'anthropic')
 })
 
+test('the documented OpenAI-compatible names work, outrank the older ones, and mix with them', () => {
+  const settings = (env: Record<string, string>) => {
+    const p = resolveProvider(env)
+    assert.ok(p.kind === 'openai_compat')
+    return [p.client.apiKey, p.client.baseURL, p.model]
+  }
+  const documented = {
+    SWITCHBOARD_OPENAI_API_KEY: 'new',
+    SWITCHBOARD_OPENAI_BASE_URL: 'https://models.example/v1',
+    SWITCHBOARD_OPENAI_MODEL: 'some-model',
+  }
+  const older = { HQ_API_KEY: 'old', HQ_BASE_URL: 'https://old.example/v1', HQ_MODEL: 'old-model', NVIDIA_API_KEY: 'nv' }
+  assert.deepEqual(settings(documented), ['new', 'https://models.example/v1', 'some-model'])
+  assert.deepEqual(settings(older), ['old', 'https://old.example/v1', 'old-model'])
+  assert.deepEqual(settings({ ...older, ...documented }), ['new', 'https://models.example/v1', 'some-model'])
+  assert.deepEqual(settings({ NVIDIA_API_KEY: 'nv', SWITCHBOARD_OPENAI_API_KEY: '' }), [
+    'nv',
+    'https://integrate.api.nvidia.com/v1',
+    'meta/llama-3.3-70b-instruct',
+  ])
+  assert.equal(resolveProvider({ ...documented, ANTHROPIC_API_KEY: 'a' }).kind, 'anthropic')
+})
+
 test('ask/askJson degrade to null with provider none and record no_model', async () => {
   setProvider(resolveProvider({}))
   try {

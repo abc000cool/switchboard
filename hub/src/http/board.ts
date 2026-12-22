@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { HubState, Session } from '../types.ts'
 import type { Store } from '../state.ts'
+import { dict } from '../maps.ts'
 import { capabilityKeyMatches } from './capability.ts'
 
 /** First existing candidate wins; none existing falls back to the first (503s per file). */
@@ -92,7 +93,7 @@ export function sanitizeSession(session: Session): BoardSession {
 // BoardSession).
 export function sanitizeForBoard(state: HubState): BoardSnapshot {
   const { machineTokens: _machineTokens, caches: _caches, repo, sessions, ...visible } = state
-  const boardSessions: Record<string, BoardSession> = {}
+  const boardSessions = dict<BoardSession>()
   for (const [id, session] of Object.entries(sessions)) boardSessions[id] = sanitizeSession(session)
   return { ...visible, repo: sanitizeRepo(repo), sessions: boardSessions }
 }
@@ -161,6 +162,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
     })
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
+    req.on('close', () => reject(new Error('the request ended before its body did')))
   })
 }
 
@@ -232,7 +234,7 @@ export function createBoardRoutes(deps: BoardDeps): {
     })
     let lastSentAt = 0
     const send = (): void => {
-      if (res.writableEnded) return
+      if (res.writableEnded || res.destroyed) return
       lastSentAt = Date.now()
       const frame: SnapshotFrame = { at: Date.now(), snapshot: sanitizeForBoard(deps.store.state) }
       res.write(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`)
@@ -262,7 +264,7 @@ export function createBoardRoutes(deps: BoardDeps): {
       }, wait)
     })
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(`: hb\n\n`)
+      if (!res.writableEnded && !res.destroyed) res.write(`: hb\n\n`)
     }, HEARTBEAT_MS)
 
     let cleaned = false
@@ -280,7 +282,9 @@ export function createBoardRoutes(deps: BoardDeps): {
   const handleAction = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     let body: BoardActionBody
     try {
-      body = JSON.parse(await readBody(req, MAX_ACTION_BODY)) as BoardActionBody
+      const parsed: unknown = JSON.parse(await readBody(req, MAX_ACTION_BODY))
+      if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object')
+      body = parsed as BoardActionBody
     } catch {
       sendJson(res, 400, { ok: false, error: 'The request body is not parsable JSON.' })
       return
@@ -351,7 +355,8 @@ export function createBoardRoutes(deps: BoardDeps): {
 
   return {
     handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
-      const staticEntry = STATIC_FILES[url.pathname]
+      // Own keys only: `GET x:constructor` parses to the pathname `constructor`.
+      const staticEntry = Object.hasOwn(STATIC_FILES, url.pathname) ? STATIC_FILES[url.pathname] : undefined
       if (staticEntry) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           sendPlain(res, 405, 'This path serves the board bundle over GET.')
@@ -383,7 +388,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
-        void handleAction(req, res, url)
+        handleAction(req, res, url).catch(() => res.destroy())
         return true
       }
 

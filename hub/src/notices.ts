@@ -5,6 +5,7 @@
 import type { HubState, Notice, NoticeKind } from './types.ts'
 import type { Store } from './state.ts'
 import { overflowPointer } from './messages.ts'
+import { factLine } from './sanitize.ts'
 
 export const PUSH_BUDGET = 4000
 /** Reserved tail so the overflow pointer line always fits (§17 rule 4). */
@@ -59,8 +60,13 @@ const NEWEST_WINS = new Set<NoticeKind>([
  * the same contract warning never ships twice; newest wins. For content-carrying
  * kinds (everything outside NEWEST_WINS) the key also includes the message text,
  * so distinct free-form messages are never destroyed by a later one.
+ *
+ * Every notice enters state through here, and most quote a peer, so this is where a
+ * message becomes one line (sanitize.ts factLine). The drain and hub_get_notices apply it
+ * again: a notice queued by an older hub is still in the log it left.
  */
-export function queueNotice(store: Store, notice: Notice, now: number): void {
+export function queueNotice(store: Store, draft: Notice, now: number): void {
+  const notice = { ...draft, message: factLine(draft.message) }
   const contentKeyed = !NEWEST_WINS.has(notice.kind)
   const dup = store.state.notices.find(
     (n) =>
@@ -137,12 +143,13 @@ export function drainForSession(
   let spent = 0
   let skipped = 0
   for (const notice of pending) {
-    const cost = notice.message.length + 1
+    const message = factLine(notice.message)
+    const cost = message.length + 1
     if (spent + cost > PUSH_BUDGET - POINTER_RESERVE) {
       skipped += 1
       continue
     }
-    lines.push(notice.message)
+    lines.push(message)
     deliveredIds.push(notice.id)
     spent += cost
   }

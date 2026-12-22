@@ -17,6 +17,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { secretMatches } from './http/capability.ts'
 import { repoKeyFrom } from './config.ts'
+import { ensurePrivateDir } from './private-files.ts'
 
 export const OPERATORS_FILE = 'operators.json'
 /** Operator names appear verbatim in notices and the activity feed, so they are bounded
@@ -67,7 +68,7 @@ export function readOperators(dataDir: string): OperatorRecord[] {
 }
 
 function writeOperators(dataDir: string, records: OperatorRecord[]): void {
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   const file = operatorsPath(dataDir)
   fs.writeFileSync(file, JSON.stringify(records, null, 2) + '\n', { mode: 0o600 })
   // writeFileSync applies mode only on creation; an existing file keeps its bits.

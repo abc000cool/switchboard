@@ -1,7 +1,6 @@
-// Never-throw model access (v1 idiom, from the retired web/lib/hq/model.ts — git history
-// only): every failure — missing key,
-// timeout, transport error, empty or malformed response — returns null and records why in
-// `lastFailure`, so callers can skip pointless retries and fall back deterministically.
+// Never-throw model access: every failure (missing key, timeout, transport error, empty or
+// malformed response) returns null and records why in `lastFailure`, so callers can skip
+// pointless retries and fall back deterministically.
 // Degradation is the design: the hub must run correctly with no API key at all.
 
 import { resolveProvider, type Provider } from './provider.ts'

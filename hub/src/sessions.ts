@@ -10,8 +10,9 @@ import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
-import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
+import { branchHeldElsewhere, leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
 import { cleanLabel, cleanText } from './sanitize.ts'
+import { isBranchName, isSha } from './sync/refs.ts'
 
 /**
  * Caps on the identity strings a registration supplies. They are rendered on the graph,
@@ -110,6 +111,8 @@ export type Registration = {
   authenticated: boolean
   /** The request created the session rather than resuming a registered one. */
   created: boolean
+  /** Set when the branch it named was refused: the statement of why, for its agent. */
+  branchRefused?: string
 }
 
 /**
@@ -167,6 +170,27 @@ export function hasPromptChannel(session: Session): boolean {
   return session.promptChannel ?? session.agentKind === 'claude-code'
 }
 
+/** What the CLI sends when it could not read a branch name; nobody's branch. */
+const NO_BRANCH = new Set(['', 'unknown', 'HEAD'])
+
+/**
+ * The live session of ANOTHER clone that is already working on `branch`, or null. The
+ * branch in a registration is the caller's word, and a release squash-merges whatever is
+ * on it, so accepting a peer's branch would hand over the landing of that peer's
+ * unfinished work.
+ *
+ * A clone that already has a session on the branch keeps it: a successor in the same
+ * checkout is the ordinary case (every one-shot run), and a clone must not lose its own
+ * branch because somebody else registered on it while its sessions were between runs. The
+ * base and live branches carry nobody's unlanded work, so they are not held by anyone.
+ */
+function branchHolder(state: HubState, branch: string, cloneId: string): Session | null {
+  if (NO_BRANCH.has(branch) || branch === state.repo.baseBranch || branch === state.repo.liveBranch) return null
+  const onBranch = Object.values(state.sessions).filter((s) => s.sync.workBranch === branch)
+  if (onBranch.some((s) => s.cloneId === cloneId)) return null
+  return onBranch.find((s) => s.status !== 'gone') ?? null
+}
+
 export function registerSession(
   store: Store,
   body: SessionStartBody,
@@ -212,6 +236,10 @@ export function registerSession(
   // two names differing only by a zero-width character used to be two humans.
   const humanName = label(body.humanName, SESSION_LABEL_CAP)
   const agentKind = normalizeAgentKind(body.agentKind)
+  // Both reach git as arguments later (sync/git.ts), so neither is stored unless it is one.
+  const named = label(body.workBranch, BRANCH_CAP)
+  const branch = isBranchName(named) ? named : ''
+  const holder = branchHolder(store.state, branch, cloneId)
   const session: Session = {
     id: body.sessionId,
     humanId: humanName.toLowerCase(),
@@ -227,8 +255,8 @@ export function registerSession(
     currentTaskId: null,
     color: colorFor(humanName.toLowerCase()),
     sync: {
-      workBranch: label(body.workBranch, BRANCH_CAP),
-      baseSha: label(body.baseSha, SESSION_LABEL_CAP),
+      workBranch: holder ? '' : branch,
+      baseSha: isSha(body.baseSha) ? body.baseSha : '',
       behindLive: 0,
       lastPullAt: now,
       lastPullOk: true,
@@ -241,13 +269,27 @@ export function registerSession(
     {
       entry: {
         at: now,
-        text: `${session.humanName}'s session started on ${session.machine} (${session.sync.workBranch}).`,
+        text: `${session.humanName}'s session started on ${session.machine} (${session.sync.workBranch || 'no working branch'}).`,
         sessionId: session.id,
         severity: 'info',
       },
     },
     now,
   )
+  if (holder) {
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at: now,
+          text: `${session.humanName}'s session on ${session.machine} named ${branch}, the working branch of ${holder.humanName}'s live session; it is registered without a working branch.`,
+          sessionId: session.id,
+          severity: 'warn',
+        },
+      },
+      now,
+    )
+  }
   if (twin && (twin.status === 'active' || twin.status === 'idle')) {
     // One-session-per-clone assumption violated: visible on the board, never blocking.
     store.mutate(
@@ -266,7 +308,12 @@ export function registerSession(
     inheritCloneLeases(store, session, now)
     inheritCloneSyncPoint(store, session, now)
   }
-  return { session, authenticated: tokenFp !== null, created: true }
+  return {
+    session,
+    authenticated: tokenFp !== null,
+    created: true,
+    ...(holder ? { branchRefused: branchHeldElsewhere({ branch, holder }) } : {}),
+  }
 }
 
 /**

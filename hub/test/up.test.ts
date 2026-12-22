@@ -11,7 +11,16 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { repoKeyFrom } from '../src/config.ts'
-import { passthroughArgs, pidAlive, readUpState, resolveUpTarget, UP_STATE_FILE } from '../src/up.ts'
+import {
+  passthroughArgs,
+  pidAlive,
+  readUpState,
+  resolveUpTarget,
+  teammateUrls,
+  UP_STATE_FILE,
+  upReport,
+} from '../src/up.ts'
+import { demoLeases, demoSteps } from '../src/demo.ts'
 
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'sb-up-'))
 const git = (cwd: string, ...args: string[]): void => {
@@ -137,4 +146,65 @@ test('passthroughArgs drops a flag whose value is missing or is the next flag', 
 test('passthroughArgs narrows to the init subset when asked', () => {
   const argv = ['--build', 'make', '--test', 'make test', '--leases', 'strict', '--public-url', 'https://h.example']
   assert.deepEqual(passthroughArgs(argv, ['build', 'test']), ['--build', 'make', '--test', 'make test'])
+})
+
+// ------------------------------------------------------- what teammates are told
+
+const report = (over: Partial<Parameters<typeof upReport>[0]>): string =>
+  upReport({
+    selfName: 'npx switchboard-hub',
+    base: 'http://127.0.0.1:7420',
+    teammates: ['http://192.168.1.20:7420'],
+    remote: 'https://example.com/a.git',
+    boardKey: 'bk',
+    joinKey: 'jk',
+    logPath: '/x/hub.log',
+    ...over,
+  })
+
+test('teammateUrls never answers with a loopback address', () => {
+  assert.deepEqual(teammateUrls('http://127.0.0.1:7420', ['192.168.1.20', '10.0.0.5']), [
+    'http://192.168.1.20:7420',
+    'http://10.0.0.5:7420',
+  ])
+  assert.deepEqual(teammateUrls('http://localhost:7420', []), [])
+  assert.deepEqual(teammateUrls('https://hub.example.com/sb', ['192.168.1.20']), ['https://hub.example.com/sb'])
+})
+
+test('the up report gives teammates an address that is not their own machine', () => {
+  const lan = report({ teammates: ['http://192.168.1.20:7420', 'http://10.0.0.5:7420'] })
+  assert.match(lan, /switchboard join --hub http:\/\/192\.168\.1\.20:7420 --key jk/)
+  assert.doesNotMatch(lan, /join --hub http:\/\/127/)
+  assert.match(lan, /http:\/\/10\.0\.0\.5:7420/)
+
+  const alone = report({ teammates: [] })
+  assert.doesNotMatch(alone, /switchboard join --hub/)
+  assert.match(alone, /Teammates cannot reach this hub yet/)
+  assert.match(alone, /--public-url/)
+
+  const hosted = report({ base: 'https://hub.example.com', teammates: ['https://hub.example.com'] })
+  assert.match(hosted, /switchboard join --hub https:\/\/hub\.example\.com --key jk/)
+  assert.doesNotMatch(hosted, /can change/)
+
+  assert.match(report({ joinKey: '' }), /npx switchboard-hub join-key --repo/)
+})
+
+// ------------------------------------------------------------------------ demo
+
+test('demo takes a lease mode, defaults to advisory, and refuses anything else', () => {
+  assert.equal(demoLeases([]), 'advisory')
+  assert.equal(demoLeases(['--leases', 'strict']), 'strict')
+  assert.equal(demoLeases(['--leases', 'advisory', '--clones', '3']), 'advisory')
+  assert.equal(demoLeases(['--leases', 'stric']), null)
+  assert.equal(demoLeases(['--leases']), null)
+})
+
+test('the demo promises a refusal only from the mode that gives one', () => {
+  const args = { selfName: 'npx switchboard-hub', dirArg: ' --dir /tmp/d' }
+  const advisory = demoSteps({ ...args, leases: 'advisory' })
+  assert.match(advisory, /both edits go through/)
+  assert.match(advisory, /npx switchboard-hub demo --leases strict --dir \/tmp\/d/)
+  const strict = demoSteps({ ...args, leases: 'strict' })
+  assert.match(strict, /edit is refused/)
+  assert.doesNotMatch(strict, /go through/)
 })

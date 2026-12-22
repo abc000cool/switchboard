@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_GIT_MERGE_TIMEOUT_MS, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS } from './sync/git.ts'
 import { HUB_DB_FILE } from './storage.ts'
+import { ensurePrivateDir } from './private-files.ts'
 import type { LeaseMode } from './types.ts'
 
 /**
@@ -138,6 +139,17 @@ export function gateCommands(config: Pick<HubConfig, 'buildCmd' | 'testCmd'>): s
   return [config.buildCmd, config.testCmd].filter((c): c is string => !!c && c.trim().length > 0)
 }
 
+/** Non-internal IPv4 addresses, so a printed URL is one another machine can use. */
+export function lanAddresses(): string[] {
+  const out: string[] = []
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const e of entries ?? []) {
+      if (e.family === 'IPv4' && !e.internal) out.push(e.address)
+    }
+  }
+  return out
+}
+
 /** Quoted for a shell unless it is already a bare word one would pass through unchanged. */
 export function shellArg(value: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
@@ -163,6 +175,9 @@ function onPath(name: string, pathEnv: string): boolean {
  * `switchboard-hub` is the package's bin name and its target `hub/dist/` is gitignored,
  * so in a fresh clone that name resolves to nothing — printing it hands the teammate who
  * needs the join key a command that cannot run. Resolution, most-runnable first:
+ *   0. `npx switchboard-hub` when npx is what ran this: npx puts its own cache on PATH
+ *      for the child alone, so the bare name resolves in here and nowhere in the shell
+ *      the printed command is pasted into,
  *   1. a real `switchboard-hub` on PATH (the package was built and linked),
  *   2. `npx tsx <entry>` from the package whose node_modules holds the tsx loader this
  *      process was launched with — the `cd` is what makes that npx resolve offline,
@@ -173,8 +188,9 @@ export function selfInvocation(
   execArgv: string[] = process.execArgv,
   pathEnv: string = process.env.PATH ?? '',
 ): string {
-  if (onPath('switchboard-hub', pathEnv)) return 'switchboard-hub'
   const script = argv[1]
+  if (script?.split(path.sep).includes('_npx')) return 'npx switchboard-hub'
+  if (onPath('switchboard-hub', pathEnv)) return 'switchboard-hub'
   if (!script) return 'switchboard-hub'
   const loader = execArgv.find((a) => a.includes('/node_modules/tsx/'))
   // The loader reaches execArgv either as its own token (`--import <url>`) or fused to
@@ -239,7 +255,7 @@ export function loadOrCreateSecret(dataDir: string, file: string): string {
     if (existing.length > 0) return existing
   }
   const key = crypto.randomBytes(18).toString('base64url')
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   fs.writeFileSync(keyPath, key + '\n', { mode: 0o600 })
   return key
 }
@@ -296,7 +312,7 @@ export function loadConfig(argv: string[]): HubConfig {
     flagValue(argv, '--data-dir') ??
     process.env.SWITCHBOARD_DATA_DIR ??
     path.join(os.homedir(), '.switchboard-hub', repoKey)
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   return {
     port: Number(flagValue(argv, '--port') ?? process.env.SWITCHBOARD_PORT ?? 7420),
     remote,

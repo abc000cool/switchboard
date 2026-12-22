@@ -26,6 +26,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { secretMatches } from './http/capability.ts'
+import { ensurePrivateDir } from './private-files.ts'
 
 export const ENROLMENTS_FILE = 'enrolments.json'
 export const JOIN_KEY_FILE = 'join.key'
@@ -111,7 +112,7 @@ export function readEnrolments(dataDir: string): EnrolmentRecord[] {
 }
 
 function writeEnrolments(dataDir: string, records: EnrolmentRecord[]): void {
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   const file = enrolmentsPath(dataDir)
   fs.writeFileSync(file, JSON.stringify(records, null, 2) + '\n', { mode: 0o600 })
   // writeFileSync applies mode only on creation; an existing file keeps its bits.

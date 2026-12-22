@@ -310,6 +310,15 @@ export function peerReconnected(args: { peer: Session }): string {
   return `${args.peer.humanName}'s session on ${args.peer.machine} is active again.`
 }
 
+/**
+ * Why a session is registered with no working branch: the one it named is a live session's
+ * in another clone, and a release lands the whole branch.
+ */
+export function branchHeldElsewhere(args: { branch: string; holder: Session }): string {
+  const { branch, holder } = args
+  return `${branch} is the working branch of ${holder.humanName}'s session on ${holder.machine}, so this session is registered without a working branch: its edits are leased as usual, and a release from it has no branch to land.`
+}
+
 export function agentErrorLine(args: { session: Session; detail: string }): string {
   return `${args.session.humanName}'s session reported repeated tool failures: ${args.detail}.`
 }
@@ -349,10 +358,6 @@ export function revertLanded(args: { task: Task; by: string; reason: string }): 
 
 export function taskReturnedToPool(args: { task: Task; commitsPreserved: boolean }): string {
   return `${args.task.id} (${args.task.title}) returned to the open pool.${args.commitsPreserved ? ' Its micro-commits are preserved on the session branch for the next claimant.' : ''}`
-}
-
-export function noLeaseForPath(path: string, sessionId: string): string {
-  return `No lease exists for ${path} under session ${sessionId.slice(0, 8)}.`
 }
 
 /**

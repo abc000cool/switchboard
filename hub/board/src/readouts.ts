@@ -29,8 +29,7 @@ export function fmtMs(ms: number): string {
 
 /**
  * The rail's fast-path line. The spec's headline claim is a sub-50ms hub-side decision
- * (ARCHITECTURE §2), and until wave 2 nothing on the board said what it actually was;
- * this is that number, stated rather than promised.
+ * (ARCHITECTURE §2); this is what it actually is, stated rather than promised.
  */
 export type FastPathReadout = {
   /** False until the hub has decided at least one PreToolUse call. */

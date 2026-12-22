@@ -7,6 +7,8 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { ensurePrivateDir } from '../private-files.ts'
+import { isBranchName, isSha } from './refs.ts'
 
 export type HubRepoConfig = {
   remote: string
@@ -123,31 +125,41 @@ export class HubRepo {
   /**
    * Every git call in the hub goes through here: bounded by a timeout and unable to
    * ask a human anything. A timeout is a plain failure result like any other — the
-   * never-throw contract holds, so the git lock is always released.
+   * never-throw contract holds, so the git lock is always released. execFile THROWS on an
+   * argument it cannot pass (a NUL byte), so that is turned into a failure result too.
+   *
+   * Refs and shas that came off the wire are shape-checked by the methods below and then
+   * passed after `--end-of-options`. checkout is the exception: git 2.34 reads the
+   * marker as a pathspec there, and the only branches it is given are the hub's own
+   * configuration.
    */
   private exec(args: string[], cwd = this.dir, timeoutMs = this.timeoutMs): Promise<ExecResult> {
     return new Promise((resolve) => {
-      execFile(
-        'git',
-        args,
-        {
-          cwd,
-          maxBuffer: 16 * 1024 * 1024,
-          timeout: timeoutMs,
-          killSignal: 'SIGKILL',
-          env: { ...process.env, ...NON_INTERACTIVE_GIT_ENV },
-        },
-        (err, stdout, stderr) => {
-          const timedOut = !!err && (err as { killed?: boolean }).killed === true
-          const timeoutLine = `git ${args[0] ?? 'command'} exceeded its ${Math.round(timeoutMs / 1000)}s hub timeout and was stopped.`
-          const detail = String(stderr).trim()
-          resolve({
-            ok: !err,
-            stdout: String(stdout),
-            stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : String(stderr),
-          })
-        },
-      )
+      try {
+        execFile(
+          'git',
+          args,
+          {
+            cwd,
+            maxBuffer: 16 * 1024 * 1024,
+            timeout: timeoutMs,
+            killSignal: 'SIGKILL',
+            env: { ...process.env, ...NON_INTERACTIVE_GIT_ENV },
+          },
+          (err, stdout, stderr) => {
+            const timedOut = !!err && (err as { killed?: boolean }).killed === true
+            const timeoutLine = `git ${args[0] ?? 'command'} exceeded its ${Math.round(timeoutMs / 1000)}s hub timeout and was stopped.`
+            const detail = String(stderr).trim()
+            resolve({
+              ok: !err,
+              stdout: String(stdout),
+              stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : String(stderr),
+            })
+          },
+        )
+      } catch (err) {
+        resolve({ ok: false, stdout: '', stderr: err instanceof Error ? err.message : String(err) })
+      }
     })
   }
 
@@ -164,7 +176,7 @@ export class HubRepo {
       const f = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
       return f.ok ? { ok: true } : { ok: false, reason: reasonOf(f) }
     }
-    fs.mkdirSync(this.dataDir, { recursive: true })
+    ensurePrivateDir(this.dataDir)
     const clone = await this.exec(['clone', this.remote, this.dir], this.dataDir, this.networkTimeoutMs)
     if (!clone.ok) return { ok: false, reason: reasonOf(clone) }
     await this.ensureIdentity()
@@ -178,6 +190,7 @@ export class HubRepo {
 
   /** Tip sha of a branch: the remote-tracking ref (post-fetch truth) first, local head as fallback. */
   async tipOf(branch: string): Promise<string | null> {
+    if (!isBranchName(branch)) return null
     const remote = await this.exec(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`])
     if (remote.ok) return remote.stdout.trim()
     const local = await this.exec(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
@@ -204,10 +217,10 @@ export class HubRepo {
 
   /** Commits on live not reachable from baseSha — the §8 divergence number. */
   async countBehind(baseSha: string): Promise<number | null> {
-    if (!baseSha) return null
+    if (!isSha(baseSha)) return null
     const liveTip = await this.tipOf(this.liveBranch)
     if (!liveTip) return null
-    const r = await this.exec(['rev-list', '--count', `${baseSha}..${liveTip}`])
+    const r = await this.exec(['rev-list', '--count', '--end-of-options', `${baseSha}..${liveTip}`])
     if (!r.ok) return null
     const n = Number.parseInt(r.stdout.trim(), 10)
     return Number.isFinite(n) ? n : null
@@ -215,13 +228,15 @@ export class HubRepo {
 
   /** True when `ancestor` is reachable from `descendant` (cheap already-merged test). */
   async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
-    const r = await this.exec(['merge-base', '--is-ancestor', ancestor, descendant])
+    if (!isSha(ancestor) || !isSha(descendant)) return false
+    const r = await this.exec(['merge-base', '--is-ancestor', '--end-of-options', ancestor, descendant])
     return r.ok
   }
 
   /** True when the sha names a commit present in the clone's object store (fetched at some point). */
   async hasCommit(sha: string): Promise<boolean> {
-    const r = await this.exec(['cat-file', '-e', `${sha}^{commit}`])
+    if (!isSha(sha)) return false
+    const r = await this.exec(['cat-file', '-e', '--end-of-options', `${sha}^{commit}`])
     return r.ok
   }
 
@@ -234,9 +249,10 @@ export class HubRepo {
   }
 
   async changedFiles(fromSha: string, toSha: string): Promise<string[]> {
+    if (!isSha(fromSha) || !isSha(toSha)) return []
     // --no-renames: a rename reports as delete(old)+add(new), so contracts defined
     // in the old path stay flagged (ARCHITECTURE §3 treats renames as edits to both).
-    const r = await this.exec(['diff', '--no-renames', '--name-only', fromSha, toSha])
+    const r = await this.exec(['diff', '--no-renames', '--name-only', '--end-of-options', fromSha, toSha])
     return r.ok ? lines(r.stdout) : []
   }
 
@@ -245,13 +261,18 @@ export class HubRepo {
    * Commits locally only — the caller gates the build, then pushes or resets.
    */
   async squashMergeToLive(args: { sessionBranch: string; message: string }): Promise<CommitResult> {
+    if (!isBranchName(args.sessionBranch)) return { ok: false, reason: 'the session has no usable working branch name' }
     // The merge starts from a pristine tree, not a bare checkout. A checkout keeps
     // untracked files, and an untracked file the branch tracks fails the merge with
     // "untracked working tree files would be overwritten" — which is how a package-lock
     // written into this clone by a gate run blocked a release in the trial. This clone is
     // the hub's own bookkeeping (docs/OPERATIONS.md); nothing human lives here to lose.
     if (!(await this.resetToRemote(this.liveBranch))) return this.fail('could not reset the hub clone')
-    const merge = await this.exec(['merge', '--squash', `origin/${args.sessionBranch}`], this.dir, this.mergeTimeoutMs)
+    const merge = await this.exec(
+      ['merge', '--squash', '--end-of-options', `origin/${args.sessionBranch}`],
+      this.dir,
+      this.mergeTimeoutMs,
+    )
     if (!merge.ok) {
       const conflictFiles = conflictFilesOf(merge)
       const failed = await this.fail(reasonOf(merge))
@@ -269,10 +290,11 @@ export class HubRepo {
 
   /** Revert the given live commits as one commit (locally; caller gates then pushes or resets). */
   async revertShas(args: { shas: string[]; message: string }): Promise<CommitResult> {
+    if (!args.shas.every(isSha)) return { ok: false, reason: 'a commit to revert is not a sha' }
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.liveBranch}`])
     if (!co.ok) return this.fail(reasonOf(co))
     const revert = await this.exec(
-      ['revert', '--no-commit', '--no-edit', ...args.shas],
+      ['revert', '--no-commit', '--no-edit', '--end-of-options', ...args.shas],
       this.dir,
       this.mergeTimeoutMs,
     )
@@ -287,7 +309,8 @@ export class HubRepo {
   }
 
   async push(branch: string): Promise<boolean> {
-    const r = await this.exec(['push', 'origin', branch], this.dir, this.networkTimeoutMs)
+    if (!isBranchName(branch)) return false
+    const r = await this.exec(['push', '--end-of-options', 'origin', branch], this.dir, this.networkTimeoutMs)
     return r.ok
   }
 

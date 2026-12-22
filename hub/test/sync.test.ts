@@ -1058,6 +1058,11 @@ test('selfInvocation derives a command that exists in the situation the hub is i
   assert.equal(selfInvocation(['/usr/local/bin/node', entry], ['--import', loader], bin), 'switchboard-hub')
   assert.equal(selfInvocation(['/usr/local/bin/node', bundle], [], bin), 'switchboard-hub')
 
+  // Run by npx: the bin is on PATH only inside npx's own child, so the bare name printed
+  // here would not exist in the shell it gets pasted into.
+  const viaNpx = '/home/dev/.npm/_npx/2f1c/node_modules/.bin/switchboard-hub'
+  assert.equal(selfInvocation(['/usr/local/bin/node', viaNpx], [], bin), 'npx switchboard-hub')
+
   // A non-executable file of that name is not a command.
   const dud = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-dud-'))
   fs.writeFileSync(path.join(dud, 'switchboard-hub'), 'not executable\n', { mode: 0o644 })

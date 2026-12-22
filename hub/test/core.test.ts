@@ -199,7 +199,7 @@ test('releaseLease drains deferred edits', () => {
   assert.equal(store.state.leases[leaseId]?.status, 'released')
 })
 
-// ---- a freed path reaches the sessions that were denied on it (trial defect 1) ----
+// ---- a freed path reaches the sessions that were denied on it ----
 //
 // Before this, both overlap_denied notices went to 'dashboard' and nowhere else: a
 // denied agent learned of the refusal from the synchronous hook response and then
@@ -409,7 +409,7 @@ test('fast path: independent overlap denies with the §16 facts', () => {
   assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
 })
 
-// ---- the TTL is a lapse, never an ETA (trial defect 2) ----
+// ---- the TTL is a lapse, never an ETA ----
 //
 // The trial's deny read "leased by carol's session ... until 19:27" — the full TTL
 // ceiling. The denied agent armed a timer against 19:27; carol released at 19:20:02.
@@ -841,7 +841,7 @@ test('the ladder mutations replay deterministically, and unknown targets are sil
   assert.deepEqual(store.state.leases[leaseId]?.overlaps, [
     { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 1, lastAt: T0 + 2, editCount: 2, verdict: 'incompatible' },
   ])
-  assert.deepEqual(store.state.pathHeat, { 'a.ts': T0 + 4 })
+  assert.deepEqual({ ...store.state.pathHeat }, { 'a.ts': T0 + 4 })
 
   const replayed = new Store(emptyState({ ...REPO }), null)
   await replayWal(walPath, (e) => replayed.applyReplay(e))

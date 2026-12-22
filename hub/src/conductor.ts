@@ -11,6 +11,7 @@ import type { Task } from './types.ts'
 import { ownLease } from './leases.ts'
 import { queuePrompt } from './prompts.ts'
 import { hasPromptChannel } from './sessions.ts'
+import { factLine } from './sanitize.ts'
 
 export type ConductorStatus = 'off' | 'running' | 'paused'
 
@@ -35,10 +36,12 @@ export type Conductor = {
  */
 function dispatchText(task: Task): string {
   const suggested = task.suggestedPaths.length > 0 ? ` Suggested paths: ${task.suggestedPaths.join(', ')}.` : ''
-  return (
+  // One line: the title and the paths are a peer's words inside a prompt that is delivered
+  // verbatim (sanitize.ts factLine).
+  return factLine(
     `Task ${task.id} is open and unblocked: ${task.title}.${suggested} Claim it over MCP (hub_claim_task), ` +
-    `do the work, then release with hub_release_scope. If you are mid-something, finish that first — ` +
-    `this is the room's task queue speaking, not a human operator.`
+      `do the work, then release with hub_release_scope. If you are mid-something, finish that first — ` +
+      `this is the room's task queue speaking, not a human operator.`,
   )
 }
 

@@ -200,7 +200,10 @@ export async function performSync(
     // a branch already contained in live. Reporting it as an error would put a warning on
     // the board for every session that ended before its first push.
     if (reaping) return { result: 'noop' }
-    return { result: 'error', reason: `origin/${branch} not found` }
+    return {
+      result: 'error',
+      reason: branch === '' ? 'this session is registered without a working branch' : `origin/${branch} not found`,
+    }
   }
 
   // Tip-freshness guard (§5 step 3): the session branch is pushed by a best-effort

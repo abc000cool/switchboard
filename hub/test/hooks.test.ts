@@ -56,7 +56,7 @@ function platformEdit(sessionId: string, repoRelPath: string): Record<string, un
   }
 }
 
-function addSession(store: Store, id: string, humanName: string, baseSha = 'base0', at = T0): Session {
+function addSession(store: Store, id: string, humanName: string, baseSha = 'ba5e000', at = T0): Session {
   return registerSession(
     store,
     {
@@ -190,7 +190,7 @@ test('the lease snapshot ships every held path in strict mode and only enforceab
     } else {
       // An unescalated lease is advisory data; the offline tiers never see it, so
       // enforcement policy stays hub-side and the tiers stay dumb.
-      assert.deepEqual(bare, {})
+      assert.deepEqual({ ...bare }, {})
     }
 
     // Heat escalates exactly the conflicted path, while the window is open.
@@ -269,8 +269,8 @@ test('heartbeat and post-tool-use answer unknownSession for an unregistered id; 
 // ---- pull success / failure divergence bookkeeping (§8 recovers) ----
 
 test('stop with pullOk clears the degraded flag and stamps lastPullAt; pullFailed leaves lastPullAt alone', () => {
-  const h = makeHarness('tip1')
-  const session = addSession(h.store, 'sess-a', 'Maya', 'base0')
+  const h = makeHarness('71b1111')
+  const session = addSession(h.store, 'sess-a', 'Maya', 'ba5e000')
   const registeredPullAt = session.sync.lastPullAt
 
   h.setNow(T0 + 10_000)
@@ -279,7 +279,7 @@ test('stop with pullOk clears the degraded flag and stamps lastPullAt; pullFaile
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullAt, registeredPullAt, 'a failed pull never advances lastPullAt')
 
   h.setNow(T0 + 20_000)
-  h.handlers.stop({ ...wire('sess-a'), pullOk: true, baseSha: 'tip1' } as StopBody)
+  h.handlers.stop({ ...wire('sess-a'), pullOk: true, baseSha: '71b1111' } as StopBody)
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullOk, true, 'one clean pull recovers the lane')
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullAt, T0 + 20_000)
 })
@@ -287,17 +287,17 @@ test('stop with pullOk clears the degraded flag and stamps lastPullAt; pullFaile
 // ---- syncedTip advisory (post-squash reset marker) ----
 
 test('stop responses carry syncedTip while set; a baseSha equal to the live tip clears it', () => {
-  const h = makeHarness('livetip')
-  addSession(h.store, 'sess-a', 'Maya', 'base0')
+  const h = makeHarness('11fe71b')
+  addSession(h.store, 'sess-a', 'Maya', 'ba5e000')
   h.store.mutate('session.divergence', { sessionId: 'sess-a', syncedTip: 'branchtip' }, T0)
 
   const advised = h.handlers.stop({ ...wire('sess-a') } as StopBody)
   assert.equal(advised.pullAdvised, true)
-  assert.equal(advised.liveTip, 'livetip')
+  assert.equal(advised.liveTip, '11fe71b')
   assert.equal(advised.syncedTip, 'branchtip', 'the merged branch tip rides the advisory')
 
   // The clone reset onto live and now reports the live tip as its base.
-  const caughtUp = h.handlers.stop({ ...wire('sess-a'), baseSha: 'livetip', pullOk: true } as StopBody)
+  const caughtUp = h.handlers.stop({ ...wire('sess-a'), baseSha: '11fe71b', pullOk: true } as StopBody)
   assert.equal(h.store.state.sessions['sess-a']!.sync.syncedTip, undefined, 'caught up: the marker clears')
   assert.equal(caughtUp.pullAdvised, undefined)
   assert.equal(caughtUp.syncedTip, undefined)
@@ -306,8 +306,8 @@ test('stop responses carry syncedTip while set; a baseSha equal to the live tip 
 // ---- hub_resync's one-shot pullRequested advisory ----
 
 test('pullRequested advises a pull even when baseSha matches the live tip, exactly once', () => {
-  const h = makeHarness('tip1')
-  addSession(h.store, 'sess-a', 'Maya', 'tip1') // divergence meter reads zero
+  const h = makeHarness('71b1111')
+  addSession(h.store, 'sess-a', 'Maya', '71b1111') // divergence meter reads zero
   assert.equal(h.handlers.stop({ ...wire('sess-a') } as StopBody).pullAdvised, undefined)
 
   h.store.mutate('session.divergence', { sessionId: 'sess-a', pullRequested: true }, T0)
@@ -353,7 +353,7 @@ test('sessionEnd marks gone with no peer_disconnected; leases keep their TTL and
     humanName: 'Maya',
     cwd: '/repo',
     workBranch: 'switchboard/sess-a2',
-    baseSha: 'base0',
+    baseSha: 'ba5e000',
     agentKind: 'claude-code',
   } as SessionStartBody)
   assert.ok(successor)
@@ -375,7 +375,7 @@ test('a Bash sweep retro-grants unheld paths to the session lease and records th
     ...wire(a.id),
     toolName: 'Bash',
     paths: ['scripts/gen.ts', 'src/out.ts'],
-    commit: { sha: 'c1sha', files: ['scripts/gen.ts', 'src/out.ts'], branch: 'switchboard/sess-a' },
+    commit: { sha: 'c1c1c1c', files: ['scripts/gen.ts', 'src/out.ts'], branch: 'switchboard/sess-a' },
     exitCode: 0,
     command: 'node scripts/gen.ts',
   } as PostToolUseBody)
@@ -384,7 +384,7 @@ test('a Bash sweep retro-grants unheld paths to the session lease and records th
   const lease = Object.values(h.store.state.leases).find((l) => l.sessionId === a.id && l.status === 'held')
   assert.ok(lease, 'the sweep created a lease (ensureLease semantics)')
   assert.deepEqual([...lease!.paths].sort(), ['scripts/gen.ts', 'src/out.ts'])
-  assert.deepEqual(lease!.commitRange, { from: 'c1sha', to: 'c1sha' }, 'the sweep commit landed on the fresh lease')
+  assert.deepEqual(lease!.commitRange, { from: 'c1c1c1c', to: 'c1c1c1c' }, 'the sweep commit landed on the fresh lease')
 })
 
 test('a Bash sweep never steals paths held by another session: overlap becomes a finding to both sides', () => {
@@ -398,7 +398,7 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
     ...wire(b.id),
     toolName: 'Bash',
     paths: ['shared/config.ts', 'b-own.ts'],
-    commit: { sha: 'c2sha', files: ['shared/config.ts', 'b-own.ts'], branch: 'switchboard/sess-b' },
+    commit: { sha: 'c2c2c2c', files: ['shared/config.ts', 'b-own.ts'], branch: 'switchboard/sess-b' },
   } as PostToolUseBody)
 
   // B leases only the unheld path; A's lease is untouched.
@@ -564,7 +564,7 @@ function startBody(sessionId: string): SessionStartBody {
     humanName: 'Dev',
     cwd: '/repo',
     workBranch: `switchboard/${sessionId.slice(0, 8)}`,
-    baseSha: 'base0',
+    baseSha: 'ba5e000',
     agentKind: 'claude-code',
     at: T0,
   }

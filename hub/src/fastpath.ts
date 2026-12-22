@@ -3,6 +3,7 @@
 
 import type { HubState, LeaseMode, Task, TaskArea } from './types.ts'
 import type { Store } from './state.ts'
+import { stringsOf } from './maps.ts'
 import { activeLeases, ensureLease, findBlockingLease, freeSiblings, LEASE_TTL_MS } from './leases.ts'
 import { recordDenial } from './denials.ts'
 import { denialReason, deferReason, escalatedDenialLine, escalatedDenialReason, overlapAllowed } from './messages.ts'
@@ -51,9 +52,12 @@ export type FastPathResult = {
 /** Are these two tasks coupled — dependency edge either way, or linked through a contract? (§3 Tier 2) */
 export function tasksCoupled(state: HubState, a: Task | null, b: Task | null): boolean {
   if (!a || !b) return false
-  if (a.dependsOn.includes(b.id) || b.dependsOn.includes(a.id)) return true
-  const touchesDefiner = (t: Task, definedIn: string) => t.suggestedPaths.includes(definedIn)
-  const touchesConsumer = (t: Task, consumedBy: string[]) => t.suggestedPaths.some((p) => consumedBy.includes(p))
+  // stringsOf, though state.ts normalizes tasks on the way in: this decision runs on every
+  // edit, and a record that made it throw would switch enforcement off for the room.
+  if (stringsOf(a.dependsOn).includes(b.id) || stringsOf(b.dependsOn).includes(a.id)) return true
+  const touchesDefiner = (t: Task, definedIn: string) => stringsOf(t.suggestedPaths).includes(definedIn)
+  const touchesConsumer = (t: Task, consumedBy: string[]) =>
+    stringsOf(t.suggestedPaths).some((p) => consumedBy.includes(p))
   for (const contract of Object.values(state.contracts)) {
     const aDefines = touchesDefiner(a, contract.definedIn)
     const bDefines = touchesDefiner(b, contract.definedIn)
@@ -77,10 +81,11 @@ function openUnassignedTasks(state: HubState, now: number, area: TaskArea | null
   const ranked: { task: Task; rank: number }[] = []
   for (const task of Object.values(state.tasks)) {
     if (task.status !== 'open' || task.claimedBy) continue
-    const free = task.suggestedPaths.filter((p) => !leased.has(p)).length
+    const suggested = stringsOf(task.suggestedPaths)
+    const free = suggested.filter((p) => !leased.has(p)).length
     // A task suggesting no path at all is unblocked by construction, not blocked by all.
-    if (task.suggestedPaths.length > 0 && free === 0) continue
-    ranked.push({ task, rank: (free === task.suggestedPaths.length ? 0 : 2) + (task.area === area ? 0 : 1) })
+    if (suggested.length > 0 && free === 0) continue
+    ranked.push({ task, rank: (free === suggested.length ? 0 : 2) + (task.area === area ? 0 : 1) })
   }
   return ranked
     .sort((a, b) => a.rank - b.rank) // stable: equal ranks keep board order, as before

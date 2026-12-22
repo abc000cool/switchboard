@@ -5,6 +5,7 @@
 //
 //   npx switchboard-hub demo                # 2 clones in a temp dir
 //   npx switchboard-hub demo --clones 3 --dir ~/switchboard-demo
+//   npx switchboard-hub demo --leases strict  # refuse the second edit to a held file
 //   npx switchboard-hub demo --stop         # stop the hub a previous run started
 //
 // Nothing here touches real repos: everything lives under --dir, and --stop or a
@@ -19,9 +20,39 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
+import { shellArg } from './config.ts'
+import type { LeaseMode } from './types.ts'
 
 const git = (cwd: string, args: string[]): string =>
   sh(cwd, { cmd: 'git', args: [] }, args)
+
+/** The demo's lease mode from its argv: advisory like the hub's own default, or null when unusable. */
+export function demoLeases(argv: string[]): LeaseMode | null {
+  const i = argv.indexOf('--leases')
+  if (i < 0) return 'advisory'
+  const value = argv[i + 1]
+  return value === 'advisory' || value === 'strict' ? value : null
+}
+
+/**
+ * What to try once the room is up, and what will happen: the two modes answer the same
+ * second edit differently, and a demo that promises the other one's answer reads as broken.
+ */
+export function demoSteps(args: { leases: LeaseMode; selfName: string; dirArg: string }): string {
+  const { leases, selfName, dirArg } = args
+  const same = '  Then ask two of them to edit the SAME file, e.g.:\n    "add a variantId field to src/api/cart.js"'
+  if (leases === 'strict') {
+    return `${same}
+  This hub runs with strict leases: the first edit takes the file, and the second agent's
+  edit is refused with who holds it, since when, and what else is free.`
+  }
+  return `${same}
+  This hub runs with advisory leases, the default: both edits go through, each agent is
+  told about the other, and the overlap is judged. An edit is refused only on evidence:
+  the two were judged incompatible, or that file just hit a merge conflict.
+  To see the second edit refused outright, restart the demo with strict leases:
+    ${selfName} demo --leases strict${dirArg}`
+}
 
 export async function demoCommand(argv: string[], selfName: string): Promise<number> {
   const flag = (name: string, fallback: string): string => {
@@ -43,6 +74,13 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
       console.log('no running demo hub recorded')
     }
     return 0
+  }
+
+  // Before the rmSync below: a typo must not cost the demo that is already there.
+  const leases = demoLeases(argv)
+  if (leases === null) {
+    console.error('--leases takes advisory or strict.')
+    return 1
   }
 
   const self = selfSpawn()
@@ -115,7 +153,7 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
   const hub = spawn(
     self.cmd,
-    [...self.args, 'start', '--repo', bare, '--port', String(port), '--data-dir', dataDir, '--test', 'npm test'],
+    [...self.args, 'start', '--repo', bare, '--port', String(port), '--data-dir', dataDir, '--test', 'npm test', '--leases', leases],
     { stdio, detached: true },
   )
   hub.unref()
@@ -211,14 +249,13 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   console.log(`  ${tasksCreated} tasks are on the board. Start an agent in each clone:\n`)
   for (const c of madeClones) console.log(`    cd ${c.dir} && claude`)
   console.log(`\n  Accept the workspace-trust dialog on first run in each clone.`)
-  console.log(`  Then ask two of them to edit the SAME file to show a denial, e.g.:`)
-  console.log(`    "add a variantId field to src/api/cart.js"`)
   // A non-default --dir must ride the printed stop/reset lines: --stop finds the
   // state file through the same flag, and a bare `demo --stop` would look in the
   // default dir and report no running hub.
-  const dirArg = dir === path.resolve(path.join(os.tmpdir(), 'switchboard-demo')) ? '' : ` --dir ${dir}`
+  const dirArg = dir === path.resolve(path.join(os.tmpdir(), 'switchboard-demo')) ? '' : ` --dir ${shellArg(dir)}`
+  console.log(demoSteps({ leases, selfName, dirArg }))
   console.log(`\n  Hub log:   ${path.join(dir, 'hub.log')}`)
   console.log(`  Stop hub:  ${selfName} demo --stop${dirArg}`)
-  console.log(`  Reset all: ${selfName} demo${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`)
+  console.log(`  Reset all: ${selfName} demo${leases === 'strict' ? ' --leases strict' : ''}${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`)
   return 0
 }

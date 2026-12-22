@@ -1,13 +1,12 @@
-// Model-layer provider resolution (ARCHITECTURE §8, locked decision): Anthropic when
-// ANTHROPIC_API_KEY exists, else an OpenAI-compatible endpoint (v1's NVIDIA NIM defaults)
-// when HQ_API_KEY/NVIDIA_API_KEY exists, else none — and every consumer of the model has
-// a deterministic fallback, so 'none' is a fully functional configuration.
+// Model-layer provider resolution (ARCHITECTURE §8): Anthropic when ANTHROPIC_API_KEY
+// exists, else any OpenAI-compatible endpoint when SWITCHBOARD_OPENAI_API_KEY exists (its
+// address and model default to NVIDIA's hosted API), else none. Every consumer of the
+// model has a deterministic fallback, so 'none' is a fully functional configuration.
 //
-// maxRetries: 0 is load-bearing (ported from the retired v1 web/lib/hq/model.ts, now in
-// git history only): the SDKs default to
-// 2 transport retries, which silently turns one timeout into three full timeouts. The
-// slow path knows WHY a call failed (lastFailure taxonomy in ask.ts) and owns retry
-// policy; blind transport retries only multiply latency.
+// maxRetries: 0 is load-bearing: the SDKs default to 2 transport retries, which silently
+// turns one timeout into three full timeouts. The slow path knows WHY a call failed
+// (lastFailure taxonomy in ask.ts) and owns retry policy; blind transport retries only
+// multiply latency.
 
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
@@ -23,6 +22,21 @@ export type Provider =
   | { kind: 'openai_compat'; client: OpenAI; model: string; smallModel: string; timeoutMs: number }
   | { kind: 'none' }
 
+/**
+ * The OpenAI-compatible endpoint, when a key names one. The HQ_* names and
+ * NVIDIA_API_KEY are what these settings were called first and keep working; a
+ * SWITCHBOARD_* value outranks them. '' counts as unset, as an empty line in .env is.
+ */
+function openAiCompat(env: Record<string, string | undefined>): { apiKey: string; baseURL: string; model: string } | null {
+  const apiKey = env.SWITCHBOARD_OPENAI_API_KEY || env.HQ_API_KEY || env.NVIDIA_API_KEY
+  if (!apiKey) return null
+  return {
+    apiKey,
+    baseURL: env.SWITCHBOARD_OPENAI_BASE_URL || env.HQ_BASE_URL || DEFAULT_OPENAI_COMPAT_BASE_URL,
+    model: env.SWITCHBOARD_OPENAI_MODEL || env.HQ_MODEL || DEFAULT_OPENAI_COMPAT_MODEL,
+  }
+}
+
 export function resolveProvider(env: Record<string, string | undefined>): Provider {
   const timeoutMs = Number.parseInt(env.SWITCHBOARD_MODEL_TIMEOUT_MS ?? '', 10) || DEFAULT_TIMEOUT_MS
 
@@ -36,19 +50,18 @@ export function resolveProvider(env: Record<string, string | undefined>): Provid
     }
   }
 
-  const compatKey = env.HQ_API_KEY || env.NVIDIA_API_KEY
-  if (compatKey) {
-    const model = env.HQ_MODEL || DEFAULT_OPENAI_COMPAT_MODEL
+  const compat = openAiCompat(env)
+  if (compat) {
     return {
       kind: 'openai_compat',
       client: new OpenAI({
-        apiKey: compatKey,
-        baseURL: env.HQ_BASE_URL || DEFAULT_OPENAI_COMPAT_BASE_URL,
+        apiKey: compat.apiKey,
+        baseURL: compat.baseURL,
         maxRetries: 0,
         timeout: timeoutMs,
       }),
-      model,
-      smallModel: model,
+      model: compat.model,
+      smallModel: compat.model,
       timeoutMs,
     }
   }
@@ -85,10 +98,9 @@ export async function verifyProvider(
       'anthropic-version': '2023-06-01',
     })
   }
-  const compatKey = env.HQ_API_KEY || env.NVIDIA_API_KEY
-  if (compatKey) {
-    const base = (env.HQ_BASE_URL || DEFAULT_OPENAI_COMPAT_BASE_URL).replace(/\/$/, '')
-    return probe(`${base}/models`, { authorization: `Bearer ${compatKey}` })
+  const compat = openAiCompat(env)
+  if (compat) {
+    return probe(`${compat.baseURL.replace(/\/$/, '')}/models`, { authorization: `Bearer ${compat.apiKey}` })
   }
   return null
 }

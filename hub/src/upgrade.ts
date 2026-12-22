@@ -20,6 +20,7 @@
 
 import type { Store } from './state.ts'
 import type { CloneRegistry } from './clones.ts'
+import type { HubState, MachineToken } from './types.ts'
 import { constantTimeEquals } from './identity.ts'
 
 export type LegacyUpgradeDeps = {
@@ -27,6 +28,20 @@ export type LegacyUpgradeDeps = {
   registry: CloneRegistry
   /** identity.ts fingerprint, so the rebind lands on the same value a key derives from. */
   fingerprint: (token: string) => string
+}
+
+/**
+ * The legacy record a presented bearer names, or null. A credential lookup is the last
+ * place to lean on a map being well-behaved, so this one asks for an OWN property and
+ * then for the record's shape: a bearer of `constructor` names nothing, and half a record
+ * is not a clone identity.
+ */
+export function legacyTokenRecord(state: HubState, token: string): MachineToken | null {
+  if (!Object.hasOwn(state.machineTokens, token)) return null
+  const record = state.machineTokens[token]
+  if (typeof record !== 'object' || record === null || record.token !== token) return null
+  if (typeof record.cloneId !== 'string' || record.cloneId === '') return null
+  return typeof record.machine === 'string' ? record : null
 }
 
 /**
@@ -39,7 +54,7 @@ export function upgradeLegacyClone(
   legacyToken: string,
   at: number,
 ): { cloneId: string; cloneToken: string; machine: string } | null {
-  const record = deps.store.state.machineTokens[legacyToken]
+  const record = legacyTokenRecord(deps.store.state, legacyToken)
   if (!record) return null
 
   const { cloneId, cloneToken } = deps.registry.enrol({

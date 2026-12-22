@@ -439,42 +439,13 @@ export type WalEntry = {
   payload: unknown
 }
 
-// ---- Fast path (§2, §3) ----
-
-export type FastPathRequest = {
-  sessionId: string
-  toolName: string
-  /** Repo-relative paths the tool call would modify; empty for non-edit tools. */
-  paths: string[]
-}
-
-export type FastPathDecision = {
-  decision: 'allow' | 'deny' | 'defer'
-  /** Factual §16 reason; present iff decision is deny or defer. */
-  reason?: string
-  /** Notices drained for this session, already budget-trimmed (§17). */
-  attachContext: string[]
-}
-
 // ---- Hook wire types (hub ⇄ cli) ----
-
-export type HookEventName =
-  | 'PreToolUse'
-  | 'PostToolUse'
-  | 'UserPromptSubmit'
-  | 'SessionStart'
-  | 'Stop'
 
 export type HookCommon = {
   sessionId: string
   cloneId: string
   machine: string
   at: number
-}
-
-export type PreToolUseBody = HookCommon & {
-  toolName: string
-  paths: string[]
 }
 
 export type PostToolUseBody = HookCommon & {
@@ -499,10 +470,6 @@ export type SessionStartBody = HookCommon & {
   agentKind: AgentKind
   /** See Session.promptChannel. Absent (an older CLI) means claude-code semantics. */
   promptChannel?: boolean
-}
-
-export type UserPromptSubmitBody = HookCommon & {
-  prompt: string
 }
 
 export type StopBody = HookCommon & {
@@ -644,5 +611,3 @@ export type ResumerResponse = {
   pollMs?: number
   error?: string
 }
-
-export const PROTOCOL_VERSION = 2

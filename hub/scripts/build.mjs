@@ -1,4 +1,4 @@
-// Bundle the hub into a single executable ESM file (same pattern as the v1 runner build).
+// Bundle the hub into a single executable ESM file.
 import { build } from 'esbuild'
 import fs from 'node:fs'
 import path from 'node:path'

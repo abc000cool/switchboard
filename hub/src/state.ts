@@ -23,6 +23,7 @@ import type {
   WalEntry,
 } from './types.ts'
 import { HEAT_TTL_MS } from './types.ts'
+import { dict, stringsOf } from './maps.ts'
 import type { SessionKeyBinding } from './identity.ts'
 import type { EventSink } from './wal.ts'
 
@@ -40,13 +41,13 @@ export function emptyState(repo: HubState['repo']): HubState {
   return {
     rev: 0,
     repo,
-    sessions: {},
-    leases: {},
-    tasks: {},
-    contracts: {},
+    sessions: dict(),
+    leases: dict(),
+    tasks: dict(),
+    contracts: dict(),
     notices: [],
     syncLog: [],
-    profiles: {},
+    profiles: dict(),
     repoContext: '',
     activity: [],
     prompts: [],
@@ -54,12 +55,24 @@ export function emptyState(repo: HubState['repo']): HubState {
     hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
     dropped: { notices: 0, prompts: 0 },
     denials: [],
-    pathHeat: {},
+    pathHeat: dict(),
     conductor: { configured: false, enabled: false },
-    dispatches: {},
-    machineTokens: {},
-    caches: { adjudication: {}, semantic: {}, integration: {} },
+    dispatches: dict(),
+    machineTokens: dict(),
+    caches: { adjudication: dict(), semantic: dict(), integration: dict() },
   }
+}
+
+/**
+ * A task with its two lists actually lists of strings. Applied where a task enters state
+ * (the mutators below, and storage.ts for a snapshot) because the fast path walks every
+ * task's paths on every edit: one record holding anything else throws there, and an edit
+ * decision that throws is an edit nobody checked.
+ */
+export function normalizeTask(task: Task): Task {
+  task.suggestedPaths = stringsOf(task.suggestedPaths)
+  task.dependsOn = stringsOf(task.dependsOn)
+  return task
 }
 
 type Mutator = (s: HubState, p: never) => void
@@ -219,11 +232,11 @@ const mutators = {
   },
 
   'task.create': (s: HubState, p: { task: Task }) => {
-    s.tasks[p.task.id] = p.task
+    s.tasks[p.task.id] = normalizeTask(p.task)
   },
   'task.update': (s: HubState, p: { taskId: string; patch: Partial<Task> }) => {
     const t = s.tasks[p.taskId]
-    if (t) Object.assign(t, p.patch)
+    if (t) normalizeTask(Object.assign(t, p.patch))
   },
   /**
    * Drop the merge bookkeeping a green sync wrote (revert, §7). A `task.update`
@@ -247,7 +260,7 @@ const mutators = {
     if (c) Object.assign(c, p.patch)
   },
   'contract.replaceAll': (s: HubState, p: { contracts: Record<string, Contract> }) => {
-    s.contracts = p.contracts
+    s.contracts = dict(p.contracts)
   },
 
   'notice.queue': (s: HubState, p: { notice: Notice }) => {
@@ -373,7 +386,7 @@ const mutators = {
   // One standing dispatch per task, newest wins: the conductor only re-dispatches after
   // the previous target session ended, so a single record is the whole suppression story.
   'conductor.dispatch': (s: HubState, p: { taskId: string; sessionId: string; at: number }) => {
-    s.dispatches ??= {}
+    s.dispatches ??= dict()
     s.dispatches[p.taskId] = { sessionId: p.sessionId, at: p.at }
   },
 
@@ -464,9 +477,11 @@ export class Store {
    * the state it built while leaving no way to write one of those lines again.
    */
   applyReplay(entry: WalEntry): void {
-    const fn =
-      (mutators as Record<string, Mutator>)[entry.kind] ??
-      (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
+    const fn = Object.hasOwn(mutators, entry.kind)
+      ? (mutators as Record<string, Mutator>)[entry.kind]
+      : Object.hasOwn(replayOnlyMutators, entry.kind)
+        ? (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
+        : undefined
     // rev advances even for a kind this binary does not know: an older hub replaying a
     // newer WAL must resume appending AFTER the rows it skipped, or its next mutation
     // overwrites the tail it could not read (the (tenant, rev) primary key makes that an

@@ -186,7 +186,7 @@ function hookRequests(sessionId: string): { path: string; body: Record<string, u
     { path: '/v1/hooks/user-prompt-submit', body: { session_id: sessionId, prompt: 'rewrite the cart' } },
     { path: '/v1/hooks/session-start', body: startBody(sessionId) },
     { path: '/v1/hooks/post-tool-use', body: { ...wire, toolName: 'Bash', paths: ['api/routes.ts'], exitCode: 1, command: 'npm test' } },
-    { path: '/v1/hooks/stop', body: { ...wire, baseSha: 'newbase', pullFailed: true } },
+    { path: '/v1/hooks/stop', body: { ...wire, baseSha: 'be5e000', pullFailed: true } },
     { path: '/v1/hooks/heartbeat', body: { sessionId } },
     { path: '/v1/hooks/session-end', body: { sessionId } },
     { path: '/v1/hooks/transcript', body: { sessionId, turns: [{ seq: 1, at: T0, role: 'user', text: 'x', tools: [] }] } },
@@ -331,7 +331,7 @@ test('every /v1/hooks/* endpoint refuses a request with no clone token, and reco
     assert.deepEqual(Object.keys(h.store.state.leases), [], 'a refused request took a lease')
     assert.deepEqual(h.store.state.activity, [], 'a refused request wrote an activity entry')
     assert.deepEqual(h.store.state.notices, [], 'a refused request queued a notice')
-    assert.deepEqual(h.store.state.machineTokens, {}, 'a refused request registered a token')
+    assert.deepEqual({ ...h.store.state.machineTokens }, {}, 'a refused request registered a token')
     assert.equal(h.store.state.buildStatus, 'unknown', 'a refused request moved the build status')
     assert.equal(h.store.state.rev, revBefore, 'a refused request mutated state')
     assert.deepEqual(h.transcripts.ring('sess-invented'), [], 'a refused request wrote a transcript')
@@ -543,7 +543,7 @@ test('a legacy machineToken is exchanged for a clone token exactly once, in plac
     assert.notEqual(newKey, oldKey)
 
     // The raw legacy secret is gone from HubState, so it is gone from the WAL from here.
-    assert.deepEqual(h.store.state.machineTokens, {})
+    assert.deepEqual({ ...h.store.state.machineTokens }, {})
 
     // Exactly once: the old value is no longer a credential anywhere.
     const replay = await post(`${h.base}/v1/hooks/session-start`, startBody('sess-legacy'), 'legacy-machine-token')
@@ -712,7 +712,7 @@ test('the legacy machineToken map is replay-only: an old WAL still rebuilds it, 
 
   const store = new Store(emptyState({ ...REPO }), null)
   await replayWal(walPath, (e) => store.applyReplay(e))
-  assert.deepEqual(store.state.machineTokens, { [RAW_LEGACY_TOKEN]: record }, 'a pre-auth WAL no longer replays')
+  assert.deepEqual({ ...store.state.machineTokens }, { [RAW_LEGACY_TOKEN]: record }, 'a pre-auth WAL no longer replays')
   assert.equal(store.state.rev, 3)
 
   // Nothing NEW can write one. `machineToken.add` is outside the live mutator table, so
@@ -816,10 +816,13 @@ test('a clone token is read from the Authorization header only, never from a que
     assert.equal(bearerFrom({ authorization: 'Basic abc' }), undefined)
     assert.equal(bearerFrom({}), undefined)
 
-    assert.equal(namedSessionId({ sessionId: 'a' }), 'a')
-    assert.equal(namedSessionId({ session_id: 'b' }), 'b', 'the platform dialect names it session_id')
-    assert.equal(namedSessionId({ sessionId: '' }), undefined)
-    assert.equal(namedSessionId(null), undefined)
+    assert.deepEqual(namedSessionId({ sessionId: 'a' }), { ok: true, id: 'a' })
+    assert.deepEqual(namedSessionId({ session_id: 'b' }), { ok: true, id: 'b' }, 'the platform dialect names it session_id')
+    assert.deepEqual(namedSessionId({ sessionId: 'a', session_id: 'a' }), { ok: true, id: 'a' })
+    assert.deepEqual(namedSessionId({ sessionId: '' }), { ok: true, id: undefined })
+    assert.deepEqual(namedSessionId(null), { ok: true, id: undefined })
+    assert.equal(namedSessionId({ sessionId: 'a', session_id: 'b' }).ok, false)
+    assert.equal(namedSessionId({ sessionId: ['a'] }).ok, false)
   } finally {
     await h.close()
   }

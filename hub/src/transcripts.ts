@@ -351,14 +351,14 @@ export function streamTranscript(
     'x-accel-buffering': 'no',
   })
   const send = (turn: TranscriptTurn): void => {
-    if (!res.writableEnded) res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
+    if (!res.writableEnded && !res.destroyed) res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
   }
   if (after !== undefined && Number.isFinite(after)) {
     for (const turn of transcripts.ring(sessionId)) if (turn.seq > after) send(turn)
   }
   const unsubscribe = transcripts.subscribe(sessionId, send)
   const heartbeat = setInterval(() => {
-    if (!res.writableEnded) res.write(`: hb\n\n`)
+    if (!res.writableEnded && !res.destroyed) res.write(`: hb\n\n`)
   }, STREAM_HEARTBEAT_MS)
 
   let cleaned = false

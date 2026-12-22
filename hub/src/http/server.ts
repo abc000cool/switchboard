@@ -19,7 +19,7 @@ import type { FastPathLatency, LeaseMode } from '../types.ts'
 import type { TranscriptStore, TranscriptWriteBody, TranscriptWriter } from '../transcripts.ts'
 import type { PublicEnrolment } from '../clones.ts'
 import { resolveTiers, type ControlDeps } from './tiers.ts'
-import { bearerFrom, namedSessionId, type CloneAuth, type CloneGate } from './clone-gate.ts'
+import { bearerFrom, type CloneAuth, type CloneGate } from './clone-gate.ts'
 import type { createHookHandlers } from './hooks.ts'
 
 /** What /healthz answers: readiness the hub established at startup plus live counters. */
@@ -226,8 +226,23 @@ export function handleOps(
 
 const MAX_BODY = 1 * 1024 * 1024
 
+/** A request answered with a status of its own rather than as an internal error. */
+class Refused extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * The whole body, or a Refused: past the ceiling it is a 413 rather than a silently empty
+ * body, and a client that hung up half way through never reaches a handler with half of
+ * what it was saying. 'close' is what an abort always produces; 'end' may never come.
+ */
 function readRaw(req: http.IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let size = 0
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => {
@@ -235,19 +250,42 @@ function readRaw(req: http.IncomingMessage): Promise<Buffer> {
       if (size <= MAX_BODY) chunks.push(c)
     })
     req.on('end', () => {
-      if (size === 0 || size > MAX_BODY) return resolve(Buffer.alloc(0))
+      if (size > MAX_BODY) return reject(new Refused(413, `A request body is at most ${MAX_BODY} bytes.`))
       resolve(Buffer.concat(chunks))
     })
-    req.on('error', () => resolve(Buffer.alloc(0)))
+    const aborted = (): void => reject(new Refused(400, 'The request ended before its body did.'))
+    req.on('error', aborted)
+    req.on('close', aborted)
   })
 }
 
-function parseBody(raw: Buffer): unknown {
-  if (raw.length === 0) return {}
+/** The body as an object. Every handler reads fields off it, so JSON that is not one is an empty one. */
+function parseBody(raw: Buffer): object {
   try {
-    return JSON.parse(raw.toString('utf8'))
+    const parsed: unknown = JSON.parse(raw.toString('utf8'))
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed : {}
   } catch {
     return {}
+  }
+}
+
+/**
+ * The request target as a URL. `//`, `http://[` and their like are targets the parser
+ * throws on, and any client can send one before presenting anything.
+ */
+function requestUrl(req: http.IncomingMessage): URL {
+  try {
+    return new URL(req.url ?? '/', 'http://internal')
+  } catch {
+    throw new Refused(400, 'The request target is not a parsable URL.')
+  }
+}
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    throw new Refused(400, 'The request path carries malformed percent-encoding.')
   }
 }
 
@@ -333,8 +371,10 @@ async function handleBoardActions(
 
 export function createServer(deps: ServerDeps): http.Server {
   return http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://internal')
+    // A peer that hangs up mid-response surfaces here; unlistened, it is an exception.
+    res.on('error', () => res.destroy())
     try {
+      const url = requestUrl(req)
       if (url.pathname === '/healthz') return json(res, 200, deps.health())
 
       if (url.pathname === '/v1/mcp' && deps.mcpHandle) {
@@ -383,7 +423,7 @@ export function createServer(deps: ServerDeps): http.Server {
           if (!deps.control || !deps.transcripts) return json(res, 404, { error: 'not_found' })
           const { operator } = resolveTiers(url, req.headers, deps.control)
           if (!operator) return json(res, 401, { ok: false, error: NO_CONTROL_ERROR })
-          const sessionId = decodeURIComponent(sessionRoute[1] as string)
+          const sessionId = decodeSegment(sessionRoute[1] as string)
           if (sessionRoute[2] === 'transcript') {
             return json(res, 200, {
               sessionId,
@@ -416,7 +456,7 @@ export function createServer(deps: ServerDeps): http.Server {
           return json(res, 415, { error: 'unsupported_media_type', detail: 'This endpoint accepts application/json bodies.' })
         }
       }
-      const body = parseBody(await readRaw(req)) as never
+      let body = parseBody(await readRaw(req)) as never
 
       // The agent-surface gate (docs/AUTH.md): /v1/hooks/* plus the two CLONE_GATED
       // checkout routes above. It runs BEFORE dispatch so a refusal is side-effect-free by
@@ -431,7 +471,7 @@ export function createServer(deps: ServerDeps): http.Server {
       if (url.pathname.startsWith('/v1/hooks/') || CLONE_GATED.has(url.pathname)) {
         const gated = deps.cloneGate({
           bearer: bearerFrom(req.headers),
-          sessionId: namedSessionId(body),
+          body,
           // The §Compatibility exchange is offered at SessionStart alone: it rotates the
           // fingerprint every session key derives from, and SessionStart is the one
           // response that states the resulting key back in the same breath.
@@ -439,6 +479,8 @@ export function createServer(deps: ServerDeps): http.Server {
         })
         if (!gated.ok) return json(res, gated.status, gated.payload)
         cloneAuth = gated.auth
+        // From here on the body names the session and the clone the gate checked, and no other.
+        body = gated.body as never
       }
 
       switch (url.pathname) {
@@ -486,8 +528,10 @@ export function createServer(deps: ServerDeps): http.Server {
           const { status, payload } = deps.enrolments.revoke(cloneId.trim(), operator)
           return json(res, status, payload)
         }
-        case '/v1/profile':
-          return json(res, 200, deps.hooks.profile(body))
+        case '/v1/profile': {
+          const accepted = deps.hooks.profile(body)
+          return json(res, accepted.ok === false ? 400 : 200, accepted)
+        }
         case '/v1/tasks': {
           const created = deps.hooks.taskCreate(body)
           return json(res, created.ok ? 200 : 400, created)
@@ -549,8 +593,16 @@ export function createServer(deps: ServerDeps): http.Server {
     } catch (err) {
       // A hook endpoint that throws must still answer fast — the platform fails open
       // on non-2xx, which is the §21 posture, but a clean 500 beats a hang.
-      if (!res.headersSent) json(res, 500, { error: 'internal', detail: String(err).slice(0, 200) })
-      else res.end()
+      //
+      // Answering can throw too (a socket already gone), and an async handler that rejects
+      // takes the process down, so the last resort is to drop the connection.
+      try {
+        if (res.headersSent) res.end()
+        else if (err instanceof Refused) json(res, err.status, { ok: false, error: err.message })
+        else json(res, 500, { error: 'internal', detail: String(err).slice(0, 200) })
+      } catch {
+        res.destroy()
+      }
     }
   })
 }

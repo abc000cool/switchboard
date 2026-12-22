@@ -6,6 +6,9 @@
 
 import path from 'node:path'
 import type { Store } from '../state.ts'
+import { dict, isStringList, stringsOf } from '../maps.ts'
+import { factLine, oneLine } from '../sanitize.ts'
+import { isSha } from '../sync/refs.ts'
 import type {
   FastPathLatency,
   HookResponse,
@@ -22,7 +25,7 @@ import { createLatencyWindow } from '../latency.ts'
 import { drainForSession, needsCompaction, type NoticeUrgency } from '../notices.ts'
 import { createProgressTracker } from '../progress.ts'
 import { activeLeases, ensureLease, findBlockingLease, ownLease } from '../leases.ts'
-import { capturePrompt, registerSession, revokeSessionKey, touchSession, windDownSession } from '../sessions.ts'
+import { capturePrompt, registerSession, revokeSessionKey, touchSession } from '../sessions.ts'
 import { deliverPrompts, pendingResumeCancel, recordResumeOutcome, takeResumeJob } from '../prompts.ts'
 import { createResumerRegistry, readResumerBeat, type ResumerRegistry } from '../resumers.ts'
 import type { SessionIdentity } from '../identity.ts'
@@ -97,9 +100,10 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 /** Consecutive tool-failure counts per session (agent_error inference §18). Ephemeral by design. */
 const failureStreaks = new Map<string, number>()
 
-function repoRelative(cwd: string | undefined, filePath: string | undefined): string | null {
-  if (!filePath) return null
-  if (!cwd) return filePath
+/** Both arguments come straight off the wire: anything but a string is not a path. */
+function repoRelative(cwd: unknown, filePath: unknown): string | null {
+  if (typeof filePath !== 'string' || filePath === '') return null
+  if (typeof cwd !== 'string' || cwd === '') return filePath
   const rel = path.relative(cwd, filePath)
   if (rel.startsWith('..') || path.isAbsolute(rel)) return null // outside the repo: not ours to gate
   return rel.split(path.sep).join('/')
@@ -129,7 +133,7 @@ function leaseSnapshot(
   viewerSessionId: string,
   mode: LeaseMode,
 ): NonNullable<HookResponse['leaseSnapshot']> {
-  const out: NonNullable<HookResponse['leaseSnapshot']> = {}
+  const out: NonNullable<HookResponse['leaseSnapshot']> = dict()
   for (const lease of activeLeases(store.state, now)) {
     const holder = store.state.sessions[lease.sessionId]
     // Scoped to the VIEWER: the fast path escalates per pair, and a snapshot that ships
@@ -377,7 +381,8 @@ export function createHookHandlers(deps: HookDeps) {
       if (result.decision !== 'allow') {
         // Spec-defer ships as deny with the queue-behind-lease facts (ARCHITECTURE §3b).
         out.permissionDecision = 'deny'
-        out.permissionDecisionReason = result.reason
+        // The reason quotes the holder's recorded intent and task title: a peer's words.
+        out.permissionDecisionReason = factLine(result.reason ?? '')
       }
       if (additionalContext) out.additionalContext = additionalContext
       latency.record(performance.now() - startedAt)
@@ -389,7 +394,7 @@ export function createHookHandlers(deps: HookDeps) {
       const at = now()
       const sessionId = body.session_id ?? ''
       touchSession(store, sessionId, at)
-      if (body.prompt) capturePrompt(store, sessionId, body.prompt, at)
+      if (typeof body.prompt === 'string' && body.prompt !== '') capturePrompt(store, sessionId, body.prompt, at)
       // A submitted prompt IS a turn boundary: everything queued drains here.
       const additionalContext = joinContext(
         drainWithCompaction(sessionId, 'all'),
@@ -413,7 +418,12 @@ export function createHookHandlers(deps: HookDeps) {
      */
     sessionStart(body: SessionStartBody, auth: CloneAuth | null = null): HookResponse {
       const at = now()
-      const { session, authenticated, created } = registerSession(store, body, at, auth)
+      // A registration that names no session registers none; without this it would be
+      // stored under the key 'undefined', and every such clone would share it.
+      if (typeof body.sessionId !== 'string' || body.sessionId === '') {
+        return auth?.enrolment ? { enrolment: auth.enrolment } : {}
+      }
+      const { session, authenticated, created, branchRefused } = registerSession(store, body, at, auth)
       // §11 late joiner: a session registering mid-window becomes a party to open
       // greenfield proposals (their parties are the whole room); its copy of the
       // proposal quotes the remaining window and drains into the context below.
@@ -425,6 +435,7 @@ export function createHookHandlers(deps: HookDeps) {
       }
       const context = [
         buildSessionSeed(deps, session.id, authenticated),
+        branchRefused ? factLine(branchRefused) : '',
         ownCall ? drainForSession(store, session.id, at).context : '',
         // A prompt queued while the session was between registrations delivers here —
         // but only to its own clone: a POST that merely names the session takes nothing.
@@ -457,10 +468,11 @@ export function createHookHandlers(deps: HookDeps) {
       // session's lease so the files are leased like any edit. Paths held by
       // ANOTHER session are never stolen; the overlap is stated as a finding to
       // both sessions and the dashboard.
-      if (body.toolName === 'Bash' && body.paths.length > 0) {
+      const paths = stringsOf(body.paths)
+      if (body.toolName === 'Bash' && paths.length > 0) {
         const grantable: string[] = []
         const overlaps = new Map<string, { holder: Session; lease: ScopeLease; paths: string[] }>()
-        for (const p of body.paths) {
+        for (const p of paths) {
           const blocker = findBlockingLease(store.state, p, body.sessionId, at)
           const holder = blocker ? store.state.sessions[blocker.sessionId] : undefined
           if (!blocker || !holder) {
@@ -500,7 +512,10 @@ export function createHookHandlers(deps: HookDeps) {
         }
       }
 
-      if (body.commit) {
+      // A sha that is not one is ignored rather than refused: it becomes a git argument at
+      // the next sync (sync/refs.ts), and nothing else in this request depends on it.
+      const committed = isSha(body.commit?.sha) ? body.commit.sha : null
+      if (committed) {
         const lease = ownLease(store.state, body.sessionId, at)
         if (lease) {
           store.mutate(
@@ -508,8 +523,8 @@ export function createHookHandlers(deps: HookDeps) {
             {
               leaseId: lease.id,
               commitRange: {
-                from: lease.commitRange?.from ?? body.commit.sha,
-                to: body.commit.sha,
+                from: lease.commitRange?.from ?? committed,
+                to: committed,
               },
             },
             at,
@@ -519,24 +534,28 @@ export function createHookHandlers(deps: HookDeps) {
       // Renames/deletes count as edits to both old and new paths (§5 edge rules).
       // Bash sweeps already carry both sides in body.paths and went through the
       // no-steal retro-grant above, so only non-Bash renames add paths here.
-      if (body.renames?.length && body.toolName !== 'Bash') {
+      const renamed = Array.isArray(body.renames)
+        ? body.renames.map((r) => [r?.from, r?.to]).filter(isStringList).flat()
+        : []
+      if (renamed.length > 0 && body.toolName !== 'Bash') {
         const lease = ownLease(store.state, body.sessionId, at)
         if (lease) {
           store.mutate(
             'lease.addPaths',
-            { leaseId: lease.id, paths: body.renames.flatMap((r) => [r.from, r.to]) },
+            { leaseId: lease.id, paths: renamed },
             at,
           )
         }
       }
-      if (body.baseSha) {
+      if (isSha(body.baseSha)) {
         store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
         clearSyncedTipIfCaughtUp(deps, body.sessionId, body.baseSha, at)
       }
 
       // Integration signal (§2): Bash exit codes feed build status + agent_error inference.
       if (body.toolName === 'Bash' && typeof body.exitCode === 'number') {
-        const buildish = /\b(test|build|tsc|typecheck|lint|vitest|jest|pytest)\b/.test(body.command ?? '')
+        const command = typeof body.command === 'string' ? body.command.slice(0, 120) : undefined
+        const buildish = /\b(test|build|tsc|typecheck|lint|vitest|jest|pytest)\b/.test(String(body.command ?? ''))
         if (buildish) {
           store.mutate('build.status', { status: body.exitCode === 0 ? 'passing' : 'failing', source: 'session' }, at)
         }
@@ -545,14 +564,14 @@ export function createHookHandlers(deps: HookDeps) {
         if (streak === 3) {
           const session = store.state.sessions[body.sessionId]
           if (session) {
-            store.mutate('session.health', { sessionId: body.sessionId, state: 'erroring', lastError: body.command?.slice(0, 120) }, at)
+            store.mutate('session.health', { sessionId: body.sessionId, state: 'erroring', lastError: command }, at)
             toDashboard(
               store,
               {
                 id: newId(),
                 kind: 'agent_error',
                 severity: 'warn',
-                message: agentErrorLine({ session, detail: `3 consecutive non-zero exits, latest: ${body.command?.slice(0, 120) ?? 'command unavailable'}` }),
+                message: agentErrorLine({ session, detail: `3 consecutive non-zero exits, latest: ${command ?? 'command unavailable'}` }),
                 relatedSessionId: body.sessionId,
                 at,
               },
@@ -584,7 +603,7 @@ export function createHookHandlers(deps: HookDeps) {
     stop(body: StopBody): HookResponse {
       const at = now()
       touchSession(store, body.sessionId, at)
-      if (body.baseSha) {
+      if (isSha(body.baseSha)) {
         store.mutate('session.divergence', { sessionId: body.sessionId, baseSha: body.baseSha }, at)
         clearSyncedTipIfCaughtUp(deps, body.sessionId, body.baseSha, at)
       }
@@ -694,7 +713,10 @@ export function createHookHandlers(deps: HookDeps) {
      * checkout before that checkout has ever started a session, so the hub has no name to
      * compare against at the moment it is used most.
      */
-    profile(body: { humanName: string; raw: string }): HookResponse {
+    profile(body: { humanName?: unknown; raw?: unknown }): { ok?: boolean; detail?: string } {
+      if (typeof body.humanName !== 'string' || oneLine(body.humanName) === '' || typeof body.raw !== 'string') {
+        return { ok: false, detail: 'A profile carries humanName and raw, both strings.' }
+      }
       deps.enqueue({
         kind: 'context_pack',
         payload: { humanId: body.humanName.toLowerCase(), name: body.humanName, raw: body.raw },
@@ -708,16 +730,21 @@ export function createHookHandlers(deps: HookDeps) {
      *  activity entry, and an unauthenticated writer to state is the thing
      *  docs/AUTH.md exists to end. */
     taskCreate(body: {
-      title?: string
-      area?: string
-      suggestedPaths?: string[]
-      dependsOn?: string[]
+      title?: unknown
+      area?: unknown
+      suggestedPaths?: unknown
+      dependsOn?: unknown
     }): { ok: boolean; taskId?: string; detail?: string } {
       const at = now()
-      const title = (body.title ?? '').trim()
+      const title = typeof body.title === 'string' ? oneLine(body.title) : ''
       if (title.length < 3 || title.length > 200) {
         return { ok: false, detail: 'A task title is 3-200 characters.' }
       }
+      const { suggestedPaths = [], dependsOn = [] } = body
+      if (!isStringList(suggestedPaths)) {
+        return { ok: false, detail: 'suggestedPaths is a list of repo-relative path strings.' }
+      }
+      if (!isStringList(dependsOn)) return { ok: false, detail: 'dependsOn is a list of task id strings.' }
       const areas = ['frontend', 'backend', 'infra', 'tests'] as const
       const area = areas.includes(body.area as (typeof areas)[number])
         ? (body.area as (typeof areas)[number])
@@ -729,8 +756,8 @@ export function createHookHandlers(deps: HookDeps) {
           id,
           title,
           area,
-          suggestedPaths: (body.suggestedPaths ?? []).slice(0, 40),
-          dependsOn: body.dependsOn ?? [],
+          suggestedPaths: suggestedPaths.slice(0, 40),
+          dependsOn,
         },
         at,
       )
@@ -825,5 +852,6 @@ export function buildSessionSeed(deps: HookDeps, sessionId?: string, keyed = fal
         : `This session's id is ${sessionId}. Each hub_* tool takes it as an optional sessionId argument, which identifies the caller when a tool reports no bound session.`,
     )
   }
-  return lines.join('\n')
+  // Titles, intents, names, paths and shapes are other people's words: one line each.
+  return lines.map(factLine).join('\n')
 }

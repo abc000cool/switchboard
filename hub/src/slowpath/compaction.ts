@@ -6,6 +6,7 @@
 
 import type { NoticeSeverity } from '../types.ts'
 import { COMPACTION_THRESHOLD, needsCompaction, pendingFor, PRIORITY } from '../notices.ts'
+import { factLine } from '../sanitize.ts'
 import type { SlowPathDeps } from './queue.ts'
 
 export type CompactPayload = { sessionId: string }
@@ -48,7 +49,7 @@ export async function runCompaction(deps: SlowPathDeps, payload: CompactPayload)
   // A later pile-up re-triggers compaction via needsCompaction.
   const undelivered = new Set(pendingFor(store.state, payload.sessionId).map((n) => n.id))
   if (!pending.every((n) => undelivered.has(n.id))) return
-  const paragraph = clampParagraph(text.trim(), 799)
+  const paragraph = clampParagraph(factLine(text), 799)
   if (paragraph === '') return
 
   const severity = pending.reduce<NoticeSeverity>(
