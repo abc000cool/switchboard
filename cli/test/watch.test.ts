@@ -229,9 +229,10 @@ describe('switchboard watch against a mock hub', () => {
 
     // The start banner: who it registered as, the interval, the advisory stance —
     // and the hub's seed context printed for the human.
-    await waitFor(() => w!.stdout().includes('watch:Test Human'))
+    // It is two writes, so wait for the second.
+    await waitFor(() => w!.stdout().includes('advisory'))
+    assert.match(w!.stdout(), /watch:Test Human/)
     assert.match(w!.stdout(), /200ms/)
-    assert.match(w!.stdout(), /advisory/)
     await waitFor(() => w!.stdout().includes('Board state: T-01 open.'))
 
     // The detached daemon (the committed hook bundle) beats for this session with

@@ -1,7 +1,7 @@
 // Reading/writing the .switchboard/* files. Everything here is best-effort:
 // missing or corrupt files return null so the hook tiers fail open.
 
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 import type { TranscriptDetail } from './transcript.ts'
@@ -168,11 +168,25 @@ export function readLocal(root: string): LocalState | null {
  * 0644 from writeJsonFile) is tightened the first time anything touches it.
  * chmod failures are swallowed — a filesystem without POSIX modes must not stop
  * a hook.
+ *
+ * Written to a temporary file and renamed into place: hooks and daemons read this
+ * file while another process writes it, and a reader that catches a half-written
+ * file takes the clone for unenrolled. The temporary file holds the token too, so
+ * its name ends in .pid, which every .gitignore init has written already covers.
  */
 export function writeLocal(root: string, state: LocalState): void {
   const file = localPath(root)
   mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+  const text = JSON.stringify(state, null, 2) + '\n'
+  const temp = `${file}.${process.pid}.pid`
+  try {
+    writeFileSync(temp, text, { mode: 0o600 })
+    renameSync(temp, file)
+  } catch {
+    // Windows refuses to replace a file another process has open.
+    rmSync(temp, { force: true })
+    writeFileSync(file, text, { mode: 0o600 })
+  }
   try {
     chmodSync(file, 0o600)
   } catch {
