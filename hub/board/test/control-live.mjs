@@ -1,8 +1,8 @@
 // The board as a CONTROL surface, driven in a real browser against a real hub: the
 // command palette, the optimistic prompt row, and the catch-up panel.
 //
-//   cd hub && node_modules/.bin/tsx board/test/control-live.mjs      # needs playwright + chromium
-//   SWITCHBOARD_CONTROL_SKIP=1 node_modules/.bin/tsx board/test/control-live.mjs   # states the skip, exits 0
+//   cd hub && npm run test:control            # needs playwright + chromium
+//   SWITCHBOARD_CONTROL_SKIP=1 npm run test:control   # states the skip, exits 0
 //
 // NOT part of `npm test` and NOT run in CI, for the same reason board/test/drawer-live.mjs
 // is not: it needs a browser engine CI does not carry. What only a browser can answer is
@@ -24,7 +24,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const KEEP = process.argv.includes('--keep')
 const HEADED = process.argv.includes('--headed')
-const PORT = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7) ?? 7700 + Math.floor(Math.random() * 60))
+const PORT = Number(
+  process.argv.find((a) => a.startsWith('--port='))?.slice(7) ?? 7700 + Math.floor(Math.random() * 60),
+)
 const BASE = `http://127.0.0.1:${PORT}`
 /** The hub coalesces snapshot frames on this window (http/board.ts) — the gap being closed. */
 const SNAPSHOT_THROTTLE_MS = 250
@@ -35,7 +37,9 @@ if (process.env.SWITCHBOARD_CONTROL_SKIP === '1') {
 }
 
 let chromium
-for (const spec of ['playwright', process.env.SWITCHBOARD_PLAYWRIGHT].filter((s) => typeof s === 'string' && s !== '')) {
+for (const spec of ['playwright', process.env.SWITCHBOARD_PLAYWRIGHT].filter(
+  (s) => typeof s === 'string' && s !== '',
+)) {
   try {
     const mod = await import(spec.startsWith('/') ? pathToFileURL(spec).href : spec)
     chromium = mod.chromium ?? mod.default?.chromium
@@ -85,19 +89,39 @@ sh(ws, 'git', ['clone', '-q', bare, seed])
 sh(seed, 'git', ['config', 'user.email', 'a@b.c'])
 sh(seed, 'git', ['config', 'user.name', 'Seed'])
 fs.mkdirSync(path.join(seed, 'src', 'api'), { recursive: true })
-fs.writeFileSync(path.join(seed, 'src', 'api', 'cart.ts'), 'export type CartItem = { productId: string; qty: number }\n')
+fs.writeFileSync(
+  path.join(seed, 'src', 'api', 'cart.ts'),
+  'export type CartItem = { productId: string; qty: number }\n',
+)
 fs.mkdirSync(path.join(seed, 'src', 'ui'), { recursive: true })
 fs.writeFileSync(path.join(seed, 'src', 'ui', 'CartWidget.tsx'), 'export function CartWidget() { return null }\n')
 sh(seed, 'git', ['add', '-A'])
 sh(seed, 'git', ['commit', '-qm', 'seed'])
 sh(seed, 'git', ['push', '-q', 'origin', 'main'])
+const baseSha = sh(seed, 'git', ['rev-parse', 'HEAD']).trim()
 
 const dataDir = path.join(ws, 'data')
+// No model: a developer's own hub/.env would otherwise have the seeded overlap judged by a
+// real provider, at a cost, and differently each time.
+const env = { ...process.env, SWITCHBOARD_ENV_FILE: path.join(ws, 'no-model.env') }
+for (const name of ['ANTHROPIC_API_KEY', 'SWITCHBOARD_OPENAI_API_KEY', 'HQ_API_KEY', 'NVIDIA_API_KEY']) delete env[name]
+// Strict leases: the catch-up has a refusal to count, which the default mode would not give it.
 const tsx = path.join(HUB_ROOT, 'node_modules', '.bin', 'tsx')
 const hub = spawn(
   tsx,
-  [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir],
-  { stdio: ['ignore', 'pipe', 'pipe'] },
+  [
+    path.join(HUB_ROOT, 'src', 'index.ts'),
+    'start',
+    '--repo',
+    bare,
+    '--port',
+    String(PORT),
+    '--data-dir',
+    dataDir,
+    '--leases',
+    'strict',
+  ],
+  { env, stdio: ['ignore', 'pipe', 'pipe'] },
 )
 let log = ''
 hub.stdout.on('data', (c) => (log += c))
@@ -160,19 +184,27 @@ for (const p of [MAYA, DEV]) {
       humanName: p.human,
       cwd: path.join(ws, p.id),
       workBranch: `switchboard/${p.id.slice(5, 13)}`,
-      baseSha: 'seed0000',
+      baseSha,
       agentKind: 'claude-code',
     },
     p.token,
   )
 }
-await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] })
-await post('/v1/tasks', {
-  title: 'Optimistic cart updates',
-  area: 'frontend',
-  suggestedPaths: ['src/ui/CartWidget.tsx'],
-  dependsOn: ['T-01'],
-})
+await post(
+  '/v1/tasks',
+  { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] },
+  MAYA.token,
+)
+await post(
+  '/v1/tasks',
+  {
+    title: 'Optimistic cart updates',
+    area: 'frontend',
+    suggestedPaths: ['src/ui/CartWidget.tsx'],
+    dependsOn: ['T-01'],
+  },
+  MAYA.token,
+)
 
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
 const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js')
@@ -274,8 +306,14 @@ async function openViaPalette(page, query) {
   // Typing narrows to one person; the top row is the one enter would take.
   await page.keyboard.type('deven')
   await sleep(200)
-  const rows = await page.evaluate(() => [...document.querySelectorAll('.palette-row')].map((r) => r.innerText.replace(/\n/g, ' · ')))
-  check('typing filters the rows', rows.length > 0 && rows.every((r) => /Devendra/i.test(r)), JSON.stringify(rows).slice(0, 160))
+  const rows = await page.evaluate(() =>
+    [...document.querySelectorAll('.palette-row')].map((r) => r.innerText.replace(/\n/g, ' · ')),
+  )
+  check(
+    'typing filters the rows',
+    rows.length > 0 && rows.every((r) => /Devendra/i.test(r)),
+    JSON.stringify(rows).slice(0, 160),
+  )
   check('the first row is highlighted by default', (await count(page, '.palette-row.on')) === 1)
 
   await page.keyboard.press('Enter')
@@ -291,8 +329,14 @@ async function openViaPalette(page, query) {
   await page.waitForSelector('.palette', { timeout: 3000 })
   await page.keyboard.type('cart.ts')
   await sleep(200)
-  const fileRows = await page.evaluate(() => [...document.querySelectorAll('.palette-row')].map((r) => r.innerText.replace(/\n/g, ' · ')))
-  check('a leased file is reachable by path', fileRows.some((r) => r.includes('cart.ts')), JSON.stringify(fileRows).slice(0, 160))
+  const fileRows = await page.evaluate(() =>
+    [...document.querySelectorAll('.palette-row')].map((r) => r.innerText.replace(/\n/g, ' · ')),
+  )
+  check(
+    'a leased file is reachable by path',
+    fileRows.some((r) => r.includes('cart.ts')),
+    JSON.stringify(fileRows).slice(0, 160),
+  )
   await page.keyboard.press('Enter')
   await sleep(900)
   const camAfter = await page.evaluate(() => document.querySelector('svg g.camera')?.getAttribute('transform') ?? '')
@@ -309,7 +353,11 @@ async function openViaPalette(page, query) {
   await page.keyboard.press('ArrowUp')
   await sleep(150)
   const backOn = await text(page, '.palette-row.on')
-  check('arrow down moves the highlight', firstOn !== secondOn, `${firstOn.replace(/\n/g, ' ')} → ${secondOn.replace(/\n/g, ' ')}`)
+  check(
+    'arrow down moves the highlight',
+    firstOn !== secondOn,
+    `${firstOn.replace(/\n/g, ' ')} → ${secondOn.replace(/\n/g, ' ')}`,
+  )
   check('arrow up moves it back', backOn === firstOn)
 
   await page.screenshot({ path: path.join(ws, 'palette.png') })
@@ -380,19 +428,36 @@ async function openViaPalette(page, query) {
     shownIn < SNAPSHOT_THROTTLE_MS + 250,
     `${shownIn}ms, hub throttle is ${SNAPSHOT_THROTTLE_MS}ms`,
   )
-  check('the held row carries the operator’s words', localText.includes('hold the cart type'), localText.replace(/\n/g, ' · '))
+  check(
+    'the held row carries the operator’s words',
+    localText.includes('hold the cart type'),
+    localText.replace(/\n/g, ' · '),
+  )
   check('…attributed to the operator the hub verified', localText.includes('ansh'))
-  check('…and says the hub has not answered yet', /has not answered yet/.test(localText), localText.replace(/\n/g, ' · '))
-  check('the composer clears the moment it hands the words over', (await page.locator('.composer textarea').inputValue()) === '')
+  check(
+    '…and says the hub has not answered yet',
+    /has not answered yet/.test(localText),
+    localText.replace(/\n/g, ' · '),
+  )
+  check(
+    'the composer clears the moment it hands the words over',
+    (await page.locator('.composer textarea').inputValue()) === '',
+  )
 
   // The frame lands: the hub's own row replaces the held one.
   await page.unroute('**/v1/ops/prompt*')
-  await page.waitForFunction(() => document.querySelectorAll('.prompt-row.local').length === 0, undefined, { timeout: 10_000 })
+  await page.waitForFunction(() => document.querySelectorAll('.prompt-row.local').length === 0, undefined, {
+    timeout: 10_000,
+  })
   const settled = await page.evaluate(() =>
     [...document.querySelectorAll('.prompt-row')].map((r) => ({ cls: r.className, text: r.innerText })),
   )
   const mine = settled.find((r) => r.text.includes('hold the cart type'))
-  check('the held row stands down for the hub’s own row', mine !== undefined && !mine.cls.includes('local'), JSON.stringify(mine).slice(0, 160))
+  check(
+    'the held row stands down for the hub’s own row',
+    mine !== undefined && !mine.cls.includes('local'),
+    JSON.stringify(mine).slice(0, 160),
+  )
   check('exactly one row for one send', settled.filter((r) => r.text.includes('hold the cart type')).length === 1)
 
   // A send that does not land has to end up looking like one.
@@ -410,7 +475,10 @@ async function openViaPalette(page, query) {
   await page.unroute('**/v1/ops/prompt*')
   await page.locator('.prompt-again .btn').first().click()
   await page.waitForFunction(
-    () => [...document.querySelectorAll('.prompt-row')].some((r) => r.innerText.includes('never reaches the hub') && !r.className.includes('local')),
+    () =>
+      [...document.querySelectorAll('.prompt-row')].some(
+        (r) => r.innerText.includes('never reaches the hub') && !r.className.includes('local'),
+      ),
     undefined,
     { timeout: 10_000 },
   )
@@ -418,7 +486,11 @@ async function openViaPalette(page, query) {
   // The one console error here is the request THIS SCRIPT aborted, which the browser
   // reports whether or not the page handles it — and the page did handle it.
   const unexpected = page.errors.filter((e) => !/ERR_FAILED/.test(e))
-  check('no console errors while sending, beyond the abort this script forced', unexpected.length === 0, unexpected.slice(0, 3).join(' | '))
+  check(
+    'no console errors while sending, beyond the abort this script forced',
+    unexpected.length === 0,
+    unexpected.slice(0, 3).join(' | '),
+  )
   await page.close()
 }
 
@@ -437,7 +509,11 @@ async function openViaPalette(page, query) {
   // The window buttons change the span, and the panel says which one it is on.
   await page.locator('.catchup .sev-btn', { hasText: '1h' }).click()
   await sleep(400)
-  check('a longer window is stated as such', /the last/.test(await text(page, '.catchup-mark')), await text(page, '.catchup-mark'))
+  check(
+    'a longer window is stated as such',
+    /the last/.test(await text(page, '.catchup-mark')),
+    await text(page, '.catchup-mark'),
+  )
 
   // Clicking a row goes to that session.
   await page.locator('.catchup .feed-row').first().click()

@@ -27,13 +27,29 @@ const NODE_ROWS: { glyph: string; title: string; body: string }[] = [
 ]
 
 const EDGE_ROWS: { cls: string; title: string; body: string }[] = [
-  { cls: 'edge-claims', title: 'working on', body: 'links a person to their task (a claim); the dashes march while it runs' },
-  { cls: 'edge-depends', title: 'waits for', body: 'task order (depends on); the arrow points at the task that must wait' },
+  {
+    cls: 'edge-claims',
+    title: 'working on',
+    body: 'links a person to their task (a claim); the dashes march while it runs',
+  },
+  {
+    cls: 'edge-depends',
+    title: 'waits for',
+    body: 'task order (depends on); the arrow points at the task that must wait',
+  },
   // "Told to wait" was the pre-ladder guarantee; on an advisory hub (the default) an
   // overlap is recorded and adjudicated instead, so the body states what every mode does.
-  { cls: 'edge-holds', title: 'holding this file', body: 'the person has the file leased; another session editing it is recorded on the lease, and refused when the hub runs strict leases or holds evidence against the pair' },
+  {
+    cls: 'edge-holds',
+    title: 'holding this file',
+    body: 'the person has the file leased; another session editing it is recorded on the lease, and refused when the hub runs strict leases or holds evidence against the pair',
+  },
   { cls: 'edge-defines', title: 'contract wiring', body: 'where an interface is defined and which files consume it' },
-  { cls: 'edge-conflict', title: 'collision', body: 'two agents just reached for the same thing (a denial); fades after ~25s' },
+  {
+    cls: 'edge-conflict',
+    title: 'collision',
+    body: 'two agents just reached for the same thing (a denial); fades after ~25s',
+  },
 ]
 
 export function Legend() {
@@ -42,8 +58,8 @@ export function Legend() {
       <div className="panel-title">how to read the map</div>
       <div className="legend-body">
         <div className="legend-intro">
-          The <b>shape</b> says what a thing is, the small <b>word</b> under it says its state, and the{' '}
-          <b>colour</b> says whose it is — each person gets one colour that marks everything they hold.
+          The <b>shape</b> says what a thing is, the small <b>word</b> under it says its state, and the <b>colour</b>{' '}
+          says whose it is — each person gets one colour that marks everything they hold.
         </div>
         {NODE_ROWS.map((r) => (
           <div className="legend-row" key={r.title}>

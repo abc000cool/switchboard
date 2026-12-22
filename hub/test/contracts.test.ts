@@ -291,7 +291,9 @@ test('parser: generated bundles define no contracts, hand-written source of any 
 
 test('registry: contractsTouchedBy matches on definedIn', () => {
   const store = seededStore()
-  const ids = contractsTouchedBy(store.state, ['src/types.ts']).map((c) => c.id).sort()
+  const ids = contractsTouchedBy(store.state, ['src/types.ts'])
+    .map((c) => c.id)
+    .sort()
   assert.deepEqual(ids, ['type:CartItem', 'type:CartState'])
   assert.deepEqual(contractsTouchedBy(store.state, ['no/such/file.ts']), [])
 })
@@ -477,7 +479,9 @@ test('late joiner via registration: a new session joins open greenfield proposal
 
   const c = contract(store, `http_route:${NAME}`)
   assert.ok(c.parties.includes('sess-c'))
-  const notice = pendingFor(store.state, 'sess-c').find((n) => n.kind === 'contract_proposed' && n.contractName === NAME)
+  const notice = pendingFor(store.state, 'sess-c').find(
+    (n) => n.kind === 'contract_proposed' && n.contractName === NAME,
+  )
   assert.ok(notice)
   assert.match(notice.message, /60 seconds/) // the remaining window
 
@@ -846,7 +850,10 @@ test('shape diff: a two-line addition to one type in a file of ten proposes at m
   assert.deepEqual(announcedSince(store, mark), { proposed: ['CartItem'], changed: ['CartItem'] })
 
   const proposed = Object.values(store.state.contracts).filter((c) => c.lifecycle === 'proposed')
-  assert.deepEqual(proposed.map((c) => c.id), ['type:CartItem'])
+  assert.deepEqual(
+    proposed.map((c) => c.id),
+    ['type:CartItem'],
+  )
   assert.equal(contract(store, 'type:Order').version, 1, 'a co-located type keeps its version')
 })
 
@@ -856,7 +863,9 @@ test('shape diff: a reformat proposes nothing', () => {
   // broken across lines with its separators dropped, and a type moved to the bottom.
   const reformatted = TEN_TYPES.replace(
     'export type Money = { cents: number; currency: string }',
-    ['// money is always minor units', 'export type Money = {', '  cents: number', '  currency: string', '}'].join('\n'),
+    ['// money is always minor units', 'export type Money = {', '  cents: number', '  currency: string', '}'].join(
+      '\n',
+    ),
   )
     .replace('export type ProductId = { value: string }\n', '')
     .concat('\n\nexport type ProductId = { value: string }\n')
@@ -1079,7 +1088,7 @@ test('additive: a declaration the member split declines keeps the ceremony', () 
   // The same members plus an optional one, but written as an intersection: the shape
   // is no longer literally its member list, so the split declines and nothing is
   // auto-agreed on low confidence.
-  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', "  qty: number\n} & { giftNote?: string }"))
+  writeShapeFile(TYPES_FILE, TEN_TYPES.replace('  qty: number\n}', '  qty: number\n} & { giftNote?: string }'))
   refreshContracts(store, shapeDir, shapeTree, T0 + 60_000)
   const mark = noticeMark(store)
   grantLease(store, 'L-exotic', [TYPES_FILE], T0 + 120_000)
@@ -1105,8 +1114,21 @@ test('additive: an agreed-but-unimplemented negotiation is never auto-settled ov
   // what closes the disk gap; until then the ceremony stands.
   const store = seededStore()
   const t = T0
-  proposeContract(store, { sessionId: 'sess-a', kind: 'type', name: 'CartItem', shape: '{ id: number; qty: number }', now: t, newId: idFactory('q') })
-  respondContract(store, { sessionId: 'sess-b', contractName: 'CartItem', response: 'accept', now: t + 1, newId: idFactory('r') })
+  proposeContract(store, {
+    sessionId: 'sess-a',
+    kind: 'type',
+    name: 'CartItem',
+    shape: '{ id: number; qty: number }',
+    now: t,
+    newId: idFactory('q'),
+  })
+  respondContract(store, {
+    sessionId: 'sess-b',
+    contractName: 'CartItem',
+    response: 'accept',
+    now: t + 1,
+    newId: idFactory('r'),
+  })
   // Agreement lands when the settling window lapses, not on the response itself.
   settleSweep(store, t + DEFAULT_SETTLE_SECONDS * 1000 + 2000, idFactory('w'))
   const agreed = Object.values(store.state.contracts).find((c) => c.name === 'CartItem')

@@ -1,6 +1,5 @@
-# CI for the Switchboard v2 monorepo: hub/ (the coordination hub + board) and
-# cli/ (the agent-side switchboard CLI). Everything here runs offline — unit and
-# integration suites use local bare git repos, never the network or a model key.
+# Runs offline: the tests use local git repos and never need the network, a model key
+# or a coding agent. `npm run check` at the repo root runs the same things.
 name: CI
 
 on:
@@ -8,17 +7,51 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  hub:
+  format:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run format:check
+
+  hub:
+    name: hub (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # The oldest version we support, and the current LTS.
+        node: ['22.13.0', '24']
+        include:
+          - os: macos-latest
+            node: '24'
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
@@ -27,27 +60,50 @@ jobs:
       - run: npm run test:integration
       - run: npm run build:board
       - run: npm run build
-      # board/dist is committed so a fresh clone serves the board without a build
-      # step. If it drifts from board/src, the hub ships a stale UI silently.
-      - name: committed board bundle matches source
+      # board/dist is committed so a fresh clone serves the board without a build.
+      - name: Committed board bundle matches its source
         run: git diff --exit-code -- board/dist
 
   cli:
-    runs-on: ubuntu-latest
+    name: cli (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: ['22.13.0', '24']
+        include:
+          - os: macos-latest
+            node: '24'
     defaults:
       run:
         working-directory: cli
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: cli/package-lock.json
       - run: npm ci
+      # One CLI test starts the real hub, so it needs the hub's packages too.
+      - run: npm ci
+        working-directory: hub
       - run: npm run typecheck
       - run: npm test
-      # dist/ is committed (it is what `node cli/dist/switchboard.mjs` runs and what
-      # init copies into a repo as the hook bundle) — keep it honest.
-      - name: committed cli bundles match source
+      # cli/dist is committed because `switchboard init` copies it into other repos.
+      - name: Committed CLI bundles match their source
         run: git diff --exit-code -- dist
+
+  # One stable name for branch protection to require, whatever the matrix looks like.
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs: [format, hub, cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = false

@@ -78,10 +78,7 @@ export function excerptText(raw: string): string {
  * carries a token the hub rejected" are different facts and the top bar states which.
  */
 export type OperatorTier =
-  | { kind: 'view' }
-  | { kind: 'checking' }
-  | { kind: 'control'; operator: string }
-  | { kind: 'invalid' }
+  { kind: 'view' } | { kind: 'checking' } | { kind: 'control'; operator: string } | { kind: 'invalid' }
 
 /** The board holds the same bounded window the hub keeps per session (transcripts.ts). */
 export const TRANSCRIPT_RING = 200
@@ -116,7 +113,7 @@ export function promptsFor(prompts: readonly OperatorPrompt[], sessionId: string
 
 /** What the panel states beside a prompt row: queue position or the delivery that happened. */
 export function promptStatusText(p: OperatorPrompt): string {
-  if (!p.delivered) return 'pending — delivers at the next hook'
+  if (!p.delivered) return 'pending: delivered when the agent finishes its turn'
   if (p.deliveredVia === 'stop_block') return 'delivered at a turn boundary'
   if (p.deliveredVia !== 'resume') return 'delivered as context'
   // Delivered via the resident resumer (§7). It is marked delivered at HAND-OFF, so
@@ -242,10 +239,7 @@ const MATCH_SLOP_MS = 5_000
  * Returns the array it was given when nothing dropped, so a reconcile that changes
  * nothing cannot re-render the panel.
  */
-export function reconcilePending(
-  pending: PendingPrompt[],
-  prompts: readonly OperatorPrompt[],
-): PendingPrompt[] {
+export function reconcilePending(pending: PendingPrompt[], prompts: readonly OperatorPrompt[]): PendingPrompt[] {
   const kept = pending.filter((p) => {
     // A `failed` row is not exempt. It means the RESPONSE was lost, which is not the same
     // as the send being lost: the hub can commit the queue mutation and then have the
@@ -360,7 +354,7 @@ export function controlGate(tier: OperatorTier): string | null {
     case 'invalid':
       return 'The operator token in this link is not one this hub recognises. On the hub machine, switchboard-hub operator list names the valid operators and operator add <name> mints a new token.'
     case 'view':
-      return 'This link is view-only: it carries the board key and no operator token. The conversation, the prompt composer and the session controls unlock with one — switchboard-hub operator add <name> on the hub machine prints it, and it rides the URL hash as &op=<token>.'
+      return 'This link is view-only: it carries the board key and no operator token. The conversation, what the agent was asked, the prompt composer and the session controls need one. switchboard-hub operator add <name> on the hub machine prints it, and it goes on the end of the link as &op=<token>.'
   }
 }
 

@@ -113,7 +113,12 @@ async function boot(opts: { legacyUpgrade?: boolean } = {}): Promise<Harness> {
     transcripts: {
       write: (body, writer) =>
         handleTranscriptWrite(
-          { transcripts, sessions: () => store.state.sessions, budget: createTranscriptBudget(), now: () => Date.now() },
+          {
+            transcripts,
+            sessions: () => store.state.sessions,
+            budget: createTranscriptBudget(),
+            now: () => Date.now(),
+          },
           body,
           writer,
         ),
@@ -181,15 +186,26 @@ function hookRequests(sessionId: string): { path: string; body: Record<string, u
   return [
     {
       path: '/v1/hooks/pre-tool-use',
-      body: { session_id: sessionId, cwd: '/repo', tool_name: 'Edit', tool_input: { file_path: '/repo/api/routes.ts' } },
+      body: {
+        session_id: sessionId,
+        cwd: '/repo',
+        tool_name: 'Edit',
+        tool_input: { file_path: '/repo/api/routes.ts' },
+      },
     },
     { path: '/v1/hooks/user-prompt-submit', body: { session_id: sessionId, prompt: 'rewrite the cart' } },
     { path: '/v1/hooks/session-start', body: startBody(sessionId) },
-    { path: '/v1/hooks/post-tool-use', body: { ...wire, toolName: 'Bash', paths: ['api/routes.ts'], exitCode: 1, command: 'npm test' } },
-    { path: '/v1/hooks/stop', body: { ...wire, baseSha: 'newbase', pullFailed: true } },
+    {
+      path: '/v1/hooks/post-tool-use',
+      body: { ...wire, toolName: 'Bash', paths: ['api/routes.ts'], exitCode: 1, command: 'npm test' },
+    },
+    { path: '/v1/hooks/stop', body: { ...wire, baseSha: 'be5e000', pullFailed: true } },
     { path: '/v1/hooks/heartbeat', body: { sessionId } },
     { path: '/v1/hooks/session-end', body: { sessionId } },
-    { path: '/v1/hooks/transcript', body: { sessionId, turns: [{ seq: 1, at: T0, role: 'user', text: 'x', tools: [] }] } },
+    {
+      path: '/v1/hooks/transcript',
+      body: { sessionId, turns: [{ seq: 1, at: T0, role: 'user', text: 'x', tools: [] }] },
+    },
   ]
 }
 
@@ -301,7 +317,7 @@ test('handleEnrol reads the join key per attempt, so a rotation lands without a 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-rotate-'))
   const registry = createCloneRegistry(dir)
   let key = 'first-key'
-  const deps = { registry, joinKey: () => key, limiter: createEnrolLimiter() }
+  const deps = { registry, joinKey: () => key, limiter: createEnrolLimiter(), retire: () => {} }
 
   assert.equal(handleEnrol(deps, { joinKey: 'first-key', machine: 'a' }, { address: '1.1.1.1', at: T0 }).status, 200)
   key = 'second-key'
@@ -331,7 +347,7 @@ test('every /v1/hooks/* endpoint refuses a request with no clone token, and reco
     assert.deepEqual(Object.keys(h.store.state.leases), [], 'a refused request took a lease')
     assert.deepEqual(h.store.state.activity, [], 'a refused request wrote an activity entry')
     assert.deepEqual(h.store.state.notices, [], 'a refused request queued a notice')
-    assert.deepEqual(h.store.state.machineTokens, {}, 'a refused request registered a token')
+    assert.deepEqual({ ...h.store.state.machineTokens }, {}, 'a refused request registered a token')
     assert.equal(h.store.state.buildStatus, 'unknown', 'a refused request moved the build status')
     assert.equal(h.store.state.rev, revBefore, 'a refused request mutated state')
     assert.deepEqual(h.transcripts.ring('sess-invented'), [], 'a refused request wrote a transcript')
@@ -543,12 +559,16 @@ test('a legacy machineToken is exchanged for a clone token exactly once, in plac
     assert.notEqual(newKey, oldKey)
 
     // The raw legacy secret is gone from HubState, so it is gone from the WAL from here.
-    assert.deepEqual(h.store.state.machineTokens, {})
+    assert.deepEqual({ ...h.store.state.machineTokens }, {})
 
     // Exactly once: the old value is no longer a credential anywhere.
     const replay = await post(`${h.base}/v1/hooks/session-start`, startBody('sess-legacy'), 'legacy-machine-token')
     assert.equal(replay.status, 401)
-    const replayHeartbeat = await post(`${h.base}/v1/hooks/heartbeat`, { sessionId: 'sess-legacy' }, 'legacy-machine-token')
+    const replayHeartbeat = await post(
+      `${h.base}/v1/hooks/heartbeat`,
+      { sessionId: 'sess-legacy' },
+      'legacy-machine-token',
+    )
     assert.equal(replayHeartbeat.status, 401)
 
     // The new token works everywhere, and the enrolment is flagged as carried over so
@@ -559,10 +579,7 @@ test('a legacy machineToken is exchanged for a clone token exactly once, in plac
     assert.equal(listed.length, 1)
     assert.equal(listed[0]?.fromLegacy, true)
     assert.equal(listed[0]?.cloneId, 'clone-legacy')
-    assert.match(
-      h.store.state.activity.map((a) => a.text).join('\n'),
-      /exchanged its machine token for a clone token/,
-    )
+    assert.match(h.store.state.activity.map((a) => a.text).join('\n'), /exchanged its machine token for a clone token/)
   } finally {
     await h.close()
   }
@@ -576,7 +593,11 @@ test('the legacy exchange is offered at session-start only, and --no-legacy-upgr
     // session key derives from, and only SessionStart states the new key back.
     const beat = await post(`${h.base}/v1/hooks/heartbeat`, { sessionId: 'sess-legacy' }, 'legacy-machine-token')
     assert.equal(beat.status, 401)
-    assert.equal(h.store.state.machineTokens['legacy-machine-token']?.cloneId, 'clone-legacy', 'the exchange ran off SessionStart')
+    assert.equal(
+      h.store.state.machineTokens['legacy-machine-token']?.cloneId,
+      'clone-legacy',
+      'the exchange ran off SessionStart',
+    )
     assert.equal(h.clones.registry.list().length, 0)
   } finally {
     await h.close()
@@ -626,11 +647,19 @@ test('/v1/tasks and /v1/profile take the clone token too: an unauthenticated wri
 
     assert.equal(h.store.state.rev, revBefore, 'an unauthenticated write reached the store')
     assert.equal(Object.keys(h.store.state.tasks).length, 0, 'an unauthenticated caller created a task')
-    assert.deepEqual(h.store.state.profiles['maya']?.owns, ['api/'], "an unauthenticated caller rewrote a human's profile")
+    assert.deepEqual(
+      h.store.state.profiles['maya']?.owns,
+      ['api/'],
+      "an unauthenticated caller rewrote a human's profile",
+    )
     assert.equal(h.store.state.activity.length, 0, 'an unauthenticated caller wrote an activity entry')
 
     // An unknown token is refused the same way; only a real enrolment is let through.
-    const stranger = await post(`${h.base}/v1/tasks`, { title: 'a task from a stranger', area: 'backend' }, 'not-enrolled')
+    const stranger = await post(
+      `${h.base}/v1/tasks`,
+      { title: 'a task from a stranger', area: 'backend' },
+      'not-enrolled',
+    )
     assert.equal(stranger.status, 401)
     assert.equal(Object.keys(h.store.state.tasks).length, 0)
 
@@ -712,7 +741,7 @@ test('the legacy machineToken map is replay-only: an old WAL still rebuilds it, 
 
   const store = new Store(emptyState({ ...REPO }), null)
   await replayWal(walPath, (e) => store.applyReplay(e))
-  assert.deepEqual(store.state.machineTokens, { [RAW_LEGACY_TOKEN]: record }, 'a pre-auth WAL no longer replays')
+  assert.deepEqual({ ...store.state.machineTokens }, { [RAW_LEGACY_TOKEN]: record }, 'a pre-auth WAL no longer replays')
   assert.equal(store.state.rev, 3)
 
   // Nothing NEW can write one. `machineToken.add` is outside the live mutator table, so
@@ -752,12 +781,24 @@ test('the legacy machineToken map is replay-only: an old WAL still rebuilds it, 
       await (await fetch(`${h.base}/v1/enrolments?op=${OP_TOKEN}`)).text(),
       JSON.stringify((await post(`${h.base}/v1/hooks/session-start`, startBody('sess-live'), 'clone-token-live')).json),
       JSON.stringify((await post(`${h.base}/v1/hooks/heartbeat`, { sessionId: 'sess-live' }, 'clone-token-live')).json),
-      JSON.stringify((await post(`${h.base}/v1/hooks/stop`, { sessionId: 'sess-live', cloneId: 'clone-legacy', machine: 'old-mbp', at: T0 }, 'clone-token-live')).json),
+      JSON.stringify(
+        (
+          await post(
+            `${h.base}/v1/hooks/stop`,
+            { sessionId: 'sess-live', cloneId: 'clone-legacy', machine: 'old-mbp', at: T0 },
+            'clone-token-live',
+          )
+        ).json,
+      ),
     ]
     for (const body of bodies) {
       assert.ok(!body.includes(RAW_LEGACY_TOKEN), `a raw legacy token rode an API response: ${body.slice(0, 200)}`)
     }
-    assert.equal(h.store.state.machineTokens[RAW_LEGACY_TOKEN]?.cloneId, 'clone-legacy', 'the record was needed for this')
+    assert.equal(
+      h.store.state.machineTokens[RAW_LEGACY_TOKEN]?.cloneId,
+      'clone-legacy',
+      'the record was needed for this',
+    )
   } finally {
     await h.close()
   }
@@ -766,7 +807,11 @@ test('the legacy machineToken map is replay-only: an old WAL still rebuilds it, 
 test('GET /v1/enrolments is control tier and states no credential material', async () => {
   const h = await boot()
   try {
-    const enrolled = await post(`${h.base}/v1/enroll`, { joinKey: JOIN_KEY, machine: 'maya-mbp', cloneHint: '~/src/cart' })
+    const enrolled = await post(`${h.base}/v1/enroll`, {
+      joinKey: JOIN_KEY,
+      machine: 'maya-mbp',
+      cloneHint: '~/src/cart',
+    })
     const cloneToken = String(enrolled.json.cloneToken)
     const cloneId = String(enrolled.json.cloneId)
 
@@ -816,10 +861,17 @@ test('a clone token is read from the Authorization header only, never from a que
     assert.equal(bearerFrom({ authorization: 'Basic abc' }), undefined)
     assert.equal(bearerFrom({}), undefined)
 
-    assert.equal(namedSessionId({ sessionId: 'a' }), 'a')
-    assert.equal(namedSessionId({ session_id: 'b' }), 'b', 'the platform dialect names it session_id')
-    assert.equal(namedSessionId({ sessionId: '' }), undefined)
-    assert.equal(namedSessionId(null), undefined)
+    assert.deepEqual(namedSessionId({ sessionId: 'a' }), { ok: true, id: 'a' })
+    assert.deepEqual(
+      namedSessionId({ session_id: 'b' }),
+      { ok: true, id: 'b' },
+      'the platform dialect names it session_id',
+    )
+    assert.deepEqual(namedSessionId({ sessionId: 'a', session_id: 'a' }), { ok: true, id: 'a' })
+    assert.deepEqual(namedSessionId({ sessionId: '' }), { ok: true, id: undefined })
+    assert.deepEqual(namedSessionId(null), { ok: true, id: undefined })
+    assert.equal(namedSessionId({ sessionId: 'a', session_id: 'b' }).ok, false)
+    assert.equal(namedSessionId({ sessionId: ['a'] }).ok, false)
   } finally {
     await h.close()
   }
@@ -835,7 +887,7 @@ test('an enrolled clone runs the ordinary loop: register, lease, claim, heartbea
 
     const started = await post(`${h.base}/v1/hooks/session-start`, startBody('sess-a'), token)
     assert.equal(started.status, 200)
-    assert.match(String(started.json.context), /Switchboard board state at session start:/)
+    assert.match(String(started.json.context), /^Switchboard: Board state at session start:/)
 
     createTask(h.store, { id: 'T-01', title: 'Cart API', area: 'backend', suggestedPaths: ['api/routes.ts'] }, T0)
     const claim = claimTask(h.store, 'sess-a', 'T-01', T0, newId)

@@ -66,8 +66,13 @@ function servePidPath(root) {
 function transcriptLockPath(root) {
   return path3.join(switchboardDir(root), "transcript.lock");
 }
-function readConfig(root) {
+function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
+}
+function readConfig(root) {
+  const config = readCommittedConfig(root);
+  const hubUrl = config === null ? void 0 : readLocal(root)?.hubUrl;
+  return config !== null && typeof hubUrl === "string" && hubUrl.length > 0 ? { ...config, hubUrl } : config;
 }
 function readLocal(root) {
   return readJsonFile(localPath(root));
@@ -299,6 +304,7 @@ var init_hub = __esm({
 });
 
 // src/mcpjson.ts
+import { spawnSync as spawnSync2 } from "node:child_process";
 import path7 from "node:path";
 function mcpJsonPath(root) {
   return path7.join(root, ".mcp.json");
@@ -338,6 +344,14 @@ function projectMcpUrl(root) {
 }
 function projectMcpDeclaresHub(root, hubUrl) {
   return projectMcpUrl(root) === mcpEndpoint(hubUrl);
+}
+function removeLocalMcpRegistration(root) {
+  const r = spawnSync2("claude", ["mcp", "remove", "--scope", "local", MCP_SERVER_NAME], {
+    cwd: root,
+    timeout: 8e3,
+    stdio: "ignore"
+  });
+  return !r.error && r.status === 0;
 }
 var MCP_SERVER_NAME, CLONE_TOKEN_ENV;
 var init_mcpjson = __esm({
@@ -388,6 +402,153 @@ var init_auth = __esm({
   }
 });
 
+// src/pid.ts
+import { readFileSync as readFileSync9 } from "node:fs";
+function readPid(file) {
+  try {
+    const n = Number(readFileSync9(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+var init_pid = __esm({
+  "src/pid.ts"() {
+    "use strict";
+  }
+});
+
+// src/harness/tooluse.ts
+import { existsSync as existsSync8 } from "node:fs";
+import os2 from "node:os";
+import path15 from "node:path";
+function rustTrim(line, start) {
+  let from = start ?? 0;
+  let to = line.length;
+  while (to > from && new RegExp("\\p{White_Space}", "u").test(line[to - 1])) to--;
+  while (start === void 0 && from < to && new RegExp("\\p{White_Space}", "u").test(line[from])) from++;
+  return line.slice(from, to);
+}
+function patchPaths(patch, dialect = "codex") {
+  const read = PATCH_DIALECTS[dialect];
+  const paths = [];
+  let inUpdate = false;
+  for (const raw of patch.split("\n")) {
+    if (!raw.includes("***")) continue;
+    const line = inUpdate ? read.trimEnd(raw) : read.trim(raw);
+    const header = read.header.exec(line);
+    const found = header?.[2] ?? (inUpdate ? read.move.exec(line)?.[1] : void 0);
+    const file = found === void 0 ? "" : read.path(found);
+    if (file === "") continue;
+    paths.push(file);
+    if (header !== null) inUpdate = header[1] === "Update";
+  }
+  return paths;
+}
+function translateEdit(args) {
+  const own = EDIT_TOOLS[args.agent];
+  if (own === void 0 || typeof args.toolName !== "string") return null;
+  const tools = { ...CANONICAL_TOOLS, ...own };
+  if (!Object.hasOwn(tools, args.toolName)) return null;
+  const tool = tools[args.toolName];
+  const input = args.toolInput ?? {};
+  const named2 = tool.paths(input);
+  if (named2 === null) return { toolName: tool.toolName, paths: [], unread: args.toolName };
+  const read = PATH_READERS[args.agent] ?? (({ cwd, file }) => path15.resolve(cwd, file));
+  const paths = named2.map((file) => read({ cwd: args.cwd, file, toolName: args.toolName, input }));
+  return { toolName: tool.toolName, paths: [...new Set(paths)] };
+}
+var fileField, patchField, EDIT_TOOLS, CANONICAL_TOOLS, EMPTY_PATCH, PATCH_DIALECTS, openCodePath, geminiPath, PATH_READERS;
+var init_tooluse = __esm({
+  "src/harness/tooluse.ts"() {
+    "use strict";
+    init_git();
+    fileField = (...fields) => (input) => {
+      const found = fields.map((f) => input[f]).filter((v) => typeof v === "string" && v.length > 0);
+      return found.length > 0 ? found : null;
+    };
+    patchField = (field, dialect) => (input) => {
+      const value = input[field];
+      if (typeof value !== "string") return null;
+      const paths = patchPaths(value, dialect);
+      return paths.length > 0 || EMPTY_PATCH.test(value) ? paths : null;
+    };
+    EDIT_TOOLS = {
+      codex: {
+        apply_patch: { toolName: "Edit", paths: patchField("command", "codex") }
+      },
+      gemini: {
+        write_file: { toolName: "Write", paths: fileField("file_path") },
+        replace: { toolName: "Edit", paths: fileField("file_path") }
+      },
+      opencode: {
+        edit: { toolName: "Edit", paths: fileField("filePath", "path") },
+        write: { toolName: "Write", paths: fileField("filePath", "path") },
+        multiedit: { toolName: "MultiEdit", paths: fileField("filePath", "path") },
+        apply_patch: { toolName: "Edit", paths: patchField("patchText", "opencode") },
+        patch: { toolName: "Edit", paths: patchField("patchText", "opencode") }
+      }
+    };
+    CANONICAL_TOOLS = {
+      Edit: { toolName: "Edit", paths: fileField("file_path") },
+      Write: { toolName: "Write", paths: fileField("file_path") },
+      MultiEdit: { toolName: "MultiEdit", paths: fileField("file_path") }
+    };
+    EMPTY_PATCH = /^\s*(?:\*\*\* Begin Patch\s*\*\*\* End Patch\s*)?$/;
+    PATCH_DIALECTS = {
+      codex: {
+        header: /^\*\*\* (Add|Update|Delete) File: (.+)$/s,
+        move: /^\*\*\* Move to: (.+)$/s,
+        trim: (line) => rustTrim(line),
+        trimEnd: (line) => rustTrim(line, 0),
+        path: (rest) => rest
+      },
+      opencode: {
+        header: /^\*\*\* (Add|Update|Delete) File:(.+)$/s,
+        move: /^\*\*\* Move to:(.+)$/s,
+        trim: (line) => line.trim(),
+        trimEnd: (line) => line.trimEnd(),
+        path: (rest) => rest.trim()
+      }
+    };
+    openCodePath = ({ cwd, file }) => {
+      const local = file.replace(/^local:(?=[/~])/, "");
+      const home = local === "~" || local.startsWith("~/");
+      return home ? path15.join(os2.homedir(), local.slice(1)) : path15.resolve(cwd, local);
+    };
+    geminiPath = ({ cwd, file, toolName, input }) => {
+      let name = file.replaceAll("\0", "");
+      if (/^@./s.test(name) && !existsSync8(path15.resolve(cwd, name))) {
+        const bare = name.slice(1).replace(/^[\\/]+/, "");
+        const first = bare.split(/[\\/]/)[0];
+        if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync8(path15.resolve(cwd, `@${first}`)))) name = bare;
+      }
+      let direct = path15.resolve(cwd, name);
+      try {
+        direct = path15.resolve(decodeURIComponent(direct));
+      } catch {
+      }
+      if (toolName !== "replace" || input.old_string === "" || existsSync8(direct)) return direct;
+      const wanted = name.replaceAll("\\", "/");
+      const base = path15.basename(name);
+      const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
+      const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+      const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path15.join(cwd, f)) : [];
+      const matches = found.filter((f) => path15.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
+      return matches.length === 1 ? matches[0] : direct;
+    };
+    PATH_READERS = { gemini: geminiPath, opencode: openCodePath };
+  }
+});
+
 // src/strings.ts
 function clock(at) {
   const d = new Date(at);
@@ -397,6 +558,9 @@ function clock(at) {
 }
 function l1LeaseDenied(args) {
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`;
+}
+function editNotChecked(toolName) {
+  return `Switchboard could not tell which files this ${toolName} call writes, so they were not checked against other sessions' work. The agent may have changed its tool format since this adapter was written.`;
 }
 function commitBlockedByLeases(violations) {
   const lines = violations.map(
@@ -516,10 +680,10 @@ var init_l1 = __esm({
 });
 
 // src/serve.ts
-import { spawn, spawnSync as spawnSync3 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync9, readFileSync as readFileSync9, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
-import os2 from "node:os";
-import path15 from "node:path";
+import { spawn, spawnSync as spawnSync4 } from "node:child_process";
+import { accessSync, constants, existsSync as existsSync9, readFileSync as readFileSync10, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
+import os3 from "node:os";
+import path16 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 function envMs(name, fallback) {
   const n = Number(process.env[name] ?? "");
@@ -528,22 +692,6 @@ function envMs(name, fallback) {
 function clampPollMs(value, fallback) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)));
-}
-function readPid(file) {
-  try {
-    const n = Number(readFileSync9(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -592,25 +740,25 @@ function isExecutableFile(file) {
   }
 }
 function resolveExecutable(name, env) {
-  if (name.includes(path15.sep) || name.includes("/")) {
+  if (name.includes(path16.sep) || name.includes("/")) {
     return isExecutableFile(name) ? name : null;
   }
-  for (const dir of (env.PATH ?? "").split(path15.delimiter)) {
+  for (const dir of (env.PATH ?? "").split(path16.delimiter)) {
     if (dir.length === 0) continue;
-    const candidate = path15.join(dir, name);
+    const candidate = path16.join(dir, name);
     if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
 function gitDirOf(root) {
-  const dot = path15.join(root, ".git");
+  const dot = path16.join(root, ".git");
   try {
     const st = statSync(dot);
     if (st.isDirectory()) return dot;
     if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync9(dot, "utf8"));
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync10(dot, "utf8"));
       const target = m?.[1]?.trim();
-      if (target !== void 0 && target.length > 0) return path15.resolve(root, target);
+      if (target !== void 0 && target.length > 0) return path16.resolve(root, target);
     }
   } catch {
     return null;
@@ -627,12 +775,12 @@ function gitOperationInProgress(gitDir) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync9(path15.join(gitDir, name))) return operation;
+    if (existsSync9(path16.join(gitDir, name))) return operation;
   }
   return null;
 }
 function worktreeState(root) {
-  const r = spawnSync3("git", ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked", "-z"], {
+  const r = spawnSync4("git", ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=untracked", "-z"], {
     cwd: root,
     encoding: "utf8",
     timeout: GIT_STATUS_TIMEOUT_MS
@@ -650,7 +798,7 @@ function worktreeState(root) {
   }
   if (typeof r.stdout !== "string") return why("`git status` produced no output to read");
   const gitDir = gitDirOf(root);
-  if (gitDir === null) return why(`no git directory is readable at ${path15.join(root, ".git")}`);
+  if (gitDir === null) return why(`no git directory is readable at ${path16.join(root, ".git")}`);
   const operation = gitOperationInProgress(gitDir);
   if (operation !== null) return { state: "midway", operation };
   const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
@@ -668,20 +816,20 @@ function transcriptSearchDirs(args) {
   const add = (dir) => {
     if (dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
   };
-  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path15.dirname(args.recordedPath));
+  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path16.dirname(args.recordedPath));
   const encoded = args.root.replace(/[^A-Za-z0-9]/g, "-");
   const configDir = args.env.CLAUDE_CONFIG_DIR;
   if (typeof configDir === "string" && configDir.trim().length > 0) {
-    add(path15.join(configDir.trim(), "projects", encoded));
+    add(path16.join(configDir.trim(), "projects", encoded));
   }
-  add(path15.join(args.homeDir, ".claude", "projects", encoded));
+  add(path16.join(args.homeDir, ".claude", "projects", encoded));
   return dirs;
 }
 function locateSessionTranscript(args) {
   const dirs = transcriptSearchDirs(args);
   const existing = [];
   for (const dir of dirs) {
-    const file = path15.join(dir, `${args.sessionId}.jsonl`);
+    const file = path16.join(dir, `${args.sessionId}.jsonl`);
     if (existsSync9(file)) return { state: "found", file };
     if (existsSync9(dir)) existing.push(dir);
   }
@@ -882,7 +1030,7 @@ async function serveLoop(ctx) {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  const machine = os2.hostname();
+  const machine = os3.hostname();
   let pollMs = SERVE_POLL_MS;
   let pending = [];
   const queue = [];
@@ -901,11 +1049,13 @@ async function serveLoop(ctx) {
       ctx.log("the serve pidfile no longer names this process; this daemon stopped");
       return 0;
     }
-    if (readConfig(ctx.root) === null) {
+    const config = readConfig(ctx.root);
+    if (config === null) {
       ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
       rmSync8(ctx.pidFile, { force: true });
       return 0;
     }
+    if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, "");
     const credential = cloneCredential(ctx.root);
     if (credential === null) {
       state("unenrolled", "this clone holds no clone token; the hub cannot be polled until it is enrolled");
@@ -1025,7 +1175,9 @@ async function serveLoop(ctx) {
           promptIds: job.promptIds,
           sessionId: job.sessionId,
           outcome: "failed",
-          detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })),
+          detail: excerpt(
+            resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })
+          ),
           at: Date.now()
         });
       }).finally(() => {
@@ -1072,7 +1224,7 @@ function stopServe(pidFile) {
 async function runServe(args) {
   const { root, argv } = args;
   const env = args.env ?? process.env;
-  const homeDir = args.homeDir ?? os2.homedir();
+  const homeDir = args.homeDir ?? os3.homedir();
   const pidFile = servePidPath(root);
   const config = readConfig(root);
   if (config === null) {
@@ -1089,7 +1241,8 @@ async function runServe(args) {
     return 1;
   }
   rmSync8(pidFile, { force: true });
-  const hubUrl = (flagValue(argv, "hub") ?? config.hubUrl).replace(/\/$/, "");
+  const hubFlag = flagValue(argv, "hub");
+  const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, "");
   const credential = cloneCredential(root);
   if (credential === null) {
     console.error(
@@ -1125,6 +1278,7 @@ async function runServe(args) {
   return serveLoop({
     root,
     hubUrl,
+    followConfig: hubFlag === void 0,
     pidFile,
     env,
     homeDir,
@@ -1137,6 +1291,7 @@ var init_serve = __esm({
     "use strict";
     init_files();
     init_hub();
+    init_pid();
     init_strings();
     RESUMER_ENDPOINT = "/v1/hooks/resumer";
     SERVE_POLL_MS = envMs("SWITCHBOARD_SERVE_MS", 5e3);
@@ -1153,9 +1308,125 @@ var init_serve = __esm({
   }
 });
 
+// src/targets.ts
+import { existsSync as existsSync10, lstatSync, readFileSync as readFileSync11, readlinkSync, realpathSync } from "node:fs";
+import path17 from "node:path";
+function realTarget(file, links = 0) {
+  try {
+    return realpathSync.native(file);
+  } catch {
+  }
+  const parent = path17.dirname(file);
+  if (parent === file) return file;
+  try {
+    if (links < MAX_LINKS && lstatSync(file).isSymbolicLink()) {
+      return realTarget(path17.resolve(parent, readlinkSync(file)), links + 1);
+    }
+  } catch {
+  }
+  return path17.join(realTarget(parent, links), path17.basename(file));
+}
+function findInstallRoot(dir) {
+  for (let at = path17.resolve(dir); ; at = path17.dirname(at)) {
+    if (existsSync10(configPath(at))) return at;
+    if (existsSync10(path17.join(at, ".git")) || path17.dirname(at) === at) return null;
+  }
+}
+function targetsOf(root, file, leased = () => []) {
+  const real = realTarget(file);
+  const itself = path17.join(realTarget(path17.dirname(file)), path17.basename(file));
+  let isLink = false;
+  try {
+    isLink = lstatSync(itself).isSymbolicLink();
+  } catch {
+  }
+  return (isLink ? [real, itself] : [real]).flatMap((at) => {
+    const target = locate(root, at, leased);
+    return target === null ? [] : [target];
+  });
+}
+function locate(root, real, leased) {
+  const realRoot = realTarget(path17.resolve(root));
+  const install = findInstallRoot(path17.dirname(real));
+  if (install !== null && install !== realRoot) {
+    if (!readLocal(install)?.cloneToken) return null;
+    return named(install, install, real, leased);
+  }
+  return named(root, realRoot, real, leased);
+}
+function named(root, realRoot, real, leased) {
+  const rel = path17.relative(realRoot, real);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path17.sep}`) || path17.isAbsolute(rel)) return null;
+  const relPath = rel.split(path17.sep).join("/");
+  if (!existsSync10(path17.join(realRoot, ".git")) || !existsSync10(path17.join(realRoot, ".GIT"))) return { root, relPath };
+  const tracked = trackedName(realRoot, relPath);
+  if (tracked !== null) return { root, relPath: tracked };
+  const held = leased(root).find((p) => fold(p) === fold(relPath));
+  return { root, relPath: held ?? relPath.normalize("NFC") };
+}
+function trackedName(root, relPath) {
+  const index = readIndex(root);
+  if (index !== null) {
+    if (indexNames(index, relPath)) return relPath;
+    const searchable = index.length > 8 && index.readUInt32BE(4) < 4 && !index.includes("link");
+    if (searchable && /^[\x00-\x7f]*$/.test(relPath)) {
+      if (!foldedIndex(root, index).includes(`${relPath.toLowerCase()}\0`)) return null;
+    }
+  }
+  const r = git(root, "ls-files", "-z", "--", `:(icase,literal)${relPath}`);
+  if (!r.ok) return null;
+  const names = r.out.split("\0").filter((p) => fold(p) === fold(relPath));
+  return names.includes(relPath) ? relPath : names[0] ?? null;
+}
+function foldedIndex(root, index) {
+  const folded = foldedIndexes.get(root) ?? index.toString("latin1").toLowerCase();
+  foldedIndexes.set(root, folded);
+  return folded;
+}
+function readIndex(root) {
+  const known = indexes.get(root);
+  if (known !== void 0) return known;
+  const index = loadIndex(root);
+  indexes.set(root, index);
+  return index;
+}
+function loadIndex(root) {
+  try {
+    let gitDir = path17.join(root, ".git");
+    if (lstatSync(gitDir).isFile()) {
+      gitDir = path17.resolve(
+        root,
+        readFileSync11(gitDir, "utf8").replace(/^gitdir: /, "").trim()
+      );
+    }
+    return readFileSync11(path17.join(gitDir, "index"));
+  } catch {
+    return null;
+  }
+}
+function indexNames(index, relPath) {
+  const name = Buffer.from(`${relPath}\0`);
+  for (let at = index.indexOf(name); at >= 2; at = index.indexOf(name, at + 1)) {
+    if ((index.readUInt16BE(at - 2) & 4095) === name.length - 1) return true;
+  }
+  return false;
+}
+var MAX_LINKS, fold, indexes, foldedIndexes;
+var init_targets = __esm({
+  "src/targets.ts"() {
+    "use strict";
+    init_files();
+    init_git();
+    MAX_LINKS = 40;
+    fold = (p) => p.normalize("NFC").toLowerCase();
+    indexes = /* @__PURE__ */ new Map();
+    foldedIndexes = /* @__PURE__ */ new Map();
+  }
+});
+
 // src/transcript.ts
 import { closeSync, openSync, readSync, statSync as statSync2 } from "node:fs";
-import path16 from "node:path";
+import path18 from "node:path";
 function readTranscriptDetail(value) {
   return value === "verbose" ? "verbose" : "summary";
 }
@@ -1194,7 +1465,7 @@ function scrubCommandPaths(command2, root) {
   return command2.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
     const rel = repoRelative(root, match);
     if (rel !== null) return rel;
-    const base = path16.basename(match);
+    const base = path18.basename(match);
     return base.length > 0 ? base : match;
   });
 }
@@ -1203,7 +1474,7 @@ function toolTarget(input, root) {
   const i = input;
   const fp = i.file_path ?? i.notebook_path;
   if (typeof fp === "string" && fp.length > 0) {
-    return capTarget(repoRelative(root, fp) ?? path16.basename(fp));
+    return capTarget(repoRelative(root, fp) ?? path18.basename(fp));
   }
   if (typeof i.command === "string" && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root));
   return void 0;
@@ -1366,16 +1637,14 @@ __export(hookmain_exports, {
   hubCall: () => hubCall,
   hubCallRaw: () => hubCallRaw,
   microCommitSweep: () => microCommitSweep,
-  pidAlive: () => pidAlive2,
-  readPid: () => readPid2,
   spawnDetachedHook: () => spawnDetachedHook,
   sweptPaths: () => sweptPaths
 });
-import { spawn as spawn2, spawnSync as spawnSync4 } from "node:child_process";
+import { spawn as spawn2, spawnSync as spawnSync5 } from "node:child_process";
 import { randomBytes as randomBytes2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync10, readFileSync as readFileSync10, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
-import os3 from "node:os";
-import path17 from "node:path";
+import { existsSync as existsSync11, readFileSync as readFileSync12, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
+import os4 from "node:os";
+import path19 from "node:path";
 function agentFromArgv(argv) {
   const v = flag(argv, "agent");
   return CLI_AGENTS.has(v) ? v : "claude-code";
@@ -1418,13 +1687,46 @@ function toolFilePath(input) {
   const p = ti.file_path ?? ti.filePath ?? ti.notebook_path ?? ti.path ?? ti.absolute_path;
   return typeof p === "string" && p.length > 0 ? p : null;
 }
-function normalizeHookStdin(agent, input) {
-  if (agent === "claude-code") return input;
-  const name = input.tool_name;
-  if (typeof name === "string" && name !== "Bash" && SHELL_TOOL_NAMES.has(name)) {
-    return { ...input, tool_name: "Bash" };
+function foreignRoot(cwd, edit) {
+  const around = findInstallRoot(cwd) ?? findInstallRoot(realTarget(path19.resolve(cwd)));
+  if (around !== null) return around;
+  for (const file of edit?.paths ?? []) {
+    const root = findInstallRoot(path19.dirname(realTarget(file)));
+    if (root !== null) return root;
   }
-  return input;
+  return null;
+}
+function normalizeHookStdin(agent, input) {
+  if (agent === "claude-code") return { input, edit: void 0 };
+  const cwd = input.cwd ?? process.cwd();
+  const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd });
+  const root = foreignRoot(cwd, edit);
+  if (root !== null) process.env.CLAUDE_PROJECT_DIR = root;
+  const name = input.tool_name;
+  const isShell = typeof name === "string" && SHELL_TOOL_NAMES.has(name);
+  return {
+    input: {
+      ...input,
+      ...root !== null ? { cwd: root } : {},
+      ...isShell ? { tool_name: "Bash" } : edit !== null ? { tool_name: edit.toolName } : {}
+    },
+    edit
+  };
+}
+function editTargets(root, input, edit, leased) {
+  const file = edit === void 0 ? toolFilePath(input) : null;
+  const files = file === null ? edit?.paths ?? [] : [path19.resolve(input.cwd ?? root, file)];
+  const targets = files.flatMap((f) => targetsOf(root, f, leased));
+  return targets.filter((t, i) => targets.findIndex((u) => u.root === t.root && u.relPath === t.relPath) === i);
+}
+function respelled(root, input, targets) {
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  if (!WIRE_EDIT_TOOLS.has(input.tool_name ?? "") || typeof file !== "string" || file === "") return null;
+  const read = path19.relative(input.cwd ?? "", file).split(path19.sep).join("/");
+  const only = targets.length === 1 ? targets[0] : void 0;
+  if (only !== void 0 && only.root === root && only.relPath === read) return null;
+  if (targets.length === 0 && (read.startsWith("..") || path19.isAbsolute(read))) return null;
+  return { toolName: input.tool_name, paths: [] };
 }
 function ownSessionIds(stdinSessionId, local) {
   const ids = [];
@@ -1453,13 +1755,13 @@ function hookCommon(sessionId, local, now) {
   return {
     sessionId,
     cloneId: local?.cloneId ?? "unknown",
-    machine: os3.hostname(),
+    machine: os4.hostname(),
     at: now
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path17.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync10(hookPath)) return null;
+  const hookPath = path19.join(root, ".switchboard", "hook.mjs");
+  if (!existsSync11(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -1471,22 +1773,6 @@ function spawnDetachedHook(root, args) {
     return child.pid ?? null;
   } catch {
     return null;
-  }
-}
-function readPid2(file) {
-  try {
-    const n = Number(readFileSync10(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive2(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 function platformBody(input, event) {
@@ -1557,10 +1843,13 @@ function renderStopContext(agent, context) {
       return { hookSpecificOutput: { hookEventName: "Stop", additionalContext: context } };
   }
 }
-async function modePreToolUse(input, agent = "claude-code") {
+async function modePreToolUse(input, agent = "claude-code", edit) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
+  const targets = editTargets(root, input, edit, leasedIn);
+  const asked = edit ?? respelled(root, input, targets);
+  if (asked) return gateTargets({ root, input, agent, edit: asked, targets });
   const hubAnswer = config === null ? null : platformAnswer(
     await hubCallRaw({
       root,
@@ -1572,7 +1861,7 @@ async function modePreToolUse(input, agent = "claude-code") {
     })
   );
   if (hubAnswer !== null) {
-    if (agent === "claude-code" || agent === "codex" || agent === "opencode") {
+    if (PARSES_CLAUDE_SHAPE.has(agent)) {
       if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
       process.exit(0);
     }
@@ -1580,16 +1869,82 @@ async function modePreToolUse(input, agent = "claude-code") {
     if (denyReason !== null) emitAndExit(renderPreToolDeny(agent, denyReason));
     process.exit(0);
   }
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   const reason = decidePreL1({
-    relPath,
+    relPath: targets[0]?.relPath ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local)
   });
   if (reason === null) process.exit(0);
   emitAndExit(renderPreToolDeny(agent, reason));
+}
+async function gateTargets(args) {
+  const { root, input, agent, edit, targets } = args;
+  const checkouts = /* @__PURE__ */ new Map();
+  const checkout = (at) => {
+    const known = checkouts.get(at);
+    if (known !== void 0) return known;
+    const opened = { config: readConfig(at), local: readLocal(at), cache: readCache(at), answers: true };
+    checkouts.set(at, opened);
+    return opened;
+  };
+  const snapshotReason = (t) => {
+    const { cache, local } = checkout(t.root);
+    const ids = ownSessionIds(input.session_id, local);
+    return decidePreL1({ relPath: t.relPath, cache, now: Date.now(), ownSessionIds: ids });
+  };
+  const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS;
+  const ask = async (at, relPath) => {
+    const { config, local } = checkout(at);
+    const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now());
+    if (config === null || timeoutMs <= 0) return null;
+    const tool_input = relPath === null ? {} : { file_path: path19.join(at, relPath) };
+    return platformAnswer(
+      await hubCallRaw({
+        root: at,
+        hubUrl: config.hubUrl,
+        endpoint: "/v1/hooks/pre-tool-use",
+        body: { ...platformBody({ ...input, cwd: at }, "PreToolUse"), tool_name: edit.toolName, tool_input },
+        timeoutMs,
+        local
+      })
+    );
+  };
+  const held = targets.filter((t) => snapshotReason(t) !== null);
+  const ordered = [...held, ...targets.filter((t) => !held.includes(t))];
+  if (ordered.length === 0) ordered.push(null);
+  const context = [];
+  let denied = null;
+  for (const target of ordered) {
+    const at = target?.root ?? root;
+    const answer = checkout(at).answers ? await ask(at, target?.relPath ?? null) : null;
+    if (answer === null) {
+      checkout(at).answers = false;
+      denied = target === null ? null : snapshotReason(target);
+    } else {
+      const text = answer.hookSpecificOutput?.additionalContext;
+      if (typeof text === "string" && text.length > 0) context.push(text);
+      denied = denyReasonFrom(answer);
+    }
+    if (denied !== null) break;
+  }
+  const unread = edit.unread ? editNotChecked(edit.unread) : null;
+  if (unread !== null) process.stderr.write(`[switchboard] ${unread}
+`);
+  if (!PARSES_CLAUDE_SHAPE.has(agent)) {
+    if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied));
+    if (unread !== null) return emitAndExit({ systemMessage: unread });
+    process.exit(0);
+  }
+  if (unread !== null) context.push(unread);
+  if (denied === null && context.length === 0) process.exit(0);
+  emitAndExit({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      ...denied !== null ? { permissionDecision: "deny", permissionDecisionReason: denied } : {},
+      ...context.length > 0 ? { additionalContext: context.join("\n\n") } : {}
+    }
+  });
 }
 async function modeUserPromptSubmit(input) {
   const root = resolveRoot(input);
@@ -1620,7 +1975,7 @@ function ensureLocal(root, sessionId) {
 function ensureWorkBranch(root, config, sessionId) {
   const branch = currentBranch(root);
   if (branch === null) return "unknown";
-  if (branch !== config.baseBranch && branch !== "HEAD") return branch;
+  if (branch !== config.baseBranch && branch !== config.liveBranch && branch !== "HEAD") return branch;
   const work = `switchboard/${sessionId.slice(0, 8)}`;
   if (!git(root, "checkout", "-b", work).ok) {
     if (!git(root, "checkout", work).ok) return branch;
@@ -1630,9 +1985,9 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path17.resolve(root, gitDir.out, "hooks", "pre-commit");
-  if (existsSync10(hookFile)) {
-    const current = readFileSync10(hookFile, "utf8");
+  const hookFile = path19.resolve(root, gitDir.out, "hooks", "pre-commit");
+  if (existsSync11(hookFile)) {
+    const current = readFileSync12(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
   const script = [
@@ -1645,29 +2000,23 @@ function installPreCommitGuard(root) {
 }
 function startHeartbeat(root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = readPid2(pidFile);
-  if (stale !== null && pidAlive2(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
     }
   }
   rmSync9(pidFile, { force: true });
-  const pid = spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.ppid)
-  ]);
+  const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync8(pidFile, String(pid) + "\n");
 }
 function startResumer(root, config, local) {
   if (config.resume === false) return;
   if (typeof local.cloneToken !== "string" || local.cloneToken.length === 0) return;
   const pidFile = servePidPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && pidAlive2(running)) return;
+  const running = readPid(pidFile);
+  if (running !== null && pidAlive(running)) return;
   rmSync9(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
@@ -1676,11 +2025,11 @@ function ensureMcpRegistered(root, config, local) {
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
   const credential = local.cloneToken ? ["--header", `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)] : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`];
-  const r = spawnSync4(
-    "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", ...credential],
-    { cwd: root, timeout: 8e3, stdio: "ignore" }
-  );
+  const r = spawnSync5("claude", ["mcp", "add", "--transport", "http", "--scope", "local", ...credential], {
+    cwd: root,
+    timeout: 8e3,
+    stdio: "ignore"
+  });
   if (!r.error && r.status === 0) {
     local.mcpRegistered = true;
     writeLocal(root, local);
@@ -1716,7 +2065,7 @@ async function modeSessionStart(input, agent = "claude-code") {
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os3.userInfo().username,
+    humanName: gitUserName(root) ?? os4.userInfo().username,
     cwd: root,
     workBranch,
     baseSha,
@@ -1752,7 +2101,7 @@ async function reRegisterSession(root, config, sessionId) {
   const kind = local?.agentKind !== void 0 && CLI_AGENTS.has(local.agentKind) ? local.agentKind : "claude-code";
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os3.userInfo().username,
+    humanName: gitUserName(root) ?? os4.userInfo().username,
     cwd: root,
     workBranch: currentBranch(root) ?? "unknown",
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? "unknown",
@@ -1772,11 +2121,13 @@ function bashExitCode(toolResponse) {
   if (r.is_error === true || r.interrupted === true) return 1;
   return void 0;
 }
-function microCommit(root, sessionId, toolName, relPath) {
-  if (!git(root, "add", "--", relPath).ok) return {};
+function microCommit(root, sessionId, toolName, relPaths) {
+  const added = relPaths.filter((p) => git(root, "add", "--", p).ok);
+  if (added.length === 0) return {};
   const { files, renames } = stagedSummary(root);
   if (files.length === 0) return {};
-  const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`;
+  const what = added.length === 1 ? added[0] : `${added.length} files`;
+  const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`;
   if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
   const head = headShaAndBranch(root);
   if (head === null) return {};
@@ -1814,17 +2165,15 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   if (config === null || !sessionId) process.exit(0);
   const local = readLocal(root);
   const toolName = input.tool_name ?? "unknown";
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   let commitInfo = {};
-  let paths = relPath !== null ? [relPath] : [];
+  let paths = editTargets(root, input, opts.edit).filter((t) => t.root === root).map((t) => t.relPath);
   if (toolName === "Bash") {
     commitInfo = microCommitSweep(root, sessionId);
     if (commitInfo.commit) {
       paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? []);
     }
-  } else if (relPath !== null) {
-    commitInfo = microCommit(root, sessionId, toolName, relPath);
+  } else if (paths.length > 0) {
+    commitInfo = microCommit(root, sessionId, toolName, paths);
   }
   const command2 = toolName === "Bash" && typeof input.tool_input?.command === "string" ? input.tool_input.command : void 0;
   const exitCode = toolName === "Bash" ? bashExitCode(input.tool_response) : void 0;
@@ -1838,7 +2187,13 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
     ...command2 !== void 0 ? { command: command2.slice(0, 500) } : {},
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
   };
-  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/post-tool-use", body, local });
+  const res = await hubCall({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: "/v1/hooks/post-tool-use",
+    body,
+    local
+  });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
@@ -1853,11 +2208,11 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   process.exit(0);
 }
 function bgSyncRerunPath(root) {
-  return path17.join(root, ".switchboard", "bgsync-rerun.pid");
+  return path19.join(root, ".switchboard", "bgsync-rerun.pid");
 }
 function bgSyncPass(root, config) {
   const branch = currentBranch(root);
-  if (branch !== null && branch.startsWith("switchboard/")) {
+  if (branch !== null && branch.startsWith("switchboard/") && branch !== config.liveBranch) {
     const push = pushSessionBranch(root, branch);
     if (push.state === "refused" && push.enforcedIncludes) git(root, "fetch", "origin", branch);
   }
@@ -1869,8 +2224,8 @@ async function modeBgSync() {
   if (config === null) process.exit(0);
   const pidFile = bgSyncPidPath(root);
   const rerunFile = bgSyncRerunPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && running !== process.pid && pidAlive2(running)) {
+  const running = readPid(pidFile);
+  if (running !== null && running !== process.pid && pidAlive(running)) {
     try {
       writeFileSync8(rerunFile, String(process.pid) + "\n");
     } catch {
@@ -1883,7 +2238,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync9(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync10(rerunFile)) break;
+      if (!existsSync11(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
@@ -1971,7 +2326,7 @@ async function modeSessionEnd(input) {
     });
   }
   const pidFile = heartbeatPidPath(root);
-  const pid = readPid2(pidFile);
+  const pid = readPid(pidFile);
   if (pid !== null) {
     try {
       process.kill(pid, "SIGTERM");
@@ -1989,21 +2344,21 @@ function acquireTranscriptLock(root) {
       return true;
     } catch {
     }
-    const holder = readPid2(file);
+    const holder = readPid(file);
     let age = 0;
     try {
       age = Date.now() - statSync3(file).mtimeMs;
     } catch {
       continue;
     }
-    if (holder !== null && pidAlive2(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
     rmSync9(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid2(file) === process.pid) rmSync9(file, { force: true });
+  if (readPid(file) === process.pid) rmSync9(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -2062,29 +2417,30 @@ async function modeTranscriptPump() {
 }
 async function modeHeartbeat(argv) {
   const root = resolveRoot({});
-  const config = readConfig(root);
+  let config = readConfig(root);
   const sessionId = flag(argv, "session");
   if (config === null || !sessionId) process.exit(0);
   const claudePid = Number(flag(argv, "claude-pid") ?? "");
   const pidFile = heartbeatPidPath(root);
   writeFileSync8(pidFile, String(process.pid) + "\n");
-  const pump = async () => {
+  const pump = async (config2) => {
     try {
-      await runTranscriptPump(root, config);
+      await runTranscriptPump(root, config2);
     } catch {
     }
   };
-  await pump();
+  await pump(config);
   let consecutiveFailures = 0;
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
-    if (readPid2(pidFile) !== process.pid) process.exit(0);
-    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive2(claudePid)) {
+    if (readPid(pidFile) !== process.pid) process.exit(0);
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
       rmSync9(pidFile, { force: true });
       process.exit(0);
     }
     const local = readLocal(root);
+    config = readConfig(root) ?? config;
     const res = await hubCall({
       root,
       hubUrl: config.hubUrl,
@@ -2098,7 +2454,7 @@ async function modeHeartbeat(argv) {
       rmSync9(pidFile, { force: true });
       process.exit(0);
     }
-    await pump();
+    await pump(config);
   }
 }
 async function modeServe(argv) {
@@ -2115,9 +2471,7 @@ async function modePreCommit() {
   });
   if (violations.length === 0) process.exit(0);
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))
-    ) + "\n",
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) + "\n",
     () => process.exit(1)
   );
 }
@@ -2148,7 +2502,7 @@ async function main() {
   const mode = argv[0] ?? "";
   const agent = agentFromArgv(argv);
   const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
-  const input = normalizeHookStdin(agent, raw);
+  const { input, edit } = normalizeHookStdin(agent, raw);
   switch (mode) {
     case "pre-tool-use":
     // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
@@ -2158,13 +2512,13 @@ async function main() {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case "pre-l1":
-      return modePreToolUse(input, agent);
+      return modePreToolUse(input, agent, edit);
     case "user-prompt-submit":
       return modeUserPromptSubmit(input);
     case "session-start":
       return modeSessionStart(input, agent);
     case "post-tool-use":
-      return modePostToolUse(input, agent);
+      return modePostToolUse(input, agent, { edit });
     case "stop":
       return modeStop(input, agent);
     case "session-end":
@@ -2239,21 +2593,25 @@ async function main() {
       process.exit(0);
   }
 }
-var STOP_FETCH_TIMEOUT_MS, PRE_TOOL_HUB_TIMEOUT_MS, HEARTBEAT_INTERVAL_MS, TRANSCRIPT_LOCK_STALE_MS, STDIN_MODES, CLI_AGENTS, PROMPT_CHANNEL, SHELL_TOOL_NAMES, BG_SYNC_MAX_PASSES;
+var STOP_FETCH_TIMEOUT_MS, PRE_TOOL_HUB_TIMEOUT_MS, PRE_TOOL_PATCH_BUDGET_MS, HEARTBEAT_INTERVAL_MS, TRANSCRIPT_LOCK_STALE_MS, STDIN_MODES, CLI_AGENTS, PROMPT_CHANNEL, SHELL_TOOL_NAMES, leasedIn, WIRE_EDIT_TOOLS, PARSES_CLAUDE_SHAPE, BG_SYNC_MAX_PASSES;
 var init_hookmain = __esm({
   "src/hookmain.ts"() {
     "use strict";
     init_auth();
     init_files();
     init_git();
+    init_tooluse();
     init_hub();
     init_l1();
     init_mcpjson();
+    init_pid();
     init_serve();
+    init_targets();
     init_strings();
     init_transcript();
     STOP_FETCH_TIMEOUT_MS = 3e3;
     PRE_TOOL_HUB_TIMEOUT_MS = 2e3;
+    PRE_TOOL_PATCH_BUDGET_MS = 3500;
     HEARTBEAT_INTERVAL_MS = (() => {
       const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
       return Number.isFinite(n) && n > 0 ? n : 2e4;
@@ -2294,13 +2652,16 @@ var init_hookmain = __esm({
       "run_terminal_cmd"
       // cursor's internal spelling
     ]);
+    leasedIn = (root) => Object.keys(readCache(root)?.leases ?? {});
+    WIRE_EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+    PARSES_CLAUDE_SHAPE = /* @__PURE__ */ new Set(["claude-code", "codex", "opencode"]);
     BG_SYNC_MAX_PASSES = 4;
     if (!("__switchboardHookmainAsLibrary" in globalThis)) main().catch(() => process.exit(0));
   }
 });
 
 // src/index.ts
-import os5 from "node:os";
+import os6 from "node:os";
 
 // src/board.ts
 import path2 from "node:path";
@@ -2442,7 +2803,7 @@ import os from "node:os";
 import path13 from "node:path";
 
 // src/init.ts
-import { copyFileSync, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync, existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
 import path12 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -2562,6 +2923,13 @@ init_files();
 init_mcpjson();
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync2, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
 import path8 from "node:path";
+
+// src/harness/owned.ts
+function ownedBySwitchboard(entry) {
+  return JSON.stringify(entry).includes(".switchboard/hook.mjs");
+}
+
+// src/harness/codex.ts
 var CODEX_TOML_START = "# switchboard:start";
 var CODEX_TOML_END = "# switchboard:end";
 function codexConfigTomlPath(root) {
@@ -2621,9 +2989,6 @@ function switchboardCodexHooks() {
     Stop: [{ hooks: [entry("stop", 8)] }],
     SessionEnd: [{ hooks: [entry("session-end", 8)] }]
   };
-}
-function ownedBySwitchboard(group) {
-  return JSON.stringify(group).includes(".switchboard/hook.mjs");
 }
 function mergeCodexHooksJson(existing) {
   const out = { ...existing ?? {} };
@@ -2697,6 +3062,7 @@ function stripCodex(root) {
 function codexNotes(_config) {
   return [
     "Codex reads .codex/config.toml and .codex/hooks.json in trusted repos; the hooks speak the canonical modes with --agent codex.",
+    "Codex skips a new or changed hook until you review it: run /hooks in Codex and trust these, in every clone. Until then no edit is gated.",
     `The MCP entry carries no token: tools identify via sessionId/sessionKey until ${CLONE_TOKEN_ENV} is exported and the bearer_token_env_var line in .codex/config.toml is uncommented (optional hardening).`
   ];
 }
@@ -2749,16 +3115,13 @@ function switchboardCursorHooks() {
     sessionEnd: [entry("cursor-session-end", 8)]
   };
 }
-function ownedBySwitchboard2(entry) {
-  return JSON.stringify(entry).includes(".switchboard/hook.mjs");
-}
 function mergeCursorHooksJson(existing) {
   const out = { ...existing ?? {} };
   if (typeof out.version !== "number") out.version = 1;
   const hooks = { ...out.hooks ?? {} };
   for (const [event, entries] of Object.entries(switchboardCursorHooks())) {
     const current = hooks[event];
-    const kept = (Array.isArray(current) ? current : []).filter((e) => !ownedBySwitchboard2(e));
+    const kept = (Array.isArray(current) ? current : []).filter((e) => !ownedBySwitchboard(e));
     hooks[event] = [...kept, ...entries];
   }
   out.hooks = hooks;
@@ -2773,7 +3136,7 @@ function stripCursorHooksJson(existing) {
       hooks[event] = value;
       continue;
     }
-    const kept = value.filter((e) => !ownedBySwitchboard2(e));
+    const kept = value.filter((e) => !ownedBySwitchboard(e));
     if (kept.length > 0) hooks[event] = kept;
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks;
@@ -2861,9 +3224,6 @@ function switchboardGeminiHooks() {
     SessionEnd: [{ hooks: [entry("switchboard-end", "session-end", 8e3)] }]
   };
 }
-function ownedBySwitchboard3(group) {
-  return JSON.stringify(group).includes(".switchboard/hook.mjs");
-}
 function mergeGeminiSettings(existing, hubUrl) {
   const out = { ...existing ?? {} };
   const servers = { ...out.mcpServers ?? {} };
@@ -2872,7 +3232,7 @@ function mergeGeminiSettings(existing, hubUrl) {
   const hooks = { ...out.hooks ?? {} };
   for (const [event, groups] of Object.entries(switchboardGeminiHooks())) {
     const current = hooks[event];
-    const kept = (Array.isArray(current) ? current : []).filter((g) => !ownedBySwitchboard3(g));
+    const kept = (Array.isArray(current) ? current : []).filter((g) => !ownedBySwitchboard(g));
     hooks[event] = [...kept, ...groups];
   }
   out.hooks = hooks;
@@ -2901,7 +3261,7 @@ function stripGeminiSettings(existing) {
       hooks[event] = value;
       continue;
     }
-    const kept = value.filter((g) => !ownedBySwitchboard3(g));
+    const kept = value.filter((g) => !ownedBySwitchboard(g));
     if (kept.length > 0) hooks[event] = kept;
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks;
@@ -2951,7 +3311,7 @@ function geminiNotes(_config) {
 // src/harness/opencode.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync5, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync5, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import path11 from "node:path";
 var OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json";
 var OPENCODE_PLUGIN_MARKER = "// switchboard:plugin";
@@ -2989,13 +3349,22 @@ function stripOpencodeJson(existing) {
 }
 function opencodePluginSource() {
   return `// switchboard:plugin \u2014 managed by \`switchboard init\`; edits are overwritten.
-// Translates OpenCode plugin events onto the Switchboard hook surface. The hub
-// wire is identical to every other harness: node .switchboard/hook.mjs <mode>,
-// canonical JSON on stdin, Claude-shaped JSON out. Identity rides the clone
-// token that hook.mjs attaches \u2014 nothing here is a credential.
+// Carries OpenCode plugin events to the Switchboard hook surface: node
+// .switchboard/hook.mjs <mode>, JSON on stdin, Claude-shaped JSON out. Identity
+// rides the clone token that hook.mjs attaches \u2014 nothing here is a credential.
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { dirname, join } from "node:path"
 
 const HOOK_TIMEOUT_MS = 8000
+
+// OpenCode may be started in a subdirectory; the hook bundle is at the repo root.
+function findRoot(directory) {
+  for (let dir = directory; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".switchboard", "hook.mjs"))) return dir
+    if (dirname(dir) === dir) return directory
+  }
+}
 
 function runHook(root, mode, payload) {
   return new Promise((resolve) => {
@@ -3003,7 +3372,8 @@ function runHook(root, mode, payload) {
     const done = (v) => { if (!settled) { settled = true; resolve(v) } }
     let child
     try {
-      child = spawn(process.execPath, [\`\${root}/.switchboard/hook.mjs\`, mode, "--agent", "opencode"], {
+      // "node", not process.execPath: OpenCode is a compiled binary, so that is OpenCode itself.
+      child = spawn("node", [join(root, ".switchboard", "hook.mjs"), mode, "--agent", "opencode"], {
         cwd: root,
         stdio: ["pipe", "pipe", "ignore"],
       })
@@ -3018,31 +3388,39 @@ function runHook(root, mode, payload) {
     })
     const timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} done(null) }, HOOK_TIMEOUT_MS)
     if (typeof timer.unref === "function") timer.unref()
+    child.stdin.on("error", () => done(null))
     try { child.stdin.end(JSON.stringify(payload)) } catch { done(null) }
   })
 }
 
-export const SwitchboardPlugin = async ({ client, directory }) => {
-  const root = directory
-  const registered = new Set()
+// What both versions do. \`addContext\` puts text in the conversation without
+// starting a turn; \`startTurn\` sends it as a prompt.
+function bridge(directory, { addContext, startTurn }) {
+  const root = findRoot(directory)
+  const registered = new Map() // session id -> its registration, which parallel tool calls all wait for
+  const hook = (mode, sessionID, more) => runHook(root, mode, { session_id: sessionID, cwd: directory, ...more })
 
-  async function ensureSession(sessionID) {
-    if (!sessionID || registered.has(sessionID)) return
-    registered.add(sessionID)
-    const res = await runHook(root, "session-start", { session_id: sessionID, cwd: root })
-    const ctx = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
-    if (typeof ctx === "string" && ctx.length > 0) {
-      // noReply: context lands in the conversation without triggering a turn.
-      await client.session.prompt({ path: { id: sessionID }, body: { noReply: true, parts: [{ type: "text", text: ctx }] } }).catch(() => {})
+  async function passContext(sessionID, res) {
+    const text = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
+    if (typeof text !== "string" || text.length === 0) return
+    try { await addContext(sessionID, text) } catch {}
+  }
+
+  function start(sessionID) {
+    if (!sessionID) return
+    if (!registered.has(sessionID)) {
+      registered.set(sessionID, hook("session-start", sessionID).then((res) => passContext(sessionID, res)))
     }
+    return registered.get(sessionID)
   }
 
   return {
-    "tool.execute.before": async (input, output) => {
-      await ensureSession(input.sessionID)
-      const res = await runHook(root, "pre-tool-use", {
-        session_id: input.sessionID, cwd: root, tool_name: input.tool, tool_input: output.args,
-      })
+    registered,
+    start,
+    async beforeTool(sessionID, tool, args) {
+      await start(sessionID)
+      const res = await hook("pre-tool-use", sessionID, { tool_name: tool, tool_input: args })
+      await passContext(sessionID, res)
       const hso = res && res.hookSpecificOutput
       if (hso && hso.permissionDecision === "deny") {
         // Throwing is OpenCode's block; the reason reaches the model as the tool error.
@@ -3051,39 +3429,76 @@ export const SwitchboardPlugin = async ({ client, directory }) => {
           : "switchboard denied this tool call")
       }
     },
-    "tool.execute.after": async (input, _output) => {
-      const res = await runHook(root, "post-tool-use", {
-        session_id: input.sessionID, cwd: root, tool_name: input.tool, tool_input: input.args,
-      })
-      const ctx = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
-      if (typeof ctx === "string" && ctx.length > 0) {
-        await client.session.prompt({ path: { id: input.sessionID }, body: { noReply: true, parts: [{ type: "text", text: ctx }] } }).catch(() => {})
+    async afterTool(sessionID, tool, args) {
+      await passContext(sessionID, await hook("post-tool-use", sessionID, { tool_name: tool, tool_input: args }))
+    },
+    async idle(sessionID) {
+      if (!sessionID) return
+      const res = await hook("stop", sessionID)
+      if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
+        // A delivered prompt STARTS a turn \u2014 that is delivery, the same contract
+        // as Claude's stop decision:block. The hub marks it delivered, so the
+        // idle that follows this turn cannot re-deliver the same words.
+        try { await startTurn(sessionID, res.reason) } catch {}
       }
     },
+    async end(sessionID) {
+      if (!sessionID) return
+      registered.delete(sessionID)
+      await hook("session-end", sessionID)
+    },
+  }
+}
+
+// OpenCode 1.x.
+export const SwitchboardPlugin = async ({ client, directory }) => {
+  const prompt = (id, body) => client.session.prompt({ path: { id }, body })
+  const b = bridge(directory, {
+    addContext: (id, text) => prompt(id, { noReply: true, parts: [{ type: "text", text }] }),
+    startTurn: (id, text) => prompt(id, { parts: [{ type: "text", text }] }),
+  })
+  return {
+    "tool.execute.before": (input, output) => b.beforeTool(input.sessionID, input.tool, output.args),
+    "tool.execute.after": (input) => b.afterTool(input.sessionID, input.tool, input.args),
     event: async ({ event }) => {
       if (!event || typeof event.type !== "string") return
       const props = event.properties || {}
       const id = props.sessionID || props.sessionId || (props.info && props.info.id)
-      if (event.type === "session.created") { await ensureSession(id); return }
-      if (event.type === "session.idle") {
-        if (!id) return
-        const res = await runHook(root, "stop", { session_id: id, cwd: root })
-        if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
-          // A delivered prompt STARTS a turn \u2014 that is delivery, the same contract
-          // as Claude's stop decision:block. The hub marks it delivered, so the
-          // idle that follows this turn cannot re-deliver the same words.
-          await client.session.prompt({ path: { id }, body: { parts: [{ type: "text", text: res.reason }] } }).catch(() => {})
-        }
-        return
-      }
-      if (event.type === "session.deleted") {
-        if (!id) return
-        await runHook(root, "session-end", { session_id: id, cwd: root })
-        registered.delete(id)
-      }
+      if (event.type === "session.created") await b.start(id)
+      else if (event.type === "session.idle") await b.idle(id)
+      else if (event.type === "session.deleted") await b.end(id)
     },
   }
 }
+
+// OpenCode 2.x.
+async function setup(ctx) {
+  const directory = ctx.location.directory
+  const b = bridge(directory, {
+    addContext: (sessionID, text) => ctx.session.synthetic({ sessionID, text, resume: false }),
+    startTurn: (sessionID, text) => ctx.session.prompt({ sessionID, text }),
+  })
+  await ctx.tool.hook("execute.before", (e) => b.beforeTool(e.sessionID, e.tool, e.input))
+  await ctx.tool.hook("execute.after", (e) => b.afterTool(e.sessionID, e.tool, e.input))
+
+  const stop = new AbortController()
+  const types = ["session.created", "session.execution.succeeded", "session.deleted"]
+  void (async () => {
+    // The stream covers every project this server has open, so only our own sessions count.
+    for await (const event of ctx.event.subscribe({ types, signal: stop.signal })) {
+      const id = event.data && event.data.sessionID
+      if (event.type === "session.created") {
+        const at = event.data && event.data.location
+        if (at && at.directory === directory) await b.start(id)
+      } else if (!b.registered.has(id)) continue
+      else if (event.type === "session.deleted") await b.end(id)
+      else await b.idle(id)
+    }
+  })().catch(() => {})
+  return () => stop.abort()
+}
+
+export default { id: "switchboard", server: SwitchboardPlugin, setup }
 `;
 }
 function writeOpencode(root, config) {
@@ -3093,7 +3508,7 @@ function writeOpencode(root, config) {
   writeJsonFile(jsonFile, mergeOpencodeJson(readJsonFile(jsonFile), config.hubUrl));
   written.push("opencode.json");
   const pluginFile = opencodePluginPath(root);
-  if (existsSync6(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync5(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     notes.push(
       `.opencode/plugins/switchboard.js already exists without the "${OPENCODE_PLUGIN_MARKER}" marker; it was left untouched and the switchboard plugin (session registration, the gate, the sweep) is NOT installed.`
     );
@@ -3119,7 +3534,7 @@ function stripOpencode(root) {
     }
   }
   const pluginFile = opencodePluginPath(root);
-  if (existsSync6(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync5(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     rmSync5(pluginFile, { force: true });
     touched.push(".opencode/plugins/switchboard.js");
   }
@@ -3134,7 +3549,7 @@ function stripOpencode(root) {
 function opencodeNotes(_config) {
   return [
     `opencode.json registers the remote MCP server with a Bearer {env:${CLONE_TOKEN_ENV}} template; unset, it substitutes empty and the hub falls back to sessionId/sessionKey identity.`,
-    ".opencode/plugins/switchboard.js translates OpenCode plugin events onto the hook surface (deny by throw; board prompts delivered via client.session.prompt)."
+    ".opencode/plugins/switchboard.js translates OpenCode plugin events onto the hook surface (deny by throw; board prompts delivered as a session prompt). It covers OpenCode 1.x and 2.x, and runs the hooks with the `node` on your PATH."
   ];
 }
 
@@ -3326,12 +3741,12 @@ function findBundledHook() {
     fileURLToPath(new URL("./hook.mjs", import.meta.url)),
     fileURLToPath(new URL("../dist/hook.mjs", import.meta.url))
   ];
-  for (const c of candidates) if (existsSync7(c)) return c;
+  for (const c of candidates) if (existsSync6(c)) return c;
   return null;
 }
 function appendGitignore(root) {
   const file = path12.join(root, ".gitignore");
-  const current = existsSync7(file) ? readFileSync7(file, "utf8") : "";
+  const current = existsSync6(file) ? readFileSync7(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
   if (missing.length === 0) return;
@@ -3341,13 +3756,15 @@ function appendGitignore(root) {
 function runInit(args) {
   const { root, hubUrl, baseBranch, buildCmd, testCmd } = args;
   const harnesses = args.harnesses ?? [];
-  if (!existsSync7(path12.join(root, ".git"))) {
+  if (!existsSync6(path12.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
   const hookBundle = findBundledHook();
   if (hookBundle === null) {
-    console.error("The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it.");
+    console.error(
+      "The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it."
+    );
     return 1;
   }
   const config = {
@@ -3363,10 +3780,12 @@ function runInit(args) {
   copyFileSync(hookBundle, path12.join(switchboardDir(root), "hook.mjs"));
   const settingsFile = settingsPath(root);
   const existing = readJsonFile(settingsFile);
-  if (existing === null && existsSync7(settingsFile)) {
+  if (existing === null && existsSync6(settingsFile)) {
     const backupFile = `${settingsFile}.switchboard-backup`;
     copyFileSync(settingsFile, backupFile);
-    console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`);
+    console.log(
+      `${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`
+    );
   }
   writeJsonFile(settingsFile, mergeSettings(existing));
   const mcpFile = mcpJsonPath(root);
@@ -3397,13 +3816,14 @@ function runInit(args) {
   console.log("              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each");
   console.log("              clone fills from .claude/settings.local.json after `switchboard join`)");
   console.log("  transcripts: while a session runs, projected conversation turns (role, capped text,");
-  console.log("              tool names + targets) stream to the hub for the operator view. Thinking");
-  console.log("              blocks, tool results and file contents never leave the machine.");
+  console.log("              tool names + targets) stream to the hub for the operator view. Tool");
+  console.log("              results and file contents stay on the machine unless you turn on");
+  console.log('              "verbose" below. Thinking blocks never leave it.');
   console.log("              A target is a file path \u2014 repo-relative, or its basename when it is");
   console.log("              outside the repo \u2014 or a COMMAND LINE, whose absolute paths are reduced");
   console.log("              the same way and whose remaining arguments are sent as written.");
   console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;');
-  console.log("              only `false` and no other value means off.");
+  console.log("              so does any value other than `true`. Leaving the key out means on.");
   console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided');
   console.log("              excerpt of each tool RESULT to those turns \u2014 command output and file");
   console.log('              contents then leave the machine, capped. The default, `"summary"`, sends');
@@ -3421,7 +3841,13 @@ function runInit(args) {
     for (const file of block.files) console.log(`    wrote ${file}`);
     for (const note of block.notes) console.log(`    ${note}`);
   }
-  const commitFiles = [".claude/settings.json", ".mcp.json", ".switchboard/config.json", ".switchboard/hook.mjs", "CLAUDE.md"];
+  const commitFiles = [
+    ".claude/settings.json",
+    ".mcp.json",
+    ".switchboard/config.json",
+    ".switchboard/hook.mjs",
+    "CLAUDE.md"
+  ];
   if (agentsMd !== null) commitFiles.push("AGENTS.md");
   for (const block of harnessBlocks) {
     for (const file of block.files) if (!commitFiles.includes(file)) commitFiles.push(file);
@@ -3430,7 +3856,13 @@ function runInit(args) {
   console.log("");
   console.log("Next steps:");
   console.log(`  1. Commit ${commitFiles.join(", ")}.`);
-  console.log("  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.");
+  console.log("  2. Teammates: clone the repo, then enrol the clone, once per clone:");
+  console.log("       switchboard join --key <join-key>");
+  console.log("     `switchboard-hub join-key` prints the key on the hub machine. A clone that skips this");
+  console.log("     still works, but nothing gates it and the board does not show it.");
+  console.log(
+    `  3. Start ${harnesses.length === 0 ? "`claude`" : "your agent"} in the clone and accept its trust prompt.`
+  );
   console.log("     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.");
   if (ignoredMcp) {
     console.log("");
@@ -3528,7 +3960,8 @@ async function enrollWithHub(args) {
   const body = {
     joinKey: args.joinKey,
     machine: args.machine,
-    ...args.cloneHint !== void 0 ? { cloneHint: args.cloneHint } : {}
+    ...args.cloneHint !== void 0 ? { cloneHint: args.cloneHint } : {},
+    ...args.replaces !== void 0 ? { replaces: args.replaces } : {}
   };
   const reply = await hubPostRaw(args.hubUrl, "/v1/enroll", body, ENROLL_TIMEOUT_MS);
   if (reply === null) return { ok: false, reason: "unreachable" };
@@ -3541,12 +3974,23 @@ async function enrollWithHub(args) {
   const cloneToken = reply.body?.cloneToken;
   const cloneId = reply.body?.cloneId;
   if (typeof cloneToken !== "string" || cloneToken.length === 0) return { ok: false, reason: "malformed" };
-  return { ok: true, cloneToken, cloneId: typeof cloneId === "string" && cloneId.length > 0 ? cloneId : randomUUID() };
+  return {
+    ok: true,
+    cloneToken,
+    cloneId: typeof cloneId === "string" && cloneId.length > 0 ? cloneId : randomUUID(),
+    replaced: reply.body?.replaced === true
+  };
 }
 function storeEnrolment(root, enrolled) {
   const existing = readLocal(root);
+  const { hubUrl: previousHub, ...kept } = existing ?? {};
+  if (previousHub !== enrolled.hubUrl && existing?.mcpRegistered) {
+    if (process.env.SWITCHBOARD_SKIP_MCP !== "1") removeLocalMcpRegistration(root);
+    delete kept.mcpRegistered;
+  }
   const local = {
-    ...existing ?? {},
+    ...kept,
+    ...enrolled.hubUrl !== void 0 ? { hubUrl: enrolled.hubUrl } : {},
     cloneId: enrolled.cloneId,
     cloneToken: enrolled.cloneToken,
     machineToken: existing?.machineToken ?? randomBytes(16).toString("hex")
@@ -3573,6 +4017,14 @@ async function runJoin(args) {
     return { code: 1, enrolled: false };
   }
   const local = readLocal(root);
+  const currentHub = config?.hubUrl.replace(/\/$/, "");
+  if (local?.cloneToken && args.force !== true && currentHub !== void 0 && currentHub !== hubUrl) {
+    console.error(
+      `this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`
+    );
+    console.error(`\`switchboard join --hub ${hubUrl} --force\` moves this clone there.`);
+    return { code: 1, enrolled: false };
+  }
   if (local?.cloneToken && args.force !== true) {
     console.log(`this clone is already enrolled with ${hubUrl} as clone ${local.cloneId}; nothing was sent.`);
     console.log("--force re-enrols it (a revoked clone, a rotated join key), replacing the stored token.");
@@ -3589,11 +4041,13 @@ async function runJoin(args) {
     return { code: 1, enrolled: false };
   }
   const humanName = gitUserName(root) ?? os.userInfo().username;
+  const old = local?.cloneToken ? { cloneId: local.cloneId, hub: currentHub } : null;
   const outcome = await enrollWithHub({
     hubUrl,
     joinKey: resolved.key,
     machine: os.hostname(),
-    cloneHint: `${humanName}/${path13.basename(root)}`
+    cloneHint: `${humanName}/${path13.basename(root)}`,
+    ...old !== null && old.hub === hubUrl ? { replaces: local?.cloneToken } : {}
   });
   if (!outcome.ok) {
     if (outcome.reason === "unreachable") {
@@ -3609,14 +4063,43 @@ async function runJoin(args) {
     }
     return { code: 1, enrolled: false };
   }
+  const committedHub = readCommittedConfig(root)?.hubUrl.replace(/\/$/, "");
+  const isOverride = committedHub !== void 0 && committedHub !== hubUrl;
   appendGitignore(root);
-  storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken });
+  storeEnrolment(root, {
+    cloneId: outcome.cloneId,
+    cloneToken: outcome.cloneToken,
+    ...isOverride ? { hubUrl } : {}
+  });
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`);
+  if (outcome.replaced) {
+    console.log(`The old enrolment, clone ${old?.cloneId}, was retired; its branches belong to this one now.`);
+  } else if (old !== null && old.hub !== void 0 && old.hub !== hubUrl) {
+    console.log(`clone ${old.cloneId} is still enrolled with ${old.hub}: only that hub's operator can revoke it.`);
+  }
   console.log("The clone token is stored in .switchboard/local.json (mode 0600) and as the");
   console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json \u2014 both gitignored.`);
   console.log("MCP connections from this clone now authenticate with an Authorization header.");
+  if (isOverride) {
+    console.log("");
+    console.log(
+      `.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`
+    );
+    console.log(
+      `only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`
+    );
+    console.log("The committed MCP files still name the old address: Claude Code gets its own entry at the next");
+    console.log("session start, but the hub_* tools in other agents stay on the committed hub.");
+  }
+  if (old !== null) {
+    console.log("");
+    console.log("Sessions already open in this clone are not carried over: the hub no longer records or checks them.");
+    console.log("Start a new session in your agent to go on, rather than resuming the old one.");
+  }
   if (args.quiet !== true) {
-    console.log("Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.");
+    console.log(
+      "Every hook call from this clone now presents it; sessions from here appear on the board and hold leases."
+    );
   }
   return { code: 0, enrolled: true };
 }
@@ -3630,10 +4113,11 @@ init_hub();
 // src/reset.ts
 init_files();
 init_git();
-import { existsSync as existsSync8, readFileSync as readFileSync8, rmSync as rmSync7 } from "node:fs";
-import { spawnSync as spawnSync2 } from "node:child_process";
+import { existsSync as existsSync7, readFileSync as readFileSync8, rmSync as rmSync7 } from "node:fs";
+import { spawnSync as spawnSync3 } from "node:child_process";
 import path14 from "node:path";
 import readline from "node:readline/promises";
+init_mcpjson();
 var INSTALLED_FILES = [".claude/settings.json", ".mcp.json", "CLAUDE.md"];
 function isInstalledPath(p) {
   return p === ".switchboard" || p.startsWith(".switchboard/") || INSTALLED_FILES.includes(p);
@@ -3730,11 +4214,11 @@ async function runReset(args) {
     console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
     return 1;
   }
-  if (!existsSync8(path14.join(root, ".git"))) {
+  if (!existsSync7(path14.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
-  const status = spawnSync2("git", ["status", "--porcelain", "-z", "--untracked-files=all"], {
+  const status = spawnSync3("git", ["status", "--porcelain", "-z", "--untracked-files=all"], {
     cwd: root,
     encoding: "utf8",
     timeout: 15e3
@@ -3751,7 +4235,9 @@ async function runReset(args) {
     console.error("commit or discard them, then run reset again");
     if (own.length > 0) {
       console.error(
-        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(", ")}${own.length > 5 ? `, and ${own.length - 5} more` : ""}); reset leaves those alone and they are not what stopped it`
+        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(
+          ", "
+        )}${own.length > 5 ? `, and ${own.length - 5} more` : ""}); reset leaves those alone and they are not what stopped it`
       );
     }
     return 1;
@@ -3776,7 +4262,7 @@ async function runReset(args) {
   rmSync7(transcriptLockPath(root), { force: true });
   const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
-    const existed = existsSync8(file);
+    const existed = existsSync7(file);
     rmSync7(file, { force: true });
     console.log(`${existed ? "deleted" : "absent"}  ${path14.relative(root, file)}`);
   }
@@ -3784,18 +4270,14 @@ async function runReset(args) {
     writeLocal(root, {
       cloneId: priorLocal.cloneId,
       machineToken: priorLocal.machineToken,
-      cloneToken: priorLocal.cloneToken
+      cloneToken: priorLocal.cloneToken,
+      ...priorLocal.hubUrl !== void 0 ? { hubUrl: priorLocal.hubUrl } : {}
     });
     console.log(`kept     ${path14.relative(root, localPath(root))} enrolment only (clone ${priorLocal.cloneId})`);
   }
   if (process.env.SWITCHBOARD_SKIP_MCP !== "1") {
-    const r = spawnSync2("claude", ["mcp", "remove", "--scope", "local", "switchboard"], {
-      cwd: root,
-      timeout: 8e3,
-      stdio: "ignore"
-    });
     console.log(
-      !r.error && r.status === 0 ? "removed the local-scope switchboard MCP registration" : "no local-scope switchboard MCP registration was removed (claude unavailable or not registered)"
+      removeLocalMcpRegistration(root) ? "removed the local-scope switchboard MCP registration" : "no local-scope switchboard MCP registration was removed (claude unavailable or not registered)"
     );
   }
   const branch = currentBranch(root);
@@ -3831,15 +4313,16 @@ async function runReset(args) {
 
 // src/run.ts
 import { spawn as spawn3 } from "node:child_process";
-import path18 from "node:path";
+import path20 from "node:path";
 
 // src/watchcore.ts
 init_auth();
 init_files();
 init_git();
+init_pid();
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { rmSync as rmSync10, writeFileSync as writeFileSync9 } from "node:fs";
-import os4 from "node:os";
+import os5 from "node:os";
 async function loadHookmain() {
   ;
   globalThis.__switchboardHookmainAsLibrary = true;
@@ -3860,21 +4343,15 @@ function registrationBody(hm, root, config, sessionId, name, kind, workBranch) {
 }
 function startWatchHeartbeat(hm, root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = hm.readPid(pidFile);
-  if (stale !== null && hm.pidAlive(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
     }
   }
   rmSync10(pidFile, { force: true });
-  const pid = hm.spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.pid)
-  ]);
+  const pid = hm.spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.pid)]);
   if (pid !== null) writeFileSync9(pidFile, String(pid) + "\n");
 }
 function foreignCommitPaths(root, lastHead, head) {
@@ -3962,10 +4439,10 @@ async function openWatchSession(args) {
     console.error("a bypass of it: run switchboard join --hub <url> --key <join-key> first.");
     return 1;
   }
-  const name = args.name ?? `${args.namePrefix}:${gitUserName(root) ?? os4.userInfo().username}`;
+  const name = args.name ?? `${args.namePrefix}:${gitUserName(root) ?? os5.userInfo().username}`;
   const hm = await loadHookmain();
-  const standingPid = hm.readPid(heartbeatPidPath(root));
-  if (standingPid !== null && hm.pidAlive(standingPid)) {
+  const standingPid = readPid(heartbeatPidPath(root));
+  if (standingPid !== null && pidAlive(standingPid)) {
     const prior = readLocal(root);
     console.error(
       `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ""}) \u2014 probably a live hooked session.`
@@ -3991,7 +4468,9 @@ async function openWatchSession(args) {
     timeoutMs: 4500
   });
   if (reply?.status === 401) {
-    console.error(`the hub at ${config.hubUrl} refused this clone's credential \u2014 re-enrol with switchboard join --hub <url> --key <join-key>`);
+    console.error(
+      `the hub at ${config.hubUrl} refused this clone's credential \u2014 re-enrol with switchboard join --hub <url> --key <join-key>`
+    );
     return 1;
   }
   if (reply === null) {
@@ -4020,7 +4499,7 @@ async function openWatchSession(args) {
       if (ended) return;
       ended = true;
       const pidFile = heartbeatPidPath(root);
-      const pid = hm.readPid(pidFile);
+      const pid = readPid(pidFile);
       if (pid !== null) {
         try {
           process.kill(pid, "SIGTERM");
@@ -4042,7 +4521,7 @@ async function openWatchSession(args) {
 // src/run.ts
 var RUN_INTERVAL_MS = 2e3;
 function kindFromCommand(cmd) {
-  const base = path18.basename(cmd).toLowerCase();
+  const base = path20.basename(cmd).toLowerCase();
   if (base === "aider") return "aider";
   if (base === "codex") return "codex";
   if (base === "gemini") return "gemini";
@@ -4070,14 +4549,14 @@ async function runCommand(argv) {
   const kind = kindFromCommand(cmd[0]);
   if (ADAPTER_KINDS.has(kind)) {
     console.log(
-      `${path18.basename(cmd[0])} has a native switchboard adapter \u2014 \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
+      `${path20.basename(cmd[0])} has a native switchboard adapter \u2014 \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
     );
     console.log("Running under `run` anyway: presence and sync only, no gating inside the agent.");
   }
   const opened = await openWatchSession({
     name: rawName,
     kind,
-    namePrefix: path18.basename(cmd[0])
+    namePrefix: path20.basename(cmd[0])
   });
   if (typeof opened === "number") return opened;
   const session = opened;
@@ -4148,7 +4627,9 @@ async function watchCommand(argv) {
   console.log(
     `registered as ${session.name} (session ${session.sessionId.slice(0, 8)}, branch ${session.workBranch}); sweeping every ${intervalMs}ms`
   );
-  console.log("gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.");
+  console.log(
+    "gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session."
+  );
   if (session.context !== null) console.log(session.context);
   let ending = null;
   const end = () => {
@@ -4198,6 +4679,9 @@ usage:
       clone presents it. Without it the clone is ungated and invisible: its hooks
       fail open, it holds no leases, and it appears nowhere on the board.
       Already-enrolled clones report that and send nothing; --force re-enrols.
+      --hub is only needed to join a hub other than the one in the committed
+      .switchboard/config.json. It applies to this clone alone; init --hub moves
+      the repo.
 
   switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
       Puts a task on the board; suggested paths are pre-leased at claim time.
@@ -4215,7 +4699,7 @@ usage:
       hub knows this clone can be woken, and runs
       \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
       here whenever a prompt is sent from the board to a session in this clone that
-      has ended (docs/MULTIPLAYER.md \xA73). One per clone: a second invocation names
+      has ended. One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, when it is mid-rebase
       or mid-merge, and when its git state cannot be read at all, and every refusal
@@ -4224,6 +4708,8 @@ usage:
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
       in .switchboard/config.json turns the automatic start off.
+      Details: https://github.com/abc000cool/switchboard/blob/main/docs/MULTIPLAYER.md
+
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
@@ -4237,7 +4723,6 @@ usage:
       ends the session when it exits, exits with its code. The zero-config
       lane for agents without an adapter (aider, scripts, anything).
 
-
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
       the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
@@ -4245,6 +4730,8 @@ usage:
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
+
+docs: https://www.switchboardhq.us/docs
 `;
 function flagValue3(argv, name) {
   const i = argv.indexOf(`--${name}`);
@@ -4264,7 +4751,9 @@ async function cmdInit(argv) {
   }
   const harnesses = parseForFlag(flagValue3(argv, "for"));
   if (harnesses === "invalid") {
-    console.error(`--for takes a comma list of harnesses (${HARNESS_NAMES.join(", ")}), or 'all'. Claude Code is always installed.`);
+    console.error(
+      `--for takes a comma list of harnesses (${HARNESS_NAMES.join(", ")}), or 'all'. Claude Code is always installed.`
+    );
     return 1;
   }
   const root = process.cwd();
@@ -4281,10 +4770,7 @@ async function cmdInit(argv) {
   const explicitKey = flagValue3(argv, "key");
   console.log("");
   const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true });
-  if (joined.enrolled) {
-    console.log("Teammates on other machines enrol with: switchboard join --hub <url> --key <join-key>");
-    return 0;
-  }
+  if (joined.enrolled) return 0;
   return explicitKey !== void 0 ? joined.code : 0;
 }
 async function cmdJoin(argv) {
@@ -4310,7 +4796,7 @@ async function cmdProfile(argv) {
     console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
     return 1;
   }
-  const humanName = gitUserName(root) ?? os5.userInfo().username;
+  const humanName = gitUserName(root) ?? os6.userInfo().username;
   const res = await hubPostRaw(
     hubUrl,
     "/v1/profile",
@@ -4324,7 +4810,9 @@ async function cmdProfile(argv) {
   }
   if (res.status < 200 || res.status >= 300) {
     const detail = res.body?.detail ?? res.body?.error;
-    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`);
+    console.error(
+      detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`
+    );
     return 1;
   }
   console.log(`profile stored for ${humanName}`);
@@ -4341,7 +4829,9 @@ async function cmdTask(argv) {
   }
   const title = argv.filter((_, i) => !flagIndexes.has(i)).join(" ").trim();
   if (title.length === 0) {
-    console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]');
+    console.error(
+      'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]'
+    );
     return 1;
   }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
@@ -4375,7 +4865,7 @@ async function cmdTask(argv) {
   return 0;
 }
 async function printSessions(hubUrl, repoKey, explicitKey) {
-  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os5.homedir() });
+  const resolved = resolveBoardKey({ explicit: explicitKey, repoKey, env: process.env, homeDir: os6.homedir() });
   if (resolved === null) {
     console.error("");
     console.error("--sessions reads the hub board stream, which is gated by the hub capability key.");
@@ -4388,7 +4878,8 @@ async function printSessions(hubUrl, repoKey, explicitKey) {
   const snapshot = await fetchBoardSnapshot(hubUrl, resolved.key, 6e3);
   if (!snapshot.ok) {
     console.error("");
-    if (snapshot.reason === "unauthorized") console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`);
+    if (snapshot.reason === "unauthorized")
+      console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`);
     else if (snapshot.reason === "unreachable") {
       console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`);
     } else {
@@ -4410,7 +4901,11 @@ async function cmdStatus(argv) {
     console.log("no .switchboard/config.json here \u2014 this repo is not initialized");
     return 1;
   }
+  const committedHub = readCommittedConfig(root)?.hubUrl;
   console.log(`hub:    ${config.hubUrl}`);
+  if (committedHub !== void 0 && committedHub !== config.hubUrl) {
+    console.log(`        this clone only; the committed config.json names ${committedHub}`);
+  }
   console.log(`repo:   ${config.repoKey} (base ${config.baseBranch}, live ${config.liveBranch})`);
   console.log(`build:  ${config.buildCmd}`);
   console.log(`test:   ${config.testCmd}`);
@@ -4440,6 +4935,12 @@ async function cmdReset(argv) {
 }
 async function main2() {
   const [cmd, ...rest] = process.argv.slice(2);
+  const sep = rest.indexOf("--");
+  const ownArgs = sep < 0 ? rest : rest.slice(0, sep);
+  if (cmd === "--help" || cmd === "-h" || cmd === "help" || ownArgs.includes("--help") || ownArgs.includes("-h")) {
+    console.log(USAGE);
+    process.exit(0);
+  }
   switch (cmd) {
     case "init":
       process.exit(await cmdInit(rest));

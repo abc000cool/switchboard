@@ -41,18 +41,23 @@ import {
   headShaAndBranch,
   mergeBaseWithLive,
   pushSessionBranch,
-  repoRelative,
   stagedFiles,
   stagedSummary,
 } from './git.ts'
+import { translateEdit } from './harness/tooluse.ts'
+import type { CanonicalEdit } from './harness/tooluse.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
+import { pidAlive, readPid } from './pid.ts'
 import { runServe } from './serve.ts'
+import { findInstallRoot, realTarget, targetsOf } from './targets.ts'
+import type { Target } from './targets.ts'
 import {
   cloneNotEnrolled,
   commitBlockedByLeases,
+  editNotChecked,
   mcpRegistrationIncomplete,
   mcpToolsFromNextSession,
 } from './strings.ts'
@@ -90,6 +95,13 @@ const STOP_FETCH_TIMEOUT_MS = 3_000
  * DNS failures return in single-digit milliseconds and never reach it.
  */
 const PRE_TOOL_HUB_TIMEOUT_MS = 2_000
+
+/**
+ * The same budget for a whole multi-file patch, which costs one hub call per
+ * file. It leaves the rest of the 5s window for starting node and printing; the
+ * files still unasked when it runs out get the local snapshot's answer.
+ */
+const PRE_TOOL_PATCH_BUDGET_MS = 3_500
 
 /** Heartbeat cadence; SWITCHBOARD_HEARTBEAT_MS overrides it for tests. */
 const HEARTBEAT_INTERVAL_MS = (() => {
@@ -210,9 +222,9 @@ function flag(argv: string[], name: string): string | undefined {
 
 function toolFilePath(input: HookStdin): string | null {
   const ti = input.tool_input ?? {}
-  // file_path is Claude Code's and Gemini's spelling, filePath is OpenCode's;
-  // the others are common variants. First present wins; a command-shaped input
-  // (a shell tool) has none of these and correctly yields null.
+  // Claude Code's spelling and Cursor's variants of it; the other harnesses are
+  // translated by name (harness/tooluse.ts). First present wins; a command-shaped
+  // input (a shell tool) has none of these and correctly yields null.
   const p = ti.file_path ?? ti.filePath ?? ti.notebook_path ?? ti.path ?? ti.absolute_path
   return typeof p === 'string' && p.length > 0 ? p : null
 }
@@ -229,18 +241,93 @@ const SHELL_TOOL_NAMES = new Set([
 ])
 
 /**
- * One normalization pass at entry for a foreign harness's stdin: shell-tool
- * names become 'Bash' (the spelling the sweep and the hub's retro-grant path
- * key on). Everything else passes through — edit tools only need a readable
- * file path, which toolFilePath already extracts across dialects.
+ * The clone a foreign harness is working in: the one around `cwd`, or failing that the
+ * one around the first file the call writes. Unlike Claude Code, which names its
+ * project root in CLAUDE_PROJECT_DIR, these harnesses report where they happen to be:
+ * a subdirectory when started in one, and in Codex's case the directory a single patch
+ * was applied from, which can be outside the repo or in another one inside it.
  */
-function normalizeHookStdin(agent: CliAgent, input: HookStdin): HookStdin {
-  if (agent === 'claude-code') return input
-  const name = input.tool_name
-  if (typeof name === 'string' && name !== 'Bash' && SHELL_TOOL_NAMES.has(name)) {
-    return { ...input, tool_name: 'Bash' }
+function foreignRoot(cwd: string, edit: CanonicalEdit | null): string | null {
+  const around = findInstallRoot(cwd) ?? findInstallRoot(realTarget(path.resolve(cwd)))
+  if (around !== null) return around
+  for (const file of edit?.paths ?? []) {
+    const root = findInstallRoot(path.dirname(realTarget(file)))
+    if (root !== null) return root
   }
-  return input
+  return null
+}
+
+/**
+ * One normalization pass at entry for a foreign harness's stdin: shell-tool
+ * names become 'Bash' (the spelling the sweep and the hub's retro-grant path key
+ * on), and an edit tool becomes its canonical name plus the files it writes
+ * (harness/tooluse.ts). Paths are resolved before `cwd` is replaced by the repo
+ * root, which is what the hub and git measure every path from.
+ *
+ * `edit` is null for a foreign call that edits nothing, and undefined for Claude
+ * Code, whose stdin is already the canonical form and is passed on untouched.
+ */
+function normalizeHookStdin(
+  agent: CliAgent,
+  input: HookStdin,
+): { input: HookStdin; edit: CanonicalEdit | null | undefined } {
+  if (agent === 'claude-code') return { input, edit: undefined }
+  const cwd = input.cwd ?? process.cwd()
+  const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd })
+  const root = foreignRoot(cwd, edit)
+  // Through the environment, so resolveRoot and every detached child agree on it.
+  if (root !== null) process.env.CLAUDE_PROJECT_DIR = root
+  const name = input.tool_name
+  const isShell = typeof name === 'string' && SHELL_TOOL_NAMES.has(name)
+  return {
+    input: {
+      ...input,
+      ...(root !== null ? { cwd: root } : {}),
+      ...(isShell ? { tool_name: 'Bash' } : edit !== null ? { tool_name: edit.toolName } : {}),
+    },
+    edit,
+  }
+}
+
+/**
+ * Every file a call writes, in whichever checkout it is (targets.ts). A file that is in
+ * none is nobody's to lease and drops out here.
+ */
+function editTargets(
+  root: string,
+  input: HookStdin,
+  edit: CanonicalEdit | null | undefined,
+  leased?: (root: string) => string[],
+): Target[] {
+  const file = edit === undefined ? toolFilePath(input) : null
+  const files = file === null ? (edit?.paths ?? []) : [path.resolve(input.cwd ?? root, file)]
+  const targets = files.flatMap((f) => targetsOf(root, f, leased))
+  return targets.filter((t, i) => targets.findIndex((u) => u.root === t.root && u.relPath === t.relPath) === i)
+}
+
+/** The names the last snapshot has as held: how a file this clone does not have yet is spelled. */
+const leasedIn = (root: string): string[] => Object.keys(readCache(root)?.leases ?? {})
+
+/** The wire's own edit tools (hub/src/http/hooks.ts EDIT_TOOLS). */
+const WIRE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
+/**
+ * Claude Code's payload is passed on as it is whenever the hub would read the right file
+ * from it. The hub measures `file_path` from `cwd`, by text alone, and that is wrong once
+ * Claude has changed directory, or when the path goes through a link or uses another
+ * case. Such a call is asked about by the file's real name instead; null for the rest.
+ */
+function respelled(root: string, input: HookStdin, targets: Target[]): CanonicalEdit | null {
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path
+  if (!WIRE_EDIT_TOOLS.has(input.tool_name ?? '') || typeof file !== 'string' || file === '') return null
+  const read = path
+    .relative(input.cwd ?? '', file)
+    .split(path.sep)
+    .join('/')
+  const only = targets.length === 1 ? targets[0] : undefined
+  if (only !== undefined && only.root === root && only.relPath === read) return null
+  if (targets.length === 0 && (read.startsWith('..') || path.isAbsolute(read))) return null
+  return { toolName: input.tool_name as CanonicalEdit['toolName'], paths: [] }
 }
 
 function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | null): string[] {
@@ -321,24 +408,6 @@ export function spawnDetachedHook(root: string, args: string[]): number | null {
   }
 }
 
-export function readPid(file: string): number | null {
-  try {
-    const n = Number(readFileSync(file, 'utf8').trim())
-    return Number.isInteger(n) && n > 0 ? n : null
-  } catch {
-    return null
-  }
-}
-
-export function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
-
 /* --------------------- pre-tool-use (the merged gate) --------------------- */
 
 /**
@@ -371,6 +440,9 @@ function platformAnswer(reply: HubHttpReply<Record<string, unknown>> | null): Re
 // so the translation lives here, at the last moment before stdout, and
 // nowhere else. A shape a harness cannot parse is dropped rather than guessed:
 // hooks fail open, and an unparseable print is worse than silence.
+
+/** Harnesses whose tool hooks parse Claude Code's response shape, context included. */
+const PARSES_CLAUDE_SHAPE = new Set<CliAgent>(['claude-code', 'codex', 'opencode'])
 
 /** The deny a Claude-shaped hub answer carries, if any. */
 function denyReasonFrom(answer: Record<string, unknown>): string | null {
@@ -466,10 +538,17 @@ function renderStopContext(agent: CliAgent, context: string): unknown | null {
  * can grant: a silent hub plus a silent cache is a silent allow, and this
  * process exits 0 in every one of those cases (spec §21).
  */
-async function modePreToolUse(input: HookStdin, agent: CliAgent = 'claude-code'): Promise<void> {
+async function modePreToolUse(
+  input: HookStdin,
+  agent: CliAgent = 'claude-code',
+  edit?: CanonicalEdit | null,
+): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
   const local = readLocal(root)
+  const targets = editTargets(root, input, edit, leasedIn)
+  const asked = edit ?? respelled(root, input, targets)
+  if (asked) return gateTargets({ root, input, agent, edit: asked, targets })
 
   const hubAnswer =
     config === null
@@ -488,7 +567,7 @@ async function modePreToolUse(input: HookStdin, agent: CliAgent = 'claude-code')
     // The hub spoke, in Claude's shape. claude-code, codex and the opencode
     // plugin parse that verbatim; the other dialects get the DENIAL translated
     // and anything else dropped (their pre-tool hooks have no context channel).
-    if (agent === 'claude-code' || agent === 'codex' || agent === 'opencode') {
+    if (PARSES_CLAUDE_SHAPE.has(agent)) {
       if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer)
       process.exit(0)
     }
@@ -497,16 +576,122 @@ async function modePreToolUse(input: HookStdin, agent: CliAgent = 'claude-code')
     process.exit(0)
   }
 
-  const filePath = toolFilePath(input)
-  const relPath = filePath === null ? null : repoRelative(root, filePath)
   const reason = decidePreL1({
-    relPath,
+    relPath: targets[0]?.relPath ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local),
   })
   if (reason === null) process.exit(0)
   emitAndExit(renderPreToolDeny(agent, reason))
+}
+
+/** What one checkout brings to a decision, and whether its hub is still answering. */
+type Checkout = {
+  config: SwitchboardConfig | null
+  local: LocalState | null
+  cache: ReturnType<typeof readCache>
+  answers: boolean
+}
+
+/**
+ * The same two tiers for a translated edit, which may write several files (one
+ * apply_patch). The wire takes one path per request, so each file is asked about
+ * in turn, and one denial denies the whole edit with that file's reason: a patch
+ * applies as a unit, so there is no allowing half of it.
+ *
+ * Files the snapshot already shows as someone else's go first, and the first
+ * denial ends the asking, because every "allow" on the way is a lease taken. The
+ * ones taken before a denial are kept: the agent was about to edit those files and
+ * usually retries without the refused one, and an unused lease lapses on its own.
+ *
+ * Once the hub fails to answer it is not asked again; the snapshot answers for the
+ * rest, exactly as it does for a single file.
+ */
+async function gateTargets(args: {
+  root: string
+  input: HookStdin
+  agent: CliAgent
+  edit: CanonicalEdit
+  targets: Target[]
+}): Promise<void> {
+  const { root, input, agent, edit, targets } = args
+  // Almost always one checkout. A patch that reaches into another is asked about there too.
+  const checkouts = new Map<string, Checkout>()
+  const checkout = (at: string): Checkout => {
+    const known = checkouts.get(at)
+    if (known !== undefined) return known
+    const opened = { config: readConfig(at), local: readLocal(at), cache: readCache(at), answers: true }
+    checkouts.set(at, opened)
+    return opened
+  }
+  const snapshotReason = (t: Target) => {
+    const { cache, local } = checkout(t.root)
+    const ids = ownSessionIds(input.session_id, local)
+    return decidePreL1({ relPath: t.relPath, cache, now: Date.now(), ownSessionIds: ids })
+  }
+  const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS
+  const ask = async (at: string, relPath: string | null) => {
+    const { config, local } = checkout(at)
+    const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now())
+    if (config === null || timeoutMs <= 0) return null
+    // The path and nothing else: the hub reads no more of an edit than that, so
+    // the patch text and the file contents stay on the machine.
+    const tool_input = relPath === null ? {} : { file_path: path.join(at, relPath) }
+    return platformAnswer(
+      await hubCallRaw<Record<string, unknown>>({
+        root: at,
+        hubUrl: config.hubUrl,
+        endpoint: '/v1/hooks/pre-tool-use',
+        body: { ...platformBody({ ...input, cwd: at }, 'PreToolUse'), tool_name: edit.toolName, tool_input },
+        timeoutMs,
+        local,
+      }),
+    )
+  }
+
+  const held = targets.filter((t) => snapshotReason(t) !== null)
+  const ordered: (Target | null)[] = [...held, ...targets.filter((t) => !held.includes(t))]
+  // An edit entirely outside the repo still tells the hub the session is alive.
+  if (ordered.length === 0) ordered.push(null)
+
+  const context: string[] = []
+  let denied: string | null = null
+  for (const target of ordered) {
+    const at = target?.root ?? root
+    const answer = checkout(at).answers ? await ask(at, target?.relPath ?? null) : null
+    if (answer === null) {
+      checkout(at).answers = false
+      denied = target === null ? null : snapshotReason(target)
+    } else {
+      const text = (answer.hookSpecificOutput as Record<string, unknown> | undefined)?.additionalContext
+      if (typeof text === 'string' && text.length > 0) context.push(text)
+      denied = denyReasonFrom(answer)
+    }
+    if (denied !== null) break
+  }
+
+  // A harness that changes its payload would otherwise lose its gate without a word. Not
+  // a refusal: the hooks fail open, and most such calls are ones the harness rejects too.
+  const unread = edit.unread ? editNotChecked(edit.unread) : null
+  if (unread !== null) process.stderr.write(`[switchboard] ${unread}\n`)
+
+  // As in modePreToolUse: the other dialects take a denial and have no context channel.
+  if (!PARSES_CLAUDE_SHAPE.has(agent)) {
+    if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied))
+    // Gemini CLI shows this one to its user (docs/hooks/reference.md, common output fields).
+    if (unread !== null) return emitAndExit({ systemMessage: unread })
+    process.exit(0)
+  }
+  if (unread !== null) context.push(unread)
+  if (denied === null && context.length === 0) process.exit(0)
+  emitAndExit({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      ...(denied !== null ? { permissionDecision: 'deny', permissionDecisionReason: denied } : {}),
+      ...(context.length > 0 ? { additionalContext: context.join('\n\n') } : {}),
+    },
+  })
 }
 
 /* ----------------------------- user-prompt-submit -------------------------- */
@@ -560,7 +745,9 @@ export function ensureWorkBranch(root: string, config: SwitchboardConfig, sessio
   // sha). Staying detached would strand every micro-commit — bg-sync only
   // pushes switchboard/ branches — so branch off here too; `checkout -b` from a
   // detached HEAD keeps the checked-out commit as the branch point.
-  if (branch !== config.baseBranch && branch !== 'HEAD') return branch
+  // The live branch counts as a base too: only the hub writes it, after the build
+  // gate, and it starts with switchboard/, so bg-sync would push commits made on it.
+  if (branch !== config.baseBranch && branch !== config.liveBranch && branch !== 'HEAD') return branch
   const work = `switchboard/${sessionId.slice(0, 8)}`
   if (!git(root, 'checkout', '-b', work).ok) {
     // The branch may exist from a previous session in this clone.
@@ -600,13 +787,7 @@ function startHeartbeat(root: string, sessionId: string): void {
   // process.ppid here is the Claude process that spawned this hook. The daemon
   // tethers to it so a crash/kill -9/closed terminal — the ends SessionEnd never
   // sees — still stops the heartbeats and lets the hub's liveness ladder run.
-  const pid = spawnDetachedHook(root, [
-    'heartbeat',
-    '--session',
-    sessionId,
-    '--claude-pid',
-    String(process.ppid),
-  ])
+  const pid = spawnDetachedHook(root, ['heartbeat', '--session', sessionId, '--claude-pid', String(process.ppid)])
   if (pid !== null) writeFileSync(pidFile, String(pid) + '\n')
 }
 
@@ -669,11 +850,11 @@ function ensureMcpRegistered(root: string, config: SwitchboardConfig, local: Loc
   const credential = local.cloneToken
     ? ['--header', `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)]
     : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`]
-  const r = spawnSync(
-    'claude',
-    ['mcp', 'add', '--transport', 'http', '--scope', 'local', ...credential],
-    { cwd: root, timeout: 8000, stdio: 'ignore' },
-  )
+  const r = spawnSync('claude', ['mcp', 'add', '--transport', 'http', '--scope', 'local', ...credential], {
+    cwd: root,
+    timeout: 8000,
+    stdio: 'ignore',
+  })
   // Only a confirmed success sets the once-marker, so a missing `claude` binary
   // retries at the next session start instead of never registering.
   if (!r.error && r.status === 0) {
@@ -819,12 +1000,16 @@ function microCommit(
   root: string,
   sessionId: string,
   toolName: string,
-  relPath: string,
+  relPaths: string[],
 ): { commit?: PostToolUseBody['commit']; renames?: PostToolUseBody['renames'] } {
-  if (!git(root, 'add', '--', relPath).ok) return {}
+  // One `git add` per path: a patch may name a file git cannot stage (ignored, or
+  // added and gone again), and in a single call that would leave out the others too.
+  const added = relPaths.filter((p) => git(root, 'add', '--', p).ok)
+  if (added.length === 0) return {}
   const { files, renames } = stagedSummary(root)
   if (files.length === 0) return {}
-  const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`
+  const what = added.length === 1 ? added[0] : `${added.length} files`
+  const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`
   // --no-verify: the edit was already gated by L0/L1 before it landed; the L2
   // guard exists for human `git commit`, not for recording what already happened.
   if (!git(root, 'commit', '--no-verify', '-m', message).ok) return {}
@@ -876,7 +1061,7 @@ export function microCommitSweep(root: string, sessionId: string): ReturnType<ty
 async function modePostToolUse(
   input: HookStdin,
   agent: CliAgent = 'claude-code',
-  opts: { emit?: boolean } = {},
+  opts: { emit?: boolean; edit?: CanonicalEdit | null } = {},
 ): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
@@ -885,18 +1070,19 @@ async function modePostToolUse(
   const local = readLocal(root)
 
   const toolName = input.tool_name ?? 'unknown'
-  const filePath = toolFilePath(input)
-  const relPath = filePath === null ? null : repoRelative(root, filePath)
 
   let commitInfo: ReturnType<typeof microCommit> = {}
-  let paths: string[] = relPath !== null ? [relPath] : []
+  // This session's checkout only: in another one it holds no lease and has no branch.
+  let paths = editTargets(root, input, opts.edit)
+    .filter((t) => t.root === root)
+    .map((t) => t.relPath)
   if (toolName === 'Bash') {
     commitInfo = microCommitSweep(root, sessionId)
     if (commitInfo.commit) {
       paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? [])
     }
-  } else if (relPath !== null) {
-    commitInfo = microCommit(root, sessionId, toolName, relPath)
+  } else if (paths.length > 0) {
+    commitInfo = microCommit(root, sessionId, toolName, paths)
   }
 
   const command =
@@ -913,7 +1099,13 @@ async function modePostToolUse(
     ...(command !== undefined ? { command: command.slice(0, 500) } : {}),
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? undefined,
   }
-  const res = await hubCall<HookResponse>({ root, hubUrl: config.hubUrl, endpoint: '/v1/hooks/post-tool-use', body, local })
+  const res = await hubCall<HookResponse>({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: '/v1/hooks/post-tool-use',
+    body,
+    local,
+  })
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot })
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId)
 
@@ -960,7 +1152,8 @@ const BG_SYNC_MAX_PASSES = 4
 /** One pass: push this clone's session branch if it has one, then refresh live. */
 function bgSyncPass(root: string, config: SwitchboardConfig): void {
   const branch = currentBranch(root)
-  if (branch !== null && branch.startsWith('switchboard/')) {
+  // Never the live branch: work reaches it only through the hub's build gate.
+  if (branch !== null && branch.startsWith('switchboard/') && branch !== config.liveBranch) {
     const push = pushSessionBranch(root, branch)
     // A push that fails is not a fact this hook may shrug off the way it
     // shrugs off an unreadable sha: it leaves the turn's work on one machine,
@@ -1314,7 +1507,7 @@ async function modeTranscriptPump(): Promise<void> {
 
 async function modeHeartbeat(argv: string[]): Promise<void> {
   const root = resolveRoot({})
-  const config = readConfig(root)
+  let config = readConfig(root)
   const sessionId = flag(argv, 'session')
   if (config === null || !sessionId) process.exit(0)
   const claudePid = Number(flag(argv, 'claude-pid') ?? '')
@@ -1323,7 +1516,7 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   // order between parent and child never matters.
   writeFileSync(pidFile, String(process.pid) + '\n')
 
-  const pump = async (): Promise<void> => {
+  const pump = async (config: SwitchboardConfig): Promise<void> => {
     try {
       await runTranscriptPump(root, config)
     } catch {
@@ -1333,7 +1526,7 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
   // First pump before the first sleep: the prompt-time spawns usually beat it,
   // but a session's opening turns still reach the board now rather than one
   // interval in.
-  await pump()
+  await pump(config)
 
   let consecutiveFailures = 0
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -1348,6 +1541,9 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
       process.exit(0)
     }
     const local = readLocal(root)
+    // Re-read with the token: `switchboard join --hub` changes both under a running
+    // session, and one hub's token must never be sent to another.
+    config = readConfig(root) ?? config
     const res = await hubCall<HookResponse>({
       root,
       hubUrl: config.hubUrl,
@@ -1362,7 +1558,7 @@ async function modeHeartbeat(argv: string[]): Promise<void> {
       process.exit(0)
     }
     // Backstop pump: catches turns written between prompt-time spawns.
-    await pump()
+    await pump(config)
   }
 }
 
@@ -1392,9 +1588,8 @@ async function modePreCommit(): Promise<void> {
   })
   if (violations.length === 0) process.exit(0)
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt })),
-    ) + '\n',
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) +
+      '\n',
     () => process.exit(1),
   )
 }
@@ -1444,7 +1639,7 @@ async function main(): Promise<void> {
   const mode = argv[0] ?? ''
   const agent = agentFromArgv(argv)
   const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {}
-  const input = normalizeHookStdin(agent, raw as HookStdin)
+  const { input, edit } = normalizeHookStdin(agent, raw as HookStdin)
 
   switch (mode) {
     case 'pre-tool-use':
@@ -1455,13 +1650,13 @@ async function main(): Promise<void> {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case 'pre-l1':
-      return modePreToolUse(input, agent)
+      return modePreToolUse(input, agent, edit)
     case 'user-prompt-submit':
       return modeUserPromptSubmit(input)
     case 'session-start':
       return modeSessionStart(input, agent)
     case 'post-tool-use':
-      return modePostToolUse(input, agent)
+      return modePostToolUse(input, agent, { edit })
     case 'stop':
       return modeStop(input, agent)
     case 'session-end':

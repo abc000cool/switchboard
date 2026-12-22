@@ -72,6 +72,8 @@ import { sessionsOnContract, sessionsTouchingPaths, toDashboard, toRoom, toSessi
 import { findingRelay, helpWanted, noteRelay, sequencingFreed } from './messages.ts'
 import { emitSequencingNotices } from './sync/engine.ts'
 import { claimTask, validateClaim } from './tasks.ts'
+import { legacyTokenRecord } from './upgrade.ts'
+import { factLine, statement } from './sanitize.ts'
 import { proposeContract, respondContract } from './contracts/lifecycle.ts'
 import {
   claimRefusedBySync,
@@ -127,8 +129,16 @@ export type McpDeps = {
    * then the only source, which is the pre-enrolment behaviour.
    */
   cloneOfToken?: (token: string) => { cloneId: string; machine: string } | null
-  performSync: (args: { sessionId: string; taskId: string | null; trigger: string }) => Promise<import('./sync/engine.ts').SyncResult>
-  performRevert: (args: { taskId: string; invoker: string; reason: string }) => Promise<{ result: string; reason?: string }>
+  performSync: (args: {
+    sessionId: string
+    taskId: string | null
+    trigger: string
+  }) => Promise<import('./sync/engine.ts').SyncResult>
+  performRevert: (args: {
+    taskId: string
+    invoker: string
+    reason: string
+  }) => Promise<{ result: string; reason?: string }>
   resyncSummary: (sessionId: string) => Promise<string>
   boardSnapshot: () => unknown
   /** Contract drift check on lease grants made through MCP (claim pre-leasing, §12). */
@@ -143,13 +153,29 @@ type TextResult = {
   isError?: boolean
 }
 
-function ok(text: string, structured: Record<string, unknown>): TextResult {
+/**
+ * A tool result as statements, one line each. The lines quote peers (notes, titles, paths,
+ * names), so each is made a single line before they are joined: sanitize.ts factLine.
+ */
+function ok(lines: string | string[], structured: Record<string, unknown>): TextResult {
+  const text = [lines].flat().map(factLine).join('\n')
   return { content: [{ type: 'text', text }], structuredContent: structured }
+}
+
+/**
+ * The board as JSON on one line, for the same reason: indented, a name or a path in it would
+ * have a line to itself. JSON escapes the ordinary breaks and leaves these as they are.
+ */
+function oneLineJson(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028\u2029]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )
 }
 
 /** isError results skip output-schema validation; used only for identity loss mid-request. */
 function fail(text: string): TextResult {
-  return { content: [{ type: 'text', text }], isError: true }
+  return { content: [{ type: 'text', text: factLine(text) }], isError: true }
 }
 
 function liveSessionIdsExcept(state: HubState, excludeId: string): string[] {
@@ -169,7 +195,12 @@ function contractByName(state: HubState, name: string): Contract | null {
 }
 
 /** Area owner per the context pack (§26): a profile whose `owns` entries prefix-match the paths or name the task area. */
-function areaOwnerHumanId(state: HubState, paths: string[], area: string | undefined, excludeHumanId: string): string | null {
+function areaOwnerHumanId(
+  state: HubState,
+  paths: string[],
+  area: string | undefined,
+  excludeHumanId: string,
+): string | null {
   for (const profile of Object.values(state.profiles)) {
     if (profile.humanId === excludeHumanId) continue
     const matches = profile.owns.some((own) => {
@@ -202,7 +233,7 @@ type Identity = { bound: true; sessionId: string } | { bound: false; tokenReason
 function resolveCloneOf(deps: McpDeps, token: string): { cloneId: string; machine: string } | null {
   const enrolled = deps.cloneOfToken?.(token) ?? null
   if (enrolled) return enrolled
-  const legacy = deps.store.state.machineTokens[token]
+  const legacy = legacyTokenRecord(deps.store.state, token)
   return legacy ? { cloneId: legacy.cloneId, machine: legacy.machine } : null
 }
 
@@ -274,9 +305,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       inputSchema: { ...identityArgs },
       outputSchema: {
         count: z.number(),
-        notices: z.array(
-          z.object({ kind: z.string(), severity: z.string(), message: z.string(), at: z.number() }),
-        ),
+        notices: z.array(z.object({ kind: z.string(), severity: z.string(), message: z.string(), at: z.number() })),
       },
       annotations: { readOnlyHint: true },
     },
@@ -289,10 +318,15 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       if (pending.length === 0) return ok(noUndeliveredNotices(), { count: 0, notices: [] })
       deps.store.mutate('notice.delivered', { ids: pending.map((n) => n.id) }, now)
       return ok(
-        pending.map((n) => n.message).join('\n'),
+        pending.map((n) => n.message),
         {
           count: pending.length,
-          notices: pending.map((n) => ({ kind: n.kind, severity: n.severity, message: n.message, at: n.at })),
+          notices: pending.map((n) => ({
+            kind: n.kind,
+            severity: n.severity,
+            message: statement(n.message),
+            at: n.at,
+          })),
         },
       )
     },
@@ -312,7 +346,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const snapshot = deps.boardSnapshot() as Record<string, unknown>
-      return ok(JSON.stringify(snapshot, null, 2), snapshot)
+      return { content: [{ type: 'text', text: oneLineJson(snapshot) }], structuredContent: snapshot }
     },
   )
 
@@ -362,9 +396,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         // One name across kinds (e.g. a type and an env_var): answering with an
         // arbitrary match hides the others — every match's facts ship, kind-qualified.
         const text = [
-          contractNameShared(name, matches.map((c) => c.kind)),
+          contractNameShared(
+            name,
+            matches.map((c) => c.kind),
+          ),
           ...matches.map((c) => contractFacts(c, definerOf(c))),
-        ].join('\n')
+        ]
         return ok(text, {
           found: true,
           name,
@@ -460,7 +497,14 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
             )
             deps.store.mutate(
               'activity.add',
-              { entry: { at: now, text: releasedActivity(sess.humanName, prevLease.paths), sessionId, severity: 'info' } },
+              {
+                entry: {
+                  at: now,
+                  text: releasedActivity(sess.humanName, prevLease.paths),
+                  sessionId,
+                  severity: 'info',
+                },
+              },
               now,
             )
           }
@@ -469,9 +513,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         } else if (sync.result !== 'green') {
           // Red or error: everything stays held with this session (§6).
           const line =
-            sync.result === 'red'
-              ? syncRedLine()
-              : syncErrorLine((sync as { reason?: string }).reason ?? sync.result)
+            sync.result === 'red' ? syncRedLine() : syncErrorLine((sync as { reason?: string }).reason ?? sync.result)
           const detail = claimRefusedBySync(taskId, prevTaskId, line)
           return ok(detail, { claimed: false, detail })
         }
@@ -487,8 +529,8 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         if (lease) deps.onLeaseActivity?.({ lease, now })
       }
       const parts = [taskClaimedLine(result.task, result.preLeasedPaths)]
-      if (result.handoffPacket) parts.push(result.handoffPacket)
-      return ok(parts.join('\n'), {
+      if (result.handoffPacket) parts.push(...result.handoffPacket.split('\n'))
+      return ok(parts, {
         claimed: true,
         taskId: result.task.id,
         title: result.task.title,
@@ -513,7 +555,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         // — it counts what this call queued, not what the whole board is holding.
         sequencingNoticesQueued: z
           .number()
-          .describe('Sequencing notices this call queued: one per session whose edits the released lease deferred or denied.'),
+          .describe(
+            'Sequencing notices this call queued: one per session whose edits the released lease deferred or denied.',
+          ),
         syncResult: z.string().optional(),
       },
     },
@@ -621,7 +665,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       }
 
       if (sequencingNoticesQueued > 0) parts.push(sequencingQueuedLine(sequencingNoticesQueued))
-      return ok(parts.join('\n'), {
+      return ok(parts, {
         released,
         // The paths freed by THIS call. A red, conflicted or errored boundary sync retains
         // the lease, and reporting the lease's paths under `freedPaths` anyway told an
@@ -736,7 +780,15 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
       const sess = who.session
-      const contract = proposeContract(deps.store, { sessionId: sess.id, kind, name, shape, now, newId: deps.newId, options: deps.contractOptions })
+      const contract = proposeContract(deps.store, {
+        sessionId: sess.id,
+        kind,
+        name,
+        shape,
+        now,
+        newId: deps.newId,
+        options: deps.contractOptions,
+      })
       const detail = contractFacts(contract, `${sess.humanName}'s session`)
       return ok(detail, {
         ok: true,
@@ -820,7 +872,13 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const sessionId = sess.id
       const state = deps.store.state
       const message = findingRelay({ from: sess, text, relatedPath, contractName })
-      const base = { kind: 'finding' as const, severity: 'info' as const, message, relatedSessionId: sessionId, at: now }
+      const base = {
+        kind: 'finding' as const,
+        severity: 'info' as const,
+        message,
+        relatedSessionId: sessionId,
+        at: now,
+      }
       let recipients: string[] = []
       let room = false
       if (relatedPath) {
@@ -928,8 +986,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       // One-shot pull advisory: the next hook response carries pullAdvised even if
       // the divergence meter reads zero, so the clone actually pulls (§9 steps 1–2).
       requestResync(deps.store, sessionId, now)
-      const summary = [await deps.resyncSummary(sessionId), resyncPullQueued(deps.store.state.repo.liveBranch)].join('\n')
-      return ok(summary, { summary })
+      const summary = [
+        ...(await deps.resyncSummary(sessionId)).split('\n'),
+        resyncPullQueued(deps.store.state.repo.liveBranch),
+      ]
+      return ok(summary, { summary: summary.map(factLine).join('\n') })
     },
   )
 
@@ -938,7 +999,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
     {
       title: 'Revert a session task',
       description:
-        "Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.",
+        'Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.',
       inputSchema: { taskId: z.string(), reason: z.string().min(1), ...identityArgs },
       outputSchema: { result: z.string() },
     },
@@ -1009,8 +1070,8 @@ export function createMcp(deps: McpDeps): {
         enableJsonResponse: true,
       })
       res.on('close', () => {
-        void transport.close()
-        void server.close()
+        transport.close().catch(() => {})
+        server.close().catch(() => {})
       })
       await server.connect(transport)
       await transport.handleRequest(req, res)

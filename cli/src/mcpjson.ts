@@ -26,6 +26,7 @@
 // comes from the `sessionId` + `sessionKey` arguments every hub_* tool accepts
 // (hub/src/mcp.ts identity note) — exactly the pre-header behavior.
 
+import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 
 import { readJsonFile } from './files.ts'
@@ -95,4 +96,18 @@ export function projectMcpUrl(root: string): string | null {
 /** True when the committed file already points this clone at THIS hub's MCP endpoint. */
 export function projectMcpDeclaresHub(root: string, hubUrl: string): boolean {
   return projectMcpUrl(root) === mcpEndpoint(hubUrl)
+}
+
+/**
+ * Drop the local-scope registration a session start may have added (hookmain.ts
+ * ensureMcpRegistered). It shadows the committed .mcp.json, so it has to go when it
+ * no longer names the right hub. False when there was none, or no `claude` to ask.
+ */
+export function removeLocalMcpRegistration(root: string): boolean {
+  const r = spawnSync('claude', ['mcp', 'remove', '--scope', 'local', MCP_SERVER_NAME], {
+    cwd: root,
+    timeout: 8000,
+    stdio: 'ignore',
+  })
+  return !r.error && r.status === 0
 }

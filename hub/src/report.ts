@@ -248,7 +248,10 @@ export async function collectReport(args: {
         const text = str(entry.text) ?? ''
         // Tagged entries (this round on) count by tag; the sentence regex stays for
         // WALs written before the tag existed and never fires twice on one entry.
-        if (entry.tag === 'reap.landed' || (entry.tag === undefined && /scope never released, so the hub ran the sync/.test(text)))
+        if (
+          entry.tag === 'reap.landed' ||
+          (entry.tag === undefined && /scope never released, so the hub ran the sync/.test(text))
+        )
           reaps += 1
         if (/held by the build gate|failed the build gate/.test(text)) gateHolds += 1
         if (/auto-agreed/.test(text)) contractsAutoAgreed += 1
@@ -352,13 +355,17 @@ export function renderReport(report: CoordinationReport): string {
   )
   out.push(`    ${c.denials} edit${c.denials === 1 ? '' : 's'} denied`)
   if (c.verdicts.co_located + c.verdicts.incompatible > 0) {
-    out.push(`    adjudication: ${c.verdicts.incompatible} genuinely incompatible, ${c.verdicts.co_located} merely co-located`)
+    out.push(
+      `    adjudication: ${c.verdicts.incompatible} genuinely incompatible, ${c.verdicts.co_located} merely co-located`,
+    )
   }
   out.push(
     `    ${c.mergeConflictsSurfaced} merge conflict${c.mergeConflictsSurfaced === 1 ? '' : 's'} surfaced factually at release time`,
   )
   if (c.contractsProposed + c.contractsAutoAgreed > 0) {
-    out.push(`    contracts: ${c.contractsProposed} proposed for negotiation, ${c.contractsAutoAgreed} auto-agreed as additive`)
+    out.push(
+      `    contracts: ${c.contractsProposed} proposed for negotiation, ${c.contractsAutoAgreed} auto-agreed as additive`,
+    )
   }
   if (c.operatorPromptsQueued > 0) {
     out.push(

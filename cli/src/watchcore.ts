@@ -13,6 +13,7 @@ import { bearerToken } from './auth.ts'
 import { heartbeatPidPath, readConfig, readLocal, writeCache, writeLocal } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { currentBranch, git, gitUserName, headSha, mergeBaseWithLive } from './git.ts'
+import { pidAlive, readPid } from './pid.ts'
 import type { AgentKind, HookResponse, PostToolUseBody, SessionStartBody } from './wire.ts'
 
 export type Hookmain = typeof import('./hookmain.ts')
@@ -88,8 +89,8 @@ export function registrationBody(
  */
 export function startWatchHeartbeat(hm: Hookmain, root: string, sessionId: string): void {
   const pidFile = heartbeatPidPath(root)
-  const stale = hm.readPid(pidFile)
-  if (stale !== null && hm.pidAlive(stale)) {
+  const stale = readPid(pidFile)
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, 'SIGTERM')
     } catch {
@@ -97,13 +98,7 @@ export function startWatchHeartbeat(hm: Hookmain, root: string, sessionId: strin
     }
   }
   rmSync(pidFile, { force: true })
-  const pid = hm.spawnDetachedHook(root, [
-    'heartbeat',
-    '--session',
-    sessionId,
-    '--claude-pid',
-    String(process.pid),
-  ])
+  const pid = hm.spawnDetachedHook(root, ['heartbeat', '--session', sessionId, '--claude-pid', String(process.pid)])
   if (pid !== null) writeFileSync(pidFile, String(pid) + '\n')
 }
 
@@ -247,8 +242,8 @@ export async function openWatchSession(args: {
   // starting one here would SIGTERM a live hooked session's daemon and walk that
   // session to stale on the board. Refuse while one beats — this command is for
   // agents WITHOUT hooks, and a hooked session in the same clone already has presence.
-  const standingPid = hm.readPid(heartbeatPidPath(root))
-  if (standingPid !== null && hm.pidAlive(standingPid)) {
+  const standingPid = readPid(heartbeatPidPath(root))
+  if (standingPid !== null && pidAlive(standingPid)) {
     const prior = readLocal(root)
     console.error(
       `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ''}) — probably a live hooked session.`,
@@ -282,7 +277,9 @@ export async function openWatchSession(args: {
   // Hooks fail open on a 401 because they must never stall an agent's turn; this
   // command IS the turn, so the same answer is a refusal it can state plainly.
   if (reply?.status === 401) {
-    console.error(`the hub at ${config.hubUrl} refused this clone's credential — re-enrol with switchboard join --hub <url> --key <join-key>`)
+    console.error(
+      `the hub at ${config.hubUrl} refused this clone's credential — re-enrol with switchboard join --hub <url> --key <join-key>`,
+    )
     return 1
   }
   // The same honesty for every other non-answer: hooks shrug these off because an
@@ -320,7 +317,7 @@ export async function openWatchSession(args: {
       // is the slow part — an exit racing it (a SIGTERM handler losing to the
       // main loop's own return) must never leave the pidfile behind.
       const pidFile = heartbeatPidPath(root)
-      const pid = hm.readPid(pidFile)
+      const pid = readPid(pidFile)
       if (pid !== null) {
         try {
           process.kill(pid, 'SIGTERM')

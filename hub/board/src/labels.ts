@@ -334,7 +334,8 @@ export function placeLabels(input: PlaceLabelsInput): PlacedLabel[] {
           score += DISC_PENALTY
         }
         if (best === null || score < best.score) {
-          const tx = anchor === 'start' ? box.x + LABEL_PAD_X : anchor === 'end' ? box.x + w - LABEL_PAD_X : box.x + w / 2
+          const tx =
+            anchor === 'start' ? box.x + LABEL_PAD_X : anchor === 'end' ? box.x + w - LABEL_PAD_X : box.x + w / 2
           best = { box, anchor, tx, score }
         }
         if (score === 0) break

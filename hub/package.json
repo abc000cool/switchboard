@@ -1,7 +1,7 @@
 {
   "name": "switchboard-hub",
-  "version": "2.3.0",
-  "description": "Switchboard coordination hub \u2014 leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
+  "version": "2.3.1",
+  "description": "Switchboard coordination hub — leases, hybrid sync, contracts, notices, MCP, and the board for multi-machine coding agents",
   "license": "MIT",
   "author": "Ansh Pathak (https://www.anshpathak.us)",
   "keywords": [
@@ -13,8 +13,13 @@
     "mcp"
   ],
   "homepage": "https://www.switchboardhq.us",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abc000cool/switchboard.git",
+    "directory": "hub"
+  },
   "bugs": {
-    "url": "https://github.com/abc000cool/switchboard-feedback/issues"
+    "url": "https://github.com/abc000cool/switchboard/issues"
   },
   "type": "module",
   "bin": {
@@ -31,6 +36,7 @@
     "test": "tsx --test test/*.test.ts board/test/*.test.ts",
     "test:integration": "tsx --test test/integration/*.test.ts",
     "test:drawer": "node board/test/drawer-live.mjs",
+    "test:control": "node board/test/control-live.mjs",
     "build": "node scripts/build.mjs",
     "build:board": "node scripts/build-board.mjs",
     "prepack": "npm run build:board && npm run build",
@@ -39,20 +45,18 @@
   "engines": {
     "node": ">=22.13"
   },
-  "dependencies": {
-    "@anthropic-ai/sdk": "^0.116.0",
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "openai": "^7.4.0",
-    "react": "18.3.1",
-    "react-dom": "18.3.1",
-    "zod": "^4.4.3"
-  },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^0.124.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
     "@types/node": "^26.1.2",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
     "esbuild": "^0.28.1",
+    "openai": "^7.4.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
     "tsx": "^4.23.11",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "zod": "^4.4.3"
   }
 }

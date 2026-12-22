@@ -9,6 +9,23 @@ import { spawn } from 'node:child_process'
 
 const OUTPUT_TAIL = 2000
 
+/** The hub's own settings, and the names model credentials go by. */
+const WITHHELD =
+  /^(SWITCHBOARD_|ANTHROPIC_|OPENAI_|AZURE_OPENAI_|HQ_|CLAUDE_CODE_OAUTH_TOKEN$|NVIDIA_\w*(KEY|TOKEN|SECRET))/i
+
+/**
+ * The environment the gate's commands run in: the hub's, minus its credentials. The
+ * commands are the operator's, but the code they run is whatever a session branch holds,
+ * and a test file can print its environment. All of SWITCHBOARD_* goes, not only the
+ * keys, because a repo URL and a webhook URL are credentials too.
+ *
+ * This is not a sandbox. The code still runs as the hub's user and can read its files
+ * (docs/AUTH.md), and a token the build itself needs, such as NPM_TOKEN, still reaches it.
+ */
+export function gateEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !WITHHELD.test(name)))
+}
+
 export type GateArgs = {
   cwd: string
   buildCmd?: string
@@ -32,11 +49,21 @@ function tail(text: string): string {
   return text.length > OUTPUT_TAIL ? text.slice(-OUTPUT_TAIL) : text
 }
 
-function runOne(cmd: string, cwd: string, timeoutMs: number): Promise<{ status: 'ok' | 'fail' | 'timeout'; output: string }> {
+function runOne(
+  cmd: string,
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ status: 'ok' | 'fail' | 'timeout'; output: string }> {
   return new Promise((resolve) => {
     // detached: the shell gets its own process group so SIGKILL reaches grandchildren
     // (a killed shell alone would orphan them and they'd keep running).
-    const child = spawn(cmd, { cwd, shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(cmd, {
+      cwd,
+      env: gateEnv(process.env),
+      shell: true,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
     let out = ''
     const grab = (chunk: Buffer | string) => {
       out += String(chunk)

@@ -22,12 +22,7 @@ import { createHookHandlers } from '../../src/http/hooks.ts'
 import { createServer } from '../../src/http/server.ts'
 import { createBoardRoutes, sanitizeRepo } from '../../src/http/board.ts'
 import { createMcp } from '../../src/mcp.ts'
-import {
-  createSessionIdentity,
-  deriveSessionKey,
-  fingerprintToken,
-  FIRST_KEY_EPOCH,
-} from '../../src/identity.ts'
+import { createSessionIdentity, deriveSessionKey, fingerprintToken, FIRST_KEY_EPOCH } from '../../src/identity.ts'
 import { HubRepo } from '../../src/sync/git.ts'
 import { gateCommands } from '../../src/config.ts'
 import { runGate } from '../../src/sync/buildgate.ts'
@@ -49,7 +44,7 @@ import {
   handleTranscriptWrite,
   streamTranscript,
 } from '../../src/transcripts.ts'
-import { requestResync, windDownSession } from '../../src/sessions.ts'
+import { requestResync, retireClone } from '../../src/sessions.ts'
 import { resyncRequestedFromBoard, syncEventLine } from '../../src/messages.ts'
 import {
   createCloneRegistry,
@@ -66,6 +61,7 @@ import type { LeaseMode } from '../../src/types.ts'
 // the resolved provider to what a key-free environment yields — 'none'. Every slow-path
 // handler must run on its deterministic fallback.
 delete process.env.ANTHROPIC_API_KEY
+delete process.env.SWITCHBOARD_OPENAI_API_KEY
 delete process.env.HQ_API_KEY
 delete process.env.NVIDIA_API_KEY
 setProvider(resolveProvider(process.env))
@@ -304,9 +300,7 @@ export async function callTool(
     structuredContent?: Record<string, unknown>
     isError?: boolean
   }
-  const text = (res.content ?? [])
-    .map((c) => (c.type === 'text' ? (c.text ?? '') : ''))
-    .join('\n')
+  const text = (res.content ?? []).map((c) => (c.type === 'text' ? (c.text ?? '') : '')).join('\n')
   return { text, structured: res.structuredContent ?? {}, isError: res.isError === true }
 }
 
@@ -374,11 +368,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     session: (sessionId) => store.state.sessions[sessionId],
     now,
     upgradeLegacy: (token, at) =>
-      upgradeLegacyClone(
-        { store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) },
-        token,
-        at,
-      ),
+      upgradeLegacyClone({ store, registry: clones, fingerprint: (t) => sessionIdentity.fingerprint(t) }, token, at),
   })
 
   const repo = new HubRepo({ remote: fx.origin, dataDir, baseBranch: BASE_BRANCH, liveBranch: LIVE_BRANCH })
@@ -464,7 +454,9 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     }
     const touched = contractsTouchedBy(store.state, files)
     if (touched.length > 0) {
-      lines.push(`Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`)
+      lines.push(
+        `Contracts among the changed files: ${touched.map((c) => `${c.name} v${c.version} (${c.lifecycle})`).join('; ')}.`,
+      )
     }
     return lines.slice(0, 12).join('\n')
   }
@@ -525,6 +517,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
   const board = createBoardRoutes({
     store,
     boardKey: BOARD_KEY,
+    verifyOperator: (t) => (t === OPERATOR_TOKEN ? OPERATOR_NAME : null),
     actions: {
       resync: async (sessionId: string) => {
         const at = now()
@@ -545,7 +538,13 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
       revert: (taskId: string, reason: string) => doRevert({ taskId, invoker: 'the board', reason }),
       note: (text: string, toSessionId?: string) => {
         const at = now()
-        const draft = { id: newId(), kind: 'info' as const, severity: 'info' as const, message: `Note from the board: ${text}`, at }
+        const draft = {
+          id: newId(),
+          kind: 'info' as const,
+          severity: 'info' as const,
+          message: `Note from the board: ${text}`,
+          at,
+        }
         if (toSessionId) toSession(store, toSessionId, draft, at)
         else toRoom(store, draft, at)
       },
@@ -588,8 +587,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     ops: {
       forceRelease: ({ sessionId, reason, operator }) =>
         forceReleaseSession(store, { sessionId, reason, operator, at: now(), newId }),
-      cancelTask: ({ taskId, reason, operator }) =>
-        cancelTask(store, { taskId, reason, operator, at: now(), newId }),
+      cancelTask: ({ taskId, reason, operator }) => cancelTask(store, { taskId, reason, operator, at: now(), newId }),
       queuePrompt: ({ sessionId, text, operator }) => {
         const result = queuePrompt(store, { sessionId, text, operator, at: now(), newId })
         return result.ok ? { ok: true, promptId: result.prompt.id } : result
@@ -611,7 +609,12 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     enrolments: {
       enrol: (body, ctx) =>
         handleEnrol(
-          { registry: clones, joinKey: () => JOIN_KEY, limiter: enrolLimiter },
+          {
+            registry: clones,
+            joinKey: () => JOIN_KEY,
+            limiter: enrolLimiter,
+            retire: (args) => void retireClone(store, { ...args, newId }),
+          },
           body as Record<string, unknown>,
           { address: ctx.address, at: now() },
         ),
@@ -621,12 +624,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
         if (!clones.revoke(cloneId, at)) {
           return { status: 409, payload: { ok: false, error: `No live enrolment has clone id ${cloneId}.` } }
         }
-        let wound = 0
-        for (const session of Object.values(store.state.sessions)) {
-          if (session.cloneId !== cloneId || session.status === 'gone') continue
-          windDownSession(store, session, at, newId)
-          wound += 1
-        }
+        const wound = retireClone(store, { cloneId, heir: null, at, newId })
         return { status: 200, payload: { ok: true, cloneId, sessionsWoundDown: wound } }
       },
     },
@@ -643,7 +641,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
           writer,
         ),
       ring: (sessionId) => transcripts.ring(sessionId),
-      stream: (sessionId, res, after) => streamTranscript(transcripts, sessionId, res, after),
+      stream: (sessionId, res, opts) => streamTranscript(transcripts, sessionId, res, opts),
     },
     boardRevert: (taskId, reason, operator) => doRevert({ taskId, invoker: `operator ${operator}`, reason }),
   })

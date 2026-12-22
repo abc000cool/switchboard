@@ -3,8 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Switchboard · Board · demo/checkout</title>
-<meta name="description" content="The Switchboard room: sessions, tasks, contracts and leases for demo/checkout · live, gated, fails open.">
+<title>Switchboard · demo board</title>
+<meta name="description" content="A demo of the Switchboard board with simulated data: sessions, tasks, contracts and leases in one room.">
+<link rel="canonical" href="https://www.switchboardhq.us/board">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Switchboard · demo board">
+<meta property="og:description" content="A demo of the board with simulated data: sessions, tasks, contracts and leases in one room.">
+<meta property="og:url" content="https://www.switchboardhq.us/board">
+<meta property="og:image" content="https://www.switchboardhq.us/assets/og.png">
+<meta property="og:image:alt" content="Switchboard. Several people, several coding agents, one repo. Three live sessions connected to one hub.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0A0A'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2335F096' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2335F096'/%3E%3Cg stroke='%2335F096' stroke-width='3'%3E%3Cline x1='43' y1='21' x2='49' y2='15'/%3E%3Cline x1='21' y1='43' x2='15' y2='49'/%3E%3Cline x1='43' y1='43' x2='49' y2='49'/%3E%3C/g%3E%3Cg fill='%2335F096'%3E%3Ccircle cx='51' cy='13' r='3.4'/%3E%3Ccircle cx='13' cy='51' r='3.4'/%3E%3Ccircle cx='51' cy='51' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
@@ -19,6 +27,10 @@
   ::-webkit-scrollbar-thumb { background: #1F1F1F; border-radius: 4px; }
   @keyframes sbdot { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
   [hidden] { display: none !important; }
+  #steer-input:focus-visible { outline: 2px solid #35F096; outline-offset: 1px; }
+  #sim-note { position: absolute; top: 60px; left: 14px; z-index: 41; padding: 4px 10px; border: 1px solid rgba(245,184,61,.4); border-radius: 4px; background: rgba(14,14,14,.94); font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #F5B83D; pointer-events: none; }
+  @media (max-width: 560px) { #room-line { visibility: hidden; } }
+  @media (prefers-reduced-motion: reduce) { #rail-live-dot { animation: none !important; } }
 </style>
 <script defer src="https://cdn.vercel-insights.com/v1/script.js"></script>
 </head>
@@ -32,9 +44,9 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
       <span style="font-weight:800;font-size:12.5px;letter-spacing:.14em;color:#EDEDED">SWITCHBOARD</span>
     </a>
-    <span id="mid-rail" style="flex:none;font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C">demo/checkout</span>
+    <span id="mid-rail" style="flex:none;font-family:'JetBrains Mono',monospace;font-size:11px;color:#808080">demo/checkout</span>
     <div style="flex:1;min-width:0;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="room-line">
-      <span style="color:#A3A3A3" id="room-main"></span><span style="color:#5C5C5C"> · </span><span style="font-weight:600" id="room-tail"></span>
+      <span style="color:#A3A3A3" id="room-main"></span><span style="color:#808080"> · </span><span style="font-weight:600" id="room-tail"></span>
     </div>
     <div id="wide-rail" style="display:flex;align-items:center;gap:8px;flex:none;font-family:'JetBrains Mono',monospace;font-size:11px">
       <span title="deterministic tier · no model on the blocking path" style="padding:4px 10px;border:1px solid #1F1F1F;border-radius:4px;background:rgba(14,14,14,.8);color:#A3A3A3">fast path p95 <span style="color:#EDEDED;font-weight:700" id="rail-p95">8.4ms</span></span>
@@ -49,17 +61,24 @@
     </div>
   </div>
 
+  <!-- always on, in every posture and width: nothing on this page is a real room -->
+  <div id="sim-note">simulated data · not a real room</div>
+  <noscript>
+    <style>#rail-live, #posture-toggle, #wide-rail, #room-line, #catchup, #dense-left, #strip { display: none !important; }</style>
+    <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:6"><p style="margin:0 24px;max-width:44ch;font-size:15px;line-height:1.65;color:#A3A3A3">This demo board draws a simulated room with JavaScript, which is off in this browser. The <a href="docs#board">manual</a> describes the board in words.</p></div>
+  </noscript>
+
   <!-- empty room centerpiece -->
   <div id="empty-card" hidden style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:6;pointer-events:none">
     <div style="pointer-events:auto;width:min(560px,88vw);background:rgba(14,14,14,.92);border:1px solid #1F1F1F;border-radius:8px;padding:34px 38px;backdrop-filter:blur(8px)">
-      <div style="font-family:'JetBrains Mono',monospace;font-size:10.5px;letter-spacing:.22em;color:#5C5C5C;margin-bottom:14px">FIRST RUN · ROOM demo/checkout</div>
+      <div style="font-family:'JetBrains Mono',monospace;font-size:10.5px;letter-spacing:.22em;color:#808080;margin-bottom:14px">FIRST RUN · ROOM demo/checkout</div>
       <div style="font-size:26px;font-weight:700;letter-spacing:-.01em;margin-bottom:10px">Nobody&rsquo;s enrolled yet.</div>
       <div style="font-size:14px;line-height:1.65;color:#A3A3A3;margin-bottom:22px">One command joins a machine to this room. The first edit grants the first lease, silently · full speed by default; a deny needs evidence.</div>
       <div style="display:flex;align-items:center;gap:10px;background:#0A0A0A;border:1px solid #1F1F1F;border-radius:6px;padding:13px 16px">
         <span id="join-cmd" style="flex:1;font-family:'JetBrains Mono',monospace;font-size:12.5px;color:#35F096;overflow-x:auto;white-space:nowrap">switchboard join --hub http://hub.example:7420 --key SB-4F7A-K3YS</span>
         <button id="copy-join" style="flex:none;font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:6px 12px;border:1px solid #2A3F38;border-radius:4px;background:rgba(53,240,150,.1);color:#35F096;cursor:pointer">copy</button>
       </div>
-      <div style="margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#5C5C5C">the key rides the URL · no login · projector links are read-only</div>
+      <div style="margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#808080">the key rides the URL · no login · projector links are read-only</div>
     </div>
   </div>
 
@@ -69,29 +88,29 @@
       <div style="font-family:'JetBrains Mono',monospace;font-size:10.5px;letter-spacing:.22em;color:#FF5C5C;margin-bottom:12px">FAIL-OPEN</div>
       <div style="font-size:23px;font-weight:700;margin-bottom:10px">Hub unreachable · agents keep working.</div>
       <div style="font-size:14px;line-height:1.65;color:#A3A3A3">The map is dark, not the fleet. Local tiers hold: leases are honored from cache and merges queue at the next task boundary. Nothing bricks.</div>
-      <div style="margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:11px;color:#5C5C5C" id="unreach-meta"></div>
+      <div style="margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:11px;color:#808080" id="unreach-meta"></div>
     </div>
   </div>
 
   <!-- catch-up toast -->
-  <div id="catchup" hidden style="position:absolute;top:64px;left:50%;transform:translateX(-50%);z-index:11;width:min(620px,92vw);display:flex;align-items:flex-start;gap:12px;background:rgba(14,14,14,.95);border:1px solid #1F1F1F;border-radius:6px;padding:12px 16px;backdrop-filter:blur(8px)">
+  <div id="catchup" hidden style="position:absolute;top:94px;left:50%;transform:translateX(-50%);z-index:11;width:min(620px,92vw);display:flex;align-items:flex-start;gap:12px;background:rgba(14,14,14,.95);border:1px solid #1F1F1F;border-radius:6px;padding:12px 16px;backdrop-filter:blur(8px)">
     <span style="flex:none;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#35F096;margin-top:2px">CATCH-UP</span>
-    <span style="flex:1;font-size:12.5px;line-height:1.6;color:#A3A3A3">While you were away (14m): 3 merges landed green · 1 denial expired on src/payments · <span style="color:#3DC8F5">RefundEvent v2</span> settled · silence was consent.</span>
-    <button id="catchup-x" aria-label="dismiss" style="flex:none;background:none;border:none;color:#5C5C5C;font-size:15px;cursor:pointer;padding:0 2px">×</button>
+    <span style="flex:1;font-size:12.5px;line-height:1.6;color:#A3A3A3">While you were away (14m): 3 merges landed green · 1 denial lifted on src/payments · <span style="color:#3DC8F5">RefundEvent v2</span> settled · silence was consent.</span>
+    <button id="catchup-x" aria-label="dismiss" style="flex:none;background:none;border:none;color:#808080;font-size:15px;cursor:pointer;padding:0 2px">×</button>
   </div>
 
   <!-- drawer chips + panels (operator, desktop) -->
   <div id="dense-left" style="position:absolute;left:14px;bottom:40px;z-index:9;display:flex;flex-direction:column;gap:10px;align-items:flex-start">
     <div id="feed-panel" style="width:348px;max-height:38vh;display:flex;flex-direction:column;background:rgba(14,14,14,.94);border:1px solid #1F1F1F;border-radius:6px;backdrop-filter:blur(8px)">
-      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#5C5C5C">ACTIVITY · EVERY EVENT, ONCE</div>
+      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#808080">ACTIVITY · EVERY EVENT, ONCE</div>
       <div id="feed-list" style="overflow-y:auto;padding:6px 0"></div>
     </div>
     <div id="contracts-panel" hidden style="width:348px;background:rgba(14,14,14,.94);border:1px solid #1F1F1F;border-radius:6px;backdrop-filter:blur(8px)">
-      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#5C5C5C">CONTRACTS · AGREED BEFORE THE CODE EXISTS</div>
+      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#808080">CONTRACTS · AGREED BEFORE THE CODE EXISTS</div>
       <div id="contracts-list"></div>
     </div>
     <div id="legend-panel" hidden style="width:348px;background:rgba(14,14,14,.94);border:1px solid #1F1F1F;border-radius:6px;backdrop-filter:blur(8px);padding-bottom:4px">
-      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#5C5C5C">LEGEND · SHAPE FIRST, COLOR SECOND</div>
+      <div style="padding:9px 12px;border-bottom:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10px;letter-spacing:.18em;color:#808080">LEGEND · SHAPE FIRST, COLOR SECOND</div>
       <div style="padding:10px 12px;display:grid;grid-template-columns:26px 1fr;gap:8px 10px;align-items:center;font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#A3A3A3">
         <svg width="22" height="22" viewBox="0 0 22 22"><circle cx="11" cy="11" r="6" fill="none" stroke="#35F096" stroke-width="1.4"></circle><circle cx="11" cy="11" r="9.5" fill="none" stroke="rgba(53,240,150,.4)" stroke-width="1"></circle><circle cx="11" cy="11" r="1.8" fill="#35F096"></circle></svg><span>session · ring breathes while live</span>
         <svg width="22" height="22" viewBox="0 0 22 22"><circle cx="11" cy="11" r="8" fill="none" stroke="#4A4A4A" stroke-width="1.4" stroke-dasharray="3 3"></circle></svg><span>reaped session · branch still landed</span>
@@ -100,13 +119,13 @@
         <svg width="22" height="22" viewBox="0 0 22 22"><rect x="7.5" y="7.5" width="7" height="7" fill="#8FA8B8"></rect></svg><span>leased file · amber halo marks an overlap</span>
         <svg width="22" height="22" viewBox="0 0 22 22"><line x1="2" y1="11" x2="20" y2="11" stroke="#FF5C5C" stroke-width="1.5" stroke-dasharray="5 4"></line></svg><span>denial edge · lives 25s, then fades</span>
       </div>
-      <div style="padding:4px 12px 10px;font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1.7;color:#5C5C5C">exactly three things animate: a live session&rsquo;s ring, a running task&rsquo;s arc, a denial edge. everything else holds still.<br>drag to pin · wheel to zoom · click to focus · esc clears · ↑↓ cycle · enter opens</div>
+      <div style="padding:4px 12px 10px;font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1.7;color:#808080">exactly three things animate: a live session&rsquo;s ring, a running task&rsquo;s arc, a denial edge. everything else holds still.<br>drag to pin · wheel to zoom · click to focus · esc clears · ↑↓ cycle · enter opens</div>
     </div>
     <div style="display:flex;gap:8px">
       <button id="chip-feed" style="font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:5px 11px;border:1px solid #1F1F1F;border-radius:4px;cursor:pointer">activity <span id="feed-count"></span></button>
       <button id="chip-contracts" style="font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:5px 11px;border:1px solid #1F1F1F;border-radius:4px;cursor:pointer">contracts <span id="contracts-badge"></span></button>
       <button id="chip-legend" style="font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:5px 11px;border:1px solid #1F1F1F;border-radius:4px;cursor:pointer">legend</button>
-      <button id="chip-catchup" style="font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:5px 11px;border:1px solid #1F1F1F;border-radius:4px;cursor:pointer;background:rgba(14,14,14,.85);color:#5C5C5C">catch-up</button>
+      <button id="chip-catchup" style="font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:5px 11px;border:1px solid #1F1F1F;border-radius:4px;cursor:pointer;background:rgba(14,14,14,.85);color:#808080">catch-up</button>
     </div>
   </div>
 
@@ -114,22 +133,23 @@
   <div id="drawer" hidden style="position:absolute;top:64px;right:14px;bottom:40px;width:min(372px,calc(100vw - 28px));z-index:9;display:flex;flex-direction:column;background:rgba(14,14,14,.95);border:1px solid #1F1F1F;border-radius:8px;backdrop-filter:blur(10px)">
     <div style="padding:12px 14px;border-bottom:1px solid #1F1F1F;display:flex;align-items:flex-start;gap:10px">
       <div style="flex:1;min-width:0">
-        <div style="font-family:'JetBrains Mono',monospace;font-size:12.5px;font-weight:700;color:#35F096"><span id="tr-id"></span> <span style="color:#5C5C5C;font-weight:400">· <span id="tr-machine"></span></span></div>
+        <div style="font-family:'JetBrains Mono',monospace;font-size:12.5px;font-weight:700;color:#35F096"><span id="tr-id"></span> <span style="color:#808080;font-weight:400">· <span id="tr-machine"></span></span></div>
         <div id="tr-task" style="margin-top:3px;font-size:11.5px;color:#A3A3A3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
-        <div style="margin-top:2px;font-family:'JetBrains Mono',monospace;font-size:10px;color:#5C5C5C"><span id="tr-branch"></span> · transcript is a projection · thinking and tool internals never leave the machine</div>
+        <div style="margin-top:2px;font-family:'JetBrains Mono',monospace;font-size:10px;color:#808080"><span id="tr-branch"></span> · transcript is a projection · thinking and tool internals never leave the machine</div>
       </div>
-      <button id="drawer-x" aria-label="close" style="flex:none;background:none;border:none;color:#5C5C5C;font-size:15px;cursor:pointer">×</button>
+      <button id="drawer-x" aria-label="close" style="flex:none;background:none;border:none;color:#808080;font-size:15px;cursor:pointer">×</button>
     </div>
     <div id="tr-lines" style="flex:1;overflow-y:auto;padding:10px 14px;display:flex;flex-direction:column;gap:8px"></div>
     <div id="steer-wrap" hidden style="padding:11px 14px;border-top:1px solid #1F1F1F">
-      <input id="steer-input" placeholder="steer this agent · enter to send" style="width:100%;box-sizing:border-box;background:#0A0A0A;border:1px solid #1F1F1F;border-radius:4px;padding:9px 11px;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:#EDEDED;outline:none">
-      <div style="margin-top:6px;font-family:'JetBrains Mono',monospace;font-size:9.5px;color:#5C5C5C">steering as operator o_31ac · lands in the agent&rsquo;s next turn, across machines</div>
+      <label for="steer-input" style="display:block;margin-bottom:6px;font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#A3A3A3">steer this agent</label>
+      <input id="steer-input" placeholder="type a prompt · enter to send" style="width:100%;box-sizing:border-box;background:#0A0A0A;border:1px solid #1F1F1F;border-radius:4px;padding:9px 11px;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:#EDEDED">
+      <div style="margin-top:6px;font-family:'JetBrains Mono',monospace;font-size:9.5px;color:#808080">steering as operator o_31ac · lands in the agent&rsquo;s next turn, across machines</div>
     </div>
-    <div id="nosteer" hidden style="padding:11px 14px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10.5px;line-height:1.6;color:#5C5C5C">read-only projector link · steering needs a per-operator token</div>
+    <div id="nosteer" hidden style="padding:11px 14px;border-top:1px solid #1F1F1F;font-family:'JetBrains Mono',monospace;font-size:10.5px;line-height:1.6;color:#808080">read-only projector link · steering needs a per-operator token</div>
   </div>
 
   <!-- bottom status strip -->
-  <div id="strip" style="position:absolute;left:0;right:0;bottom:0;height:28px;display:flex;align-items:center;gap:14px;padding:0 14px;font-family:'JetBrains Mono',monospace;font-size:10px;color:#5C5C5C;background:rgba(10,10,10,.85);border-top:1px solid rgba(31,31,31,.5);z-index:10">
+  <div id="strip" style="position:absolute;left:0;right:0;bottom:0;height:28px;display:flex;align-items:center;gap:14px;padding:0 14px;font-family:'JetBrains Mono',monospace;font-size:10px;color:#808080;background:rgba(10,10,10,.85);border-top:1px solid rgba(31,31,31,.5);z-index:10">
     <span>hub http://hub.example:7420 · the key rides the URL · fails open</span>
     <span style="flex:1"></span>
     <label style="display:flex;align-items:center;gap:6px">demo
@@ -157,8 +177,8 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const JOIN_CMD = 'switchboard join --hub http://hub.example:7420 --key SB-4F7A-K3YS';
-  const KC = { edit: '#35F096', lease: '#35F096', merge: '#35F096', overlap: '#F5B83D', verdict: '#3DC8F5', contract: '#3DC8F5', deny: '#FF5C5C', hub: '#A3A3A3', reap: '#5C5C5C', steer: '#F5B83D' };
-  const ROLE = { you: ['you', '#35F096', '#EDEDED', 'normal'], agent: ['agent', '#A3A3A3', '#EDEDED', 'normal'], tool: ['tool', '#3DC8F5', '#A3A3A3', 'normal'], note: ['·', '#5C5C5C', '#5C5C5C', 'italic'], op: ['operator', '#F5B83D', '#EDEDED', 'normal'] };
+  const KC = { edit: '#35F096', lease: '#35F096', merge: '#35F096', overlap: '#F5B83D', verdict: '#3DC8F5', contract: '#3DC8F5', deny: '#FF5C5C', hub: '#A3A3A3', reap: '#808080', steer: '#F5B83D' };
+  const ROLE = { you: ['you', '#35F096', '#EDEDED', 'normal'], agent: ['agent', '#A3A3A3', '#EDEDED', 'normal'], tool: ['tool', '#3DC8F5', '#A3A3A3', 'normal'], note: ['·', '#808080', '#808080', 'italic'], op: ['operator', '#F5B83D', '#EDEDED', 'normal'] };
   const fmt = (t) => { const d = new Date(t); return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':'); };
   const mmss = (s) => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 
@@ -195,7 +215,7 @@
     const row = document.createElement('div');
     row.style.cssText = "display:flex;gap:9px;padding:4px 12px;font-family:'JetBrains Mono',monospace;font-size:10.5px;line-height:1.5";
     const time = document.createElement('span');
-    time.style.cssText = 'flex:none;color:#5C5C5C'; time.textContent = fmt(e.at);
+    time.style.cssText = 'flex:none;color:#808080'; time.textContent = fmt(e.at);
     const dot = document.createElement('span');
     dot.style.cssText = 'flex:none;width:6px;height:6px;border-radius:1px;margin-top:4px;background:' + (KC[e.kind] || '#A3A3A3');
     const text = document.createElement('span');
@@ -218,7 +238,7 @@
     const sig = document.createElement('div');
     sig.style.cssText = "margin:7px 0 6px;font-family:'JetBrains Mono',monospace;font-size:12px;color:#EDEDED"; sig.textContent = c.sig;
     const who = document.createElement('div');
-    who.style.cssText = "font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1.6;color:#5C5C5C";
+    who.style.cssText = "font-family:'JetBrains Mono',monospace;font-size:10px;line-height:1.6;color:#808080";
     who.textContent = 'proposed by ' + c.proposer + ' · consumers ' + c.consumers.join(' · ');
     const meta = document.createElement('div');
     meta.style.cssText = who.style.cssText;
@@ -291,8 +311,8 @@
     $('posture-toggle').hidden = S.mobile;
     const opOn = S.posture === 'operator';
     const op = $('posture-op'), pr = $('posture-pr');
-    op.style.background = opOn ? 'rgba(53,240,150,.14)' : 'rgba(14,14,14,.8)'; op.style.color = opOn ? '#35F096' : '#5C5C5C';
-    pr.style.background = !opOn ? 'rgba(53,240,150,.14)' : 'rgba(14,14,14,.8)'; pr.style.color = !opOn ? '#35F096' : '#5C5C5C';
+    op.style.background = opOn ? 'rgba(53,240,150,.14)' : 'rgba(14,14,14,.8)'; op.style.color = opOn ? '#35F096' : '#808080';
+    pr.style.background = !opOn ? 'rgba(53,240,150,.14)' : 'rgba(14,14,14,.8)'; pr.style.color = !opOn ? '#35F096' : '#808080';
 
     /* centerpieces + toast */
     $('empty-card').hidden = sc !== 'empty';

@@ -20,9 +20,15 @@ export function l1LeaseDenied(args: { path: string; holderName: string; expiresA
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`
 }
 
-export function commitBlockedByLeases(
-  violations: { path: string; holderName: string; expiresAt: number }[],
-): string {
+/** An edit call in a shape the adapter does not know. The edit goes ahead, so this is the only trace of it. */
+export function editNotChecked(toolName: string): string {
+  return (
+    `Switchboard could not tell which files this ${toolName} call writes, so they were not checked against ` +
+    "other sessions' work. The agent may have changed its tool format since this adapter was written."
+  )
+}
+
+export function commitBlockedByLeases(violations: { path: string; holderName: string; expiresAt: number }[]): string {
   const lines = violations.map(
     (v) =>
       `${v.path} is leased by ${v.holderName}'s session; that lease lapses at ${clock(v.expiresAt)} if no further edit refreshes it (local snapshot).`,
@@ -193,7 +199,7 @@ export function resumerNotSole(args: {
   return (
     `The hub records pid ${args.holder.pid} on ${args.holder.machine}${where} as the resumer for this clone, ` +
     `and this process is pid ${args.self.pid} on ${args.self.machine} in ${args.self.root}: ` +
-    'two checkouts hold the same clone token, so the hub distributes this clone\'s resume jobs between them and two ' +
+    "two checkouts hold the same clone token, so the hub distributes this clone's resume jobs between them and two " +
     '`claude --resume` runs could edit in parallel. This daemon stopped; the resumer the hub records is unaffected.'
   )
 }

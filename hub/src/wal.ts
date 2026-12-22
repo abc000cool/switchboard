@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
 import type { WalEntry } from './types.ts'
+import { ensurePrivateDir, ensurePrivateFile } from './private-files.ts'
 
 /** What Store needs from a log: one append per non-volatile mutation. Wal (here)
  *  and the SQLite storage (storage.ts) both satisfy it. */
@@ -21,7 +22,8 @@ export class Wal {
   private fd: number
 
   constructor(readonly filePath: string) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    ensurePrivateDir(path.dirname(filePath))
+    ensurePrivateFile(filePath)
     this.fd = fs.openSync(filePath, 'a')
   }
 

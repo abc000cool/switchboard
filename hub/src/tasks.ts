@@ -5,6 +5,7 @@
 
 import type { Session, Task, TaskArea } from './types.ts'
 import type { Store } from './state.ts'
+import { oneLine } from './sanitize.ts'
 import { LEASE_TTL_MS, ownLease } from './leases.ts'
 import { toSession } from './routing.ts'
 import { taskReturnedToPool } from './messages.ts'
@@ -37,12 +38,6 @@ export function createTask(
     now,
   )
   return task
-}
-
-/** A task is claimable when open and every dependency is done. */
-export function isClaimable(store: Store, task: Task): boolean {
-  if (task.status !== 'open') return false
-  return task.dependsOn.every((id) => store.state.tasks[id]?.status === 'done')
 }
 
 export type ClaimResult =
@@ -88,7 +83,12 @@ export function validateClaim(
   const conflicts: string[] = []
   for (const path of task.suggestedPaths) {
     for (const lease of Object.values(state.leases)) {
-      if (lease.status === 'held' && lease.expiresAt > now && lease.sessionId !== sessionId && lease.paths.includes(path)) {
+      if (
+        lease.status === 'held' &&
+        lease.expiresAt > now &&
+        lease.sessionId !== sessionId &&
+        lease.paths.includes(path)
+      ) {
         conflicts.push(path)
       }
     }
@@ -174,6 +174,7 @@ export function claimTask(
   const packets = task.dependsOn
     .map((id) => state.tasks[id]?.handoffPacket)
     .filter((p): p is string => !!p)
+    .map(oneLine)
   const handoffPacket = packets.length > 0 ? packets.join('\n') : undefined
   if (handoffPacket) {
     toSession(

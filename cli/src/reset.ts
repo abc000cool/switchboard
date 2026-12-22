@@ -24,6 +24,7 @@ import {
 } from './files.ts'
 import { currentBranch, git } from './git.ts'
 import { GITIGNORE_LINES } from './init.ts'
+import { removeLocalMcpRegistration } from './mcpjson.ts'
 
 /**
  * The files `switchboard init` itself installs. A freshly-installed clone has all
@@ -124,7 +125,7 @@ function describeEntry(e: StatusEntry): string {
 }
 
 const CONFIRM_PROMPT =
-  'reset clears this clone\'s .switchboard/local.json (keeping its enrolment) and cache.json,\n' +
+  "reset clears this clone's .switchboard/local.json (keeping its enrolment) and cache.json,\n" +
   'stops the heartbeat, and deletes every local switchboard/* branch. Type y to continue: '
 
 async function confirmInteractively(): Promise<boolean> {
@@ -213,7 +214,12 @@ export async function runReset(args: {
       // Naming them separately matters: "commit or discard them" is the wrong
       // advice for files reset does not touch and never blocked on.
       console.error(
-        `switchboard's own installed files are uncommitted too (${own.map((e) => e.path).slice(0, 5).join(', ')}${own.length > 5 ? `, and ${own.length - 5} more` : ''}); reset leaves those alone and they are not what stopped it`,
+        `switchboard's own installed files are uncommitted too (${own
+          .map((e) => e.path)
+          .slice(0, 5)
+          .join(
+            ', ',
+          )}${own.length > 5 ? `, and ${own.length - 5} more` : ''}); reset leaves those alone and they are not what stopped it`,
       )
     }
     return 1
@@ -228,7 +234,10 @@ export async function runReset(args: {
   const problems: string[] = []
 
   if (own.length > 0) {
-    const shown = own.map((e) => e.path).slice(0, 5).join(', ')
+    const shown = own
+      .map((e) => e.path)
+      .slice(0, 5)
+      .join(', ')
     const more = own.length > 5 ? `, and ${own.length - 5} more` : ''
     console.log(`uncommitted switchboard install files left alone (${shown}${more})`)
   }
@@ -260,6 +269,7 @@ export async function runReset(args: {
       cloneId: priorLocal.cloneId,
       machineToken: priorLocal.machineToken,
       cloneToken: priorLocal.cloneToken,
+      ...(priorLocal.hubUrl !== undefined ? { hubUrl: priorLocal.hubUrl } : {}),
     })
     console.log(`kept     ${path.relative(root, localPath(root))} enrolment only (clone ${priorLocal.cloneId})`)
   }
@@ -269,13 +279,8 @@ export async function runReset(args: {
   // name that already exists and report the failure it cannot distinguish from a
   // missing binary. Best-effort: an absent `claude` is fine here.
   if (process.env.SWITCHBOARD_SKIP_MCP !== '1') {
-    const r = spawnSync('claude', ['mcp', 'remove', '--scope', 'local', 'switchboard'], {
-      cwd: root,
-      timeout: 8000,
-      stdio: 'ignore',
-    })
     console.log(
-      !r.error && r.status === 0
+      removeLocalMcpRegistration(root)
         ? 'removed the local-scope switchboard MCP registration'
         : 'no local-scope switchboard MCP registration was removed (claude unavailable or not registered)',
     )
@@ -304,9 +309,9 @@ export async function runReset(args: {
   console.log('')
   console.log('Left in place on purpose:')
   console.log('  .switchboard/config.json + hook.mjs + .claude/settings.json — the committed install')
-  console.log('  this clone\'s enrolment (clone id + token) — `switchboard uninstall` removes it with the directory')
+  console.log("  this clone's enrolment (clone id + token) — `switchboard uninstall` removes it with the directory")
   console.log(`  origin's switchboard/* branches — shared; \`git push origin --delete <branch>\` removes one`)
-  console.log('  the hub\'s own state — it lives on the hub machine. A full hub reset there:')
+  console.log("  the hub's own state — it lives on the hub machine. A full hub reset there:")
   console.log('    1. stop switchboard-hub')
   console.log('    2. rm -rf <the --data-dir it was started with, default ~/.switchboard-hub/<repoKey>-<hash>>')
   console.log('    3. start switchboard-hub again (it re-clones and prints a fresh board key)')

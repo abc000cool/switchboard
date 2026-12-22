@@ -1,4 +1,4 @@
-// Never-throw hub HTTP wrapper (runner/src/index.ts idiom). Any failure —
+// Never-throw hub HTTP wrapper. Any failure —
 // timeout, refused connection, non-2xx, bad JSON — returns null; hooks fail open.
 //
 // Every /v1/hooks/* request carries the clone token as `Authorization: Bearer`

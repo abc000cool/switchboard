@@ -24,7 +24,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HUB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const KEEP = process.argv.includes('--keep')
 const HEADED = process.argv.includes('--headed')
-const PORT = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7) ?? 7500 + Math.floor(Math.random() * 60))
+const PORT = Number(
+  process.argv.find((a) => a.startsWith('--port='))?.slice(7) ?? 7500 + Math.floor(Math.random() * 60),
+)
 const BASE = `http://127.0.0.1:${PORT}`
 /** The mask depth on .drawer-facts (board.css): a row inside it is faded, not readable. */
 const FADE_PX = 26
@@ -35,7 +37,9 @@ if (process.env.SWITCHBOARD_DRAWER_SKIP === '1') {
 }
 
 let chromium
-for (const spec of ['playwright', process.env.SWITCHBOARD_PLAYWRIGHT].filter((s) => typeof s === 'string' && s !== '')) {
+for (const spec of ['playwright', process.env.SWITCHBOARD_PLAYWRIGHT].filter(
+  (s) => typeof s === 'string' && s !== '',
+)) {
   try {
     const mod = await import(spec.startsWith('/') ? pathToFileURL(spec).href : spec)
     chromium = mod.chromium ?? mod.default?.chromium
@@ -102,12 +106,34 @@ fs.writeFileSync(
 sh(seed, 'git', ['add', '-A'])
 sh(seed, 'git', ['commit', '-qm', 'seed'])
 sh(seed, 'git', ['push', '-q', 'origin', 'main'])
+const baseSha = sh(seed, 'git', ['rev-parse', 'HEAD']).trim()
 
 const dataDir = path.join(ws, 'data')
+// No model: a developer's own hub/.env would otherwise have the seeded overlap judged by a
+// real provider, at a cost, and differently each time.
+const env = { ...process.env, SWITCHBOARD_ENV_FILE: path.join(ws, 'no-model.env') }
+for (const name of ['ANTHROPIC_API_KEY', 'SWITCHBOARD_OPENAI_API_KEY', 'HQ_API_KEY', 'NVIDIA_API_KEY']) delete env[name]
+// Strict leases: the refusals the panel has to show exist in no other mode without a conflict.
 const tsx = path.join(HUB_ROOT, 'node_modules', '.bin', 'tsx')
-const hub = spawn(tsx, [path.join(HUB_ROOT, 'src', 'index.ts'), 'start', '--repo', bare, '--port', String(PORT), '--data-dir', dataDir], {
-  stdio: ['ignore', 'pipe', 'pipe'],
-})
+const hub = spawn(
+  tsx,
+  [
+    path.join(HUB_ROOT, 'src', 'index.ts'),
+    'start',
+    '--repo',
+    bare,
+    '--port',
+    String(PORT),
+    '--data-dir',
+    dataDir,
+    '--leases',
+    'strict',
+  ],
+  {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  },
+)
 let log = ''
 hub.stdout.on('data', (c) => (log += c))
 hub.stderr.on('data', (c) => (log += c))
@@ -171,16 +197,37 @@ for (const p of [MAYA, DEV]) {
       humanName: p.human,
       cwd: path.join(ws, p.id),
       workBranch: `switchboard/${p.id.slice(5, 13)}`,
-      baseSha: 'seed0000',
+      baseSha,
       agentKind: 'claude-code',
     },
     p.token,
   )
 }
-await post('/v1/tasks', { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] })
-await post('/v1/tasks', { title: 'Optimistic cart updates', area: 'frontend', suggestedPaths: ['src/ui/CartWidget.tsx'], dependsOn: ['T-01'] })
-await post('/v1/hooks/user-prompt-submit', { session_id: MAYA.id, prompt: 'Add a variantId field to the cart API payload' }, MAYA.token)
-await post('/v1/hooks/user-prompt-submit', { session_id: DEV.id, prompt: 'Make the cart count update instantly' }, DEV.token)
+await post(
+  '/v1/tasks',
+  { title: 'Add variantId to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.ts'] },
+  MAYA.token,
+)
+await post(
+  '/v1/tasks',
+  {
+    title: 'Optimistic cart updates',
+    area: 'frontend',
+    suggestedPaths: ['src/ui/CartWidget.tsx'],
+    dependsOn: ['T-01'],
+  },
+  MAYA.token,
+)
+await post(
+  '/v1/hooks/user-prompt-submit',
+  { session_id: MAYA.id, prompt: 'Add a variantId field to the cart API payload' },
+  MAYA.token,
+)
+await post(
+  '/v1/hooks/user-prompt-submit',
+  { session_id: DEV.id, prompt: 'Make the cart count update instantly' },
+  DEV.token,
+)
 
 // Claiming is MCP-only by design, so the harness speaks MCP rather than reaching into state.
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
@@ -238,9 +285,12 @@ await post(
         { name: 'Read', target: 'src/api/cart.ts' },
         { name: 'Grep', target: 'variantId' },
       ]),
-      turn(3, 'assistant', 'CartItem lives in src/api/cart.ts. Adding variantId to the type, then threading it through.', [
-        { name: 'Edit', target: 'src/api/cart.ts' },
-      ]),
+      turn(
+        3,
+        'assistant',
+        'CartItem lives in src/api/cart.ts. Adding variantId to the type, then threading it through.',
+        [{ name: 'Edit', target: 'src/api/cart.ts' }],
+      ),
       turn(4, 'assistant', 'Running the typecheck.', [{ name: 'Bash', target: 'npx tsc --noEmit', excerpt: EXCERPT }]),
     ],
   },
@@ -296,7 +346,11 @@ const count = (page, sel) => page.locator(sel).count()
   await openDrawer(page)
   const head = await text(page, '.drawer-head')
   const facts = await page.evaluate(() => document.querySelector('.drawer-facts')?.innerText ?? '')
-  check('a session node opens the drawer on that session', head.includes('Maya') && head.includes('maya-mbp'), head.replace(/\n/g, ' · '))
+  check(
+    'a session node opens the drawer on that session',
+    head.includes('Maya') && head.includes('maya-mbp'),
+    head.replace(/\n/g, ' · '),
+  )
   check('the drawer states the session’s task', facts.includes('T-01'), facts.split('\n').slice(0, 4).join(' · '))
   check('the drawer states the file it holds', facts.includes('src/api/cart.ts'))
   check('the drawer states divergence from live', /commits behind live/.test(facts))
@@ -339,7 +393,11 @@ const count = (page, sel) => page.locator(sel).count()
   )
   const mine = rows.find((r) => r.text.includes('hold the cart type'))
   check('the composer POSTs the prompt and the panel shows it', mine !== undefined, JSON.stringify(rows).slice(0, 200))
-  check('a sent prompt is shown as pending, attributed to the operator', mine !== undefined && /pending/.test(mine.cls) && mine.text.includes('ansh'), mine?.text.replace(/\n/g, ' · '))
+  check(
+    'a sent prompt is shown as pending, attributed to the operator',
+    mine !== undefined && /pending/.test(mine.cls) && mine.text.includes('ansh'),
+    mine?.text.replace(/\n/g, ' · '),
+  )
   const draft = await page.locator('.composer textarea').inputValue()
   check('the composer clears on a prompt the hub accepted', draft === '', JSON.stringify(draft))
   // The hub holds it, not just this browser: a reload rebuilds the panel from the
@@ -367,14 +425,22 @@ const count = (page, sel) => page.locator(sel).count()
   }
   await sleep(1200)
   const before = await camOf()
-  check('the human moving the camera is what the board then has to preserve', before !== parked, `${parked} → ${before}`)
+  check(
+    'the human moving the camera is what the board then has to preserve',
+    before !== parked,
+    `${parked} → ${before}`,
+  )
   await openDrawer(page)
   const withDrawer = await camOf()
   await page.locator('.drawer .card-x').click()
   await page.waitForSelector('.drawer', { state: 'detached', timeout: 5000 })
   await sleep(900)
   const after = await camOf()
-  check('a camera the human moved survives the drawer opening', before !== '' && withDrawer === before, `${before} → ${withDrawer}`)
+  check(
+    'a camera the human moved survives the drawer opening',
+    before !== '' && withDrawer === before,
+    `${before} → ${withDrawer}`,
+  )
   check('…and survives closing it again', after === before, `${before} → ${after}`)
   await openDrawer(page)
   const reopened = await text(page, '.drawer-head')
@@ -394,10 +460,43 @@ const count = (page, sel) => page.locator(sel).count()
   check('the view tier drawer carries no conversation', (await count(page, '.convo')) === 0)
   check('the view tier drawer carries no composer', (await count(page, '.composer textarea')) === 0)
   check('the view tier drawer carries no session controls', (await count(page, '.card-actions button')) === 0)
-  check('the view tier states why the rest is absent', /view-only/.test(gate) && /operator token/.test(gate), gate.slice(0, 90))
+  check(
+    'the view tier states why the rest is absent',
+    /view-only/.test(gate) && /operator token/.test(gate),
+    gate.slice(0, 90),
+  )
   check('the view tier still shows the session’s facts', facts.includes('T-01') && /commits behind live/.test(facts))
+  // The prompt the operator sent above, as a view link may know it: who and when, not what.
+  check(
+    'the view tier lists a board prompt without its text',
+    /ansh · board/.test(gate) && /text shown to operators only/.test(gate) && !gate.includes('hold the cart type'),
+    gate.replace(/\n/g, ' · ').slice(-140),
+  )
+  const page1 = await page.evaluate(() => document.body.innerText)
+  check(
+    '…and what the person asked their agent is nowhere on the page',
+    !page1.includes('Add a variantId field to the cart API payload'),
+  )
+  const wire = await fetch(`${BASE}/v1/board/stream?k=${boardKey}`).then(async (res) => {
+    const reader = res.body.getReader()
+    let frame = ''
+    while (!frame.includes('\n\n')) frame += Buffer.from((await reader.read()).value).toString('utf8')
+    await reader.cancel()
+    return frame
+  })
+  check(
+    '…nor is either on the wire a view link reads',
+    wire.includes('"operator":"ansh"') &&
+      !wire.includes('hold the cart type') &&
+      !wire.includes('variantId field to the cart'),
+  )
+  await page.screenshot({ path: path.join(ws, 'drawer-view.png') })
   // The op token is not on any wire this page uses.
-  check('no request from the view tier carries an op token', page.errors.length === 0, page.errors.slice(0, 3).join(' | '))
+  check(
+    'no request from the view tier carries an op token',
+    page.errors.length === 0,
+    page.errors.slice(0, 3).join(' | '),
+  )
   await page.close()
 }
 
@@ -427,7 +526,8 @@ for (const [w, h] of [
       scroll: facts ? { top: facts.scrollTop, height: facts.scrollHeight, client: facts.clientHeight } : null,
     }
   })
-  const inside = (row) => row !== null && geo.facts !== null && row.bottom <= geo.facts.bottom - FADE_PX && row.top >= geo.facts.top
+  const inside = (row) =>
+    row !== null && geo.facts !== null && row.bottom <= geo.facts.bottom - FADE_PX && row.top >= geo.facts.top
   check(
     `@${w}x${h} the divergence row is readable, not under the fade or the CONVERSATION seam`,
     inside(geo.diverge),

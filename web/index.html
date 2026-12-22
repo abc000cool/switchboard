@@ -5,13 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Switchboard · your team's coding agents, one repo, no stepping on each other</title>
 <meta name="description" content="Switchboard lets everyone on your team run coding agents (Claude Code, Codex CLI, Cursor, Gemini CLI, OpenCode) in the same repo at the same time. Nobody is blocked by default, and a refusal has to show its evidence.">
+<meta property="og:type" content="website">
 <meta property="og:title" content="Switchboard">
 <meta property="og:description" content="Your team's coding agents, all in one repo at once, without stepping on each other.">
 <meta property="og:url" content="https://www.switchboardhq.us/">
 <meta property="og:image" content="https://www.switchboardhq.us/assets/og.png">
+<meta property="og:image:alt" content="Switchboard. Several people, several coding agents, one repo. Three live sessions connected to one hub.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="canonical" href="https://www.switchboardhq.us/">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","@id":"https://www.switchboardhq.us/#org","name":"Switchboard","url":"https://www.switchboardhq.us/","founder":{"@type":"Person","@id":"https://www.anshpathak.us/#person","name":"Ansh Pathak","url":"https://www.anshpathak.us/"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","@id":"https://www.switchboardhq.us/#org","name":"Switchboard","url":"https://www.switchboardhq.us/","sameAs":["https://github.com/abc000cool/switchboard"],"founder":{"@type":"Person","@id":"https://www.anshpathak.us/#person","name":"Ansh Pathak","url":"https://www.anshpathak.us/"}}</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230A0A0A'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2335F096' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2335F096'/%3E%3Cg stroke='%2335F096' stroke-width='3'%3E%3Cline x1='43' y1='21' x2='49' y2='15'/%3E%3Cline x1='21' y1='43' x2='15' y2='49'/%3E%3Cline x1='43' y1='43' x2='49' y2='49'/%3E%3C/g%3E%3Cg fill='%2335F096'%3E%3Ccircle cx='51' cy='13' r='3.4'/%3E%3Ccircle cx='13' cy='51' r='3.4'/%3E%3Ccircle cx='51' cy='51' r='3.4'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
@@ -20,7 +22,7 @@
   :root {
     --bg: #0A0A0A; --card: #0F0F10; --card-2: #141416;
     --line: rgba(255,255,255,.08); --line-2: rgba(255,255,255,.14);
-    --hi: #EDEDED; --mid: #A3A3A3; --dim: #707070;
+    --hi: #EDEDED; --mid: #A3A3A3; --dim: #808080;
     --g: #35F096; --cy: #3DC8F5; --am: #F5B83D; --r: #FF5C5C;
     --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     --sans: 'Schibsted Grotesk', system-ui, -apple-system, sans-serif;
@@ -37,6 +39,7 @@
   ::-webkit-scrollbar-thumb { background: #1F1F1F; border-radius: 9px; }
   code { font-family: var(--mono); font-size: .92em; color: var(--hi); background: rgba(255,255,255,.06); padding: .1em .38em; border-radius: 6px; }
   .mono { font-family: var(--mono); }
+  .sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
   .wrap { width: min(1120px, 100%); margin: 0 auto; padding: 0 24px; box-sizing: border-box; }
 
   /* ---- frame chrome: hidden until the intro has played (or been skipped) ---- */
@@ -54,9 +57,10 @@
     border: 1px solid var(--line-2); box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 50px rgba(0,0,0,.45); }
   .nav-logo { display: flex; align-items: center; gap: 10px; color: var(--hi); font-weight: 800; font-size: 12.5px; letter-spacing: .16em; padding-right: 14px; }
   .nav-links { display: flex; align-items: center; gap: 2px; margin-left: auto; margin-right: 6px; }
-  .nav-links a { color: var(--mid); font-size: 14px; font-weight: 500; padding: 8px 12px; border-radius: 999px; transition: color .2s, background .2s; }
+  .nav-links a { white-space: nowrap; color: var(--mid); font-size: 14px; font-weight: 500; padding: 8px 12px; border-radius: 999px; transition: color .2s, background .2s; }
   .nav-links a:hover { color: var(--hi); background: rgba(255,255,255,.06); }
-  @media (max-width: 760px) { .nav-links { display: none; } .nav .btn { margin-left: auto; } }
+  @media (max-width: 860px) { .nav-links { display: none; } .nav .btn { margin-left: auto; } }
+  @media (max-width: 420px) { .nav { padding-left: 12px; } .nav-logo { gap: 8px; padding-right: 8px; } .nav .btn { padding: 0 14px; font-size: 13px; } }
 
   /* ---- buttons ---- */
   .btn { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 18px; border-radius: 999px; font: 600 14px/1 var(--sans); letter-spacing: -.01em; white-space: nowrap; transition: background .2s, color .2s, transform .2s, border-color .2s; box-sizing: border-box; }
@@ -129,7 +133,7 @@
   .deny-head { display: flex; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid rgba(255,92,92,.28); font-family: var(--mono); font-size: 10.5px; letter-spacing: .14em; }
   .deny-head span:first-child { color: var(--dim); }
   .deny-head span:last-child { color: var(--r); font-weight: 700; }
-  .deny-body { padding: 16px 18px 18px; font-family: var(--mono); font-size: 12px; line-height: 1.8; color: var(--mid); }
+  .deny-body { overflow-wrap: anywhere; padding: 16px 18px 18px; font-family: var(--mono); font-size: 12px; line-height: 1.8; color: var(--mid); }
   .deny-body .r { color: var(--r); }
   .deny-body .hi { color: var(--hi); }
 
@@ -186,6 +190,7 @@
   .tabs::-webkit-scrollbar { display: none; }
   .tabs button { flex: none; font: 500 13.5px/1 var(--sans); color: var(--mid); background: transparent; border: 1px solid transparent; border-radius: 999px; padding: 9px 14px; cursor: pointer; transition: all .2s; }
   .tabs button:hover { color: var(--hi); background: rgba(255,255,255,.05); }
+  .tabs button:focus-visible, .panel:focus-visible { outline: 2px solid var(--g); outline-offset: -2px; }
   .tabs button[aria-selected="true"] { color: var(--hi); background: rgba(255,255,255,.07); border-color: var(--line-2); }
   .panel { padding: clamp(22px, 3vw, 34px); }
   .panel h3 { margin: 0 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -.02em; }
@@ -217,9 +222,20 @@
   .foot-links { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; font-size: 14px; }
   .foot-links a { color: var(--mid); }
   .foot-links a:hover { color: var(--hi); }
+  .foot-links .k:not(:first-child) { margin-top: 14px; }
   .foot-links .k { grid-column: 1 / -1; font: 500 10.5px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin-top: 6px; }
   .foot-bar { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 16px 24px 28px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 10px; letter-spacing: .12em; color: var(--dim); }
 </style>
+<noscript><style>
+  .chrome { opacity: 1; visibility: visible; }
+  header.chrome, .chrome-feed { transform: none; }
+  .rv { opacity: 1; transform: none; }
+  .hero { height: auto; min-height: 0; padding: 150px 24px 60px; text-align: center; }
+  .hero-intro, .feed, .card-exchange, .demo-stage, .tabs { display: none; }
+  .hero .sr { position: static; width: auto; height: auto; margin: 0; clip-path: none; white-space: normal; text-transform: uppercase; font: 800 clamp(30px,7.2vw,98px)/.98 Unbounded, var(--sans); }
+  .hero .sr span { display: block; margin: 22px auto 0; max-width: 40ch; text-transform: none; font: 400 16.5px/1.6 var(--sans); color: var(--mid); }
+  .panel[hidden] { display: block; border-top: 1px solid var(--line); }
+</style></noscript>
 <script defer src="https://cdn.vercel-insights.com/v1/script.js"></script>
 </head>
 <body>
@@ -230,11 +246,12 @@
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="6.5" stroke="#35F096" stroke-width="1.6"></circle><circle cx="12" cy="12" r="2.1" fill="#35F096"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="#35F096" stroke-width="1.6"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="#35F096" stroke-width="1.6"></line><circle cx="20.3" cy="3.7" r="1.5" fill="#35F096"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="#35F096"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="#35F096"></circle></svg>
     <span>SWITCHBOARD</span>
   </a>
-  <nav class="nav-links">
+  <nav class="nav-links" aria-label="Main">
     <a href="#exchange">How it works</a>
     <a href="#harnesses">Harnesses</a>
     <a href="#demo">Demo</a>
     <a href="docs">Docs</a>
+    <a href="https://github.com/abc000cool/switchboard">GitHub ↗</a>
   </nav>
   <a href="board" class="btn btn-primary">View a demo board ↗</a>
 </header>
@@ -243,6 +260,7 @@
 
   <!-- 00 · hero · the cinematic intro owns the whole screen -->
   <section class="hero" data-ch="hero">
+    <h1 class="sr">Switchboard <span>Your team's coding agents, all in one repo at once, without stepping on each other.</span></h1>
     <div class="hero-intro"><sb-intro></sb-intro></div>
     <div class="chrome chrome-feed feed">
       <span class="feed-k">ROOM FEED</span>
@@ -263,7 +281,7 @@
         <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 24H2V0h20zM17 4.8H7v14.4h10z"/></svg><span>OpenCode</span></li>
         <li class="logo-text"><span class="mono">&gt;_</span><span>aider</span></li>
       </ul>
-      <p class="logos-foot">The first five join through their own hooks, so they are gated, swept and steered like any other member. Anything else (aider, a script, a person with an editor) is wrapped by <code>switchboard run</code>. <a href="docs#harnesses">How each harness fits →</a></p>
+      <p class="logos-foot">The first five join through their own hooks, so their work is swept and landed like any other member's. Two have limits: Cursor's edits are recorded afterwards, not checked first, and Gemini CLI cannot be steered from the board. Anything else (aider, a script, a person with an editor) is wrapped by <code>switchboard run</code>. <a href="docs#harnesses">How each harness fits&nbsp;→</a></p>
     </div>
   </section>
 
@@ -294,16 +312,16 @@
           <ol class="ladder">
             <li><span class="ladder-dot g"></span><div><strong>Touch a file and it's yours, quietly.</strong><p>No checkout, no waiting, no ceremony. The first edit takes a lease on its own.</p></div></li>
             <li><span class="ladder-dot am"></span><div><strong>Someone else touches it too? Both of you hear about it, once.</strong><p>Every session works on its own branch, so the second edit goes through. Switchboard notes the overlap, tells each side what the other is doing, and checks whether the two changes can live together.</p></div></li>
-            <li><span class="ladder-dot r"></span><div><strong>A hard no needs proof.</strong><p>An edit is refused only when there is evidence it cannot land: a real merge conflict on that file, or a verdict that the two changes contradict each other. Every refusal says why, points at free files instead, and expires after 30 minutes.</p></div></li>
+            <li><span class="ladder-dot r"></span><div><strong>A hard no needs proof.</strong><p>When two unrelated tasks overlap, an edit is refused only on evidence: a real merge conflict on that file, or a verdict that the two changes contradict each other. Every refusal names the holder and says why. A conflict counts for 30 minutes. A verdict counts until the holder's lease releases. If your task depends on the holder's task, your edit waits in line behind it.</p></div></li>
           </ol>
         </div>
         <div class="lease-side rv">
           <div class="glow" style="width:380px;height:380px;right:-120px;top:-60px;background:rgba(255,92,92,.14)"></div>
           <div class="deny glass">
             <div class="deny-head"><span>HUB → AGENT</span><span>DENY</span></div>
-            <div class="deny-body"><span class="r">deny · write src/payments/ledger.ts</span><br>evidence: <span class="hi">merge m_4e12 conflicted on this path 14 minutes ago</span><br>expires: 30m · try instead: src/payments/refunds.ts, src/payments/types.ts<br>appeal: attach a passing merge preview</div>
+            <div class="deny-body"><span class="r">src/payments/ledger.ts is held by Maya's session on studio.</span> <span class="hi">A merge onto switchboard/live conflicted on src/payments/ledger.ts at 14:12</span>, so the path stays with the holder's session while that conflict is recent. Recorded intent for that lease: make refunds idempotent across retries. The lease was granted at 13:58 and 6 gated edits are recorded under it. It states no end time for the work: it lapses at 14:31 if no further edit refreshes it, and a release can free src/payments/ledger.ts before then.</div>
           </div>
-          <p class="fine">Verbatim: the same words the agent sees. No hidden state, nothing decided behind its back.</p>
+          <p class="fine">Verbatim: the words the agent sees after a merge conflict, with example names filled in. No hidden state, nothing decided behind its back.</p>
         </div>
       </div>
     </div>
@@ -332,7 +350,7 @@
             <div>
               <div class="cond-title">Sessions</div>
               <div class="cond-row"><span class="t">maya@studio <span style="color:var(--dim)">· claude-code</span></span><span class="badge am">working · T-03</span></div>
-              <div class="cond-row"><span class="t">dev@laptop <span style="color:var(--dim)">· cursor</span></span><span class="badge" id="cond-dev">finishing T-02</span></div>
+              <div class="cond-row"><span class="t">dev@laptop <span style="color:var(--dim)">· codex</span></span><span class="badge" id="cond-dev">finishing T-02</span></div>
             </div>
             <div class="cond-log" id="cond-log"><span class="g">conductor → dev@laptop</span> · T-04 "Add remember-me to the session cookie" · nothing in flight, dependencies done</div>
           </div>
@@ -363,15 +381,15 @@
         <div class="card tile tile-list rv">
           <h3>Also in the room</h3>
           <ul class="also">
-            <li><strong>Steer any agent from the board.</strong> Watch its conversation live and type into it, across machines. Thinking and tool internals never leave the machine they ran on.</li>
+            <li><strong>Steer agents from the board.</strong> Watch a conversation live and type into it, across machines. Thinking and tool internals never leave the machine they ran on.</li>
             <li><strong>Interfaces agreed before the code exists.</strong> Propose a shape, teammates push back inside a settling window, silence is consent.</li>
             <li><strong>Hub unreachable? Nothing stops.</strong> Local tiers take over and the room fails open. A coordination layer must never brick a team.</li>
             <li><strong>Catch up, don't replay.</strong> Rejoin and the board summarizes what landed while you were away; a digest and a webhook tell the channel.</li>
           </ul>
         </div>
         <div class="card tile tile-stat rv"><div class="num">~4×</div><div class="lab">what "block first, ask later" cost in time and dollars in live trials. That is why full speed is the default.</div></div>
-        <div class="card tile tile-stat rv"><div class="num">0</div><div class="lab">runtime dependencies in the hub. One process, one port, SQLite underneath.</div></div>
-        <div class="card tile tile-stat rv"><div class="num">738</div><div class="lab">automated tests across the hub and the CLI, as of v2.3.</div></div>
+        <div class="card tile tile-stat rv"><div class="num">1</div><div class="lab">process is the whole hub. One port, SQLite underneath, no external services to run.</div></div>
+        <div class="card tile tile-stat rv"><div class="num">700+</div><div class="lab">automated tests across the hub and the CLI.</div></div>
       </div>
     </div>
   </section>
@@ -383,9 +401,10 @@
       <div class="sec-head center rv">
         <span class="eyebrow"><b>05</b> Live demo</span>
         <h2 class="h">Two people, two agents, one file.</h2>
-        <p class="lede">Maya is on Claude Code, Dev is on Cursor, and both of them need <code>src/auth/session.ts</code>. This is what Switchboard does instead of blocking.</p>
+        <p class="lede">Maya is on Claude Code, Dev is on Codex CLI, and both of them need <code>src/auth/session.ts</code>. This is what Switchboard does instead of blocking.</p>
       </div>
       <div class="demo-stage rv"><sb-duel></sb-duel></div>
+      <noscript><p class="fine" style="text-align:center">The animated demo needs JavaScript. The rest of this page does not.</p></noscript>
     </div>
   </section>
 
@@ -395,22 +414,23 @@
       <div class="sec-head rv">
         <span class="eyebrow"><b>06</b> Install</span>
         <h2 class="h">Up in about a minute.</h2>
-        <p class="lede">Two packages on npm. The hub runs on one machine; the agent rides in every clone. Node 22.13 or newer for the hub, nothing to build.</p>
+        <p class="lede">Two packages on npm. The hub runs on one machine; the agent rides in every clone. Node 22.13 or newer for both, nothing to build.</p>
+        <p class="fine">Switchboard is open source under the MIT license. The code for both packages is <a href="https://github.com/abc000cool/switchboard">on GitHub ↗</a></p>
       </div>
       <div class="card docs rv">
-        <div class="tabs" role="tablist">
-          <button role="tab" aria-selected="true" data-tab="0">Try the demo</button>
-          <button role="tab" aria-selected="false" data-tab="1">Your own repo</button>
-          <button role="tab" aria-selected="false" data-tab="2">Other harnesses</button>
-          <button role="tab" aria-selected="false" data-tab="3">How it works</button>
+        <div class="tabs" role="tablist" aria-label="Install guide">
+          <button role="tab" id="tab-0" aria-controls="panel-0" aria-selected="true" data-tab="0">Try the demo</button>
+          <button role="tab" id="tab-1" aria-controls="panel-1" aria-selected="false" tabindex="-1" data-tab="1">Your own repo</button>
+          <button role="tab" id="tab-2" aria-controls="panel-2" aria-selected="false" tabindex="-1" data-tab="2">Other harnesses</button>
+          <button role="tab" id="tab-3" aria-controls="panel-3" aria-selected="false" tabindex="-1" data-tab="3">How it works</button>
         </div>
-        <div class="panel" data-panel="0">
+        <div class="panel" role="tabpanel" id="panel-0" aria-labelledby="tab-0" tabindex="0" data-panel="0">
           <h3>See it on your machine</h3>
           <p>One command stands up a complete room: a fixture repo, a hub, two enrolled clones and four overlapping tasks on a live board. Nothing touches your real repos.</p>
           <div class="code"><span class="c"># about a minute, then a board URL prints:</span><br><span class="g">npx switchboard-hub demo</span></div>
           <p>There is no login on the board: <strong>the key rides the URL</strong>. The same link works on a wall display; it can see everything and touch nothing.</p>
         </div>
-        <div class="panel" data-panel="1" hidden>
+        <div class="panel" role="tabpanel" id="panel-1" aria-labelledby="tab-1" tabindex="0" data-panel="1" hidden>
           <h3>Run it for a real team</h3>
           <div class="steps">
             <div class="step"><div class="k">1 · on the machine that hosts the hub</div><div class="code"><span class="c"># at your repo's root:</span><br><span class="g">npx switchboard-hub up</span></div><p>Starts the hub against your <code>origin</code>, enrols this clone, and prints the board link and the join line for teammates.</p></div>
@@ -419,7 +439,7 @@
           </div>
           <p class="fine" style="margin-top:18px"><code>npx switchboard-hub join-key</code> reprints the key whenever a new teammate needs one. Beyond the LAN, put the hub behind a tunnel or a public URL; the manual covers both.</p>
         </div>
-        <div class="panel" data-panel="2" hidden>
+        <div class="panel" role="tabpanel" id="panel-2" aria-labelledby="tab-2" tabindex="0" data-panel="2" hidden>
           <h3>Codex, Cursor, Gemini CLI, OpenCode: members, not guests</h3>
           <p>One flag lays down committed hook and MCP config per harness, plus an <code>AGENTS.md</code> section they all read natively. Nothing it writes carries a secret.</p>
           <div class="code"><span class="g">switchboard init --hub http://&lt;hub&gt;:7420 --for codex,cursor,gemini,opencode</span><br><span class="c"># or --for all · anything without hooks, wrapped for the length of its run:</span><br>switchboard run -- aider</div>
@@ -428,14 +448,14 @@
             <tbody>
               <tr><td>Claude Code</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>Codex CLI</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
-              <tr><td>Cursor</td><td class="ok">shell commands</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
+              <tr><td>Cursor</td><td class="no">no, recorded afterwards</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>Gemini CLI</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="no">no: its hooks have no way in, so the board says so instead of pretending</td></tr>
               <tr><td>OpenCode</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td><td class="ok">yes</td></tr>
               <tr><td>aider, scripts, people</td><td class="no">printed, not enforced</td><td class="ok">yes</td><td class="ok">printed in the terminal</td><td class="no">no</td></tr>
             </tbody>
           </table></div>
         </div>
-        <div class="panel" data-panel="3" hidden>
+        <div class="panel" role="tabpanel" id="panel-3" aria-labelledby="tab-3" tabindex="0" data-panel="3" hidden>
           <h3>How it works</h3>
           <p><strong>One hub process coordinates everything.</strong> Leases, verdicts, contracts, the merge gate and transcript projections live in a single process; agents talk to it over one HTTP port and the board streams over SSE. If the hub becomes unreachable, local tiers take over and Switchboard fails open.</p>
           <p><strong>Two speeds.</strong> The decision that can block an edit is deterministic: tiered, no model, under 50 ms at p95. The intelligent work (checking whether two overlapping changes can coexist, assembling handoffs) runs beside the code and arrives at the next safe point.</p>
@@ -461,7 +481,10 @@
     <div class="foot-links">
       <span class="k">Product</span>
       <a href="board">Demo board ↗</a><a href="docs">Documentation ↗</a>
-      <a href="tokens">Design tokens ↗</a><a href="https://github.com/abc000cool/switchboard-feedback/issues">Feedback &amp; issues ↗</a>
+      <a href="tokens">Design tokens ↗</a>
+      <span class="k">Open source</span>
+      <a href="https://github.com/abc000cool/switchboard">Source on GitHub ↗</a><a href="https://github.com/abc000cool/switchboard/blob/main/CONTRIBUTING.md">Contribute ↗</a>
+      <a href="https://github.com/abc000cool/switchboard/issues">Feedback &amp; issues ↗</a><a href="https://github.com/abc000cool/switchboard/blob/main/LICENSE">MIT license ↗</a>
       <span class="k">Install</span>
       <a href="https://www.npmjs.com/package/switchboard-hub">switchboard-hub on npm ↗</a><a href="https://www.npmjs.com/package/switchboard-agent">switchboard-agent on npm ↗</a>
     </div>
@@ -493,8 +516,10 @@
   ];
   const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let ti = 0, spin = 0;
-  setInterval(() => { ti += 1; $('ticker').textContent = '▮ ' + TICKS[ti % TICKS.length]; }, 2600);
-  setInterval(() => { spin = (spin + 1) % 10; $('spin').textContent = SPIN[spin]; }, 130);
+  if (!reduced) {
+    setInterval(() => { ti += 1; $('ticker').textContent = '▮ ' + TICKS[ti % TICKS.length]; }, 2600);
+    setInterval(() => { spin = (spin + 1) % 10; $('spin').textContent = SPIN[spin]; }, 120);
+  }
 
   /* ---- no scrolling, and no frame chrome, until the intro has fully played (or is
      skipped). The nav and room-feed strip slide in on the same event that releases
@@ -552,11 +577,21 @@
   /* ---- docs tabs ---- */
   const tabs = [...document.querySelectorAll('[data-tab]')];
   const panels = [...document.querySelectorAll('[data-panel]')];
-  tabs.forEach((btn) => btn.addEventListener('click', () => {
+  const pick = (btn) => {
     const i = btn.getAttribute('data-tab');
-    tabs.forEach((b) => b.setAttribute('aria-selected', b === btn ? 'true' : 'false'));
+    tabs.forEach((b) => { b.setAttribute('aria-selected', b === btn ? 'true' : 'false'); b.tabIndex = b === btn ? 0 : -1; });
     panels.forEach((p) => { p.hidden = p.getAttribute('data-panel') !== i; });
-  }));
+  };
+  tabs.forEach((btn, n) => {
+    btn.addEventListener('click', () => pick(btn));
+    btn.addEventListener('keydown', (e) => {
+      const to = { ArrowRight: n + 1, ArrowLeft: n - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      const next = tabs[(to + tabs.length) % tabs.length];
+      pick(next); next.focus();
+    });
+  });
 })();
 </script>
 </body>

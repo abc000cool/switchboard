@@ -4,9 +4,9 @@ const require = createRequire(import.meta.url);
 // src/hookmain.ts
 import { spawn as spawn2, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import os2 from "node:os";
-import path6 from "node:path";
+import { existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import os3 from "node:os";
+import path8 from "node:path";
 
 // src/files.ts
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,8 +47,13 @@ function servePidPath(root) {
 function transcriptLockPath(root) {
   return path.join(switchboardDir(root), "transcript.lock");
 }
-function readConfig(root) {
+function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
+}
+function readConfig(root) {
+  const config = readCommittedConfig(root);
+  const hubUrl = config === null ? void 0 : readLocal(root)?.hubUrl;
+  return config !== null && typeof hubUrl === "string" && hubUrl.length > 0 ? { ...config, hubUrl } : config;
 }
 function readLocal(root) {
   return readJsonFile(localPath(root));
@@ -196,6 +201,122 @@ function stagedSummary(root) {
   return { files, renames };
 }
 
+// src/harness/tooluse.ts
+import { existsSync } from "node:fs";
+import os from "node:os";
+import path3 from "node:path";
+var fileField = (...fields) => (input) => {
+  const found = fields.map((f) => input[f]).filter((v) => typeof v === "string" && v.length > 0);
+  return found.length > 0 ? found : null;
+};
+var patchField = (field, dialect) => (input) => {
+  const value = input[field];
+  if (typeof value !== "string") return null;
+  const paths = patchPaths(value, dialect);
+  return paths.length > 0 || EMPTY_PATCH.test(value) ? paths : null;
+};
+var EDIT_TOOLS = {
+  codex: {
+    apply_patch: { toolName: "Edit", paths: patchField("command", "codex") }
+  },
+  gemini: {
+    write_file: { toolName: "Write", paths: fileField("file_path") },
+    replace: { toolName: "Edit", paths: fileField("file_path") }
+  },
+  opencode: {
+    edit: { toolName: "Edit", paths: fileField("filePath", "path") },
+    write: { toolName: "Write", paths: fileField("filePath", "path") },
+    multiedit: { toolName: "MultiEdit", paths: fileField("filePath", "path") },
+    apply_patch: { toolName: "Edit", paths: patchField("patchText", "opencode") },
+    patch: { toolName: "Edit", paths: patchField("patchText", "opencode") }
+  }
+};
+var CANONICAL_TOOLS = {
+  Edit: { toolName: "Edit", paths: fileField("file_path") },
+  Write: { toolName: "Write", paths: fileField("file_path") },
+  MultiEdit: { toolName: "MultiEdit", paths: fileField("file_path") }
+};
+function rustTrim(line, start) {
+  let from = start ?? 0;
+  let to = line.length;
+  while (to > from && new RegExp("\\p{White_Space}", "u").test(line[to - 1])) to--;
+  while (start === void 0 && from < to && new RegExp("\\p{White_Space}", "u").test(line[from])) from++;
+  return line.slice(from, to);
+}
+var EMPTY_PATCH = /^\s*(?:\*\*\* Begin Patch\s*\*\*\* End Patch\s*)?$/;
+var PATCH_DIALECTS = {
+  codex: {
+    header: /^\*\*\* (Add|Update|Delete) File: (.+)$/s,
+    move: /^\*\*\* Move to: (.+)$/s,
+    trim: (line) => rustTrim(line),
+    trimEnd: (line) => rustTrim(line, 0),
+    path: (rest) => rest
+  },
+  opencode: {
+    header: /^\*\*\* (Add|Update|Delete) File:(.+)$/s,
+    move: /^\*\*\* Move to:(.+)$/s,
+    trim: (line) => line.trim(),
+    trimEnd: (line) => line.trimEnd(),
+    path: (rest) => rest.trim()
+  }
+};
+function patchPaths(patch, dialect = "codex") {
+  const read = PATCH_DIALECTS[dialect];
+  const paths = [];
+  let inUpdate = false;
+  for (const raw of patch.split("\n")) {
+    if (!raw.includes("***")) continue;
+    const line = inUpdate ? read.trimEnd(raw) : read.trim(raw);
+    const header = read.header.exec(line);
+    const found = header?.[2] ?? (inUpdate ? read.move.exec(line)?.[1] : void 0);
+    const file = found === void 0 ? "" : read.path(found);
+    if (file === "") continue;
+    paths.push(file);
+    if (header !== null) inUpdate = header[1] === "Update";
+  }
+  return paths;
+}
+var openCodePath = ({ cwd, file }) => {
+  const local = file.replace(/^local:(?=[/~])/, "");
+  const home = local === "~" || local.startsWith("~/");
+  return home ? path3.join(os.homedir(), local.slice(1)) : path3.resolve(cwd, local);
+};
+var geminiPath = ({ cwd, file, toolName, input }) => {
+  let name = file.replaceAll("\0", "");
+  if (/^@./s.test(name) && !existsSync(path3.resolve(cwd, name))) {
+    const bare = name.slice(1).replace(/^[\\/]+/, "");
+    const first = bare.split(/[\\/]/)[0];
+    if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync(path3.resolve(cwd, `@${first}`)))) name = bare;
+  }
+  let direct = path3.resolve(cwd, name);
+  try {
+    direct = path3.resolve(decodeURIComponent(direct));
+  } catch {
+  }
+  if (toolName !== "replace" || input.old_string === "" || existsSync(direct)) return direct;
+  const wanted = name.replaceAll("\\", "/");
+  const base = path3.basename(name);
+  const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
+  const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+  const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path3.join(cwd, f)) : [];
+  const matches = found.filter((f) => path3.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
+  return matches.length === 1 ? matches[0] : direct;
+};
+var PATH_READERS = { gemini: geminiPath, opencode: openCodePath };
+function translateEdit(args) {
+  const own = EDIT_TOOLS[args.agent];
+  if (own === void 0 || typeof args.toolName !== "string") return null;
+  const tools = { ...CANONICAL_TOOLS, ...own };
+  if (!Object.hasOwn(tools, args.toolName)) return null;
+  const tool = tools[args.toolName];
+  const input = args.toolInput ?? {};
+  const named2 = tool.paths(input);
+  if (named2 === null) return { toolName: tool.toolName, paths: [], unread: args.toolName };
+  const read = PATH_READERS[args.agent] ?? (({ cwd, file }) => path3.resolve(cwd, file));
+  const paths = named2.map((file) => read({ cwd: args.cwd, file, toolName: args.toolName, input }));
+  return { toolName: tool.toolName, paths: [...new Set(paths)] };
+}
+
 // src/hub.ts
 import http from "node:http";
 
@@ -286,6 +407,9 @@ function clock(at) {
 }
 function l1LeaseDenied(args) {
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`;
+}
+function editNotChecked(toolName) {
+  return `Switchboard could not tell which files this ${toolName} call writes, so they were not checked against other sessions' work. The agent may have changed its tool format since this adapter was written.`;
 }
 function commitBlockedByLeases(violations) {
   const lines = violations.map(
@@ -393,10 +517,10 @@ function stagedLeaseViolations(args) {
 }
 
 // src/mcpjson.ts
-import path3 from "node:path";
+import path4 from "node:path";
 var MCP_SERVER_NAME = "switchboard";
 function mcpJsonPath(root) {
-  return path3.join(root, ".mcp.json");
+  return path4.join(root, ".mcp.json");
 }
 function mcpEndpoint(hubUrl) {
   return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
@@ -412,11 +536,30 @@ function projectMcpDeclaresHub(root, hubUrl) {
   return projectMcpUrl(root) === mcpEndpoint(hubUrl);
 }
 
+// src/pid.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+function readPid(file) {
+  try {
+    const n = Number(readFileSync2(file, "utf8").trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // src/serve.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync as readFileSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
-import os from "node:os";
-import path4 from "node:path";
+import { accessSync, constants, existsSync as existsSync2, readFileSync as readFileSync3, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import os2 from "node:os";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 var RESUMER_ENDPOINT = "/v1/hooks/resumer";
 function envMs(name, fallback) {
@@ -435,22 +578,6 @@ var PARENT_CLAUDE_VARS = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_S
 function clampPollMs(value, fallback) {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)));
-}
-function readPid(file) {
-  try {
-    const n = Number(readFileSync2(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -499,26 +626,26 @@ function isExecutableFile(file) {
   }
 }
 function resolveExecutable(name, env) {
-  if (name.includes(path4.sep) || name.includes("/")) {
+  if (name.includes(path5.sep) || name.includes("/")) {
     return isExecutableFile(name) ? name : null;
   }
-  for (const dir of (env.PATH ?? "").split(path4.delimiter)) {
+  for (const dir of (env.PATH ?? "").split(path5.delimiter)) {
     if (dir.length === 0) continue;
-    const candidate = path4.join(dir, name);
+    const candidate = path5.join(dir, name);
     if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
 var GIT_STATUS_TIMEOUT_MS = 15e3;
 function gitDirOf(root) {
-  const dot = path4.join(root, ".git");
+  const dot = path5.join(root, ".git");
   try {
     const st = statSync(dot);
     if (st.isDirectory()) return dot;
     if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dot, "utf8"));
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync3(dot, "utf8"));
       const target = m?.[1]?.trim();
-      if (target !== void 0 && target.length > 0) return path4.resolve(root, target);
+      if (target !== void 0 && target.length > 0) return path5.resolve(root, target);
     }
   } catch {
     return null;
@@ -535,7 +662,7 @@ function gitOperationInProgress(gitDir) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync(path4.join(gitDir, name))) return operation;
+    if (existsSync2(path5.join(gitDir, name))) return operation;
   }
   return null;
 }
@@ -558,7 +685,7 @@ function worktreeState(root) {
   }
   if (typeof r.stdout !== "string") return why("`git status` produced no output to read");
   const gitDir = gitDirOf(root);
-  if (gitDir === null) return why(`no git directory is readable at ${path4.join(root, ".git")}`);
+  if (gitDir === null) return why(`no git directory is readable at ${path5.join(root, ".git")}`);
   const operation = gitOperationInProgress(gitDir);
   if (operation !== null) return { state: "midway", operation };
   const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
@@ -576,22 +703,22 @@ function transcriptSearchDirs(args) {
   const add = (dir) => {
     if (dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
   };
-  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path4.dirname(args.recordedPath));
+  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path5.dirname(args.recordedPath));
   const encoded = args.root.replace(/[^A-Za-z0-9]/g, "-");
   const configDir = args.env.CLAUDE_CONFIG_DIR;
   if (typeof configDir === "string" && configDir.trim().length > 0) {
-    add(path4.join(configDir.trim(), "projects", encoded));
+    add(path5.join(configDir.trim(), "projects", encoded));
   }
-  add(path4.join(args.homeDir, ".claude", "projects", encoded));
+  add(path5.join(args.homeDir, ".claude", "projects", encoded));
   return dirs;
 }
 function locateSessionTranscript(args) {
   const dirs = transcriptSearchDirs(args);
   const existing = [];
   for (const dir of dirs) {
-    const file = path4.join(dir, `${args.sessionId}.jsonl`);
-    if (existsSync(file)) return { state: "found", file };
-    if (existsSync(dir)) existing.push(dir);
+    const file = path5.join(dir, `${args.sessionId}.jsonl`);
+    if (existsSync2(file)) return { state: "found", file };
+    if (existsSync2(dir)) existing.push(dir);
   }
   return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
 }
@@ -791,7 +918,7 @@ async function serveLoop(ctx) {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  const machine = os.hostname();
+  const machine = os2.hostname();
   let pollMs = SERVE_POLL_MS;
   let pending = [];
   const queue = [];
@@ -810,11 +937,13 @@ async function serveLoop(ctx) {
       ctx.log("the serve pidfile no longer names this process; this daemon stopped");
       return 0;
     }
-    if (readConfig(ctx.root) === null) {
+    const config = readConfig(ctx.root);
+    if (config === null) {
       ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
       rmSync(ctx.pidFile, { force: true });
       return 0;
     }
+    if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, "");
     const credential = cloneCredential(ctx.root);
     if (credential === null) {
       state("unenrolled", "this clone holds no clone token; the hub cannot be polled until it is enrolled");
@@ -934,7 +1063,9 @@ async function serveLoop(ctx) {
           promptIds: job.promptIds,
           sessionId: job.sessionId,
           outcome: "failed",
-          detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })),
+          detail: excerpt(
+            resumeSpawnFailed({ sessionId: job.sessionId, detail: String(err.message ?? err) })
+          ),
           at: Date.now()
         });
       }).finally(() => {
@@ -981,7 +1112,7 @@ function stopServe(pidFile) {
 async function runServe(args) {
   const { root, argv } = args;
   const env = args.env ?? process.env;
-  const homeDir = args.homeDir ?? os.homedir();
+  const homeDir = args.homeDir ?? os2.homedir();
   const pidFile = servePidPath(root);
   const config = readConfig(root);
   if (config === null) {
@@ -998,7 +1129,8 @@ async function runServe(args) {
     return 1;
   }
   rmSync(pidFile, { force: true });
-  const hubUrl = (flagValue(argv, "hub") ?? config.hubUrl).replace(/\/$/, "");
+  const hubFlag = flagValue(argv, "hub");
+  const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, "");
   const credential = cloneCredential(root);
   if (credential === null) {
     console.error(
@@ -1034,6 +1166,7 @@ async function runServe(args) {
   return serveLoop({
     root,
     hubUrl,
+    followConfig: hubFlag === void 0,
     pidFile,
     env,
     homeDir,
@@ -1041,9 +1174,117 @@ async function runServe(args) {
   });
 }
 
+// src/targets.ts
+import { existsSync as existsSync3, lstatSync, readFileSync as readFileSync4, readlinkSync, realpathSync } from "node:fs";
+import path6 from "node:path";
+var MAX_LINKS = 40;
+function realTarget(file, links = 0) {
+  try {
+    return realpathSync.native(file);
+  } catch {
+  }
+  const parent = path6.dirname(file);
+  if (parent === file) return file;
+  try {
+    if (links < MAX_LINKS && lstatSync(file).isSymbolicLink()) {
+      return realTarget(path6.resolve(parent, readlinkSync(file)), links + 1);
+    }
+  } catch {
+  }
+  return path6.join(realTarget(parent, links), path6.basename(file));
+}
+function findInstallRoot(dir) {
+  for (let at = path6.resolve(dir); ; at = path6.dirname(at)) {
+    if (existsSync3(configPath(at))) return at;
+    if (existsSync3(path6.join(at, ".git")) || path6.dirname(at) === at) return null;
+  }
+}
+function targetsOf(root, file, leased = () => []) {
+  const real = realTarget(file);
+  const itself = path6.join(realTarget(path6.dirname(file)), path6.basename(file));
+  let isLink = false;
+  try {
+    isLink = lstatSync(itself).isSymbolicLink();
+  } catch {
+  }
+  return (isLink ? [real, itself] : [real]).flatMap((at) => {
+    const target = locate(root, at, leased);
+    return target === null ? [] : [target];
+  });
+}
+function locate(root, real, leased) {
+  const realRoot = realTarget(path6.resolve(root));
+  const install = findInstallRoot(path6.dirname(real));
+  if (install !== null && install !== realRoot) {
+    if (!readLocal(install)?.cloneToken) return null;
+    return named(install, install, real, leased);
+  }
+  return named(root, realRoot, real, leased);
+}
+function named(root, realRoot, real, leased) {
+  const rel = path6.relative(realRoot, real);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path6.sep}`) || path6.isAbsolute(rel)) return null;
+  const relPath = rel.split(path6.sep).join("/");
+  if (!existsSync3(path6.join(realRoot, ".git")) || !existsSync3(path6.join(realRoot, ".GIT"))) return { root, relPath };
+  const tracked = trackedName(realRoot, relPath);
+  if (tracked !== null) return { root, relPath: tracked };
+  const held = leased(root).find((p) => fold(p) === fold(relPath));
+  return { root, relPath: held ?? relPath.normalize("NFC") };
+}
+var fold = (p) => p.normalize("NFC").toLowerCase();
+function trackedName(root, relPath) {
+  const index = readIndex(root);
+  if (index !== null) {
+    if (indexNames(index, relPath)) return relPath;
+    const searchable = index.length > 8 && index.readUInt32BE(4) < 4 && !index.includes("link");
+    if (searchable && /^[\x00-\x7f]*$/.test(relPath)) {
+      if (!foldedIndex(root, index).includes(`${relPath.toLowerCase()}\0`)) return null;
+    }
+  }
+  const r = git(root, "ls-files", "-z", "--", `:(icase,literal)${relPath}`);
+  if (!r.ok) return null;
+  const names = r.out.split("\0").filter((p) => fold(p) === fold(relPath));
+  return names.includes(relPath) ? relPath : names[0] ?? null;
+}
+var indexes = /* @__PURE__ */ new Map();
+var foldedIndexes = /* @__PURE__ */ new Map();
+function foldedIndex(root, index) {
+  const folded = foldedIndexes.get(root) ?? index.toString("latin1").toLowerCase();
+  foldedIndexes.set(root, folded);
+  return folded;
+}
+function readIndex(root) {
+  const known = indexes.get(root);
+  if (known !== void 0) return known;
+  const index = loadIndex(root);
+  indexes.set(root, index);
+  return index;
+}
+function loadIndex(root) {
+  try {
+    let gitDir = path6.join(root, ".git");
+    if (lstatSync(gitDir).isFile()) {
+      gitDir = path6.resolve(
+        root,
+        readFileSync4(gitDir, "utf8").replace(/^gitdir: /, "").trim()
+      );
+    }
+    return readFileSync4(path6.join(gitDir, "index"));
+  } catch {
+    return null;
+  }
+}
+function indexNames(index, relPath) {
+  const name = Buffer.from(`${relPath}\0`);
+  for (let at = index.indexOf(name); at >= 2; at = index.indexOf(name, at + 1)) {
+    if ((index.readUInt16BE(at - 2) & 4095) === name.length - 1) return true;
+  }
+  return false;
+}
+
 // src/transcript.ts
 import { closeSync, openSync, readSync, statSync as statSync2 } from "node:fs";
-import path5 from "node:path";
+import path7 from "node:path";
 function readTranscriptDetail(value) {
   return value === "verbose" ? "verbose" : "summary";
 }
@@ -1093,7 +1334,7 @@ function scrubCommandPaths(command, root) {
   return command.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
     const rel = repoRelative(root, match);
     if (rel !== null) return rel;
-    const base = path5.basename(match);
+    const base = path7.basename(match);
     return base.length > 0 ? base : match;
   });
 }
@@ -1102,7 +1343,7 @@ function toolTarget(input, root) {
   const i = input;
   const fp = i.file_path ?? i.notebook_path;
   if (typeof fp === "string" && fp.length > 0) {
-    return capTarget(repoRelative(root, fp) ?? path5.basename(fp));
+    return capTarget(repoRelative(root, fp) ?? path7.basename(fp));
   }
   if (typeof i.command === "string" && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root));
   return void 0;
@@ -1238,6 +1479,7 @@ function tailTranscriptFile(file, state, root, fallbackAt, detail = "summary") {
 // src/hookmain.ts
 var STOP_FETCH_TIMEOUT_MS = 3e3;
 var PRE_TOOL_HUB_TIMEOUT_MS = 2e3;
+var PRE_TOOL_PATCH_BUDGET_MS = 3500;
 var HEARTBEAT_INTERVAL_MS = (() => {
   const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
   return Number.isFinite(n) && n > 0 ? n : 2e4;
@@ -1320,13 +1562,48 @@ var SHELL_TOOL_NAMES = /* @__PURE__ */ new Set([
   "run_terminal_cmd"
   // cursor's internal spelling
 ]);
-function normalizeHookStdin(agent, input) {
-  if (agent === "claude-code") return input;
-  const name = input.tool_name;
-  if (typeof name === "string" && name !== "Bash" && SHELL_TOOL_NAMES.has(name)) {
-    return { ...input, tool_name: "Bash" };
+function foreignRoot(cwd, edit) {
+  const around = findInstallRoot(cwd) ?? findInstallRoot(realTarget(path8.resolve(cwd)));
+  if (around !== null) return around;
+  for (const file of edit?.paths ?? []) {
+    const root = findInstallRoot(path8.dirname(realTarget(file)));
+    if (root !== null) return root;
   }
-  return input;
+  return null;
+}
+function normalizeHookStdin(agent, input) {
+  if (agent === "claude-code") return { input, edit: void 0 };
+  const cwd = input.cwd ?? process.cwd();
+  const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd });
+  const root = foreignRoot(cwd, edit);
+  if (root !== null) process.env.CLAUDE_PROJECT_DIR = root;
+  const name = input.tool_name;
+  const isShell = typeof name === "string" && SHELL_TOOL_NAMES.has(name);
+  return {
+    input: {
+      ...input,
+      ...root !== null ? { cwd: root } : {},
+      ...isShell ? { tool_name: "Bash" } : edit !== null ? { tool_name: edit.toolName } : {}
+    },
+    edit
+  };
+}
+function editTargets(root, input, edit, leased) {
+  const file = edit === void 0 ? toolFilePath(input) : null;
+  const files = file === null ? edit?.paths ?? [] : [path8.resolve(input.cwd ?? root, file)];
+  const targets = files.flatMap((f) => targetsOf(root, f, leased));
+  return targets.filter((t, i) => targets.findIndex((u) => u.root === t.root && u.relPath === t.relPath) === i);
+}
+var leasedIn = (root) => Object.keys(readCache(root)?.leases ?? {});
+var WIRE_EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+function respelled(root, input, targets) {
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  if (!WIRE_EDIT_TOOLS.has(input.tool_name ?? "") || typeof file !== "string" || file === "") return null;
+  const read = path8.relative(input.cwd ?? "", file).split(path8.sep).join("/");
+  const only = targets.length === 1 ? targets[0] : void 0;
+  if (only !== void 0 && only.root === root && only.relPath === read) return null;
+  if (targets.length === 0 && (read.startsWith("..") || path8.isAbsolute(read))) return null;
+  return { toolName: input.tool_name, paths: [] };
 }
 function ownSessionIds(stdinSessionId, local) {
   const ids = [];
@@ -1355,13 +1632,13 @@ function hookCommon(sessionId, local, now) {
   return {
     sessionId,
     cloneId: local?.cloneId ?? "unknown",
-    machine: os2.hostname(),
+    machine: os3.hostname(),
     at: now
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path6.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync2(hookPath)) return null;
+  const hookPath = path8.join(root, ".switchboard", "hook.mjs");
+  if (!existsSync4(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -1373,22 +1650,6 @@ function spawnDetachedHook(root, args) {
     return child.pid ?? null;
   } catch {
     return null;
-  }
-}
-function readPid2(file) {
-  try {
-    const n = Number(readFileSync3(file, "utf8").trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-function pidAlive2(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 function platformBody(input, event) {
@@ -1406,6 +1667,7 @@ function platformAnswer(reply) {
   const body = reply.body;
   return typeof body === "object" && body !== null && !Array.isArray(body) ? body : null;
 }
+var PARSES_CLAUDE_SHAPE = /* @__PURE__ */ new Set(["claude-code", "codex", "opencode"]);
 function denyReasonFrom(answer) {
   const hso = answer.hookSpecificOutput;
   if (typeof hso !== "object" || hso === null) return null;
@@ -1459,10 +1721,13 @@ function renderStopContext(agent, context) {
       return { hookSpecificOutput: { hookEventName: "Stop", additionalContext: context } };
   }
 }
-async function modePreToolUse(input, agent = "claude-code") {
+async function modePreToolUse(input, agent = "claude-code", edit) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
+  const targets = editTargets(root, input, edit, leasedIn);
+  const asked = edit ?? respelled(root, input, targets);
+  if (asked) return gateTargets({ root, input, agent, edit: asked, targets });
   const hubAnswer = config === null ? null : platformAnswer(
     await hubCallRaw({
       root,
@@ -1474,7 +1739,7 @@ async function modePreToolUse(input, agent = "claude-code") {
     })
   );
   if (hubAnswer !== null) {
-    if (agent === "claude-code" || agent === "codex" || agent === "opencode") {
+    if (PARSES_CLAUDE_SHAPE.has(agent)) {
       if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
       process.exit(0);
     }
@@ -1482,16 +1747,82 @@ async function modePreToolUse(input, agent = "claude-code") {
     if (denyReason !== null) emitAndExit(renderPreToolDeny(agent, denyReason));
     process.exit(0);
   }
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   const reason = decidePreL1({
-    relPath,
+    relPath: targets[0]?.relPath ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local)
   });
   if (reason === null) process.exit(0);
   emitAndExit(renderPreToolDeny(agent, reason));
+}
+async function gateTargets(args) {
+  const { root, input, agent, edit, targets } = args;
+  const checkouts = /* @__PURE__ */ new Map();
+  const checkout = (at) => {
+    const known = checkouts.get(at);
+    if (known !== void 0) return known;
+    const opened = { config: readConfig(at), local: readLocal(at), cache: readCache(at), answers: true };
+    checkouts.set(at, opened);
+    return opened;
+  };
+  const snapshotReason = (t) => {
+    const { cache, local } = checkout(t.root);
+    const ids = ownSessionIds(input.session_id, local);
+    return decidePreL1({ relPath: t.relPath, cache, now: Date.now(), ownSessionIds: ids });
+  };
+  const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS;
+  const ask = async (at, relPath) => {
+    const { config, local } = checkout(at);
+    const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now());
+    if (config === null || timeoutMs <= 0) return null;
+    const tool_input = relPath === null ? {} : { file_path: path8.join(at, relPath) };
+    return platformAnswer(
+      await hubCallRaw({
+        root: at,
+        hubUrl: config.hubUrl,
+        endpoint: "/v1/hooks/pre-tool-use",
+        body: { ...platformBody({ ...input, cwd: at }, "PreToolUse"), tool_name: edit.toolName, tool_input },
+        timeoutMs,
+        local
+      })
+    );
+  };
+  const held = targets.filter((t) => snapshotReason(t) !== null);
+  const ordered = [...held, ...targets.filter((t) => !held.includes(t))];
+  if (ordered.length === 0) ordered.push(null);
+  const context = [];
+  let denied = null;
+  for (const target of ordered) {
+    const at = target?.root ?? root;
+    const answer = checkout(at).answers ? await ask(at, target?.relPath ?? null) : null;
+    if (answer === null) {
+      checkout(at).answers = false;
+      denied = target === null ? null : snapshotReason(target);
+    } else {
+      const text = answer.hookSpecificOutput?.additionalContext;
+      if (typeof text === "string" && text.length > 0) context.push(text);
+      denied = denyReasonFrom(answer);
+    }
+    if (denied !== null) break;
+  }
+  const unread = edit.unread ? editNotChecked(edit.unread) : null;
+  if (unread !== null) process.stderr.write(`[switchboard] ${unread}
+`);
+  if (!PARSES_CLAUDE_SHAPE.has(agent)) {
+    if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied));
+    if (unread !== null) return emitAndExit({ systemMessage: unread });
+    process.exit(0);
+  }
+  if (unread !== null) context.push(unread);
+  if (denied === null && context.length === 0) process.exit(0);
+  emitAndExit({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      ...denied !== null ? { permissionDecision: "deny", permissionDecisionReason: denied } : {},
+      ...context.length > 0 ? { additionalContext: context.join("\n\n") } : {}
+    }
+  });
 }
 async function modeUserPromptSubmit(input) {
   const root = resolveRoot(input);
@@ -1522,7 +1853,7 @@ function ensureLocal(root, sessionId) {
 function ensureWorkBranch(root, config, sessionId) {
   const branch = currentBranch(root);
   if (branch === null) return "unknown";
-  if (branch !== config.baseBranch && branch !== "HEAD") return branch;
+  if (branch !== config.baseBranch && branch !== config.liveBranch && branch !== "HEAD") return branch;
   const work = `switchboard/${sessionId.slice(0, 8)}`;
   if (!git(root, "checkout", "-b", work).ok) {
     if (!git(root, "checkout", work).ok) return branch;
@@ -1532,9 +1863,9 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path6.resolve(root, gitDir.out, "hooks", "pre-commit");
-  if (existsSync2(hookFile)) {
-    const current = readFileSync3(hookFile, "utf8");
+  const hookFile = path8.resolve(root, gitDir.out, "hooks", "pre-commit");
+  if (existsSync4(hookFile)) {
+    const current = readFileSync5(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
   const script = [
@@ -1547,29 +1878,23 @@ function installPreCommitGuard(root) {
 }
 function startHeartbeat(root, sessionId) {
   const pidFile = heartbeatPidPath(root);
-  const stale = readPid2(pidFile);
-  if (stale !== null && pidAlive2(stale)) {
+  const stale = readPid(pidFile);
+  if (stale !== null && pidAlive(stale)) {
     try {
       process.kill(stale, "SIGTERM");
     } catch {
     }
   }
   rmSync2(pidFile, { force: true });
-  const pid = spawnDetachedHook(root, [
-    "heartbeat",
-    "--session",
-    sessionId,
-    "--claude-pid",
-    String(process.ppid)
-  ]);
+  const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync3(pidFile, String(pid) + "\n");
 }
 function startResumer(root, config, local) {
   if (config.resume === false) return;
   if (typeof local.cloneToken !== "string" || local.cloneToken.length === 0) return;
   const pidFile = servePidPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && pidAlive2(running)) return;
+  const running = readPid(pidFile);
+  if (running !== null && pidAlive(running)) return;
   rmSync2(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
@@ -1578,11 +1903,11 @@ function ensureMcpRegistered(root, config, local) {
   if (local.mcpRegistered) return "already";
   if (process.env.SWITCHBOARD_SKIP_MCP === "1") return "skipped";
   const credential = local.cloneToken ? ["--header", `Authorization: Bearer ${local.cloneToken}`, MCP_SERVER_NAME, mcpEndpoint(config.hubUrl)] : [MCP_SERVER_NAME, `${mcpEndpoint(config.hubUrl)}?t=${local.machineToken}`];
-  const r = spawnSync3(
-    "claude",
-    ["mcp", "add", "--transport", "http", "--scope", "local", ...credential],
-    { cwd: root, timeout: 8e3, stdio: "ignore" }
-  );
+  const r = spawnSync3("claude", ["mcp", "add", "--transport", "http", "--scope", "local", ...credential], {
+    cwd: root,
+    timeout: 8e3,
+    stdio: "ignore"
+  });
   if (!r.error && r.status === 0) {
     local.mcpRegistered = true;
     writeLocal(root, local);
@@ -1618,7 +1943,7 @@ async function modeSessionStart(input, agent = "claude-code") {
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os2.userInfo().username,
+    humanName: gitUserName(root) ?? os3.userInfo().username,
     cwd: root,
     workBranch,
     baseSha,
@@ -1654,7 +1979,7 @@ async function reRegisterSession(root, config, sessionId) {
   const kind = local?.agentKind !== void 0 && CLI_AGENTS.has(local.agentKind) ? local.agentKind : "claude-code";
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os2.userInfo().username,
+    humanName: gitUserName(root) ?? os3.userInfo().username,
     cwd: root,
     workBranch: currentBranch(root) ?? "unknown",
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? "unknown",
@@ -1674,11 +1999,13 @@ function bashExitCode(toolResponse) {
   if (r.is_error === true || r.interrupted === true) return 1;
   return void 0;
 }
-function microCommit(root, sessionId, toolName, relPath) {
-  if (!git(root, "add", "--", relPath).ok) return {};
+function microCommit(root, sessionId, toolName, relPaths) {
+  const added = relPaths.filter((p) => git(root, "add", "--", p).ok);
+  if (added.length === 0) return {};
   const { files, renames } = stagedSummary(root);
   if (files.length === 0) return {};
-  const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`;
+  const what = added.length === 1 ? added[0] : `${added.length} files`;
+  const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`;
   if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
   const head = headShaAndBranch(root);
   if (head === null) return {};
@@ -1716,17 +2043,15 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   if (config === null || !sessionId) process.exit(0);
   const local = readLocal(root);
   const toolName = input.tool_name ?? "unknown";
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   let commitInfo = {};
-  let paths = relPath !== null ? [relPath] : [];
+  let paths = editTargets(root, input, opts.edit).filter((t) => t.root === root).map((t) => t.relPath);
   if (toolName === "Bash") {
     commitInfo = microCommitSweep(root, sessionId);
     if (commitInfo.commit) {
       paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? []);
     }
-  } else if (relPath !== null) {
-    commitInfo = microCommit(root, sessionId, toolName, relPath);
+  } else if (paths.length > 0) {
+    commitInfo = microCommit(root, sessionId, toolName, paths);
   }
   const command = toolName === "Bash" && typeof input.tool_input?.command === "string" ? input.tool_input.command : void 0;
   const exitCode = toolName === "Bash" ? bashExitCode(input.tool_response) : void 0;
@@ -1740,7 +2065,13 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
     ...command !== void 0 ? { command: command.slice(0, 500) } : {},
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? local?.baseSha ?? void 0
   };
-  const res = await hubCall({ root, hubUrl: config.hubUrl, endpoint: "/v1/hooks/post-tool-use", body, local });
+  const res = await hubCall({
+    root,
+    hubUrl: config.hubUrl,
+    endpoint: "/v1/hooks/post-tool-use",
+    body,
+    local
+  });
   if (res?.leaseSnapshot) writeCache(root, { fetchedAt: Date.now(), leases: res.leaseSnapshot });
   if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
   spawnDetachedHook(root, ["bg-sync"]);
@@ -1755,12 +2086,12 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   process.exit(0);
 }
 function bgSyncRerunPath(root) {
-  return path6.join(root, ".switchboard", "bgsync-rerun.pid");
+  return path8.join(root, ".switchboard", "bgsync-rerun.pid");
 }
 var BG_SYNC_MAX_PASSES = 4;
 function bgSyncPass(root, config) {
   const branch = currentBranch(root);
-  if (branch !== null && branch.startsWith("switchboard/")) {
+  if (branch !== null && branch.startsWith("switchboard/") && branch !== config.liveBranch) {
     const push = pushSessionBranch(root, branch);
     if (push.state === "refused" && push.enforcedIncludes) git(root, "fetch", "origin", branch);
   }
@@ -1772,8 +2103,8 @@ async function modeBgSync() {
   if (config === null) process.exit(0);
   const pidFile = bgSyncPidPath(root);
   const rerunFile = bgSyncRerunPath(root);
-  const running = readPid2(pidFile);
-  if (running !== null && running !== process.pid && pidAlive2(running)) {
+  const running = readPid(pidFile);
+  if (running !== null && running !== process.pid && pidAlive(running)) {
     try {
       writeFileSync3(rerunFile, String(process.pid) + "\n");
     } catch {
@@ -1786,7 +2117,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync2(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync2(rerunFile)) break;
+      if (!existsSync4(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
@@ -1874,7 +2205,7 @@ async function modeSessionEnd(input) {
     });
   }
   const pidFile = heartbeatPidPath(root);
-  const pid = readPid2(pidFile);
+  const pid = readPid(pidFile);
   if (pid !== null) {
     try {
       process.kill(pid, "SIGTERM");
@@ -1892,21 +2223,21 @@ function acquireTranscriptLock(root) {
       return true;
     } catch {
     }
-    const holder = readPid2(file);
+    const holder = readPid(file);
     let age = 0;
     try {
       age = Date.now() - statSync3(file).mtimeMs;
     } catch {
       continue;
     }
-    if (holder !== null && pidAlive2(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
+    if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
     rmSync2(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid2(file) === process.pid) rmSync2(file, { force: true });
+  if (readPid(file) === process.pid) rmSync2(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -1965,29 +2296,30 @@ async function modeTranscriptPump() {
 }
 async function modeHeartbeat(argv) {
   const root = resolveRoot({});
-  const config = readConfig(root);
+  let config = readConfig(root);
   const sessionId = flag(argv, "session");
   if (config === null || !sessionId) process.exit(0);
   const claudePid = Number(flag(argv, "claude-pid") ?? "");
   const pidFile = heartbeatPidPath(root);
   writeFileSync3(pidFile, String(process.pid) + "\n");
-  const pump = async () => {
+  const pump = async (config2) => {
     try {
-      await runTranscriptPump(root, config);
+      await runTranscriptPump(root, config2);
     } catch {
     }
   };
-  await pump();
+  await pump(config);
   let consecutiveFailures = 0;
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
-    if (readPid2(pidFile) !== process.pid) process.exit(0);
-    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive2(claudePid)) {
+    if (readPid(pidFile) !== process.pid) process.exit(0);
+    if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
       rmSync2(pidFile, { force: true });
       process.exit(0);
     }
     const local = readLocal(root);
+    config = readConfig(root) ?? config;
     const res = await hubCall({
       root,
       hubUrl: config.hubUrl,
@@ -2001,7 +2333,7 @@ async function modeHeartbeat(argv) {
       rmSync2(pidFile, { force: true });
       process.exit(0);
     }
-    await pump();
+    await pump(config);
   }
 }
 async function modeServe(argv) {
@@ -2018,9 +2350,7 @@ async function modePreCommit() {
   });
   if (violations.length === 0) process.exit(0);
   process.stderr.write(
-    commitBlockedByLeases(
-      violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))
-    ) + "\n",
+    commitBlockedByLeases(violations.map((v) => ({ path: v.path, holderName: v.holderName, expiresAt: v.expiresAt }))) + "\n",
     () => process.exit(1)
   );
 }
@@ -2051,7 +2381,7 @@ async function main() {
   const mode = argv[0] ?? "";
   const agent = agentFromArgv(argv);
   const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
-  const input = normalizeHookStdin(agent, raw);
+  const { input, edit } = normalizeHookStdin(agent, raw);
   switch (mode) {
     case "pre-tool-use":
     // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
@@ -2061,13 +2391,13 @@ async function main() {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case "pre-l1":
-      return modePreToolUse(input, agent);
+      return modePreToolUse(input, agent, edit);
     case "user-prompt-submit":
       return modeUserPromptSubmit(input);
     case "session-start":
       return modeSessionStart(input, agent);
     case "post-tool-use":
-      return modePostToolUse(input, agent);
+      return modePostToolUse(input, agent, { edit });
     case "stop":
       return modeStop(input, agent);
     case "session-end":
@@ -2153,8 +2483,6 @@ export {
   hubCall,
   hubCallRaw,
   microCommitSweep,
-  pidAlive2 as pidAlive,
-  readPid2 as readPid,
   spawnDetachedHook,
   sweptPaths
 };

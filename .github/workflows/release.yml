@@ -1,0 +1,54 @@
+# Publishes one package to npm when its tag is pushed: hub-v2.3.1 or agent-v2.2.1.
+# npm trusts this workflow directly (OIDC), so there is no token to store or leak.
+# One-time setup and the steps for each release are in docs/RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags: ['hub-v*', 'agent-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Find the package and check the tag matches it
+        id: pkg
+        run: |
+          case "$GITHUB_REF_NAME" in
+            hub-v*)   dir=hub; version="${GITHUB_REF_NAME#hub-v}" ;;
+            agent-v*) dir=cli; version="${GITHUB_REF_NAME#agent-v}" ;;
+            *) exit 1 ;;
+          esac
+          test "$(node -p "require('./$dir/package.json').version")" = "$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+        working-directory: ${{ steps.pkg.outputs.dir }}
+      - name: Integration tests (hub)
+        if: steps.pkg.outputs.dir == 'hub'
+        working-directory: hub
+        run: npm run test:integration
+      # prepublishOnly runs the type check and tests. prepack builds the bundle.
+      - run: npm publish --access public
+        working-directory: ${{ steps.pkg.outputs.dir }}

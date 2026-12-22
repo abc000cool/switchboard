@@ -95,7 +95,7 @@ test('conductor: absent flag means no subsystem — an idle stop over an open bo
 
   assert.equal(res.stopBlockReason, undefined)
   assert.equal(h.store.state.prompts.length, 0)
-  assert.deepEqual(h.store.state.dispatches, {})
+  assert.deepEqual({ ...h.store.state.dispatches }, {})
   // The durable half defaults to unconfigured-and-off; nothing wrote it.
   assert.deepEqual(h.store.state.conductor, { configured: false, enabled: false })
 })
@@ -128,12 +128,12 @@ test('conductor: dispatches exactly one task per stop — smallest id first — 
   assert.equal(sent[0]?.operator, 'conductor')
   assert.equal(sent[0]?.text, expected)
   assert.equal(sent[0]?.delivered, true)
-  assert.deepEqual(h.store.state.dispatches, { 'T-01': { sessionId: 'sess-a', at: T0 } })
+  assert.deepEqual({ ...h.store.state.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })
   // ONE feed line per dispatch, written by queuePrompt with conductor attribution —
   // never "Operator conductor", and never a second entry saying the same thing.
-  const dispatchLines = h.store.state.activity.filter((e) => e.text.startsWith('The conductor dispatched a task to'))
+  const dispatchLines = h.store.state.activity.filter((e) => e.text.startsWith('The conductor dispatched '))
   assert.equal(dispatchLines.length, 1)
-  assert.match(String(dispatchLines[0]?.text), /^The conductor dispatched a task to Ansh's session: "Task T-01/)
+  assert.equal(dispatchLines[0]?.text, "The conductor dispatched T-01 to Ansh's session.")
   assert.ok(!h.store.state.activity.some((e) => e.text.includes('Operator conductor')))
 
   // Next boundary: T-01 is suppressed (standing dispatch, target still live), so T-02
@@ -219,7 +219,7 @@ test('conductor: an undelivered operator prompt outranks it — the human words 
 
   assert.equal(res.stopBlockReason, 'Operator maya sent: ship it')
   assert.equal(conductorPrompts(h.store).length, 0)
-  assert.deepEqual(h.store.state.dispatches, {})
+  assert.deepEqual({ ...h.store.state.dispatches }, {})
 })
 
 test('conductor: dependsOn gates dispatch exactly like a claim — unmet deps hold the task, done deps free it', () => {
@@ -294,7 +294,7 @@ test('conductor: replaying a WAL with dispatch events does not re-dispatch after
   // The reboot: fresh state, the same log, conductor constructed again by the flag.
   const replayed = new Store(emptyState({ ...REPO }), null)
   for (const entry of h.entries) replayed.applyReplay(entry)
-  assert.deepEqual(replayed.state.dispatches, { 'T-01': { sessionId: 'sess-a', at: T0 } })
+  assert.deepEqual({ ...replayed.state.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })
 
   const revived = createConductor({ store: replayed, now: () => T0 + 60_000, newId })
   assert.equal(revived.status(), 'running')
@@ -326,11 +326,21 @@ test('conductor: mutators default the fields when applied against pre-field stat
   delete (store.state as Record<string, unknown>)['conductor']
   delete (store.state as Record<string, unknown>)['dispatches']
 
-  store.applyReplay({ rev: 1, at: T0, kind: 'conductor.set', payload: { configured: true, enabled: true, by: '--conductor', at: T0 } })
-  store.applyReplay({ rev: 2, at: T0, kind: 'conductor.dispatch', payload: { taskId: 'T-01', sessionId: 'sess-a', at: T0 } })
+  store.applyReplay({
+    rev: 1,
+    at: T0,
+    kind: 'conductor.set',
+    payload: { configured: true, enabled: true, by: '--conductor', at: T0 },
+  })
+  store.applyReplay({
+    rev: 2,
+    at: T0,
+    kind: 'conductor.dispatch',
+    payload: { taskId: 'T-01', sessionId: 'sess-a', at: T0 },
+  })
 
   assert.deepEqual(store.state.conductor, { configured: true, enabled: true })
-  assert.deepEqual(store.state.dispatches, { 'T-01': { sessionId: 'sess-a', at: T0 } })
+  assert.deepEqual({ ...store.state.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })
 })
 
 test('conductor: restoreSnapshotState defaults the fields for snapshots written before them', () => {
@@ -341,7 +351,7 @@ test('conductor: restoreSnapshotState defaults the fields for snapshots written 
   const restored = restoreSnapshotState(old, { ...REPO })
   assert.ok(restored)
   assert.deepEqual(restored.conductor, { configured: false, enabled: false })
-  assert.deepEqual(restored.dispatches, {})
+  assert.deepEqual({ ...restored.dispatches }, {})
 })
 
 // ---- exposure: /healthz reads status(), the board snapshot carries the state ----
@@ -360,7 +370,7 @@ test('conductor: status() reports the healthz value and the board snapshot carri
 
   const snapshot = sanitizeForBoard(h.store.state)
   assert.deepEqual(snapshot.conductor, { configured: true, enabled: false })
-  assert.deepEqual(snapshot.dispatches, { 'T-01': { sessionId: 'sess-a', at: T0 } })
+  assert.deepEqual({ ...snapshot.dispatches }, { 'T-01': { sessionId: 'sess-a', at: T0 } })
 })
 
 // ---- failure posture ----

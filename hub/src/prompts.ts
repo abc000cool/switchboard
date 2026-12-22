@@ -2,11 +2,15 @@
 // on the board becomes the agent's next instruction, using what the platform actually
 // offers, decided HUB-side and returned to the CLI:
 //
-//  1. Turn boundary (primary): the Stop hook response carries `stopBlockReason` — the
-//     CLI answers {"decision":"block","reason":<it>} and the session continues with
-//     the operator's words. Respected: when the request says stop_hook_active, this
-//     path is closed, so the hub can never walk toward the consecutive-block cap.
-//  2. Mid-turn (fallback): the prompt rides the next hook response's `context` field.
+//  1. The end of a turn: the Stop hook response carries `stopBlockReason` — the CLI
+//     answers {"decision":"block","reason":<it>} and the session continues with the
+//     operator's words. When the request says stop_hook_active that path is closed, so
+//     the hub can never walk toward the consecutive-block cap, and the prompt rides that
+//     Stop response's `context` field instead.
+//  2. An ended session: its clone's resident resumer collects the prompt and starts the
+//     session again with it (takeResumeJob).
+//
+// Never mid-turn: a prompt for a busy agent waits for its Stop (deliverPrompts says why).
 //
 // Both paths deliver the SAME attributed relay ("Operator <name> sent: …" —
 // messages.ts): §16 forbids the hub itself from issuing imperatives, and the
@@ -100,6 +104,8 @@ export function queuePrompt(
      * exactly as it did before §7.
      */
     resumable?: (cloneId: string) => boolean
+    /** The task a conductor dispatch is about; its feed line names it. */
+    taskId?: string
   },
 ): QueuePromptResult {
   const { sessionId, operator, at, newId } = args
@@ -118,19 +124,17 @@ export function queuePrompt(
       error: noPromptChannelRefusal(session),
     }
   }
-  // An ended session fires no more hooks, so neither the turn-boundary nor the mid-turn
-  // path exists for it. The third path does (docs/MULTIPLAYER.md §7): its clone's
-  // resident `switchboard serve` resumes it. Without one, the prompt would sit
+  // An ended session fires no more hooks, so the turn-boundary path does not exist for
+  // it. The other one does (docs/MULTIPLAYER.md §7): its clone's resident `switchboard serve` resumes it. Without one, the prompt would sit
   // undeliverable while looking pending, so it is refused with the reason.
   const viaResumer = session.status === 'gone' && args.resumable?.(session.cloneId) === true
   if (session.status === 'gone' && !viaResumer) {
     return { ok: false, error: promptToEndedSessionRefused({ session }) }
   }
   // The operator is a named human with a token, not an anonymous caller — but this text
-  // is relayed into an agent's context, joined into a `-p` argv element on someone's
-  // laptop, and quoted into a view-tier activity entry, so it is cleaned like every other
-  // string that travels (sanitize.ts). A NUL in an argv element is not a rendering
-  // question.
+  // is relayed into an agent's context and joined into a `-p` argv element on someone's
+  // laptop, so it is cleaned like every other string that travels (sanitize.ts). A NUL in
+  // an argv element is not a rendering question.
   const text = cleanText(args.text).trim()
   if (text.length === 0) {
     return { ok: false, error: 'A prompt carries non-empty text.' }
@@ -152,7 +156,8 @@ export function queuePrompt(
   store.mutate('prompt.queue', { prompt }, at)
 
   // The session hears that a human steered it (the text itself arrives via the relay),
-  // and the room's activity feed records the action attributed to the operator.
+  // and the room's activity feed records the action attributed to the operator. The feed
+  // is the view tier's, so it says that a prompt was sent and never what it said.
   toSession(
     store,
     sessionId,
@@ -170,8 +175,10 @@ export function queuePrompt(
     {
       entry: {
         at,
-        text: `${operator === 'conductor' ? 'The conductor dispatched a task to' : `Operator ${operator} sent a prompt to`} ${session.humanName}'s session: "${text.length > 120 ? `${text.slice(0, 120)}…` : text}"${
-          viaResumer ? ` That session has ended; the resident switchboard serve daemon on ${session.machine} resumes it with the prompt.` : ''
+        text: `${operator === 'conductor' ? `The conductor dispatched ${args.taskId ?? 'a task'} to` : `Operator ${operator} sent a prompt to`} ${session.humanName}'s session.${
+          viaResumer
+            ? ` That session has ended; the resident switchboard serve daemon on ${session.machine} resumes it with the prompt.`
+            : ''
         }`,
         sessionId,
         severity: 'info',
@@ -189,13 +196,13 @@ export function pendingPrompts(state: HubState, sessionId: string): OperatorProm
 export type PromptDelivery = {
   /** Set only for a Stop with stop_hook_active false: the attributed relay, joined. */
   stopBlockReason?: string
-  /** Every other case: attributed relay lines to ride the response's context field. */
+  /** A Stop that was already continued once: the same lines, for the response's context field. */
   contextLines: string[]
 }
 
 /**
  * Take every pending prompt for this session and mark it delivered — exactly once,
- * WAL-logged.
+ * WAL-logged. Called by the Stop hook and by nothing else.
  *
  * ONLY the Stop hook delivers to a live session, and that is deliberate. Stop is the
  * one hook whose `decision: block` makes the operator's words the agent's next
@@ -216,9 +223,8 @@ export type PromptDelivery = {
  */
 export function deliverPrompts(
   store: Store,
-  args: { sessionId: string; hook: 'stop' | 'other'; stopHookActive?: boolean; at: number },
+  args: { sessionId: string; stopHookActive?: boolean; at: number },
 ): PromptDelivery {
-  if (args.hook !== 'stop') return { contextLines: [] }
   const pending = pendingPrompts(store.state, args.sessionId)
   if (pending.length === 0) return { contextLines: [] }
   const viaStopBlock = args.stopHookActive !== true
@@ -231,7 +237,7 @@ export function deliverPrompts(
   return viaStopBlock ? { stopBlockReason: lines.join('\n'), contextLines: [] } : { contextLines: lines }
 }
 
-// ---- The third path: hand-off to a clone's resident resumer (docs/MULTIPLAYER.md §7) ----
+// ---- The other path: hand-off to a clone's resident resumer (docs/MULTIPLAYER.md §7) ----
 
 /**
  * The work one poll of `/v1/hooks/resumer` is answered with: every prompt still pending
@@ -255,18 +261,13 @@ export function deliverPrompts(
  * spawn outright, and prompts marked delivered for a run that never started are words an
  * operator typed and nobody will ever hear. Delivery and consumption stay the same act.
  */
-export function takeResumeJob(
-  store: Store,
-  args: { cloneId: string; at: number },
-): ResumeJob | null {
+export function takeResumeJob(store: Store, args: { cloneId: string; at: number }): ResumeJob | null {
   const { cloneId, at } = args
   const state = store.state
   // A session with a cancel in flight is skipped whole (§8). The daemon is being told to
   // stop that session's run; handing it a fresh job for the same session in the same
   // breath would race the kill against a start nobody asked for.
-  const cancelling = new Set(
-    state.prompts.filter((p) => p.resume?.state === 'cancelling').map((p) => p.sessionId),
-  )
+  const cancelling = new Set(state.prompts.filter((p) => p.resume?.state === 'cancelling').map((p) => p.sessionId))
   const eligible = state.prompts.filter((p) => {
     if (p.delivered || cancelling.has(p.sessionId)) return false
     const session = state.sessions[p.sessionId]
@@ -358,10 +359,10 @@ export function recordResumeOutcome(
 ): boolean {
   const { report, at, cloneId } = args
   // The daemon's own words about the run. The CLI caps and cleans first; this is the
-  // boundary that holds, because the detail lands on the prompt record, rides the board
-  // snapshot and is quoted into the activity feed.
-  const detail =
-    typeof report.detail === 'string' ? cleanText(report.detail.slice(0, RESUME_DETAIL_MAX)) : undefined
+  // boundary that holds, because the detail lands on the prompt record and rides an
+  // operator's board snapshot. It can be the last thing the agent printed, so it stays off
+  // the feed, which a view link reads; what the hub itself has to say (no `cloneId`) goes on.
+  const detail = typeof report.detail === 'string' ? cleanText(report.detail.slice(0, RESUME_DETAIL_MAX)) : undefined
   const named = store.state.prompts.filter((p) => report.promptIds.includes(p.id))
   const eligible = named.filter(
     (p) => !isTerminal(p) && (cloneId === undefined || reportableBy(store.state, p, cloneId)),
@@ -398,7 +399,7 @@ export function recordResumeOutcome(
           sessionId,
           operator: first.operator,
           outcome: report.outcome,
-          ...(detail !== undefined ? { detail } : {}),
+          ...(detail !== undefined && cloneId === undefined ? { detail } : {}),
           ...(report.exitCode !== undefined ? { exitCode: report.exitCode } : {}),
           ...(typeof report.resumedSessionId === 'string'
             ? { resumedSessionId: cleanText(report.resumedSessionId).slice(0, 100) }
@@ -436,9 +437,7 @@ export type ResumeCancelResult = { ok: true; detail: string } | { ok: false; err
 
 /** The prompts a cancel would act on: handed to a resumer, and still without an answer. */
 function inFlightResumePrompts(state: HubState, sessionId: string): OperatorPrompt[] {
-  return state.prompts.filter(
-    (p) => p.sessionId === sessionId && p.deliveredVia === 'resume' && !isTerminal(p),
-  )
+  return state.prompts.filter((p) => p.sessionId === sessionId && p.deliveredVia === 'resume' && !isTerminal(p))
 }
 
 /**

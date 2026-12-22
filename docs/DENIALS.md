@@ -1,25 +1,24 @@
-# The false-denial rate, measured
+# How often a refused edit would have been safe
 
-Spec Part VIII, open problem 3:
+Switchboard leases whole files. In `strict` mode it refuses any edit to a file someone else holds,
+and some of those edits would have merged without trouble. This page measures how many, explains
+why the default became `advisory`, and says what the numbers cannot tell you.
 
-> File-level leases refuse some work that would have been safe. Instrumenting that
-> rate is the first post-v2 measurement, because it decides whether granularity is
-> the next priority.
+**In short:**
 
-The hub has recorded the raw material since v2 — every Tier-1 denial goes into the WAL
-with both sides' intents (`hub/src/denials.ts`), and the slow-path adjudicator's
-`co_located | incompatible` verdict is attached to the record it explains. What was
-missing was a way to *generate* contention on purpose, so that the rate means something
-rather than describing whatever happened to occur.
+- In a simulation, 94% to 100% of refused edits only shared a file with the holder's work. They did
+  not contradict it.
+- In three trials with real agents, every refused edit merged cleanly under git, and refusing them
+  cost about four times the time and money.
+- So the default is now to allow the edit, tell both sides, and refuse only on evidence.
 
-`hub/scripts/contention-lab.mjs` is that generator. This document is the first
-measurement it produced, what the numbers imply, and what they do not support.
+Sections 1 to 8 measure `strict` mode, which was the only mode when they were written. Section 9
+covers the `advisory` default. [Trials](#trials) lists the runs with real agents that code comments
+mention.
 
-> **Standing note (2026-08):** the measurement below was taken against pre-emptive
-> file-level denial, which is no longer the hub's default. §§1–8 stand intact as
-> the **strict-mode record** (`--leases strict` preserves that behavior
-> byte-for-byte); §9 states what changed, why, and what this instrument means
-> under the advisory default.
+The hub records every refusal with what both sides were doing (`hub/src/denials.ts`). With a model
+key, it also records a verdict: `co_located` (they only share a file) or `incompatible`.
+`hub/scripts/contention-lab.mjs` creates contention on purpose, so there is something to measure.
 
 ---
 
@@ -28,28 +27,28 @@ measurement it produced, what the numbers imply, and what they do not support.
 The lab boots a real hub against a scratch bare repo, registers N simulated sessions,
 and drives them through the real HTTP hook surface.
 
-**Real, not mocked — this is the point:**
+**Real, not mocked. This is the point:**
 
 - the hub process itself (`src/index.ts start`), its HTTP server, its timers
 - `POST /v1/hooks/session-start`, `/user-prompt-submit`, `/pre-tool-use`, `/session-end`
-- `fastpath.ts` — every allow/deny/defer decision, including the deny reason strings
+- `fastpath.ts`: every allow/deny/defer decision, including the deny reason strings
 - the lease registry, the real 10-minute TTL, the real coupling test (`tasksCoupled`)
 - the derived contract graph, parsed from an actual fixture tree on disk
 - `hub_claim_task` / `hub_release_scope` over the real MCP endpoint
 - the WAL, and with a model key the real slow-path adjudicator
 
 **Simulated:** the agents. A session picks files from a distribution and intents from a
-fixed corpus. No model decides which file to edit — which is the central caveat of the
+fixed corpus. No model decides which file to edit, which is the central caveat of the
 whole document and is revisited in §6.
 
 **Not exercised:** git. No micro-commits, no branches, no task-boundary sync, no build
-gate. Sessions release scope with `hub_release_scope {taskDone: false}` — a real agent
+gate. Sessions release scope with `hub_release_scope {taskDone: false}`, a real agent
 call that frees a lease without a merge. This is deliberate: the question is what the
 lease registry costs, and dragging the sync engine in would measure something else.
 
 ### Modes
 
-The mode sets the edit distribution — how much the sessions' file sets overlap.
+The mode sets the edit distribution: how much the sessions' file sets overlap.
 
 | mode | tree | edits aimed at the shared set | what it represents |
 | --- | --- | --- | --- |
@@ -63,40 +62,39 @@ non-shared edits from that area alone.
 ### The agent behaviour model, stated because the numbers depend on it
 
 - A session works **batches**: draw a plan of 4 files, make up to 16 edits across them
-  (1–4 consecutive edits per file, as agents actually edit), then release the lease and
+  (1 to 4 consecutive edits per file, as agents actually edit), then release the lease and
   start a new batch with new words from its human. 200 ms mean think time between edits.
 - **On a denial it re-plans**, which is what the denial reason exists to enable: the
   refused path is deprioritised for 2 s, a replacement file from its own area joins the
   plan, and the session keeps working. It does not sit and hammer the lease.
-- Lease turnover therefore comes from **explicit releases**, never from TTL expiry — in
+- Lease turnover therefore comes from **explicit releases**, never from TTL expiry. In
   every run below, `leases expired by TTL: 0`. That matches cooperative agents; it does
   not model an abandoned session.
 
 ### Metric definitions
 
-- **Gated edit** — one `PreToolUse` POST for an edit tool with a repo-relative path, i.e.
+- **Gated edit**: one `PreToolUse` POST for an edit tool with a repo-relative path, i.e.
   one fast-path decision.
-- **Denial** — a Tier-1 refusal (`denial.record` in the WAL). **Defer** — a coupled-task
+- **Denial**: a Tier-1 refusal (`denial.record` in the WAL). **Defer**: a coupled-task
   collision queued behind the lease (`lease.defer`). Both ship to the platform as a
   `deny`; only the WAL separates them, and the lab cross-checks its client-side view
   against the WAL on every run (`Accounting: consistent` in all runs below).
-- **Blocking episode** — one uninterrupted stretch of denials for a (session, path) with
+- **Blocking episode**: one uninterrupted stretch of denials for a (session, path) with
   no successful edit in between. Reported alongside raw denials because a retry policy
   can inflate denial counts without any additional work having been refused.
-- **Time to reacquire** — from a denial to the same session's next *allowed* edit on the
+- **Time to reacquire**: from a denial to the same session's next *allowed* edit on the
   same path. Quantised by the 2 s backoff, so read it as "how long the path stayed
   unavailable, rounded up to the retry interval".
-- **False denial** — a denial the adjudicator judged `co_located`: two workstreams that
+- **False denial**: a denial the adjudicator judged `co_located`: two workstreams that
   merely shared a file. `co_located / adjudicated` is the estimated false-denial rate.
 
 ---
 
 ## 2. What was run
 
-Hub source pinned at commit `3d7950e` (the hub is byte-identical to `1f1e4b6`; that
-commit added only `docs/AUTH.md`), extracted to a scratch copy so that work in flight in
-`hub/src` could not move under the measurement. macOS, node v24.14.1, everything on
-localhost, hook round trip mean 1.2–1.5 ms.
+Hub source at commit `3d7950e`, copied to a scratch folder so that nothing could change during
+the measurement. macOS, node v24.14.1, everything on localhost, hook round trip mean 1.2 to
+1.5 ms.
 
 ```
 node scripts/contention-lab.mjs --mode <hot|mixed|wide> --sessions 6 --duration 120 --seed 1
@@ -106,8 +104,8 @@ node scripts/contention-lab.mjs --mode hot --sessions 6 --duration 60 --seed 1 \
      --model --intents duplicate            # the control, §5
 ```
 
-Each mode was run twice with the same seed — once with no model provider, once with
-Anthropic configured — so the denial rate is measured independently of the adjudicator
+Each mode was run twice with the same seed, once with no model provider and once with
+Anthropic configured, so the denial rate is measured independently of the adjudicator
 and the two can be compared.
 
 ---
@@ -125,7 +123,7 @@ and the two can be compared.
 | wide | no model | 3131 | 14 | **0.4%** | 20 | 0.6% | 13 |
 | wide | model | 3071 | 16 | **0.5%** | 27 | 0.9% | 16 |
 
-The two passes of each mode agree to within 0.2 percentage points on ~2,400–3,100
+The two passes of each mode agree to within 0.2 percentage points on about 2,400 to 3,100
 decisions. The denial rate is a property of the workload, not of what the slow path was
 doing behind it.
 
@@ -137,7 +135,7 @@ doing behind it.
 | mixed | 136 | 4.0 s | 8.4 s | 32.8 s | 45.5 s | 11 of 147 |
 | wide | 14 | 2.0 s | 2.4 s | 5.7 s | 5.7 s | 0 of 14 |
 
-(model-free passes). A denied agent is not stopped — it re-plans and comes back. What a
+(model-free passes). A denied agent is not stopped. It re-plans and comes back. What a
 denial costs is a re-plan plus this wait, not a session.
 
 ### Where the denials land
@@ -153,7 +151,7 @@ Contention is not spread across the tree. It is a handful of files.
 ### Defers reach only the contract graph
 
 Sequencing (defer-over-deny) fired for 23% of blocked edits in `hot`, 26% in `mixed` and
-59% in `wide` — but only for sessions whose *task* was coupled to the holder's task. In
+59% in `wide`, but only for sessions whose *task* was coupled to the holder's task. In
 every run, the infra session and the tests session received **zero** defers: their
 suggested paths sit on no derived contract (a `.yml` file is not parsed, and the test
 files import modules that export functions rather than types, which the parser does not
@@ -165,7 +163,7 @@ be sequenced.
 
 ### Cost of the machinery itself
 
-- Fast path: p50 0.29–0.50 ms, p95 1.1–1.6 ms, max 8.1 ms, at 20–26 decisions/second
+- Fast path: p50 0.29 to 0.50 ms, p95 1.1 to 1.6 ms, max 8.1 ms, at 20 to 26 decisions/second
   across 6 sessions. The spec's 50 ms budget is not close to being a constraint, and a
   richer decision would have room.
 - Leases: 156 / 235 / 310 created per run (hot / mixed / wide), all released, none
@@ -176,7 +174,7 @@ be sequenced.
 
 ---
 
-## 4. The adjudicated split — the false-denial rate
+## 4. The adjudicated split: the false-denial rate
 
 | mode | denials | adjudicated | coverage | `co_located` | `incompatible` | **false-denial rate** | independent judgments |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -195,7 +193,7 @@ Hot coverage is 88.5% rather than 100% because the slow-path queue was still dra
 65 records were never judged; nothing suggests they differ systematically from the 502
 that were, but they are unjudged, not assumed.
 
-`node scripts/denial-report.mjs <wal.jsonl>` reproduces these totals from the WAL offline;
+`node scripts/denial-report.mjs <data-dir>` reproduces these totals from the event log offline;
 on a verification run it returned identical counts and identical top paths to the lab's
 own reader.
 
@@ -223,20 +221,20 @@ same-work collisions from co-located ones. Note also that the denial *rate* bare
 of overlap.** Those are two different findings and they pull in opposite directions.
 
 1. **At file granularity, nearly every refusal in these runs was of work that would have
-   been safe** — 94–100% co-located. The premise of Part VIII open problem 3 is
-   confirmed rather than refuted.
+   been safe**: 94% to 100% co-located. The [spec](SPEC.md) raised this as an open problem (Part
+   VIII, number 3), and it is real.
 2. **But the absolute volume collapses with separation.** The `wide` run produced 16
    false denials in 3,071 edits across six agents in two minutes, each resolved in about
    two seconds. There is no engineering case for sub-file leases against that.
-   The `hot` run — 70% of all edits aimed at four files — produced 567.
+   The `hot` run, with 70% of all edits aimed at four files, produced 567.
 3. **So the question is not "is the rate high" (it is) but "does the workload put agents
    in the same file".** That is a property of the team's task decomposition, and
    Switchboard already has the lever: tasks with `suggestedPaths`, pre-leased at claim.
 
 **Cheaper interventions than sub-file leases, in the order the data supports:**
 
-- **Widen the defer path.** A defer is strictly better than a denial — ordered handoff
-  instead of a re-plan — and today it requires a dependency edge or a derived contract
+- **Widen the defer path.** A defer is strictly better than a denial, because it is an ordered
+  handoff instead of a re-plan. Today it requires a dependency edge or a derived contract
   link. Whole areas (infra, tests here) can never qualify. Converting more collisions
   into sequencing is a change to one predicate, not a new subsystem.
 - **Use the verdict that already exists.** The adjudicator answers `co_located` for the
@@ -271,7 +269,7 @@ p95. Whatever the next lease refinement is, its cost is not the constraint.
 - **The co-located finding is close to tautological for the distinct corpus**, where two
   sessions never work on the same change. The control (§5) shows the judge is not stuck
   on one answer, but a real team's mix of duplicate and co-located collisions is
-  unknown — and the false-denial rate *is* that mix. Treat 94–100% as the upper end of a
+  unknown, and the false-denial rate *is* that mix. Treat 94% to 100% as the upper end of a
   range whose lower end is 0%.
 - **The instrument and the proposed fix are the same model.** A measurement that asks a
   model to label the fast path's mistakes, and then proposes using that model to fix
@@ -283,95 +281,89 @@ p95. Whatever the next lease refinement is, its cost is not the constraint.
 
 ## 8. Reproducing
 
-```
+The lab now starts a hub in `advisory` mode, like any other. These numbers need `strict`:
+
+```bash
 cd hub
 node scripts/contention-lab.mjs --help
-node scripts/contention-lab.mjs --mode hot --sessions 6 --duration 120 --seed 1 --json /tmp/hot.json
+SWITCHBOARD_LEASES=strict node scripts/contention-lab.mjs --mode hot --sessions 6 --duration 120 --seed 1 --json /tmp/hot.json
 ```
 
-The scratch tree, hub data dir and WAL are removed at the end unless `--keep` is passed;
-`--keep` prints the paths, and `node scripts/denial-report.mjs <dir>/hub-data/wal.jsonl`
-reads the same run offline. With no model key the run reports everything except the
-adjudicated split and says so, rather than leaving a blank column to be misread as zero.
+The scratch folder is removed at the end unless you pass `--keep`, which prints its path. Then this
+reads the same run again:
 
-Since the escalation ladder landed, the hub the lab spawns defaults to advisory
-leases, under which pre-emptive denials do not occur; reproducing the strict-mode
-numbers above therefore needs the mode set explicitly. The lab does not forward a
-`--leases` flag, but the hub reads the environment (`config.ts`):
+```bash
+node scripts/denial-report.mjs <that-folder>/hub-data
+```
 
-```
-SWITCHBOARD_LEASES=strict node scripts/contention-lab.mjs --mode hot --sessions 6 --duration 120 --seed 1
-```
+With no model key, the run reports everything except the verdicts, and says so. Pass `--model` to
+use the key in `hub/.env`, or `--model --env-file <path>`.
+
+**Known gap.** Creating a task now needs a clone token, and the lab does not send one. Its tasks are
+refused, it lists that under "Errors", and no edit is ever held back for a dependency. The defer
+columns in section 3 will read zero until the lab is fixed. That is a good small contribution.
 
 ---
 
-## 9. Addendum: what this instrument means under the advisory ladder
+## 9. What this means under the `advisory` default
 
-Since commit `8163948` the hub defaults to `--leases advisory`. A cross-clone
-overlap on a held lease is **allowed**: it lands on the editor's own session
-branch, is recorded on the holder's lease (the overlaps ledger), and the pair is
-queued for the same adjudication a denial used to trigger. A deny needs recorded
-evidence — an `incompatible` verdict on that pair, or a real merge conflict on
-the path within the last 30 minutes — and cites it (`hub/src/fastpath.ts`).
-`--leases strict` preserves the behavior every number above measures.
+The default is now `--leases advisory`. An edit to a file someone else holds is **allowed**. It
+lands on the editor's own branch, the overlap is recorded, and the pair is judged in the background.
+An edit is refused only on evidence: an `incompatible` verdict on that pair, or a real merge conflict
+on the file in the last 30 minutes. The refusal says which (`hub/src/fastpath.ts`).
+`--leases strict` keeps the behaviour that sections 1 to 8 measure.
 
-### The motivation, from the live trials
+### Why the default changed
 
-The lab (§§1–8) established the rate in simulation. What converted the finding
-into the default was three live trials with real Claude Code agents:
+The simulation gave the rate. Three trials with real Claude Code agents decided it:
 
-- **Every pre-emptively denied edit in the trials merged cleanly under git.**
-  The denials refused only work that would have integrated — the lab's 94–100%
-  co-located finding, observed live rather than simulated.
-- **Strict-style blocking measured ~4x in wall-clock and dollars** at the
-  trials' small (three-agent) scale. The cost was not the refusal itself but
-  what followed it: re-planning around the refused path and waiting out the
-  holder's lease.
-- **Trial 2's audit also found the adjudicator had silently run on its
-  deterministic fallback the whole run** — a dead key behind a confident banner
-  (the reason `/healthz` now carries `model.keyOk`) — so no live verdict data
-  existed until it was fixed. The one live adjudication run after that fix
-  discriminated a docs collision (`co_located`) from contradictory rewrites
-  (`incompatible`) correctly on its first outing.
+- **Every refused edit merged cleanly under git.** The refusals stopped only safe work.
+- **Refusing cost about four times the time and money**, with three agents. The refusal itself is
+  cheap. The cost is what comes after: planning around the file, and waiting for it.
 
-Three trials at three-agent scale are cited as what they are: enough to show the
-strict posture refusing only safe work at real cost, not a measurement of the
-advisory posture's own failure modes.
+That is three trials with three agents each. It is enough to show `strict` refusing safe work at a
+real cost. It is not a measurement of how `advisory` can go wrong.
 
-### What the interesting rates become
+### What to measure now
 
-Under advisory, the false-denial rate stops being the headline number — a denial
-now carries its evidence by construction, so the rate this document measures
-applies to strict-mode hubs. The quantities worth watching instead, all derivable
-from state the hub already records:
+Under `advisory` a refusal already rests on evidence, so the false-denial rate matters less. These
+matter more, and the hub records all of them:
 
-- **Overlap volume** — entries on the leases' overlaps ledger: how often
-  cross-clone pairs actually meet in a file at all. This is the denominator the
-  denial rate used to hide.
-- **The verdict split over adjudicated overlap pairs** — `co_located` vs
-  `incompatible` on pairs that were *allowed* to proceed: how often an allowed
-  overlap was genuinely contradictory work. The lab's control (§5) shows the
-  judge can produce both answers.
-- **Wasted-edit cost on incompatible pairs** — edits a session landed on its own
-  branch between its first recorded overlap and the `incompatible` verdict that
-  escalated it: the work advisory mode pays for and strict mode would have
-  refused up front. This is the honest price of the ladder. Measured 2026-08-02
-  (scratchpad `wasted-edit.mjs`: real hub, enrolled clones, live Anthropic
-  adjudication, five engineered incompatible pairs with distinct wordings so the
-  intent-pair cache could not collapse them):
+- **How often two clones meet in one file at all.**
+- **The verdicts on edits that were allowed.** How often was an allowed overlap a real
+  contradiction? The control in section 5 shows the judge can give both answers.
+- **Edits wasted before a contradiction is caught.** This is the price of `advisory`: work that
+  `strict` would have refused at once.
 
-  | | |
-  | --- | --- |
-  | pairs escalated | **5 of 5** |
-  | window (first overlapping edit → evidence-backed deny) | **median 8.0s**, min 8.0s, max 10.0s |
-  | edits riding the window at one edit / 2s | **median 4** |
-  | denies citing their verdict | 5 of 5 |
+The last one was measured on 2026-08-02 with a real hub, enrolled clones, live verdicts from
+Anthropic, and five pairs of prompts written to contradict each other. The script was not kept.
 
-  Reading: on a genuinely incompatible pair the ladder's exposure is ~8–10
-  seconds — a handful of edits, landed on the editor's own branch, surfacing (if
-  the pair really conflicts textually) as a factual `conflict` result at release.
-  Strict mode's price for closing that window was a deny-wait cycle on *every*
-  overlap, 100% of which merged cleanly in the trials this document records.
-  Empirically, no incompatible pair has yet occurred in unscripted runs: trial 4
-  and the six-agent dogfood produced five overlaps, all adjudicated
-  `co_located`, zero escalations.
+| | |
+| --- | --- |
+| Pairs caught | **5 of 5** |
+| From the first shared edit to the refusal | **median 8.0 s**, min 8.0 s, max 10.0 s |
+| Edits made in that time, at one every 2 s | **median 4** |
+| Refusals that named their verdict | 5 of 5 |
+
+So a real contradiction costs about 8 to 10 seconds, a handful of edits on the editor's own branch.
+Closing that gap with `strict` costs a wait on every overlap, and in the trials all of those merged
+cleanly.
+
+---
+
+## Trials
+
+Code comments mention "the trial", "trial 4" and "the dogfood run". They are runs with real Claude
+Code agents, described in commits from 1 and 2 August 2026. The recordings are not in this repo. This is what the repo
+says about them.
+
+| Name in comments | What it was | What it changed |
+| --- | --- | --- |
+| Trial 1, often just "the trial" | Three agents at once on a real codebase, and a control without Switchboard. The two sides had different tasks, so it does not show whether coordination is faster | One agent ran out of turns and its nine commits never landed, while the control lost nothing. The hub now merges the work of sessions that leave (`hub/src/sync/reap.ts`). One small edit to a type caused 309 of the run's 327 notices, so a contract change is now announced once. An agent set a timer for a lease's end time, so refusals no longer present it as an estimate |
+| Trial 2 | The same test after those fixes | A file left by the gate blocked a merge, so the hub now cleans its clone first. A merge conflict looked like a hub failure and cost an agent its run, so a conflict is now its own result. The model key was dead and nobody noticed, so `/healthz` now reports `model.keyOk`. In one later run with a working key, the verdicts told a shared docs file (`co_located`) from contradictory rewrites (`incompatible`) |
+| "Three controlled trials" | Trials 1 and 2 and one more. The repo has no separate notes on trial 3 | `advisory` became the default |
+| Trial 4 | Three agents, in `advisory` mode | 8 of its 26 notices were about work that had gone stale, mostly for contracts that had not changed. They are now one notice per merge, and only for what changed. Each notice delivered in the middle of a task cost about 3 seconds of thinking, so minor ones now wait for the end of the turn |
+| The dogfood run | Six agents | 26 notices about stale work, six of them from one merge to one session. It led to the same fix as trial 4 |
+
+Trial 4 and the dogfood run had five overlaps between them. All five were judged `co_located`, and
+nothing was refused. No run without a script has produced an `incompatible` pair yet.

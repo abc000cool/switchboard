@@ -144,7 +144,10 @@ function grantTrust(dirs, backupPath) {
   for (const dir of dirs) {
     const real = fs.realpathSync(dir)
     if (!real.startsWith(tmpRoot + path.sep)) {
-      return { ok: false, reason: `${real} is not under ${tmpRoot}; this script only ever grants trust to its own temp clones` }
+      return {
+        ok: false,
+        reason: `${real} is not under ${tmpRoot}; this script only ever grants trust to its own temp clones`,
+      }
     }
     targets.push(real)
   }
@@ -233,12 +236,16 @@ function runClaude({ cwd, prompt, label, maxTurns }) {
     const child = spawn(
       'claude',
       [
-        '-p', prompt,
-        '--output-format', 'stream-json',
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
         '--verbose',
         '--include-hook-events',
-        '--permission-mode', 'acceptEdits',
-        '--max-turns', String(maxTurns),
+        '--permission-mode',
+        'acceptEdits',
+        '--max-turns',
+        String(maxTurns),
       ],
       { cwd, env: agentEnv(), stdio: ['ignore', 'pipe', 'pipe'] },
     )
@@ -335,7 +342,10 @@ async function boardFrame(hubUrl, boardKey) {
     const at = buffer.indexOf('\n\n')
     if (at !== -1) {
       reader.cancel().catch(() => {})
-      const dataLine = buffer.slice(0, at).split('\n').find((l) => l.startsWith('data: '))
+      const dataLine = buffer
+        .slice(0, at)
+        .split('\n')
+        .find((l) => l.startsWith('data: '))
       return dataLine ? JSON.parse(dataLine.slice(6)) : null
     }
   }
@@ -381,7 +391,9 @@ async function main() {
     return 0
   }
   if (!fs.existsSync(CLI_BUNDLE)) {
-    console.log(`SKIPPED: ${CLI_BUNDLE} is missing — build it first: cd ${path.join(REPO_DIR, 'cli')} && node scripts/build.mjs`)
+    console.log(
+      `SKIPPED: ${CLI_BUNDLE} is missing — build it first: cd ${path.join(REPO_DIR, 'cli')} && node scripts/build.mjs`,
+    )
     return 0
   }
 
@@ -407,7 +419,8 @@ async function main() {
   // type: module — the gate runs `node --test` over ESM fixture files in the hub clone.
   fs.writeFileSync(
     path.join(seed, 'package.json'),
-    JSON.stringify({ name: 'switchboard-e2e-fixture', version: '1.0.0', private: true, type: 'module' }, null, 2) + '\n',
+    JSON.stringify({ name: 'switchboard-e2e-fixture', version: '1.0.0', private: true, type: 'module' }, null, 2) +
+      '\n',
   )
   fs.writeFileSync(path.join(seed, 'src', 'util.js'), 'export function id(x) {\n  return x\n}\n')
   fs.writeFileSync(path.join(seed, 'src', 'other.js'), 'export const other = true\n')
@@ -425,8 +438,8 @@ async function main() {
   const committed = git(seed, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')
   ok(
     '`switchboard init` committed the whole join path',
-    ['.mcp.json', '.claude/settings.json', '.switchboard/config.json', '.switchboard/hook.mjs', 'CLAUDE.md'].every((f) =>
-      committed.includes(f),
+    ['.mcp.json', '.claude/settings.json', '.switchboard/config.json', '.switchboard/hook.mjs', 'CLAUDE.md'].every(
+      (f) => committed.includes(f),
     ),
     committed.filter((f) => f.startsWith('.')).join(' '),
     'cli/src/init.ts — one of the files `switchboard init` is supposed to commit is missing from the seed commit',
@@ -457,22 +470,30 @@ async function main() {
   hubProc = spawn(
     path.join(HUB_DIR, 'node_modules', '.bin', 'tsx'),
     [
-      path.join(HUB_DIR, 'src', 'index.ts'), 'start',
-      '--repo', bare,
-      '--port', String(port),
-      '--data-dir', path.join(workspace, 'hub-data'),
-      '--build', '',
-      '--test', TEST_CMD,
+      path.join(HUB_DIR, 'src', 'index.ts'),
+      'start',
+      '--repo',
+      bare,
+      '--port',
+      String(port),
+      '--data-dir',
+      path.join(workspace, 'hub-data'),
+      '--build',
+      '',
+      '--test',
+      TEST_CMD,
       // Strict on purpose: proof point 4 and the L1 assertions below are the pre-emptive
       // deny, i.e. the ladder's strict rung, proven live; the advisory rung (allow,
       // record on the holder's lease, escalate on evidence) is proven offline by
       // full-loop scenario 2 (test/integration/full-loop.test.ts).
-      '--leases', 'strict',
+      '--leases',
+      'strict',
       // SessionEnd landing off: this script's release phase asserts the EXPLICIT taskDone
       // path (agent releases, task flips done). With the default on, session A's clean end
       // reaps the branch first and the later release is a truthful noop — a different rung,
       // covered by sync.test.ts. One rung per harness.
-      '--land-on-session-end', 'off',
+      '--land-on-session-end',
+      'off',
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   )
@@ -495,8 +516,12 @@ async function main() {
   const joinKey = (() => {
     try {
       const out = sh(REPO_DIR, path.join(HUB_DIR, 'node_modules', '.bin', 'tsx'), [
-        path.join(HUB_DIR, 'src', 'index.ts'), 'join-key',
-        '--repo', bare, '--data-dir', path.join(workspace, 'hub-data'),
+        path.join(HUB_DIR, 'src', 'index.ts'),
+        'join-key',
+        '--repo',
+        bare,
+        '--data-dir',
+        path.join(workspace, 'hub-data'),
       ])
       return /join key:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
     } catch {
@@ -520,7 +545,9 @@ async function main() {
     'both clones enrolled and hold their own clone token',
     clones.every((d) => {
       try {
-        return typeof JSON.parse(fs.readFileSync(path.join(d, '.switchboard', 'local.json'), 'utf8')).cloneToken === 'string'
+        return (
+          typeof JSON.parse(fs.readFileSync(path.join(d, '.switchboard', 'local.json'), 'utf8')).cloneToken === 'string'
+        )
       } catch {
         return false
       }
@@ -528,7 +555,12 @@ async function main() {
     clones.map((d) => path.basename(d)).join(' '),
     'cli/src/enroll.ts — without a clone token every hook is refused and the hub sees nothing',
   )
-  ok('the hub is up with a board key', !!boardKey, boardKey ? `${boardKey.slice(0, 6)}…` : '', 'hub/src/index.ts startup output')
+  ok(
+    'the hub is up with a board key',
+    !!boardKey,
+    boardKey ? `${boardKey.slice(0, 6)}…` : '',
+    'hub/src/index.ts startup output',
+  )
 
   // No suggestedPaths on the task A works: claiming then pre-leases nothing
   // (hub/src/tasks.ts claimTask), so the lease A ends up holding can only have come
@@ -549,7 +581,9 @@ async function main() {
       headers: { 'content-type': 'application/json', authorization: `Bearer ${cloneAToken}` },
       body: JSON.stringify(body),
     })
-  const taskRes = await (await postTask({ title: 'Extend util with double()', area: 'backend', suggestedPaths: [] })).json()
+  const taskRes = await (
+    await postTask({ title: 'Extend util with double()', area: 'backend', suggestedPaths: [] })
+  ).json()
   const taskId = taskRes.taskId
   ok('a task is on the board', taskRes.ok === true, taskId, 'POST /v1/tasks in hub/src/http/hooks.ts')
   // A second task nobody claims, so B's refusal has open work to point at (§3 Tier 1).
@@ -559,7 +593,9 @@ async function main() {
   phase('workspace trust for the scratch clones')
   trust = grantTrust([cloneA, cloneB], path.join(workspace, 'claude.json.backup'))
   if (trust.ok) {
-    note(`hasTrustDialogAccepted set for ${trust.undo.length} temp clone(s); the original is backed up at ${trust.backupPath}`)
+    note(
+      `hasTrustDialogAccepted set for ${trust.undo.length} temp clone(s); the original is backed up at ${trust.backupPath}`,
+    )
   } else {
     console.log(`⊘ trust could NOT be granted: ${trust.reason}`)
     console.log('   Claude Code drops the committed permissions.allow entry in an untrusted workspace, so hub_* calls')
@@ -592,7 +628,9 @@ async function main() {
       'the FIRST session in a fresh clone successfully CALLED a hub_* tool',
       goodHubCalls.length > 0,
       goodHubCalls.map((c) => c.name.replace('mcp__switchboard__', '')).join(', ') ||
-        calledHubTool(runA).map((c) => `${c.name.replace('mcp__switchboard__', '')}:error`).join(', ') ||
+        calledHubTool(runA)
+          .map((c) => `${c.name.replace('mcp__switchboard__', '')}:error`)
+          .join(', ') ||
         'no hub_* call attempted',
       `hub/src/mcp.ts identity (token → clone, else the sessionId argument). Tool results are in ${runA.jsonlPath}`,
     )
@@ -632,14 +670,20 @@ async function main() {
       'hub/src/tasks.ts claimTask via hub_claim_task',
     )
   } else {
-    skipped('A claimed the task over MCP from its first session', 'no workspace trust — the harness claims it below over MCP instead')
+    skipped(
+      'A claimed the task over MCP from its first session',
+      'no workspace trust — the harness claims it below over MCP instead',
+    )
   }
 
   const remoteHeads = git(workspace, 'ls-remote', '--heads', bare, 'refs/heads/switchboard/*')
   ok(
     "A's micro-commits reached origin on a switchboard/* branch",
     /switchboard\//.test(remoteHeads),
-    remoteHeads.split('\n').map((l) => l.split('\t')[1]).join(' '),
+    remoteHeads
+      .split('\n')
+      .map((l) => l.split('\t')[1])
+      .join(' '),
     'cli/src/hookmain.ts modePostToolUse micro-commit + bg-sync push',
   )
 
@@ -655,13 +699,21 @@ async function main() {
   const sessionB = runB.sessionId
 
   const utilB = fs.readFileSync(path.join(cloneB, 'src', 'util.js'), 'utf8')
-  ok('B could not change the leased file', !/t_id|t_double/.test(utilB), `exit ${runB.code}`, `${runB.jsonlPath} — look for the Edit tool_result`)
+  ok(
+    'B could not change the leased file',
+    !/t_id|t_double/.test(utilB),
+    `exit ${runB.code}`,
+    `${runB.jsonlPath} — look for the Edit tool_result`,
+  )
 
   // The two tiers are distinguishable by their own wording: the hub knows the holder's
   // machine and intent, the local snapshot says so in as many words. The pattern tracks
   // messages.ts denialReason, whose clock line reads "lapses at HH:MM if no further edit
   // refreshes it" — the a8479a7 rewording — rather than the old "until HH:MM".
-  const hubDenial = firstMatch(runB.raw, /src\/util\.js is leased by [^"\\\n]*'s session on [^"\\\n]+\. Recorded intent for that lease:/)
+  const hubDenial = firstMatch(
+    runB.raw,
+    /src\/util\.js is leased by [^"\\\n]*'s session on [^"\\\n]+\. Recorded intent for that lease:/,
+  )
   ok(
     'the hub fast path (L0) refused B with the §16 facts',
     hubDenial.length > 0,
@@ -773,7 +825,9 @@ async function main() {
       releaseDriver = `session ${String(runA2.sessionId).slice(0, 8)} in clone A, over MCP`
       note(`hub_release_scope answered: ${released.text.replace(/\s+/g, ' ').slice(0, 180)}`)
     } else {
-      note(`the agent did not complete hub_release_scope (${runA2.jsonlPath}); the harness drives it below so the sync path is still exercised`)
+      note(
+        `the agent did not complete hub_release_scope (${runA2.jsonlPath}); the harness drives it below so the sync path is still exercised`,
+      )
     }
   }
 
@@ -893,7 +947,13 @@ async function report(hubUrl, boardKey) {
   for (const failure of failed) console.log(`  ✗ ${failure.name}\n      look at: ${failure.hint}`)
   if (failed.length > 0) {
     console.log('\nhub log (tail):')
-    console.log(hubLog.split('\n').slice(-25).map((l) => `  ${l}`).join('\n'))
+    console.log(
+      hubLog
+        .split('\n')
+        .slice(-25)
+        .map((l) => `  ${l}`)
+        .join('\n'),
+    )
   }
   console.log(`\nagent transcripts: ${path.join(workspace, 'logs')}`)
   console.log(`board:             ${hubUrl}/board#k=${boardKey}`)
@@ -921,7 +981,13 @@ main()
     console.error('\nE2E CRASHED:', err?.stack ?? err)
     if (hubLog) {
       console.error('hub log (tail):')
-      console.error(hubLog.split('\n').slice(-25).map((l) => `  ${l}`).join('\n'))
+      console.error(
+        hubLog
+          .split('\n')
+          .slice(-25)
+          .map((l) => `  ${l}`)
+          .join('\n'),
+      )
     }
     if (workspace) console.error(`workspace kept at ${workspace}`)
     cleanup()

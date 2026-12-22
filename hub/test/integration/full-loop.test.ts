@@ -38,9 +38,7 @@ async function mcpFor(agent: H.AgentSim): Promise<Client> {
 }
 
 function heldLease(agent: H.AgentSim): ScopeLease | undefined {
-  return Object.values(hub.store.state.leases).find(
-    (l) => l.sessionId === agent.sessionId && l.status === 'held',
-  )
+  return Object.values(hub.store.state.leases).find((l) => l.sessionId === agent.sessionId && l.status === 'held')
 }
 
 function pendingOf(agent: H.AgentSim, kind?: Notice['kind']): Notice[] {
@@ -96,9 +94,14 @@ after(async () => {
 // ---- 1. Session lifecycle ----
 
 test('1. session-start registers A and B; the seed context carries board state; /healthz answers', async () => {
-  const resA = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentA, fx.mainSha), agentA.token)
+  const resA = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/session-start',
+    H.wireSessionStart(agentA, fx.mainSha),
+    agentA.token,
+  )
   assert.equal(resA.status, 200)
-  assert.match(String(resA.json.context), /Switchboard board state at session start:/)
+  assert.match(String(resA.json.context), /^Switchboard: Board state at session start:/)
   // The boot-time contract parse is already in the seed (settled contracts line).
   assert.match(String(resA.json.context), /GET \/api\/cart/)
   assert.match(String(resA.json.context), /CartItem/)
@@ -112,7 +115,12 @@ test('1. session-start registers A and B; the seed context carries board state; 
   )
   assert.equal(prompt.status, 200)
 
-  const resB = await H.post(hub.baseUrl, '/v1/hooks/session-start', H.wireSessionStart(agentB, fx.mainSha), agentB.token)
+  const resB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/session-start',
+    H.wireSessionStart(agentB, fx.mainSha),
+    agentB.token,
+  )
   assert.equal(resB.status, 200)
   assert.match(String(resB.json.context), /Ansh's session on ansh-mbp is active/)
   assert.match(String(resB.json.context), /Building the cart API GET route/)
@@ -153,12 +161,22 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   // An open unassigned task exists so the strict denial can offer it (§3 Tier 1 facts).
   // The clone token: /v1/tasks is a HubState writer and now takes the same credential
   // every other thing a checkout does takes (docs/AUTH.md).
-  const created = await H.post(hub.baseUrl, '/v1/tasks', { title: 'Checkout flow polish', area: 'frontend' }, agentA.token)
+  const created = await H.post(
+    hub.baseUrl,
+    '/v1/tasks',
+    { title: 'Checkout flow polish', area: 'frontend' },
+    agentA.token,
+  )
   assert.equal(created.status, 200)
   assert.equal(created.json.taskId, 'T-01')
 
   // A edits api/routes.ts: 200 with NO permissionDecision — the silent grant.
-  const grantA = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'), agentA.token)
+  const grantA = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentA, 'api/routes.ts'),
+    agentA.token,
+  )
   assert.equal(grantA.status, 200)
   assert.equal(grantA.json.hookSpecificOutput?.permissionDecision, undefined)
   const leaseA = heldLease(agentA)
@@ -168,12 +186,17 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   // THE STRICT RUNG, on the same booted hub: the pre-ladder deny, carrying holder
   // name, machine, the lease clock, intent, free siblings, and the open-task facts.
   hub.leaseMode.value = 'strict'
-  const denyB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const denyB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'api/routes.ts'),
+    agentB.token,
+  )
   assert.equal(denyB.status, 200)
   const out = denyB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny')
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
+  assert.match(reason, /^Switchboard: api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /Recorded intent for that lease: Building the cart API GET route/)
   assert.match(reason, /api\/types\.ts/) // unleased sibling in the same directory
   assert.match(reason, /T-01 \(Checkout flow polish\)/) // open and unassigned
@@ -193,7 +216,12 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   // THE ADVISORY RUNG — the mode this hub booted with: the same edit proceeds, and the
   // overlap is recorded on the holder's lease instead of refused.
   hub.leaseMode.value = 'advisory'
-  const allowB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const allowB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'api/routes.ts'),
+    agentB.token,
+  )
   assert.equal(allowB.status, 200)
   assert.equal(allowB.json.hookSpecificOutput?.permissionDecision, undefined, 'no evidence, no deny')
   const overlap = heldLease(agentA)?.overlaps?.find((o) => o.sessionId === SESSION_B)
@@ -201,11 +229,19 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   assert.equal(overlap.editCount, 1)
   assert.equal(hub.store.state.denials.length, strictDenials, 'an allowed overlap writes no denial record')
   // Both parties hear the facts once: B's copy rides this very response, A's queues.
-  assert.match(String(allowB.json.hookSpecificOutput?.additionalContext), /Maya's and Ansh's sessions are both editing api\/routes\.ts/)
+  assert.match(
+    String(allowB.json.hookSpecificOutput?.additionalContext),
+    /Maya's and Ansh's sessions are both editing api\/routes\.ts/,
+  )
   assert.equal(pendingOf(agentA).filter((n) => /both editing/.test(n.message)).length, 1)
 
   // A repeat edit refreshes the entry without re-notifying either side.
-  const repeatB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const repeatB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'api/routes.ts'),
+    agentB.token,
+  )
   assert.equal(repeatB.json.hookSpecificOutput?.permissionDecision, undefined)
   assert.doesNotMatch(String(repeatB.json.hookSpecificOutput?.additionalContext ?? ''), /both editing/)
   assert.equal(heldLease(agentA)?.overlaps?.find((o) => o.sessionId === SESSION_B)?.editCount, 2)
@@ -228,11 +264,16 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
 
   // The same edit now denies, citing its evidence, and the real denial bookkeeping
   // fires: a record for the measurement and the §24 flash for the board.
-  const escalated = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const escalated = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'api/routes.ts'),
+    agentB.token,
+  )
   const escalatedOut = escalated.json.hookSpecificOutput
   assert.equal(escalatedOut.permissionDecision, 'deny')
   const escalatedReason = String(escalatedOut.permissionDecisionReason)
-  assert.match(escalatedReason, /^api\/routes\.ts is held by Ansh's session on ansh-mbp\./)
+  assert.match(escalatedReason, /^Switchboard: api\/routes\.ts is held by Ansh's session on ansh-mbp\./)
   assert.match(escalatedReason, /adjudicated incompatible/)
   assert.match(escalatedReason, /stays with the holder's session until that lease releases/)
   assert.equal(hub.store.state.denials.length, strictDenials + 1)
@@ -244,7 +285,12 @@ test('2. first edit silently grants a lease; an overlap denies under strict, and
   assert.ok(flash.some((n) => /adjudicated incompatible/.test(n.message)))
 
   // B on a different file: silent grant.
-  const grantB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'ui/consumer.ts'), agentB.token)
+  const grantB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'ui/consumer.ts'),
+    agentB.token,
+  )
   assert.equal(grantB.status, 200)
   assert.equal(grantB.json.hookSpecificOutput?.permissionDecision, undefined)
   assert.deepEqual(heldLease(agentB)?.paths, ['ui/consumer.ts'])
@@ -291,12 +337,17 @@ test('3. coupled tasks turn the deny into a defer: queued-behind facts plus a re
   // by the suite brief — the coupling input is session.currentTaskId).
   hub.store.mutate('session.task', { sessionId: agentB.sessionId, taskId: 'T-03' }, Date.now())
 
-  const deferB = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentB, 'api/routes.ts'), agentB.token)
+  const deferB = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentB, 'api/routes.ts'),
+    agentB.token,
+  )
   assert.equal(deferB.status, 200)
   const out = deferB.json.hookSpecificOutput
   assert.equal(out.permissionDecision, 'deny') // spec-defer ships as deny (ARCHITECTURE §3b)
   const reason = String(out.permissionDecisionReason)
-  assert.match(reason, /^api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
+  assert.match(reason, /^Switchboard: api\/routes\.ts is leased by Ansh's session on ansh-mbp\./)
   assert.match(reason, /T-03 depends on T-02, which is in progress\./)
   assert.match(reason, /queued behind that lease; a sequencing notice reports when the paths free/)
   assert.doesNotMatch(reason, /until \d{2}:\d{2}/)
@@ -328,12 +379,17 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
     '\n// cart totals stay server-side (T-02)\n',
     `[switchboard] session=${SESSION_A} task=T-02 extend cart route`,
   )
-  const postA = await H.post(hub.baseUrl, '/v1/hooks/post-tool-use', {
-    ...H.wireCommon(agentA),
-    toolName: 'Edit',
-    paths: ['api/routes.ts'],
-    commit: { sha, files: ['api/routes.ts'], branch: agentA.branch },
-  }, agentA.token)
+  const postA = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/post-tool-use',
+    {
+      ...H.wireCommon(agentA),
+      toolName: 'Edit',
+      paths: ['api/routes.ts'],
+      commit: { sha, files: ['api/routes.ts'], branch: agentA.branch },
+    },
+    agentA.token,
+  )
   assert.equal(postA.status, 200)
   assert.deepEqual(heldLease(agentA)?.commitRange, { from: sha, to: sha })
   // Advisory mode: the snapshot the offline L1/L2 tiers deny from ships only
@@ -409,10 +465,11 @@ test('4. green sync: live advances on origin, task done, sequencing + sync_event
   // every agent's context, so a credential there is a credential in a transcript.
   const agentBoard = await H.callTool(await mcpFor(agentA), 'hub_get_board')
   assert.ok(!agentBoard.text.includes(fx.origin), 'the git remote reached an agent context')
-  assert.deepEqual(
-    Object.keys((agentBoard.structured as { repo: Record<string, unknown> }).repo).sort(),
-    ['baseBranch', 'liveBranch', 'name'],
-  )
+  assert.deepEqual(Object.keys((agentBoard.structured as { repo: Record<string, unknown> }).repo).sort(), [
+    'baseBranch',
+    'liveBranch',
+    'name',
+  ])
 
   const badKey = await H.readFirstSseFrame(`${hub.baseUrl}/v1/board/stream?k=wrong-key`)
   assert.equal(badKey.status, 401)
@@ -435,12 +492,17 @@ test('5. red build gate: merge held, origin live unchanged, task in progress, ve
     '\n// render the cart count (T-03)\n',
     `[switchboard] session=${SESSION_B} task=T-03 wire cart ui`,
   )
-  await H.post(hub.baseUrl, '/v1/hooks/post-tool-use', {
-    ...H.wireCommon(agentB),
-    toolName: 'Edit',
-    paths: ['ui/consumer.ts'],
-    commit: { sha, files: ['ui/consumer.ts'], branch: agentB.branch },
-  }, agentB.token)
+  await H.post(
+    hub.baseUrl,
+    '/v1/hooks/post-tool-use',
+    {
+      ...H.wireCommon(agentB),
+      toolName: 'Edit',
+      paths: ['ui/consumer.ts'],
+      commit: { sha, files: ['ui/consumer.ts'], branch: agentB.branch },
+    },
+    agentB.token,
+  )
 
   const liveBefore = lsRemoteLive()
   const release = await H.callTool(await mcpFor(agentB), 'hub_release_scope', { taskDone: true, summary: 'ui wired' })
@@ -536,7 +598,12 @@ test('7. definer lease under a consuming task: drift notice for B and an implici
   // B's claimed task T-03 consumes ui/consumer.ts; A takes a fresh lease on the
   // route-defining file → drift fires before any breaking edit lands (§12).
   assert.equal(hub.store.state.sessions[SESSION_B]?.currentTaskId, 'T-03')
-  const grant = await H.post(hub.baseUrl, '/v1/hooks/pre-tool-use', H.platformPreToolUse(agentA, 'api/routes.ts'), agentA.token)
+  const grant = await H.post(
+    hub.baseUrl,
+    '/v1/hooks/pre-tool-use',
+    H.platformPreToolUse(agentA, 'api/routes.ts'),
+    agentA.token,
+  )
   assert.equal(grant.status, 200)
   assert.equal(grant.json.hookSpecificOutput?.permissionDecision, undefined)
 

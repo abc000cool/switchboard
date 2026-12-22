@@ -26,11 +26,7 @@ export function FlashZone({ notice, alsoWaiting = 0 }: { notice: Notice | null; 
         {/* A burst larger than the queue is stated, not swallowed. Showing each one in turn
             would hold the scrim over the map for as long as the burst lasted, which is the
             moment the room most needs to see it; the notices panel still lists them all. */}
-        {alsoWaiting > 0 && (
-          <div className="flash-more">
-            {alsoWaiting} more in this burst, in the notices panel
-          </div>
-        )}
+        {alsoWaiting > 0 && <div className="flash-more">{alsoWaiting} more in this burst, in the notices panel</div>}
       </div>
     </div>
   )

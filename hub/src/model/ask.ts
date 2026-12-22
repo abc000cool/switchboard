@@ -1,10 +1,9 @@
-// Never-throw model access (v1 idiom, from the retired web/lib/hq/model.ts — git history
-// only): every failure — missing key,
-// timeout, transport error, empty or malformed response — returns null and records why in
-// `lastFailure`, so callers can skip pointless retries and fall back deterministically.
+// Never-throw model access: every failure (missing key, timeout, transport error, empty or
+// malformed response) returns null and records why in `lastFailure`, so callers can skip
+// pointless retries and fall back deterministically.
 // Degradation is the design: the hub must run correctly with no API key at all.
 
-import { resolveProvider, type Provider } from './provider.ts'
+import { OPENAI_BASE_URL, resolveProvider, type Provider } from './provider.ts'
 
 export type AskFailure = 'no_model' | 'timeout' | 'transport' | 'empty'
 
@@ -58,10 +57,7 @@ export const ask: AskFn = async (args) => {
   }
 }
 
-async function askAnthropic(
-  p: Extract<Provider, { kind: 'anthropic' }>,
-  args: AskArgs,
-): Promise<string | undefined> {
+async function askAnthropic(p: Extract<Provider, { kind: 'anthropic' }>, args: AskArgs): Promise<string | undefined> {
   const res = await p.client.messages.create(
     {
       model: args.small ? p.smallModel : p.model,
@@ -78,6 +74,17 @@ async function askAnthropic(
   return parts.join('\n').trim()
 }
 
+/**
+ * Low temperature: slow-path output lands in agent context and must not wander. OpenAI's
+ * own current models refuse a temperature and `max_tokens`, and compatible servers may
+ * not know the name that replaced it, so the endpoint decides which form is sent.
+ */
+export function samplingFor(baseURL: string, maxTokens: number): Record<string, number> {
+  return baseURL.replace(/\/+$/, '') === OPENAI_BASE_URL
+    ? { max_completion_tokens: maxTokens }
+    : { temperature: 0.2, top_p: 0.7, max_tokens: maxTokens }
+}
+
 async function askOpenAiCompat(
   p: Extract<Provider, { kind: 'openai_compat' }>,
   args: AskArgs,
@@ -89,10 +96,7 @@ async function askOpenAiCompat(
         ...(args.system ? [{ role: 'system' as const, content: args.system }] : []),
         { role: 'user' as const, content: args.prompt },
       ],
-      // Low temperature: slow-path output lands in agent context and must not wander.
-      temperature: 0.2,
-      top_p: 0.7,
-      max_tokens: args.maxTokens ?? 700,
+      ...samplingFor(p.client.baseURL, args.maxTokens ?? 700),
       stream: false,
     },
     { timeout: p.timeoutMs },

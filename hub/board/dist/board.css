@@ -2347,6 +2347,19 @@ input[type='text']:focus {
   margin-bottom: 8px;
 }
 
+/* A view link's list of this session's board prompts: who and when, never what. */
+.drawer-prompts {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.turn-text.withheld {
+  color: var(--ink-3);
+  font-style: italic;
+}
+
 /* a resume in flight, and the control that stops it (MULTIPLAYER §8) */
 
 /* Warm, not alarm: a running resume is work happening, not a fault. The alarm colour is

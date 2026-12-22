@@ -1,7 +1,7 @@
 {
   "name": "switchboard-agent",
-  "version": "2.2.0",
-  "description": "Switchboard agent-side CLI \u2014 installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
+  "version": "2.2.1",
+  "description": "Switchboard agent-side CLI — installs and runs the hooks that gate every agent edit through a Switchboard hub, plus the local fallback tiers",
   "license": "MIT",
   "author": "Ansh Pathak (https://www.anshpathak.us)",
   "keywords": [
@@ -13,8 +13,13 @@
     "coordination"
   ],
   "homepage": "https://www.switchboardhq.us",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abc000cool/switchboard.git",
+    "directory": "cli"
+  },
   "bugs": {
-    "url": "https://github.com/abc000cool/switchboard-feedback/issues"
+    "url": "https://github.com/abc000cool/switchboard/issues"
   },
   "type": "module",
   "bin": {

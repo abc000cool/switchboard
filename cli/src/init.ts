@@ -94,7 +94,9 @@ export function runInit(args: {
   }
   const hookBundle = findBundledHook()
   if (hookBundle === null) {
-    console.error('The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it.')
+    console.error(
+      'The hook bundle (hook.mjs) is missing from this switchboard installation. `npm run build` produces it.',
+    )
     return 1
   }
 
@@ -119,7 +121,9 @@ export function runInit(args: {
     // next to it before proceeding — user config is never silently discarded.
     const backupFile = `${settingsFile}.switchboard-backup`
     copyFileSync(settingsFile, backupFile)
-    console.log(`${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`)
+    console.log(
+      `${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`,
+    )
   }
   // Also the migration point for a settings.json written before the L0/L1 merge:
   // mergeSettings recognises the old `http` + `pre-l1` PreToolUse groups as ours
@@ -172,13 +176,14 @@ export function runInit(args: {
   console.log('              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each')
   console.log('              clone fills from .claude/settings.local.json after `switchboard join`)')
   console.log('  transcripts: while a session runs, projected conversation turns (role, capped text,')
-  console.log('              tool names + targets) stream to the hub for the operator view. Thinking')
-  console.log('              blocks, tool results and file contents never leave the machine.')
+  console.log('              tool names + targets) stream to the hub for the operator view. Tool')
+  console.log('              results and file contents stay on the machine unless you turn on')
+  console.log('              "verbose" below. Thinking blocks never leave it.')
   console.log('              A target is a file path — repo-relative, or its basename when it is')
   console.log('              outside the repo — or a COMMAND LINE, whose absolute paths are reduced')
   console.log('              the same way and whose remaining arguments are sent as written.')
   console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;')
-  console.log('              only `false` and no other value means off.')
+  console.log('              so does any value other than `true`. Leaving the key out means on.')
   console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided')
   console.log('              excerpt of each tool RESULT to those turns — command output and file')
   console.log('              contents then leave the machine, capped. The default, `"summary"`, sends')
@@ -186,7 +191,7 @@ export function runInit(args: {
   console.log('              the committed config, so they apply to every clone of this repo and')
   console.log('              there is no per-clone override; `switchboard status` states the current')
   console.log('              one from inside any clone.')
-  console.log('  resume:     a session start brings up this clone\'s resident resumer, which runs')
+  console.log("  resume:     a session start brings up this clone's resident resumer, which runs")
   console.log('              `claude --resume` here for prompts the board sends to a session that has')
   console.log('              ended. One per clone, outliving its sessions; `switchboard serve --stop`')
   console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.')
@@ -200,7 +205,13 @@ export function runInit(args: {
   // Only files actually written appear in the commit line: a harness that wrote
   // nothing (aider), or a file its writer refused (a foreign opencode plugin),
   // must not be committed on this line's say-so.
-  const commitFiles = ['.claude/settings.json', '.mcp.json', '.switchboard/config.json', '.switchboard/hook.mjs', 'CLAUDE.md']
+  const commitFiles = [
+    '.claude/settings.json',
+    '.mcp.json',
+    '.switchboard/config.json',
+    '.switchboard/hook.mjs',
+    'CLAUDE.md',
+  ]
   if (agentsMd !== null) commitFiles.push('AGENTS.md')
   for (const block of harnessBlocks) {
     for (const file of block.files) if (!commitFiles.includes(file)) commitFiles.push(file)
@@ -210,7 +221,13 @@ export function runInit(args: {
   console.log('')
   console.log('Next steps:')
   console.log(`  1. Commit ${commitFiles.join(', ')}.`)
-  console.log('  2. Teammates: clone the repo, run `claude`, accept the workspace trust dialog.')
+  console.log('  2. Teammates: clone the repo, then enrol the clone, once per clone:')
+  console.log('       switchboard join --key <join-key>')
+  console.log('     `switchboard-hub join-key` prints the key on the hub machine. A clone that skips this')
+  console.log('     still works, but nothing gates it and the board does not show it.')
+  console.log(
+    `  3. Start ${harnesses.length === 0 ? '`claude`' : 'your agent'} in the clone and accept its trust prompt.`,
+  )
   console.log('     Session registration, the pre-commit guard, the heartbeat and MCP wiring are automatic.')
   if (ignoredMcp) {
     console.log('')

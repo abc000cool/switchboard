@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# Built files that are committed on purpose. Collapsed in diffs.
+cli/dist/** linguist-generated=true
+hub/board/dist/** linguist-generated=true

@@ -57,7 +57,8 @@ const PACKED_MIN_BYTES = 50_000
 const PACKED_MEAN_LINE_BYTES = 200
 
 const NEXT_METHOD_RE = /\bexport\s+(?:async\s+)?(?:function|const|let)\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/g
-const EXPRESS_ROUTE_RE = /\b(?:app|router)\.(get|post|put|patch|delete|head|options|all)\s*\(\s*(['"`])((?:(?!\2).)+)\2/g
+const EXPRESS_ROUTE_RE =
+  /\b(?:app|router)\.(get|post|put|patch|delete|head|options|all)\s*\(\s*(['"`])((?:(?!\2).)+)\2/g
 const TYPE_EXPORT_RE = /\bexport\s+(?:declare\s+)?(?:type|interface)\s+([A-Za-z_$][\w$]*)/g
 const COMPONENT_RE =
   /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+([A-Z][\w$]*)\s*\(\s*(?:\{[^}]*\}|[A-Za-z_$][\w$]*)\s*:\s*([A-Z][\w$]*)/g
@@ -141,8 +142,7 @@ function declarationSource(content: string, start: number): string {
       break
     }
     if (ch === '\n' && depth === 0) {
-      const wraps =
-        SPAN_CONTINUES_BEFORE.has(lastCode) || SPAN_CONTINUES_AFTER.test(content.slice(i + 1, i + 48))
+      const wraps = SPAN_CONTINUES_BEFORE.has(lastCode) || SPAN_CONTINUES_AFTER.test(content.slice(i + 1, i + 48))
       if (!wraps) break
     }
     out.push(ch)

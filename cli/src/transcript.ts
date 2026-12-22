@@ -139,10 +139,7 @@ const C0_C1_CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
  * text rather than mojibake and the cap counts characters that will be displayed.
  */
 export function excerptText(raw: string): string {
-  const cleaned = stripFormatControls(raw)
-    .replace(ANSI_RUNS, '')
-    .replace(/\r\n?/g, '\n')
-    .replace(C0_C1_CONTROLS, '')
+  const cleaned = stripFormatControls(raw).replace(ANSI_RUNS, '').replace(/\r\n?/g, '\n').replace(C0_C1_CONTROLS, '')
   return elideMiddle(cleaned)
 }
 

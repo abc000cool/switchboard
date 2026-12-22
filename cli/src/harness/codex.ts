@@ -17,6 +17,7 @@ import path from 'node:path'
 import { readJsonFile, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, mcpEndpoint } from '../mcpjson.ts'
+import { ownedBySwitchboard } from './owned.ts'
 
 // TOML has no dependency-free parser in this package, so config.toml is managed
 // as a MARKED BLOCK appended at EOF — a table at end-of-file is valid TOML
@@ -118,12 +119,6 @@ export function switchboardCodexHooks(): Record<string, CodexHookGroup[]> {
   }
 }
 
-/** Our entries are the ones whose command invokes the hook bundle — the same
- *  ownership test settings.ts uses, so a foreign hook is never ours by accident. */
-function ownedBySwitchboard(group: unknown): boolean {
-  return JSON.stringify(group).includes('.switchboard/hook.mjs')
-}
-
 /**
  * Merge our hook groups into an existing `.codex/hooks.json`: foreign groups
  * and unknown top-level keys survive, and re-running init replaces our entries
@@ -220,6 +215,7 @@ export function stripCodex(root: string): string[] {
 export function codexNotes(_config: SwitchboardConfig): string[] {
   return [
     'Codex reads .codex/config.toml and .codex/hooks.json in trusted repos; the hooks speak the canonical modes with --agent codex.',
+    'Codex skips a new or changed hook until you review it: run /hooks in Codex and trust these, in every clone. Until then no edit is gated.',
     `The MCP entry carries no token: tools identify via sessionId/sessionKey until ${CLONE_TOKEN_ENV} is exported and the bearer_token_env_var line in .codex/config.toml is uncommented (optional hardening).`,
   ]
 }

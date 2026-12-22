@@ -190,9 +190,7 @@ export function deniedPathFreed(args: {
   const { paths, holder, lease, task, ended, endedAt } = args
   const who = holder ? `${holder.humanName}'s session` : `session ${lease.sessionId.slice(0, 8)}`
   const how =
-    ended === 'released'
-      ? `was released at ${clock(endedAt)}`
-      : `lapsed at ${clock(endedAt)} without a release`
+    ended === 'released' ? `was released at ${clock(endedAt)}` : `lapsed at ${clock(endedAt)} without a release`
   const parts = [
     `An edit from this session to ${list(paths)} was denied while ${who} held the lease. That lease ${how}; ${list(paths)} ${paths.length === 1 ? 'is' : 'are'} unleased now.`,
   ]
@@ -263,7 +261,10 @@ export function contractDrift(args: {
   minutesAgo: number
 }): string {
   const { definerPath, editor, contract, consumerPath, minutesAgo } = args
-  const ago = minutesAgo < 1 ? 'under a minute ago' : `${Math.round(minutesAgo)} minute${Math.round(minutesAgo) === 1 ? '' : 's'} ago`
+  const ago =
+    minutesAgo < 1
+      ? 'under a minute ago'
+      : `${Math.round(minutesAgo)} minute${Math.round(minutesAgo) === 1 ? '' : 's'} ago`
   return `${definerPath} was modified by ${editor.humanName}'s session ${ago}. It defines ${contract.name}, which ${consumerPath} consumes.`
 }
 
@@ -310,6 +311,15 @@ export function peerReconnected(args: { peer: Session }): string {
   return `${args.peer.humanName}'s session on ${args.peer.machine} is active again.`
 }
 
+/** Why a session is registered with no working branch: a release lands the whole branch. */
+export function branchNotTaken(args: { branch: string; owner: Session | null }): string {
+  const { branch, owner } = args
+  const why = owner
+    ? `${branch} belongs to ${owner.humanName}'s session on ${owner.machine}`
+    : `${branch} is a branch the whole room starts from, not a session's working branch`
+  return `${why}, so this session is registered without a working branch: its edits are leased as usual, and a release from it has no branch to land. The branch is looked at again when this session resumes.`
+}
+
 export function agentErrorLine(args: { session: Session; detail: string }): string {
   return `${args.session.humanName}'s session reported repeated tool failures: ${args.detail}.`
 }
@@ -318,7 +328,12 @@ export function noteRelay(args: { from: Session; text: string }): string {
   return `Note from ${args.from.humanName}'s session: ${args.text}`
 }
 
-export function findingRelay(args: { from: Session; text: string; relatedPath?: string; contractName?: string }): string {
+export function findingRelay(args: {
+  from: Session
+  text: string
+  relatedPath?: string
+  contractName?: string
+}): string {
   const parts = [`Finding from ${args.from.humanName}'s session: ${args.text}`]
   if (args.relatedPath) parts.push(`Related path: ${args.relatedPath}.`)
   if (args.contractName) parts.push(`Related contract: ${args.contractName}.`)
@@ -330,7 +345,7 @@ export function helpWanted(args: { from: Session; text: string }): string {
 }
 
 export function overflowPointer(count: number): string {
-  return `Switchboard: ${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
+  return `${count} additional notice${count === 1 ? '' : 's'} pending. hub_get_notices returns full detail.`
 }
 
 /** Overflow tail for the capped SessionStart seed lists (§11): the full board stays one tool call away. */
@@ -349,10 +364,6 @@ export function revertLanded(args: { task: Task; by: string; reason: string }): 
 
 export function taskReturnedToPool(args: { task: Task; commitsPreserved: boolean }): string {
   return `${args.task.id} (${args.task.title}) returned to the open pool.${args.commitsPreserved ? ' Its micro-commits are preserved on the session branch for the next claimant.' : ''}`
-}
-
-export function noLeaseForPath(path: string, sessionId: string): string {
-  return `No lease exists for ${path} under session ${sessionId.slice(0, 8)}.`
 }
 
 /**
@@ -437,7 +448,9 @@ export function taskCancelled(args: {
   freedPaths: string[]
 }): string {
   const { task, reason, operator, claimant, freedPaths } = args
-  const parts = [`${task.id} (${task.title}) was cancelled from the board by operator ${operator}. Reason given: ${reason}.`]
+  const parts = [
+    `${task.id} (${task.title}) was cancelled from the board by operator ${operator}. Reason given: ${reason}.`,
+  ]
   parts.push(
     claimant
       ? `The task returned to the open pool from ${claimant.humanName}'s session.`
@@ -476,7 +489,7 @@ export function operatorPromptRecord(args: { operator: string; at: number }): st
   return `Operator ${args.operator} sent this session a prompt from the board at ${clock(args.at)}. Its text is relayed in a hook response, attributed by name.`
 }
 
-// ---- The third delivery path: an ended session's resident resumer (§7) ----
+// ---- The other delivery path: an ended session's resident resumer (§7) ----
 
 /**
  * Why a prompt for an ended session has nowhere to go. It names `switchboard serve` as

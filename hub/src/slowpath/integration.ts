@@ -32,7 +32,12 @@ export async function runIntegrationCheck(deps: SlowPathDeps, payload: Integrati
     .filter((c) => c.intent !== '')
   if (inFlight.length === 0) return
 
-  const key = `${event.rev}:${sha256(inFlight.map((c) => `${c.session.id} ${c.intent}`).sort().join('\n'))}`
+  const key = `${event.rev}:${sha256(
+    inFlight
+      .map((c) => `${c.session.id} ${c.intent}`)
+      .sort()
+      .join('\n'),
+  )}`
   if (state.caches.integration[key] !== undefined) return
 
   const task = state.tasks[event.taskId] ?? null
@@ -67,7 +72,11 @@ export async function runIntegrationCheck(deps: SlowPathDeps, payload: Integrati
         id: deps.newId(),
         kind: 'semantic_conflict',
         severity: 'warn',
-        message: integrationConflictLine({ event, task, reason: typeof conflict.reason === 'string' ? conflict.reason : '' }),
+        message: integrationConflictLine({
+          event,
+          task,
+          reason: typeof conflict.reason === 'string' ? conflict.reason : '',
+        }),
         relatedSessionId: event.sessionId,
         relatedPaths: event.files,
         at,

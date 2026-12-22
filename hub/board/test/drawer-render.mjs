@@ -17,7 +17,7 @@ import { createElement as h } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import { SessionDrawer, TurnRow } from '../src/components/drawer.tsx'
-import { sanitizeForBoard } from '../../src/http/board.ts'
+import { sanitizeForBoard, withholdWords } from '../../src/http/board.ts'
 import { emptyState } from '../../src/state.ts'
 
 // useLayoutEffect on the server is a known no-op React warns about once per component.
@@ -55,7 +55,12 @@ const session = (extra = {}) => ({
 })
 
 function snapshot(extra = {}) {
-  const state = emptyState({ name: 'demo', remote: 'file:///origin', baseBranch: 'main', liveBranch: 'switchboard/live' })
+  const state = emptyState({
+    name: 'demo',
+    remote: 'file:///origin',
+    baseBranch: 'main',
+    liveBranch: 'switchboard/live',
+  })
   state.sessions = { 's-maya': session(extra.session ?? {}) }
   state.tasks = {
     'T-01': {
@@ -98,7 +103,14 @@ function snapshot(extra = {}) {
     },
   ]
   state.prompts = extra.prompts ?? [
-    { id: 'p-1', sessionId: 's-maya', at: NOW - 10_000, operator: 'ansh', text: 'note the new shape in the summary', delivered: false },
+    {
+      id: 'p-1',
+      sessionId: 's-maya',
+      at: NOW - 10_000,
+      operator: 'ansh',
+      text: 'note the new shape in the summary',
+      delivered: false,
+    },
   ]
   return sanitizeForBoard(state)
 }
@@ -121,7 +133,8 @@ const resumed = (resume) => [
 const drawer = (tier, extra = {}, sessionId = 's-maya') =>
   renderToStaticMarkup(
     h(SessionDrawer, {
-      snapshot: snapshot(extra),
+      // What the hub would send this link: only an operator's stream carries the words.
+      snapshot: tier.kind === 'control' ? snapshot(extra) : withholdWords(snapshot(extra)),
       sessionId,
       clockOffset: CLOCK_OFFSET,
       tier,
@@ -152,7 +165,10 @@ const report = {
   missing: drawer({ kind: 'control', operator: 'ansh' }, {}, 's-nobody'),
   // MULTIPLAYER §8: the four states a resume passes through, as the panel renders them.
   resumeHandedOff: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed(null) }),
-  resumeStarted: drawer({ kind: 'control', operator: 'ansh' }, { prompts: resumed({ state: 'started', at: NOW - 18_000 }) }),
+  resumeStarted: drawer(
+    { kind: 'control', operator: 'ansh' },
+    { prompts: resumed({ state: 'started', at: NOW - 18_000 }) },
+  ),
   resumeCancelling: drawer(
     { kind: 'control', operator: 'ansh' },
     { prompts: resumed({ state: 'cancelling', at: NOW - 2_000, cancelledBy: 'ansh' }) },

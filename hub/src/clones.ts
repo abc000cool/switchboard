@@ -26,6 +26,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { secretMatches } from './http/capability.ts'
+import { ensurePrivateDir } from './private-files.ts'
 
 export const ENROLMENTS_FILE = 'enrolments.json'
 export const JOIN_KEY_FILE = 'join.key'
@@ -111,7 +112,7 @@ export function readEnrolments(dataDir: string): EnrolmentRecord[] {
 }
 
 function writeEnrolments(dataDir: string, records: EnrolmentRecord[]): void {
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   const file = enrolmentsPath(dataDir)
   fs.writeFileSync(file, JSON.stringify(records, null, 2) + '\n', { mode: 0o600 })
   // writeFileSync applies mode only on creation; an existing file keeps its bits.
@@ -253,6 +254,8 @@ export type EnrolBody = {
   joinKey?: unknown
   machine?: unknown
   cloneHint?: unknown
+  /** The clone token this checkout held until now, when it is joining again. */
+  replaces?: unknown
 }
 
 export type EnrolDeps = {
@@ -260,6 +263,8 @@ export type EnrolDeps = {
   /** Read from <data-dir>/join.key on every attempt, so a rotation needs no restart. */
   joinKey: () => string
   limiter: EnrolLimiter
+  /** End the replaced clone's sessions and hand its branches to the new one (sessions.ts retireClone). */
+  retire: (args: { cloneId: string; heir: string; at: number }) => void
 }
 
 export const ENROL_RATE_LIMITED =
@@ -271,6 +276,11 @@ export const ENROL_NO_MACHINE = 'An enrolment carries a machine name of 1-64 cha
 /**
  * The one place a clone token is minted from the join key. The token is in the response
  * and nowhere else: only its sha256 reaches disk.
+ *
+ * `replaces` is how a checkout that joins again keeps what was its own. Holding the old
+ * token is the proof, so nothing else is taken for it, a clone id least of all: every board
+ * shows those. A value that is no live clone's token replaces nothing and the enrolment goes
+ * ahead, because a checkout whose old token has died is just what `join --force` is for.
  */
 export function handleEnrol(
   deps: EnrolDeps,
@@ -295,10 +305,13 @@ export function handleEnrol(
     // brute-force attempt, so it does not spend the failure budget.
     return { status: 400, payload: { ok: false, error: ENROL_NO_MACHINE } }
   }
+  const old = typeof body.replaces === 'string' ? deps.registry.verify(body.replaces) : null
   const { cloneId, cloneToken } = deps.registry.enrol({
     machine,
     cloneHint: cleanLabel(body.cloneHint, HINT_MAX),
     at: ctx.at,
   })
-  return { status: 200, payload: { ok: true, cloneId, cloneToken } }
+  const replaced = old !== null && deps.registry.revoke(old.record.cloneId, ctx.at)
+  if (replaced) deps.retire({ cloneId: old.record.cloneId, heir: cloneId, at: ctx.at })
+  return { status: 200, payload: { ok: true, cloneId, cloneToken, ...(replaced ? { replaced } : {}) } }
 }

@@ -3,7 +3,9 @@
 // hub start, through the ONE shared comparison in ./capability.ts. Snapshots are
 // sanitized: machine tokens, slow-path caches and the git remote URL never leave
 // the process. Transcripts never appear here at all — the per-session rings live
-// outside HubState (../transcripts.ts) and are served only to the control tier.
+// outside HubState (../transcripts.ts) and are served only to the control tier. What
+// people told their agents is in HubState, and reaches the control tier alone too
+// (withholdWords).
 // Of the three actions, revert alone moved to the control tier (MULTIPLAYER §5);
 // resync and note remain view-tier, so a room can still nudge without a token.
 
@@ -13,9 +15,11 @@ import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { HubState, Session } from '../types.ts'
+import type { HubState, ScopeLease, Session } from '../types.ts'
 import type { Store } from '../state.ts'
+import { dict } from '../maps.ts'
 import { capabilityKeyMatches } from './capability.ts'
+import { operatorTokenFrom } from './tiers.ts'
 
 /** First existing candidate wins; none existing falls back to the first (503s per file). */
 export function firstExistingDir(candidates: string[]): string {
@@ -54,7 +58,7 @@ export type BoardRepo = Pick<HubState['repo'], 'name' | 'baseBranch' | 'liveBran
  * sessions share a checkout. Nothing in the board renders it, and the epoch beside it is
  * only meaningful together with it, so the whole binding stays behind.
  */
-export type BoardSession = Omit<Session, 'keyBinding'>
+export type BoardSession = Omit<Session, 'keyBinding' | 'branchClaim'>
 
 /**
  * What the board is allowed to see: HubState minus credentials and model caches. This is
@@ -81,7 +85,7 @@ export function sanitizeRepo(repo: HubState['repo']): BoardRepo {
 
 /** The one redaction of a session, by rest-destructure so a renamed field cannot slip past. */
 export function sanitizeSession(session: Session): BoardSession {
-  const { keyBinding: _keyBinding, ...visible } = session
+  const { keyBinding: _keyBinding, branchClaim: _branchClaim, ...visible } = session
   return visible
 }
 
@@ -92,9 +96,75 @@ export function sanitizeSession(session: Session): BoardSession {
 // BoardSession).
 export function sanitizeForBoard(state: HubState): BoardSnapshot {
   const { machineTokens: _machineTokens, caches: _caches, repo, sessions, ...visible } = state
-  const boardSessions: Record<string, BoardSession> = {}
+  const boardSessions = dict<BoardSession>()
   for (const [id, session] of Object.entries(sessions)) boardSessions[id] = sanitizeSession(session)
   return { ...visible, repo: sanitizeRepo(repo), sessions: boardSessions }
+}
+
+/** Earlier versions quoted the prompt in the feed line, and those lines are still in the log. */
+const QUOTED_PROMPT = /^((?:Operator .+? sent a prompt to|The conductor dispatched a task to) .+?'s session): ".*$/s
+/**
+ * messages.ts resumeOutcomeLine: the outcome, then what earlier versions put after it, the
+ * daemon's own words about the run, which can be the last thing the agent printed.
+ */
+const RESUME_OUTCOME =
+  /^(The resume of .+? with operator .+?'s prompt (?:started|finished|did not complete|stopped(?:, cancelled by operator [\w.-]+?)?)\.)(?: (.*))?$/s
+/** All that may follow it on a view link: what the hub itself puts there. */
+const HUB_SENTENCES = [
+  // messages.ts resumeCancelUnanswered
+  /(?:Operator [\w.-]+'s cancel|The cancel) of the resume of [^\n]+? was never collected: the resident switchboard serve daemon on [^\n]+? stopped beating with this hub before its next poll took the cancel, so whether the run stopped is not something this hub observed\./,
+  /Exit code -?\d+\./,
+  /The resumed run reported session id [\w-]+; its history is a separate row on this board\./,
+]
+const RESUME_FACTS = new RegExp('^(?:(?:' + HUB_SENTENCES.map((s) => s.source).join('|') + ')(?: |$))+$')
+/** slowpath/strings.ts adjudicationVerdict: the verdict, then both sessions' intents. */
+const QUOTED_INTENTS =
+  /^(Adjudication of the collision on .+?: the two workstreams are (?:incompatible|co-located, not conflicting)\.).*$/s
+
+function withholdFeedWords(text: string): string {
+  return text
+    .replace(QUOTED_PROMPT, '$1.')
+    .replace(RESUME_OUTCOME, (line, outcome: string, rest?: string) =>
+      rest === undefined || RESUME_FACTS.test(rest) ? line : outcome,
+    )
+}
+
+/**
+ * The snapshot for a connection with the board key alone: everything the graph and the
+ * panels draw with, without the words anyone typed to an agent. Those are the operator
+ * prompts, and each session's recorded intent, which is the opening of what its person
+ * asked for (sessions.ts capturePrompt), or of the operator's prompt when a resumed run
+ * was started with one. An intent is copied onto leases, denials and verdict notices, so
+ * it is withheld there as well.
+ *
+ * Notices addressed to a session are blanked whole. The board draws conflict edges from
+ * their kind and ids and lists only the dashboard's own copies.
+ */
+export function withholdWords(snapshot: BoardSnapshot): BoardSnapshot {
+  const sessions = dict<BoardSession>()
+  for (const [id, s] of Object.entries(snapshot.sessions)) sessions[id] = { ...s, lastPrompt: '' }
+  const leases = dict<ScopeLease>()
+  for (const [id, lease] of Object.entries(snapshot.leases)) {
+    // A lease taken with a task carries the task's title, which the board shows anyway.
+    const title = lease.taskId ? snapshot.tasks[lease.taskId]?.title : undefined
+    leases[id] = lease.intent === title ? lease : { ...lease, intent: '' }
+  }
+  return {
+    ...snapshot,
+    sessions,
+    leases,
+    denials: snapshot.denials.map((d) => ({ ...d, deniedIntent: '', holderIntent: '' })),
+    prompts: snapshot.prompts.map(({ resume, ...p }) => {
+      if (!resume) return { ...p, text: '' }
+      const { detail: _detail, ...state } = resume
+      return { ...p, text: '', resume: state }
+    }),
+    activity: snapshot.activity.map((e) => ({ ...e, text: withholdFeedWords(e.text) })),
+    notices: snapshot.notices.map((n) => ({
+      ...n,
+      message: n.toSessionId === 'dashboard' ? n.message.replace(QUOTED_INTENTS, '$1') : '',
+    })),
+  }
 }
 
 export type BoardActionBody = {
@@ -113,8 +183,9 @@ export type BoardDeps = {
    * Constant-time operator-token check (operators.ts): the operator's name for a valid
    * token, null otherwise. Revert moved from the board key to the control tier
    * (MULTIPLAYER §5) — it rewrites the live branch, and the board key is readable off a
-   * projector. Optional so the board routes stand alone until index.ts wires the
-   * operator registry in; while absent, revert keeps its original view-tier behavior.
+   * projector. The stream asks it too, on every frame, for whether this connection gets
+   * the words people typed (withholdWords). Optional so the board routes stand alone;
+   * while absent, revert keeps its original view-tier behavior and no stream gets them.
    */
   verifyOperator?: (opToken: string) => string | null
   actions: {
@@ -161,6 +232,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<string> {
     })
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
+    req.on('close', () => reject(new Error('the request ended before its body did')))
   })
 }
 
@@ -223,7 +295,8 @@ export function createBoardRoutes(deps: BoardDeps): {
     res.end(body)
   }
 
-  const handleStream = (res: ServerResponse): void => {
+  const handleStream = (req: IncomingMessage, res: ServerResponse, url: URL): void => {
+    const opToken = operatorTokenFrom(url, req.headers)
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -231,10 +304,20 @@ export function createBoardRoutes(deps: BoardDeps): {
       'x-accel-buffering': 'no',
     })
     let lastSentAt = 0
+    // A reader that stops reading (a sleeping laptop, a stalled proxy) would otherwise have
+    // every later frame held for it in this process. It keeps the one it is on, and gets
+    // the newest once it has taken that.
+    let behind = false
     const send = (): void => {
-      if (res.writableEnded) return
+      if (res.writableEnded || res.destroyed) return
+      behind = res.writableNeedDrain
+      if (behind) return
       lastSentAt = Date.now()
-      const frame: SnapshotFrame = { at: Date.now(), snapshot: sanitizeForBoard(deps.store.state) }
+      const snapshot = sanitizeForBoard(deps.store.state)
+      // Asked per frame, not per connection: a revoked token stops working at once, and a
+      // board tab can stay open for days.
+      const control = opToken !== undefined && deps.verifyOperator?.(opToken) != null
+      const frame: SnapshotFrame = { at: Date.now(), snapshot: control ? snapshot : withholdWords(snapshot) }
       res.write(`event: snapshot\ndata: ${JSON.stringify(frame)}\n\n`)
     }
     send()
@@ -261,8 +344,11 @@ export function createBoardRoutes(deps: BoardDeps): {
         send()
       }, wait)
     })
+    res.on('drain', () => {
+      if (behind) send()
+    })
     const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(`: hb\n\n`)
+      if (!res.writableEnded && !res.destroyed && !res.writableNeedDrain) res.write(`: hb\n\n`)
     }, HEARTBEAT_MS)
 
     let cleaned = false
@@ -280,7 +366,9 @@ export function createBoardRoutes(deps: BoardDeps): {
   const handleAction = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
     let body: BoardActionBody
     try {
-      body = JSON.parse(await readBody(req, MAX_ACTION_BODY)) as BoardActionBody
+      const parsed: unknown = JSON.parse(await readBody(req, MAX_ACTION_BODY))
+      if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object')
+      body = parsed as BoardActionBody
     } catch {
       sendJson(res, 400, { ok: false, error: 'The request body is not parsable JSON.' })
       return
@@ -351,7 +439,8 @@ export function createBoardRoutes(deps: BoardDeps): {
 
   return {
     handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
-      const staticEntry = STATIC_FILES[url.pathname]
+      // Own keys only: `GET x:constructor` parses to the pathname `constructor`.
+      const staticEntry = Object.hasOwn(STATIC_FILES, url.pathname) ? STATIC_FILES[url.pathname] : undefined
       if (staticEntry) {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           sendPlain(res, 405, 'This path serves the board bundle over GET.')
@@ -370,7 +459,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
-        handleStream(res)
+        handleStream(req, res, url)
         return true
       }
 
@@ -383,7 +472,7 @@ export function createBoardRoutes(deps: BoardDeps): {
           sendPlain(res, 401, 'The provided key does not match this hub board key.')
           return true
         }
-        void handleAction(req, res, url)
+        handleAction(req, res, url).catch(() => res.destroy())
         return true
       }
 

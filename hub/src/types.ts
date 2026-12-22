@@ -104,6 +104,16 @@ export type Session = {
    * has no key. The key itself is never stored, here or anywhere else in HubState.
    */
   keyBinding?: SessionKeyBinding
+  /**
+   * Which private branches are this session's besides the one it is on, and whose they are
+   * (sessions.ts placeBranch). Never on a board snapshot: nothing there reads it.
+   */
+  branchClaim?: {
+    /** Every other `switchboard/*` branch it has worked on. */
+    held?: string[]
+    /** The clone they belong to now: absent for its own, null once that clone is revoked. */
+    owner?: string | null
+  }
   status: SessionStatus
   lastSeen: number
   lastPrompt: string
@@ -269,7 +279,7 @@ export type OperatorPrompt = {
   delivered: boolean
   deliveredAt?: number
   /**
-   * 'resume' is the third path (docs/MULTIPLAYER.md §7): the prompt was handed to the
+   * 'resume' is the other path (docs/MULTIPLAYER.md §7): the prompt was handed to the
    * clone's resident `switchboard serve` daemon, which runs it through
    * `claude --resume`. It is marked delivered AT HAND-OFF, which is what stops the
    * resumed run's own SessionStart from delivering the same words again as context.
@@ -363,7 +373,6 @@ export type HubState = {
   notices: Notice[]
   syncLog: SyncEvent[]
   profiles: Record<string, TeamMemberProfile>
-  repoContext: string
   activity: ActivityEntry[]
   /** Operator prompt queue, newest last, capped (docs/MULTIPLAYER.md §3). */
   prompts: OperatorPrompt[]
@@ -439,42 +448,13 @@ export type WalEntry = {
   payload: unknown
 }
 
-// ---- Fast path (§2, §3) ----
-
-export type FastPathRequest = {
-  sessionId: string
-  toolName: string
-  /** Repo-relative paths the tool call would modify; empty for non-edit tools. */
-  paths: string[]
-}
-
-export type FastPathDecision = {
-  decision: 'allow' | 'deny' | 'defer'
-  /** Factual §16 reason; present iff decision is deny or defer. */
-  reason?: string
-  /** Notices drained for this session, already budget-trimmed (§17). */
-  attachContext: string[]
-}
-
 // ---- Hook wire types (hub ⇄ cli) ----
-
-export type HookEventName =
-  | 'PreToolUse'
-  | 'PostToolUse'
-  | 'UserPromptSubmit'
-  | 'SessionStart'
-  | 'Stop'
 
 export type HookCommon = {
   sessionId: string
   cloneId: string
   machine: string
   at: number
-}
-
-export type PreToolUseBody = HookCommon & {
-  toolName: string
-  paths: string[]
 }
 
 export type PostToolUseBody = HookCommon & {
@@ -499,10 +479,6 @@ export type SessionStartBody = HookCommon & {
   agentKind: AgentKind
   /** See Session.promptChannel. Absent (an older CLI) means claude-code semantics. */
   promptChannel?: boolean
-}
-
-export type UserPromptSubmitBody = HookCommon & {
-  prompt: string
 }
 
 export type StopBody = HookCommon & {
@@ -586,6 +562,9 @@ export type ResumerBody = {
   at: number
   /** The daemon's own pid, so a clone's resident process is nameable. */
   pid: number
+  /** The checkout it runs in: what tells a restarted daemon from a second checkout with a
+   *  copy of the same token (resumers.ts). Absent from a CLI older than the field. */
+  root?: string
   /** False when no `claude` resolved on the daemon's PATH: registered, and not wakeable. */
   claudeAvailable: boolean
   /** The session this clone is resuming right now; the beat continues throughout. */
@@ -640,9 +619,13 @@ export type ResumerResponse = {
    * the daemon is no longer running is a no-op on that side.
    */
   cancel?: { sessionId: string }
+  /**
+   * The daemon the hub regards as this clone's resumer, on every poll. One that reads a
+   * process other than itself here is running from a second checkout that holds a copy of
+   * the clone's token, and stops (cli/src/serve.ts). Work and cancels go only to this one.
+   */
+  resumer?: { pid: number; machine: string; root?: string }
   /** Hub-requested poll cadence in ms; the daemon clamps it to [200, 60000]. */
   pollMs?: number
   error?: string
 }
-
-export const PROTOCOL_VERSION = 2

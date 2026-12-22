@@ -49,7 +49,9 @@ export async function watchCommand(argv: string[]): Promise<number> {
   console.log(
     `registered as ${session.name} (session ${session.sessionId.slice(0, 8)}, branch ${session.workBranch}); sweeping every ${intervalMs}ms`,
   )
-  console.log("gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.")
+  console.log(
+    "gating in this mode is advisory-print-only: the room's facts land here, not in the agent. Ctrl-C ends the session.",
+  )
   if (session.context !== null) console.log(session.context)
 
   let ending: Promise<void> | null = null

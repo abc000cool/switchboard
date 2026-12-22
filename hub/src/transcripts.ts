@@ -17,7 +17,7 @@
 import type { ServerResponse } from 'node:http'
 import type { Session } from './types.ts'
 import { tokenFpMatchesSession } from './sessions.ts'
-import { cleanLabel, cleanText } from './sanitize.ts'
+import { cleanLabel, cleanText, oneLine } from './sanitize.ts'
 
 /** Wire shape, hub ⇄ cli and hub ⇄ board (docs/MULTIPLAYER.md §2). */
 export type TranscriptTurn = {
@@ -104,7 +104,7 @@ function sanitizeTurn(raw: unknown): TranscriptTurn | null {
       const cleanName = cleanLabel(name.slice(0, TOOL_NAME_CAP))
       if (cleanName.length === 0) continue
       const cleanTarget =
-        typeof target === 'string' && target.length > 0 ? cleanLabel(target.slice(0, TOOL_TARGET_CAP)) : ''
+        typeof target === 'string' && target.length > 0 ? oneLine(target.slice(0, TOOL_TARGET_CAP)) : ''
       const cleanExcerpt =
         typeof excerpt === 'string' && excerpt.length > 0 ? cleanText(excerpt.slice(0, TOOL_EXCERPT_CAP)) : ''
       tools.push({
@@ -213,9 +213,7 @@ export type TranscriptBudget = {
   release(sessionId: string): void
 }
 
-export function createTranscriptBudget(
-  opts: { ringsMax?: number; bytesPerMin?: number } = {},
-): TranscriptBudget {
+export function createTranscriptBudget(opts: { ringsMax?: number; bytesPerMin?: number } = {}): TranscriptBudget {
   const ringsMax = opts.ringsMax ?? TRANSCRIPT_CLONE_RINGS_MAX
   const bytesPerMin = opts.bytesPerMin ?? TRANSCRIPT_CLONE_BYTES_PER_MIN
   const clones = new Map<string, { rings: Set<string>; windowStart: number; bytes: number }>()
@@ -316,7 +314,8 @@ export function handleTranscriptWrite(
       status: 403,
       payload: {
         ok: false,
-        error: 'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
+        error:
+          'The presented clone token does not match the one this session registered with; a transcript is written only by its own clone.',
       },
     }
   }
@@ -334,40 +333,66 @@ export function handleTranscriptWrite(
 const STREAM_HEARTBEAT_MS = 15_000
 
 /**
- * SSE of new turns as `event: turn` frames. `?after=<seq>` replays ring turns above
- * that mark first, so a panel that fetched the ring and then connected misses nothing
- * in between; without it the stream is live-only.
+ * SSE of new turns as `event: turn` frames. `after` replays ring turns above that mark
+ * first, so a panel that fetched the ring and then connected misses nothing in between;
+ * without it the stream is live-only.
+ *
+ * `allowed` is asked before every write, not once per connection: a conversation can stay
+ * open for days, and an operator's token can be revoked while it is. A no ends the stream.
  */
 export function streamTranscript(
   transcripts: TranscriptStore,
   sessionId: string,
   res: ServerResponse,
-  after?: number,
+  opts: { allowed: () => boolean; after?: number | undefined },
 ): void {
+  const { allowed, after } = opts
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
     connection: 'keep-alive',
     'x-accel-buffering': 'no',
   })
-  const send = (turn: TranscriptTurn): void => {
-    if (!res.writableEnded) res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
-  }
-  if (after !== undefined && Number.isFinite(after)) {
-    for (const turn of transcripts.ring(sessionId)) if (turn.seq > after) send(turn)
-  }
-  const unsubscribe = transcripts.subscribe(sessionId, send)
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded) res.write(`: hb\n\n`)
-  }, STREAM_HEARTBEAT_MS)
-
   let cleaned = false
+  let unsubscribe = (): void => {}
+  let heartbeat: NodeJS.Timeout | undefined
   const cleanup = (): void => {
     if (cleaned) return
     cleaned = true
     unsubscribe()
     clearInterval(heartbeat)
   }
+  const mayWrite = (): boolean => {
+    if (cleaned || res.writableEnded || res.destroyed) return false
+    if (allowed()) return true
+    cleanup()
+    // An ordinary end waits for a reader that has stopped reading.
+    if (res.writableNeedDrain) res.destroy()
+    else res.end()
+    return false
+  }
+  // A reader that stops reading misses turns here rather than having them held for it in
+  // memory; the ring has them when it drains.
+  let missedFrom: number | null = null
+  const send = (turn: TranscriptTurn): void => {
+    if (!mayWrite()) return
+    if (res.writableNeedDrain) missedFrom ??= turn.seq
+    else res.write(`event: turn\ndata: ${JSON.stringify(turn)}\n\n`)
+  }
+  const replay = (wanted: (turn: TranscriptTurn) => boolean): void => {
+    for (const turn of transcripts.ring(sessionId)) if (wanted(turn)) send(turn)
+  }
   res.on('close', cleanup)
   res.on('error', cleanup)
+  if (after !== undefined && Number.isFinite(after)) replay((turn) => turn.seq > after)
+  if (cleaned) return
+  res.on('drain', () => {
+    const from = missedFrom
+    missedFrom = null
+    if (from !== null) replay((turn) => turn.seq >= from)
+  })
+  unsubscribe = transcripts.subscribe(sessionId, send)
+  heartbeat = setInterval(() => {
+    if (mayWrite() && !res.writableNeedDrain) res.write(`: hb\n\n`)
+  }, STREAM_HEARTBEAT_MS)
 }

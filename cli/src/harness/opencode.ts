@@ -82,20 +82,37 @@ export function stripOpencodeJson(existing: OpencodeJson | null): OpencodeJson |
 }
 
 /**
- * The plugin source, written VERBATIM. It translates OpenCode's plugin events
- * onto the Switchboard hook surface: the hub wire is identical to every other
- * harness — node .switchboard/hook.mjs <mode>, canonical JSON on stdin,
- * Claude-shaped JSON out — so hookmain.ts needs no opencode-* dialect.
+ * The plugin source, written VERBATIM. It carries OpenCode's plugin events to the
+ * Switchboard hook surface and translates nothing: tool names and arguments go to
+ * `.switchboard/hook.mjs --agent opencode` as OpenCode spells them, and the bundle
+ * knows the dialect (tooluse.ts). So a fix to the translation ships with the
+ * bundle and this file rarely changes.
+ *
+ * One file serves both major versions, which load plugins differently:
+ *  - 1.x calls `default.server(input)`, or every exported function in releases
+ *    before it knew the object form, and takes the hooks it returns
+ *    (https://github.com/anomalyco/opencode/blob/v1.18.35/packages/opencode/src/plugin/index.ts)
+ *  - 2.x requires a default export with `id` and `setup(ctx)` and refuses anything
+ *    else (https://opencode.ai/docs/build/plugins/migrate-v1)
  */
 export function opencodePluginSource(): string {
   return `// switchboard:plugin — managed by \`switchboard init\`; edits are overwritten.
-// Translates OpenCode plugin events onto the Switchboard hook surface. The hub
-// wire is identical to every other harness: node .switchboard/hook.mjs <mode>,
-// canonical JSON on stdin, Claude-shaped JSON out. Identity rides the clone
-// token that hook.mjs attaches — nothing here is a credential.
+// Carries OpenCode plugin events to the Switchboard hook surface: node
+// .switchboard/hook.mjs <mode>, JSON on stdin, Claude-shaped JSON out. Identity
+// rides the clone token that hook.mjs attaches — nothing here is a credential.
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { dirname, join } from "node:path"
 
 const HOOK_TIMEOUT_MS = 8000
+
+// OpenCode may be started in a subdirectory; the hook bundle is at the repo root.
+function findRoot(directory) {
+  for (let dir = directory; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".switchboard", "hook.mjs"))) return dir
+    if (dirname(dir) === dir) return directory
+  }
+}
 
 function runHook(root, mode, payload) {
   return new Promise((resolve) => {
@@ -103,7 +120,8 @@ function runHook(root, mode, payload) {
     const done = (v) => { if (!settled) { settled = true; resolve(v) } }
     let child
     try {
-      child = spawn(process.execPath, [\`\${root}/.switchboard/hook.mjs\`, mode, "--agent", "opencode"], {
+      // "node", not process.execPath: OpenCode is a compiled binary, so that is OpenCode itself.
+      child = spawn("node", [join(root, ".switchboard", "hook.mjs"), mode, "--agent", "opencode"], {
         cwd: root,
         stdio: ["pipe", "pipe", "ignore"],
       })
@@ -118,31 +136,39 @@ function runHook(root, mode, payload) {
     })
     const timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} done(null) }, HOOK_TIMEOUT_MS)
     if (typeof timer.unref === "function") timer.unref()
+    child.stdin.on("error", () => done(null))
     try { child.stdin.end(JSON.stringify(payload)) } catch { done(null) }
   })
 }
 
-export const SwitchboardPlugin = async ({ client, directory }) => {
-  const root = directory
-  const registered = new Set()
+// What both versions do. \`addContext\` puts text in the conversation without
+// starting a turn; \`startTurn\` sends it as a prompt.
+function bridge(directory, { addContext, startTurn }) {
+  const root = findRoot(directory)
+  const registered = new Map() // session id -> its registration, which parallel tool calls all wait for
+  const hook = (mode, sessionID, more) => runHook(root, mode, { session_id: sessionID, cwd: directory, ...more })
 
-  async function ensureSession(sessionID) {
-    if (!sessionID || registered.has(sessionID)) return
-    registered.add(sessionID)
-    const res = await runHook(root, "session-start", { session_id: sessionID, cwd: root })
-    const ctx = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
-    if (typeof ctx === "string" && ctx.length > 0) {
-      // noReply: context lands in the conversation without triggering a turn.
-      await client.session.prompt({ path: { id: sessionID }, body: { noReply: true, parts: [{ type: "text", text: ctx }] } }).catch(() => {})
+  async function passContext(sessionID, res) {
+    const text = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
+    if (typeof text !== "string" || text.length === 0) return
+    try { await addContext(sessionID, text) } catch {}
+  }
+
+  function start(sessionID) {
+    if (!sessionID) return
+    if (!registered.has(sessionID)) {
+      registered.set(sessionID, hook("session-start", sessionID).then((res) => passContext(sessionID, res)))
     }
+    return registered.get(sessionID)
   }
 
   return {
-    "tool.execute.before": async (input, output) => {
-      await ensureSession(input.sessionID)
-      const res = await runHook(root, "pre-tool-use", {
-        session_id: input.sessionID, cwd: root, tool_name: input.tool, tool_input: output.args,
-      })
+    registered,
+    start,
+    async beforeTool(sessionID, tool, args) {
+      await start(sessionID)
+      const res = await hook("pre-tool-use", sessionID, { tool_name: tool, tool_input: args })
+      await passContext(sessionID, res)
       const hso = res && res.hookSpecificOutput
       if (hso && hso.permissionDecision === "deny") {
         // Throwing is OpenCode's block; the reason reaches the model as the tool error.
@@ -151,39 +177,76 @@ export const SwitchboardPlugin = async ({ client, directory }) => {
           : "switchboard denied this tool call")
       }
     },
-    "tool.execute.after": async (input, _output) => {
-      const res = await runHook(root, "post-tool-use", {
-        session_id: input.sessionID, cwd: root, tool_name: input.tool, tool_input: input.args,
-      })
-      const ctx = res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext
-      if (typeof ctx === "string" && ctx.length > 0) {
-        await client.session.prompt({ path: { id: input.sessionID }, body: { noReply: true, parts: [{ type: "text", text: ctx }] } }).catch(() => {})
+    async afterTool(sessionID, tool, args) {
+      await passContext(sessionID, await hook("post-tool-use", sessionID, { tool_name: tool, tool_input: args }))
+    },
+    async idle(sessionID) {
+      if (!sessionID) return
+      const res = await hook("stop", sessionID)
+      if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
+        // A delivered prompt STARTS a turn — that is delivery, the same contract
+        // as Claude's stop decision:block. The hub marks it delivered, so the
+        // idle that follows this turn cannot re-deliver the same words.
+        try { await startTurn(sessionID, res.reason) } catch {}
       }
     },
+    async end(sessionID) {
+      if (!sessionID) return
+      registered.delete(sessionID)
+      await hook("session-end", sessionID)
+    },
+  }
+}
+
+// OpenCode 1.x.
+export const SwitchboardPlugin = async ({ client, directory }) => {
+  const prompt = (id, body) => client.session.prompt({ path: { id }, body })
+  const b = bridge(directory, {
+    addContext: (id, text) => prompt(id, { noReply: true, parts: [{ type: "text", text }] }),
+    startTurn: (id, text) => prompt(id, { parts: [{ type: "text", text }] }),
+  })
+  return {
+    "tool.execute.before": (input, output) => b.beforeTool(input.sessionID, input.tool, output.args),
+    "tool.execute.after": (input) => b.afterTool(input.sessionID, input.tool, input.args),
     event: async ({ event }) => {
       if (!event || typeof event.type !== "string") return
       const props = event.properties || {}
       const id = props.sessionID || props.sessionId || (props.info && props.info.id)
-      if (event.type === "session.created") { await ensureSession(id); return }
-      if (event.type === "session.idle") {
-        if (!id) return
-        const res = await runHook(root, "stop", { session_id: id, cwd: root })
-        if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
-          // A delivered prompt STARTS a turn — that is delivery, the same contract
-          // as Claude's stop decision:block. The hub marks it delivered, so the
-          // idle that follows this turn cannot re-deliver the same words.
-          await client.session.prompt({ path: { id }, body: { parts: [{ type: "text", text: res.reason }] } }).catch(() => {})
-        }
-        return
-      }
-      if (event.type === "session.deleted") {
-        if (!id) return
-        await runHook(root, "session-end", { session_id: id, cwd: root })
-        registered.delete(id)
-      }
+      if (event.type === "session.created") await b.start(id)
+      else if (event.type === "session.idle") await b.idle(id)
+      else if (event.type === "session.deleted") await b.end(id)
     },
   }
 }
+
+// OpenCode 2.x.
+async function setup(ctx) {
+  const directory = ctx.location.directory
+  const b = bridge(directory, {
+    addContext: (sessionID, text) => ctx.session.synthetic({ sessionID, text, resume: false }),
+    startTurn: (sessionID, text) => ctx.session.prompt({ sessionID, text }),
+  })
+  await ctx.tool.hook("execute.before", (e) => b.beforeTool(e.sessionID, e.tool, e.input))
+  await ctx.tool.hook("execute.after", (e) => b.afterTool(e.sessionID, e.tool, e.input))
+
+  const stop = new AbortController()
+  const types = ["session.created", "session.execution.succeeded", "session.deleted"]
+  void (async () => {
+    // The stream covers every project this server has open, so only our own sessions count.
+    for await (const event of ctx.event.subscribe({ types, signal: stop.signal })) {
+      const id = event.data && event.data.sessionID
+      if (event.type === "session.created") {
+        const at = event.data && event.data.location
+        if (at && at.directory === directory) await b.start(id)
+      } else if (!b.registered.has(id)) continue
+      else if (event.type === "session.deleted") await b.end(id)
+      else await b.idle(id)
+    }
+  })().catch(() => {})
+  return () => stop.abort()
+}
+
+export default { id: "switchboard", server: SwitchboardPlugin, setup }
 `
 }
 
@@ -253,6 +316,6 @@ export function stripOpencode(root: string): string[] {
 export function opencodeNotes(_config: SwitchboardConfig): string[] {
   return [
     `opencode.json registers the remote MCP server with a Bearer {env:${CLONE_TOKEN_ENV}} template; unset, it substitutes empty and the hub falls back to sessionId/sessionKey identity.`,
-    '.opencode/plugins/switchboard.js translates OpenCode plugin events onto the hook surface (deny by throw; board prompts delivered via client.session.prompt).',
+    '.opencode/plugins/switchboard.js translates OpenCode plugin events onto the hook surface (deny by throw; board prompts delivered as a session prompt). It covers OpenCode 1.x and 2.x, and runs the hooks with the `node` on your PATH.',
   ]
 }

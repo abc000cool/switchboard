@@ -173,8 +173,16 @@ test('the throttle is per task and a changed build signal is its second trigger'
 
   const leaseA = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-a')!
   const leaseB = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-b')!
-  store.mutate('lease.refresh', { leaseId: leaseA.id, expiresAt: leaseA.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, T0)
-  store.mutate('lease.refresh', { leaseId: leaseB.id, expiresAt: leaseB.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, T0)
+  store.mutate(
+    'lease.refresh',
+    { leaseId: leaseA.id, expiresAt: leaseA.expiresAt, editCount: PROGRESS_EDIT_STRIDE },
+    T0,
+  )
+  store.mutate(
+    'lease.refresh',
+    { leaseId: leaseB.id, expiresAt: leaseB.expiresAt, editCount: PROGRESS_EDIT_STRIDE },
+    T0,
+  )
 
   // Two tasks, two independent throttles: neither suppresses the other.
   assert.equal(tracker.observe(store, { sessionId: 'sess-a', now: T0, newId }), true)
@@ -182,7 +190,11 @@ test('the throttle is per task and a changed build signal is its second trigger'
   assert.equal(progressNotices(store).length, 2)
 
   // Same task inside the floor: nothing, even with the stride crossed again.
-  store.mutate('lease.refresh', { leaseId: leaseA.id, expiresAt: leaseA.expiresAt, editCount: PROGRESS_EDIT_STRIDE * 4 }, T0)
+  store.mutate(
+    'lease.refresh',
+    { leaseId: leaseA.id, expiresAt: leaseA.expiresAt, editCount: PROGRESS_EDIT_STRIDE * 4 },
+    T0,
+  )
   assert.equal(tracker.observe(store, { sessionId: 'sess-a', now: T0 + 1_000, newId }), false)
 
   // A build signal that flipped is news even without new edits, once past the floor.
@@ -223,7 +235,11 @@ test('a task that changes hands reports progress again: the throttle follows the
   claimTask(store, 'sess-dev', 'T-01', devAt, newId)
   const devLease = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-dev')!
   assert.notEqual(devLease.id, mayaLease.id)
-  store.mutate('lease.refresh', { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, devAt)
+  store.mutate(
+    'lease.refresh',
+    { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE },
+    devAt,
+  )
 
   // A stride of Dev's own edits is a stride, not a debt against Maya's 30.
   assert.equal(
@@ -236,8 +252,15 @@ test('a task that changes hands reports progress again: the throttle follows the
 
   // The throttle still throttles WITHIN Dev's lease: a changed holder resets the
   // baseline, it does not disable the floor.
-  store.mutate('lease.refresh', { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE * 4 }, devAt)
-  assert.equal(tracker.observe(store, { sessionId: 'sess-dev', now: devAt + PROGRESS_MIN_INTERVAL_MS + 2, newId }), false)
+  store.mutate(
+    'lease.refresh',
+    { leaseId: devLease.id, expiresAt: devLease.expiresAt, editCount: PROGRESS_EDIT_STRIDE * 4 },
+    devAt,
+  )
+  assert.equal(
+    tracker.observe(store, { sessionId: 'sess-dev', now: devAt + PROGRESS_MIN_INTERVAL_MS + 2, newId }),
+    false,
+  )
 })
 
 // The map had no TTL and no removal path, so every task the hub ever ran stayed in it
@@ -263,7 +286,11 @@ test('throttle entries are dropped once a task leaves in_progress', () => {
   const again = T0 + 3_000
   claimTask(store, 'sess-maya', 'T-01', again, newId)
   const second = Object.values(store.state.leases).find((l) => l.sessionId === 'sess-maya' && l.status === 'held')!
-  store.mutate('lease.refresh', { leaseId: second.id, expiresAt: second.expiresAt, editCount: PROGRESS_EDIT_STRIDE }, again)
+  store.mutate(
+    'lease.refresh',
+    { leaseId: second.id, expiresAt: second.expiresAt, editCount: PROGRESS_EDIT_STRIDE },
+    again,
+  )
   assert.equal(tracker.observe(store, { sessionId: 'sess-maya', now: again, newId }), true)
 })
 

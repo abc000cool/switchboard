@@ -17,6 +17,7 @@ import path from 'node:path'
 import { readJsonFile, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, MCP_SERVER_NAME, mcpEndpoint } from '../mcpjson.ts'
+import { ownedBySwitchboard } from './owned.ts'
 
 export type GeminiSettingsJson = Record<string, unknown> & {
   mcpServers?: Record<string, unknown>
@@ -75,12 +76,6 @@ export function switchboardGeminiHooks(): Record<string, GeminiHookGroup[]> {
     AfterAgent: [{ hooks: [entry('switchboard-sync', 'stop', 8000)] }],
     SessionEnd: [{ hooks: [entry('switchboard-end', 'session-end', 8000)] }],
   }
-}
-
-/** Ownership by command content — a foreign hook that happens to be named
- *  `switchboard-*` is inconvenient, but one that invokes our bundle is ours. */
-function ownedBySwitchboard(group: unknown): boolean {
-  return JSON.stringify(group).includes('.switchboard/hook.mjs')
 }
 
 /**

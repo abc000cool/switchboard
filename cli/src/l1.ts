@@ -13,22 +13,13 @@ function cacheIsFresh(cache: L1Cache | null, now: number): cache is L1Cache {
   return cache !== null && typeof cache.fetchedAt === 'number' && now - cache.fetchedAt <= CACHE_MAX_AGE_MS
 }
 
-function heldByOther(
-  cache: L1Cache,
-  relPath: string,
-  now: number,
-  ownSessionIds: string[],
-): LeaseViolation | null {
+function heldByOther(cache: L1Cache, relPath: string, now: number, ownSessionIds: string[]): LeaseViolation | null {
   const entry = cache.leases?.[relPath]
   if (!entry) return null
   // A malformed entry (hub-side shape bug, protocol skew) is untrustworthy cache
   // data and fails OPEN like every other corruption in this tier (§21) — never a
   // deny that reads "leased by undefined's session until NaN:NaN".
-  if (
-    typeof entry.humanName !== 'string' ||
-    typeof entry.expiresAt !== 'number' ||
-    !Number.isFinite(entry.expiresAt)
-  ) {
+  if (typeof entry.humanName !== 'string' || typeof entry.expiresAt !== 'number' || !Number.isFinite(entry.expiresAt)) {
     return null
   }
   // The hub states a session id only for THIS session's own leases; a peer's entry

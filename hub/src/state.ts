@@ -23,6 +23,8 @@ import type {
   WalEntry,
 } from './types.ts'
 import { HEAT_TTL_MS } from './types.ts'
+import { dict, stringsOf } from './maps.ts'
+import { isPrivateBranch } from './sync/refs.ts'
 import type { SessionKeyBinding } from './identity.ts'
 import type { EventSink } from './wal.ts'
 
@@ -40,26 +42,43 @@ export function emptyState(repo: HubState['repo']): HubState {
   return {
     rev: 0,
     repo,
-    sessions: {},
-    leases: {},
-    tasks: {},
-    contracts: {},
+    sessions: dict(),
+    leases: dict(),
+    tasks: dict(),
+    contracts: dict(),
     notices: [],
     syncLog: [],
-    profiles: {},
-    repoContext: '',
+    profiles: dict(),
     activity: [],
     prompts: [],
     buildStatus: 'unknown',
     hubHealth: { lastAdjudicationMs: 0, degradedSessions: [], fastPath: { ...EMPTY_FAST_PATH_LATENCY } },
     dropped: { notices: 0, prompts: 0 },
     denials: [],
-    pathHeat: {},
+    pathHeat: dict(),
     conductor: { configured: false, enabled: false },
-    dispatches: {},
-    machineTokens: {},
-    caches: { adjudication: {}, semantic: {}, integration: {} },
+    dispatches: dict(),
+    machineTokens: dict(),
+    caches: { adjudication: dict(), semantic: dict(), integration: dict() },
   }
+}
+
+/**
+ * A task with its two lists actually lists of strings. Applied where a task enters state
+ * (the mutators below, and storage.ts for a snapshot) because the fast path walks every
+ * task's paths on every edit: one record holding anything else throws there, and an edit
+ * decision that throws is an edit nobody checked.
+ */
+export function normalizeTask(task: Task): Task {
+  task.suggestedPaths = stringsOf(task.suggestedPaths)
+  task.dependsOn = stringsOf(task.dependsOn)
+  return task
+}
+
+/** The clone a session's private branches belong to; null when that clone was revoked. */
+export function branchOwner(session: Session): string | null {
+  const owner = session.branchClaim?.owner
+  return owner === undefined ? session.cloneId : owner
 }
 
 type Mutator = (s: HubState, p: never) => void
@@ -107,6 +126,23 @@ const mutators = {
   'session.prompt': (s: HubState, p: { sessionId: string; prompt: string }) => {
     const sess = s.sessions[p.sessionId]
     if (sess) sess.lastPrompt = p.prompt
+  },
+  'session.branch': (s: HubState, p: { sessionId: string; workBranch: string }) => {
+    const sess = s.sessions[p.sessionId]
+    if (!sess) return
+    // Leaving a private branch is not letting go of it: its work may still have to land.
+    const left = sess.sync.workBranch
+    const held = sess.branchClaim?.held ?? []
+    if (left !== p.workBranch && isPrivateBranch(left) && !held.includes(left)) {
+      sess.branchClaim = { ...sess.branchClaim, held: [...held, left] }
+    }
+    sess.sync.workBranch = p.workBranch
+  },
+  /** Hand every branch that belongs to one clone to another, or to nobody (null). */
+  'clone.branches': (s: HubState, p: { cloneId: string; owner: string | null }) => {
+    for (const sess of Object.values(s.sessions)) {
+      if (branchOwner(sess) === p.cloneId) sess.branchClaim = { ...sess.branchClaim, owner: p.owner }
+    }
   },
   'session.task': (s: HubState, p: { sessionId: string; taskId: string | null }) => {
     const sess = s.sessions[p.sessionId]
@@ -219,11 +255,11 @@ const mutators = {
   },
 
   'task.create': (s: HubState, p: { task: Task }) => {
-    s.tasks[p.task.id] = p.task
+    s.tasks[p.task.id] = normalizeTask(p.task)
   },
   'task.update': (s: HubState, p: { taskId: string; patch: Partial<Task> }) => {
     const t = s.tasks[p.taskId]
-    if (t) Object.assign(t, p.patch)
+    if (t) normalizeTask(Object.assign(t, p.patch))
   },
   /**
    * Drop the merge bookkeeping a green sync wrote (revert, §7). A `task.update`
@@ -247,7 +283,7 @@ const mutators = {
     if (c) Object.assign(c, p.patch)
   },
   'contract.replaceAll': (s: HubState, p: { contracts: Record<string, Contract> }) => {
-    s.contracts = p.contracts
+    s.contracts = dict(p.contracts)
   },
 
   'notice.queue': (s: HubState, p: { notice: Notice }) => {
@@ -291,9 +327,6 @@ const mutators = {
 
   'profile.upsert': (s: HubState, p: { profile: TeamMemberProfile }) => {
     s.profiles[p.profile.humanId] = p.profile
-  },
-  'repoContext.set': (s: HubState, p: { text: string }) => {
-    s.repoContext = p.text
   },
 
   'activity.add': (s: HubState, p: { entry: ActivityEntry }) => {
@@ -373,7 +406,7 @@ const mutators = {
   // One standing dispatch per task, newest wins: the conductor only re-dispatches after
   // the previous target session ended, so a single record is the whole suppression story.
   'conductor.dispatch': (s: HubState, p: { taskId: string; sessionId: string; at: number }) => {
-    s.dispatches ??= {}
+    s.dispatches ??= dict()
     s.dispatches[p.taskId] = { sessionId: p.sessionId, at: p.at }
   },
 
@@ -464,9 +497,11 @@ export class Store {
    * the state it built while leaving no way to write one of those lines again.
    */
   applyReplay(entry: WalEntry): void {
-    const fn =
-      (mutators as Record<string, Mutator>)[entry.kind] ??
-      (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
+    const fn = Object.hasOwn(mutators, entry.kind)
+      ? (mutators as Record<string, Mutator>)[entry.kind]
+      : Object.hasOwn(replayOnlyMutators, entry.kind)
+        ? (replayOnlyMutators as Record<string, Mutator>)[entry.kind]
+        : undefined
     // rev advances even for a kind this binary does not know: an older hub replaying a
     // newer WAL must resume appending AFTER the rows it skipped, or its next mutation
     // overwrites the tail it could not read (the (tenant, rev) primary key makes that an

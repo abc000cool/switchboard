@@ -4,7 +4,7 @@
 (function () {
   if (customElements.get('sb-board')) return;
   const T = {
-    bg: '#0A0A0A', hi: '#EDEDED', mid: '#A3A3A3', dim: '#5C5C5C',
+    bg: '#0A0A0A', hi: '#EDEDED', mid: '#A3A3A3', dim: '#808080',
     acc: '#35F096', amber: '#F5B83D', cyan: '#3DC8F5', file: '#8FA8B8', red: '#FF5C5C', ghost: '#4A4A4A',
   };
   const MONO = '"JetBrains Mono", ui-monospace, monospace';
@@ -34,7 +34,7 @@
       { id: 't_flaky', name: 'ledger: quarantine flaky test', short: 'flaky test', state: 'merged', session: null, x: -180, y: -280, mergedAt: t0 - 6 * 60000, sha: 'a41f0c2' },
       { id: 't_reap', name: 'reaper: sweep dead sessions', short: 'reaper sweep', state: 'landed · unattended', session: 'sb_e0b7', x: -330, y: 340, mergedAt: t0 - 12 * 60000, sha: '9c07b1e' },
     ];
-    const F = (path, holder, x, y, overlap) => ({ path, holder, x, y, grantedAt: t0 - (5 + Math.random() * 20) * 60000, ttlMin: 22 + Math.round(Math.random() * 7), overlap: overlap || null });
+    const F = (path, holder, x, y, overlap) => ({ path, holder, x, y, grantedAt: t0 - (5 + Math.random() * 20) * 60000, ttlMin: 4 + Math.round(Math.random() * 5), overlap: overlap || null });
     const files = [
       F('src/payments/refunds.ts', 'sb_7f3a', -190, 40),
       F('src/payments/ledger.ts', 'sb_7f3a', -230, 120),
@@ -90,8 +90,8 @@
   };
 
   const DENIALS = [
-    { file: 'src/payments/ledger.ts', by: 'sb_c44e', words: 'deny · write src/payments/ledger.ts\nevidence: conflicted merge m_4e12 touched this path 14m ago;\nlease sb_7f3a (maya@studio) active on 2 files in src/payments\nexpires: 30m · appeal: attach a passing merge preview' },
-    { file: 'src/auth/rotate.ts', by: 'sb_7f3a', words: 'deny · write src/auth/rotate.ts\nevidence: adjudication v_88c1 ruled sb_9d21 ∥ sb_7f3a incompatible\non key-rotation paths (verdict cited, 2.1s async)\nexpires: 30m · appeal: attach a passing merge preview' },
+    { file: 'src/payments/ledger.ts', by: 'sb_c44e', words: 'deny · write src/payments/ledger.ts\nevidence: a merge onto switchboard/live conflicted on this path 14m ago\nheld by maya@studio while that conflict is recent (30m)' },
+    { file: 'src/auth/rotate.ts', by: 'sb_7f3a', words: 'deny · write src/auth/rotate.ts\nevidence: the two sessions\' recorded intents were adjudicated incompatible\nheld by dev@laptop until that lease releases' },
   ];
 
   const EDITS = [
@@ -209,7 +209,7 @@
       s.lastEditAt = now();
       const f = this.room.files.find(f => f.path === path);
       const renew = Math.random() < .3 && f;
-      this._event('edit', renew ? `lease renewed · ${path} → ${sid} · 30m` : `edit · ${path} · ${sid} (+${add} −${del}) · fast path ${(5 + Math.random() * 6).toFixed(0)}ms`);
+      this._event('edit', renew ? `lease renewed · ${path} → ${sid} · 10m` : `edit · ${path} · ${sid} (+${add} −${del}) · fast path ${(5 + Math.random() * 6).toFixed(0)}ms`);
     }
     _mergeEvent() {
       const [sid, what] = MERGES[this._mergeI++ % MERGES.length];

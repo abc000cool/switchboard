@@ -16,7 +16,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { repoKeyFrom } from './config.ts'
+import { lanAddresses, repoKeyFrom } from './config.ts'
+import { ensurePrivateDir } from './private-files.ts'
 import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
 
 export type UpTarget = { ok: true; remote: string; dataDir: string } | { ok: false; refusal: string }
@@ -126,26 +127,60 @@ function readJoinKey(cwd: string, remote: string): string {
   }
 }
 
-function printReport(args: {
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+/**
+ * Where OTHER machines reach a hub that is at `base` on this one, or [] when nothing is
+ * known to work. A --public-url is that answer already; a loopback address names whichever
+ * machine reads it, so it is replaced by this machine's LAN addresses, as `start` prints.
+ */
+export function teammateUrls(base: string, lan: string[] = lanAddresses()): string[] {
+  const url = new URL(base)
+  if (!LOOPBACK.has(url.hostname)) return [base]
+  return lan.map((address) => {
+    url.hostname = address
+    return url.origin
+  })
+}
+
+/** What `up` prints once the hub answers. Pure, so what a person is told can be tested. */
+export function upReport(args: {
   selfName: string
   base: string
+  /** teammateUrls(base) */
+  teammates: string[]
   remote: string
   boardKey: string
   joinKey: string
   logPath: string
-}): void {
+}): string {
   const line = '─'.repeat(72)
-  console.log(`\n${line}\n  SWITCHBOARD IS UP — ${args.remote}\n${line}`)
-  console.log(`\n  Board (view link):\n    ${args.base}/board#k=${args.boardKey}\n`)
-  if (args.joinKey) {
-    console.log(`  Teammates enrol their clones with:\n    switchboard join --hub ${args.base} --key ${args.joinKey}\n`)
-  } else {
-    console.log(`  Teammates need the join key; this prints it:\n    ${args.selfName} join-key --repo ${args.remote}\n`)
+  const [reach, ...others] = args.teammates
+  const out = [`\n${line}\n  SWITCHBOARD IS UP — ${args.remote}\n${line}`]
+  out.push(`\n  Board (view link):\n    ${args.base}/board#k=${args.boardKey}`)
+  if (reach !== undefined && reach !== args.base)
+    out.push(`  From another machine:\n    ${reach}/board#k=${args.boardKey}`)
+  if (reach === undefined) {
+    out.push(
+      `\n  Teammates cannot reach this hub yet: this machine has no network address besides`,
+      `  loopback. Start it with --public-url <url> (a tunnel, a Tailscale name, a proxy) to`,
+      `  get a join line that works from another machine.`,
+    )
+  } else if (args.joinKey) {
+    out.push(`\n  Teammates enrol their clones with:\n    switchboard join --hub ${reach} --key ${args.joinKey}`)
+    if (others.length > 0) out.push(`  This machine also answers at: ${others.join(', ')}`)
+    if (reach !== args.base) {
+      out.push(`  That address works on this network and can change; --public-url <url> states a lasting one.`)
+    }
   }
-  console.log(`  Control link (session drawer, prompts, force-release) needs an operator token:`)
-  console.log(`    ${args.selfName} operator add <name> --repo ${args.remote}\n`)
-  console.log(`  Hub log:   ${args.logPath}`)
-  console.log(`  Stop hub:  ${args.selfName} up --stop   (at this repo root)\n${line}\n`)
+  if (!args.joinKey) {
+    out.push(`\n  Teammates need the join key; this prints it:\n    ${args.selfName} join-key --repo ${args.remote}`)
+  }
+  out.push(`\n  Control link (session drawer, prompts, force-release) needs an operator token:`)
+  out.push(`    ${args.selfName} operator add <name> --repo ${args.remote}\n`)
+  out.push(`  Hub log:   ${args.logPath}`)
+  out.push(`  Stop hub:  ${args.selfName} up --stop   (at this repo root)\n${line}\n`)
+  return out.join('\n')
 }
 
 export async function upCommand(argv: string[], selfName: string): Promise<number> {
@@ -200,14 +235,17 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
         writeUpState(statePath, { ...existing, key: boardKey })
       }
     }
-    printReport({
-      selfName,
-      base: existing.hubUrl,
-      remote,
-      boardKey,
-      joinKey: readJoinKey(cwd, remote),
-      logPath,
-    })
+    console.log(
+      upReport({
+        selfName,
+        base: existing.hubUrl,
+        teammates: teammateUrls(existing.hubUrl),
+        remote,
+        boardKey,
+        joinKey: readJoinKey(cwd, remote),
+        logPath,
+      }),
+    )
     return 0
   }
 
@@ -218,7 +256,9 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
     .then((r) => r.ok)
     .catch(() => false)
   if (answering) {
-    console.error(`something already answers on :${port} — if it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`)
+    console.error(
+      `something already answers on :${port} — if it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`,
+    )
     return 1
   }
 
@@ -226,7 +266,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   const cli = agentCli()
 
   // ---------------------------------------------------------------------- hub
-  fs.mkdirSync(dataDir, { recursive: true })
+  ensurePrivateDir(dataDir)
   // 'w', not 'a': the data dir persists across runs, and a stale `#k=` (or a stale
   // `fatal`) from an earlier boot would answer the wait below for the new process.
   // 0600 like every other file beside it: the log's banner prints the BOARD KEY, and
@@ -269,13 +309,15 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   // The join key exists only once the hub has started; the enrolment below and the
   // printed join line both use it.
   const joinKey = readJoinKey(cwd, remote)
-  if (!joinKey) console.error(`  ! could not read the hub join key; \`${selfName} join-key --repo ${remote}\` prints it`)
+  if (!joinKey)
+    console.error(`  ! could not read the hub join key; \`${selfName} join-key --repo ${remote}\` prints it`)
 
   // ------------------------------------------------------------- enrol this clone
   // A clone whose repo already carries the committed hook config only needs to join;
   // a bare one gets init, which writes that config and joins in the same pass. init's
-  // --hub is baked into the COMMITTED config every teammate inherits, so a given
-  // --public-url wins over the loopback address only this machine can reach.
+  // --hub is baked into the COMMITTED config every teammate inherits, so it is an address
+  // teammates can reach; loopback goes in only when this machine has no other.
+  const teammates = teammateUrls(base)
   const hasConfig = fs.existsSync(path.join(cwd, '.switchboard', 'config.json'))
   let enrolFailed: string | null = null
   try {
@@ -285,7 +327,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
     if (hasConfig) {
       sh(cwd, cli, ['join', '--hub', localUrl], keyEnv)
     } else {
-      sh(cwd, cli, ['init', '--hub', base, ...passthroughArgs(argv, ['build', 'test'])], keyEnv)
+      sh(cwd, cli, ['init', '--hub', teammates[0] ?? base, ...passthroughArgs(argv, ['build', 'test'])], keyEnv)
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
@@ -297,7 +339,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   }
 
   // -------------------------------------------------------------------- report
-  printReport({ selfName, base, remote, boardKey, joinKey, logPath })
+  console.log(upReport({ selfName, base, teammates, remote, boardKey, joinKey, logPath }))
   if (enrolFailed !== null) {
     console.error(`  ! this clone could not enrol (${cli.cmd} ${cli.args.join(' ')}): ${enrolFailed}`)
     console.error(
@@ -306,6 +348,9 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   } else if (!hasConfig) {
     console.log(`  The hook config was written into this clone — commit .claude/settings.json, .mcp.json,`)
     console.log(`  .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md and .gitignore so teammates inherit it.`)
+    if (teammates.length === 0) {
+      console.log(`  Before committing: .switchboard/config.json names ${base}, which is only this machine.`)
+    }
   }
   return 0
 }

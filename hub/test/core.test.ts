@@ -172,9 +172,7 @@ test('expireLeases frees paths and returns the claimed task to the pool', () => 
   // The still-live holder's task pointer clears with the lease (a fresh fast-path
   // grant must not inherit the returned task's id), and the holder hears the expiry.
   assert.equal(store.state.sessions['sess-a']?.currentTaskId, null)
-  const expiry = pendingFor(store.state, 'sess-a').find(
-    (n) => n.kind === 'info' && /expired at/.test(n.message),
-  )
+  const expiry = pendingFor(store.state, 'sess-a').find((n) => n.kind === 'info' && /expired at/.test(n.message))
   assert.ok(expiry, 'the live holder receives the lease-expiry notice')
   assert.equal(expiry?.severity, 'warn')
   assert.match(expiry!.message, /T-01 returned to the open pool/)
@@ -199,7 +197,7 @@ test('releaseLease drains deferred edits', () => {
   assert.equal(store.state.leases[leaseId]?.status, 'released')
 })
 
-// ---- a freed path reaches the sessions that were denied on it (trial defect 1) ----
+// ---- a freed path reaches the sessions that were denied on it ----
 //
 // Before this, both overlap_denied notices went to 'dashboard' and nowhere else: a
 // denied agent learned of the refusal from the synchronous hook response and then
@@ -271,8 +269,14 @@ test('a path another session already holds is not announced as free', () => {
   addSession(store, 'sess-gus', 'Gus')
   const leaseId = ensureLease(store, carol, ['src/cart.ts'], 'work', T0, newId())
   assert.equal(
-    decidePreToolUse(store, [], { sessionId: 'sess-dev', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 1, newId, leases: 'strict' })
-      .decision,
+    decidePreToolUse(store, [], {
+      sessionId: 'sess-dev',
+      toolName: 'Edit',
+      paths: ['src/cart.ts'],
+      now: T0 + 1,
+      newId,
+      leases: 'strict',
+    }).decision,
     'deny',
   )
   // Carol's lease ends, but the path is not free: Gus holds it by the time the
@@ -380,9 +384,23 @@ test('freeSiblings lists same-directory unleased files only', () => {
 test('fast path: silent grant creates a lease; same-session edits refresh it', () => {
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')
-  const r1 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0, newId, leases: 'strict' })
+  const r1 = decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['a.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   assert.equal(r1.decision, 'allow')
-  const r2 = decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['a.ts'], now: T0 + 1, newId, leases: 'strict' })
+  const r2 = decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['a.ts'],
+    now: T0 + 1,
+    newId,
+    leases: 'strict',
+  })
   assert.equal(r2.decision, 'allow')
   assert.equal(Object.keys(store.state.leases).length, 1)
 })
@@ -392,7 +410,14 @@ test('fast path: independent overlap denies with the §16 facts', () => {
   addSession(store, 'sess-a', 'Maya')
   addSession(store, 'sess-b', 'Dev')
   createTask(store, { id: 'T-09', title: 'Free work', area: 'frontend' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   const r = decidePreToolUse(store, ['src/cart.ts', 'src/other.ts'], {
     sessionId: 'sess-b',
     toolName: 'Edit',
@@ -409,7 +434,7 @@ test('fast path: independent overlap denies with the §16 facts', () => {
   assert.equal(store.state.sessions['sess-b']?.health.state, 'replanning')
 })
 
-// ---- the TTL is a lapse, never an ETA (trial defect 2) ----
+// ---- the TTL is a lapse, never an ETA ----
 //
 // The trial's deny read "leased by carol's session ... until 19:27" — the full TTL
 // ceiling. The denied agent armed a timer against 19:27; carol released at 19:20:02.
@@ -454,7 +479,14 @@ test('a defer states the same TTL fact and keeps its sequencing promise', () => 
   createTask(store, { id: 'T-02', title: 'Cart UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
   claimTask(store, maya.id, 'T-01', T0, newId)
   store.mutate('session.task', { sessionId: 'sess-b', taskId: 'T-02' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
@@ -509,7 +541,14 @@ test('fast path: a denial names no task whose every suggested path is leased', (
   addSession(store, 'sess-b', 'Dev')
   // The only open task points at exactly the file the denial is about.
   createTask(store, { id: 'T-07', title: 'Rework the cart API', area: 'backend', suggestedPaths: ['src/cart.ts'] }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
@@ -536,7 +575,14 @@ test('fast path: a denial names free tasks, the area of the denied session first
   store.mutate('task.update', { taskId: 'T-20', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
   store.mutate('session.task', { sessionId: b.id, taskId: 'T-20' }, T0)
 
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
@@ -559,7 +605,14 @@ test('fast path: a partly leased task is named after the fully free ones — the
     T0,
   )
   createTask(store, { id: 'T-31', title: 'Checkout', area: 'backend', suggestedPaths: ['src/checkout.ts'] }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   const r = decidePreToolUse(store, [], {
     sessionId: 'sess-b',
     toolName: 'Edit',
@@ -576,8 +629,22 @@ test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), d
   const store = freshStore()
   addSession(store, 'sess-a', 'Maya')
   addSession(store, 'sess-b', 'Dev')
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['src/cart.ts'], now: T0, newId, leases: 'strict' })
-  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 5, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 5,
+    newId,
+    leases: 'strict',
+  })
 
   const denied = store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied')
   assert.equal(denied.length, 1)
@@ -589,7 +656,14 @@ test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), d
   assert.equal(pendingFor(store.state, 'sess-b').length, 0)
 
   // A rapid repeat deny from the same session replaces the pending notice, it does not stack.
-  decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['src/cart.ts'], now: T0 + 6, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['src/cart.ts'],
+    now: T0 + 6,
+    newId,
+    leases: 'strict',
+  })
   assert.equal(
     store.state.notices.filter((n) => n.toSessionId === 'dashboard' && n.kind === 'overlap_denied').length,
     1,
@@ -606,9 +680,23 @@ test('fast path: coupled tasks defer instead of deny, and the deferred edit is r
   store.mutate('session.task', { sessionId: a.id, taskId: 'T-01' }, T0)
   store.mutate('task.update', { taskId: 'T-02', patch: { status: 'in_progress', claimedBy: b.id } }, T0)
   store.mutate('session.task', { sessionId: b.id, taskId: 'T-02' }, T0)
-  decidePreToolUse(store, [], { sessionId: 'sess-a', toolName: 'Edit', paths: ['api.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a',
+    toolName: 'Edit',
+    paths: ['api.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
 
-  const r = decidePreToolUse(store, [], { sessionId: 'sess-b', toolName: 'Edit', paths: ['api.ts'], now: T0 + 5, newId, leases: 'strict' })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'sess-b',
+    toolName: 'Edit',
+    paths: ['api.ts'],
+    now: T0 + 5,
+    newId,
+    leases: 'strict',
+  })
   assert.equal(r.decision, 'defer')
   assert.match(r.reason!, /T-02 depends on T-01/)
   const lease = Object.values(store.state.leases)[0]!
@@ -651,7 +739,14 @@ test('fast path: a same-clone successor takes over the phantom predecessor lease
   registerSession(store, body('sess-a1', T0), T0)
   createTask(store, { id: 'T-01', title: 'API', area: 'backend', suggestedPaths: ['api/routes.ts'] }, T0)
   claimTask(store, 'sess-a1', 'T-01', T0, newId)
-  decidePreToolUse(store, [], { sessionId: 'sess-a1', toolName: 'Edit', paths: ['api/routes.ts'], now: T0, newId, leases: 'strict' })
+  decidePreToolUse(store, [], {
+    sessionId: 'sess-a1',
+    toolName: 'Edit',
+    paths: ['api/routes.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
 
   // Crash without SessionEnd: 25s later the relaunch registers in the same clone
   // while the predecessor still reads 'active', so SessionStart inheritance skips.
@@ -677,7 +772,14 @@ test('fast path: a same-clone successor takes over the phantom predecessor lease
 
 test('fast path: unknown session fails open with a board flag', () => {
   const store = freshStore()
-  const r = decidePreToolUse(store, [], { sessionId: 'ghost', toolName: 'Edit', paths: ['a.ts'], now: T0, newId, leases: 'strict' })
+  const r = decidePreToolUse(store, [], {
+    sessionId: 'ghost',
+    toolName: 'Edit',
+    paths: ['a.ts'],
+    now: T0,
+    newId,
+    leases: 'strict',
+  })
   assert.equal(r.decision, 'allow')
   assert.match(store.state.activity.at(-1)!.text, /unregistered session/)
 })
@@ -841,7 +943,7 @@ test('the ladder mutations replay deterministically, and unknown targets are sil
   assert.deepEqual(store.state.leases[leaseId]?.overlaps, [
     { sessionId: 'sess-b', humanId: 'dev', firstAt: T0 + 1, lastAt: T0 + 2, editCount: 2, verdict: 'incompatible' },
   ])
-  assert.deepEqual(store.state.pathHeat, { 'a.ts': T0 + 4 })
+  assert.deepEqual({ ...store.state.pathHeat }, { 'a.ts': T0 + 4 })
 
   const replayed = new Store(emptyState({ ...REPO }), null)
   await replayWal(walPath, (e) => replayed.applyReplay(e))
@@ -868,7 +970,11 @@ function notice(over: Partial<Notice>): Notice {
 test('notices dedup by (kind, relatedSessionId, contractName): newest wins', () => {
   const store = freshStore()
   queueNotice(store, notice({ kind: 'contract_changed', contractName: 'POST /api/cart', message: 'Old shape.' }), T0)
-  queueNotice(store, notice({ kind: 'contract_changed', contractName: 'POST /api/cart', message: 'New shape.' }), T0 + 1)
+  queueNotice(
+    store,
+    notice({ kind: 'contract_changed', contractName: 'POST /api/cart', message: 'New shape.' }),
+    T0 + 1,
+  )
   const pending = pendingFor(store.state, 'sess-a')
   assert.equal(pending.length, 1)
   assert.equal(pending[0]?.message, 'New shape.')
@@ -878,8 +984,16 @@ test('content-carrying kinds are exempt from dedup: two distinct notes from one 
   const store = freshStore()
   // hub_send_note shape: kind 'info' with relatedSessionId = the sender — the key
   // carries no content discriminator, so newest-wins would destroy the first note.
-  queueNotice(store, notice({ kind: 'info', relatedSessionId: 'sess-src', message: 'The auth middleware is frozen.' }), T0)
-  queueNotice(store, notice({ kind: 'info', relatedSessionId: 'sess-src', message: 'The db seed script runs before tests.' }), T0 + 1)
+  queueNotice(
+    store,
+    notice({ kind: 'info', relatedSessionId: 'sess-src', message: 'The auth middleware is frozen.' }),
+    T0,
+  )
+  queueNotice(
+    store,
+    notice({ kind: 'info', relatedSessionId: 'sess-src', message: 'The db seed script runs before tests.' }),
+    T0 + 1,
+  )
   const infos = pendingFor(store.state, 'sess-a').filter((n) => n.kind === 'info')
   assert.equal(infos.length, 2)
   assert.deepEqual(
@@ -894,13 +1008,25 @@ test('content-carrying kinds are exempt from dedup: two distinct notes from one 
   assert.equal(bare.length, 2)
 
   // hub_report_finding shape: two distinct findings from the same sender both queue.
-  queueNotice(store, notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The test db needs SEED_URL.' }), T0 + 4)
-  queueNotice(store, notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The cart fixture assumes no variants.' }), T0 + 5)
+  queueNotice(
+    store,
+    notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The test db needs SEED_URL.' }),
+    T0 + 4,
+  )
+  queueNotice(
+    store,
+    notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The cart fixture assumes no variants.' }),
+    T0 + 5,
+  )
   assert.equal(pendingFor(store.state, 'sess-a').filter((n) => n.kind === 'finding').length, 2)
 
   // A literal repeat (same message) still collapses — content joins the key, so
   // idempotent re-emission (e.g. a cached adjudication verdict) never piles up.
-  queueNotice(store, notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The test db needs SEED_URL.' }), T0 + 6)
+  queueNotice(
+    store,
+    notice({ kind: 'finding', relatedSessionId: 'sess-src', message: 'The test db needs SEED_URL.' }),
+    T0 + 6,
+  )
   assert.equal(pendingFor(store.state, 'sess-a').filter((n) => n.kind === 'finding').length, 2)
 })
 
@@ -913,7 +1039,7 @@ test('drain fills by priority within the hard budget, drops whole, logs, and app
   queueNotice(store, notice({ kind: 'semantic_conflict', message: `c ${big}` }), T0 + 3)
   const { context } = drainForSession(store, 'sess-a', T0 + 10)
   assert.ok(context!.length <= PUSH_BUDGET)
-  assert.match(context!, /^b F/) // blocking notice always gets through, first
+  assert.match(context!, /^Switchboard: b F/) // blocking notice always gets through, first
   assert.match(context!, /c F/) // then semantic conflict
   assert.match(context!, /additional notice(s)? pending\. hub_get_notices/)
   assert.doesNotMatch(context!, /p F/) // lowest priority dropped whole
@@ -1020,10 +1146,14 @@ test("the budget pointer and priority order hold within the 'urgent' class", () 
 
   const { context, deliveredIds } = drainForSession(store, 'sess-a', T0 + 10, 'urgent')
   assert.ok(context!.length <= PUSH_BUDGET)
-  assert.match(context!, /^b F/, 'the blocking notice fills first, same order as an all drain')
+  assert.match(context!, /^Switchboard: b F/, 'the blocking notice fills first, same order as an all drain')
   assert.match(context!, /s F/)
   assert.doesNotMatch(context!, /e F/, 'the lowest-priority urgent notice is budget-dropped whole')
-  assert.match(context!, /1 additional notice pending\. hub_get_notices/, 'the pointer counts budget skips of this drain, not the waiting info')
+  assert.match(
+    context!,
+    /1 additional notice pending\. hub_get_notices/,
+    'the pointer counts budget skips of this drain, not the waiting info',
+  )
   assert.doesNotMatch(context!, /An FYI/)
   assert.equal(deliveredIds.length, 2)
   assert.match(store.state.activity.at(-1)!.text, /deferred to hub_get_notices/)
@@ -1081,7 +1211,11 @@ test('claiming a task delivers stored handoff packets from done dependencies', (
   const a = addSession(store, 'sess-a', 'Maya')
   createTask(store, { id: 'T-01', title: 'API', area: 'backend' }, T0)
   createTask(store, { id: 'T-02', title: 'UI', area: 'frontend', dependsOn: ['T-01'] }, T0)
-  store.mutate('task.update', { taskId: 'T-01', patch: { status: 'done', handoffPacket: 'T-01 done: the route accepts variantId.' } }, T0)
+  store.mutate(
+    'task.update',
+    { taskId: 'T-01', patch: { status: 'done', handoffPacket: 'T-01 done: the route accepts variantId.' } },
+    T0,
+  )
   const res = claimTask(store, a.id, 'T-02', T0 + 1, newId)
   assert.equal(res.ok, true)
   assert.equal((res as { handoffPacket?: string }).handoffPacket, 'T-01 done: the route accepts variantId.')
@@ -1347,7 +1481,10 @@ test('the §16 lint reads string literals, not filenames, and catches a violatio
       literals.some((l) => pattern.test(l)),
       `the extractor lost the violation in: ${snippet}`,
     )
-    assert.ok(TONE_FORBIDDEN.some((p) => p.source === pattern.source), 'the pattern is one the lint enforces')
+    assert.ok(
+      TONE_FORBIDDEN.some((p) => p.source === pattern.source),
+      'the pattern is one the lint enforces',
+    )
   }
 
   // …and it must not fire on the explanatory prose the codebase is full of, or the lint
@@ -1441,10 +1578,7 @@ test('--public-url is normalized, optional, refuses junk loudly, and flags outra
   assert.equal(loadConfig(base).publicUrl, undefined)
 
   // Normalized: the trailing slash goes, so `${publicUrl}/board` never doubles one.
-  assert.equal(
-    loadConfig([...base, '--public-url', 'https://hub.example.com/']).publicUrl,
-    'https://hub.example.com',
-  )
+  assert.equal(loadConfig([...base, '--public-url', 'https://hub.example.com/']).publicUrl, 'https://hub.example.com')
   assert.equal(
     loadConfig([...base, '--public-url', 'http://hub.tail1234.ts.net:7420']).publicUrl,
     'http://hub.tail1234.ts.net:7420',
@@ -1489,9 +1623,12 @@ test('the git ceilings are real configuration: flag, env, and a network default 
 
   const flagged = loadConfig([
     ...base,
-    '--git-timeout-ms', '31000',
-    '--git-network-timeout-ms', '900000',
-    '--git-merge-timeout-ms', '120000',
+    '--git-timeout-ms',
+    '31000',
+    '--git-network-timeout-ms',
+    '900000',
+    '--git-merge-timeout-ms',
+    '120000',
   ])
   assert.equal(flagged.gitTimeoutMs, 31_000)
   assert.equal(flagged.gitNetworkTimeoutMs, 900_000)

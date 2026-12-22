@@ -53,7 +53,9 @@ export function agentCli(): Invocation {
  * the caller must hand this a log that holds only THIS boot's output, or a stale
  * key (or stale fatal) from a previous run answers for the new process.
  */
-export async function waitForBoardKey(logPath: string): Promise<{ ok: true; key: string } | { ok: false; fatalTail?: string }> {
+export async function waitForBoardKey(
+  logPath: string,
+): Promise<{ ok: true; key: string } | { ok: false; fatalTail?: string }> {
   for (let i = 0; i < 80; i++) {
     await sleep(500)
     let log = ''

@@ -184,13 +184,7 @@ export function seedPosition(id: string, spreadX: number, spreadY = spreadX): { 
   return { x: Math.cos(angle) * spreadX * unit, y: Math.sin(angle) * spreadY * unit }
 }
 
-export function makeBody(
-  id: string,
-  spreadX: number,
-  mass = 1,
-  radius = DEFAULT_NODE_RADIUS,
-  spreadY = spreadX,
-): Body {
+export function makeBody(id: string, spreadX: number, mass = 1, radius = DEFAULT_NODE_RADIUS, spreadY = spreadX): Body {
   const seed = seedPosition(id, spreadX, spreadY)
   return { id, x: seed.x, y: seed.y, vx: 0, vy: 0, ax: 0, ay: 0, mass, radius, pinned: false }
 }
@@ -267,13 +261,7 @@ export function resolveOverlaps(bodies: Body[], cfg: PhysicsConfig): void {
  * `alpha` is the caller's annealing level (see `coolAlpha`); it scales every force but not
  * the overlap solver, so a freezing layout still refuses to leave two glyphs stacked.
  */
-export function stepLayout(
-  bodies: Body[],
-  springs: Spring[],
-  cfg: PhysicsConfig,
-  dt: number,
-  alpha = 1,
-): number {
+export function stepLayout(bodies: Body[], springs: Spring[], cfg: PhysicsConfig, dt: number, alpha = 1): number {
   const n = bodies.length
   if (n === 0) return 0
   const h = Math.min(dt, MAX_STEP_S)

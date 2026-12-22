@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url'
 
 import { readConfig, readLocal, servePidPath } from './files.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
+import { pidAlive, readPid } from './pid.ts'
 import {
   resumeCancelled,
   resumeDirtyTree,
@@ -87,24 +88,6 @@ const PARENT_CLAUDE_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE
 export function clampPollMs(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, Math.round(value)))
-}
-
-function readPid(file: string): number | null {
-  try {
-    const n = Number(readFileSync(file, 'utf8').trim())
-    return Number.isInteger(n) && n > 0 ? n : null
-  } catch {
-    return null
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -499,6 +482,8 @@ function readResultJson(stdout: string): { sessionId?: string; isError?: boolean
 type ServeContext = {
   root: string
   hubUrl: string
+  /** False when `--hub` pinned the address; otherwise it follows the clone's config. */
+  followConfig: boolean
   pidFile: string
   env: NodeJS.ProcessEnv
   homeDir: string
@@ -722,11 +707,15 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
       ctx.log('the serve pidfile no longer names this process; this daemon stopped')
       return 0
     }
-    if (readConfig(ctx.root) === null) {
+    const config = readConfig(ctx.root)
+    if (config === null) {
       ctx.log('.switchboard/config.json is gone from this clone; this daemon stopped')
       rmSync(ctx.pidFile, { force: true })
       return 0
     }
+    // Read together with the token, for the same reason: `switchboard join --hub`
+    // changes both, and one hub's token must never be sent to another.
+    if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, '')
     const credential = cloneCredential(ctx.root)
     if (credential === null) {
       state('unenrolled', 'this clone holds no clone token; the hub cannot be polled until it is enrolled')
@@ -877,7 +866,9 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
             promptIds: job.promptIds,
             sessionId: job.sessionId,
             outcome: 'failed',
-            detail: excerpt(resumeSpawnFailed({ sessionId: job.sessionId, detail: String((err as Error).message ?? err) })),
+            detail: excerpt(
+              resumeSpawnFailed({ sessionId: job.sessionId, detail: String((err as Error).message ?? err) }),
+            ),
             at: Date.now(),
           })
         })
@@ -960,7 +951,8 @@ export async function runServe(args: {
   // A pidfile whose process is gone belongs to a crashed daemon and is taken over.
   rmSync(pidFile, { force: true })
 
-  const hubUrl = (flagValue(argv, 'hub') ?? config.hubUrl).replace(/\/$/, '')
+  const hubFlag = flagValue(argv, 'hub')
+  const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, '')
 
   // Enrolment is not optional here, unlike in the hooks. A hook without a clone
   // token still does its local job and fails open; this daemon's ONLY job is the
@@ -1002,6 +994,7 @@ export async function runServe(args: {
   return serveLoop({
     root,
     hubUrl,
+    followConfig: hubFlag === undefined,
     pidFile,
     env,
     homeDir,

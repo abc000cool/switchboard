@@ -1,341 +1,263 @@
-# switchboard (CLI)
+# switchboard-agent
 
-The agent-side half of Switchboard: installs the hook tiers into a target repo and
-runs them. The hub half lives in `hub/`.
+This is the part of [Switchboard](https://github.com/abc000cool/switchboard) that goes on each person's machine. It connects the coding agent in
+your clone of a repo to a shared hub, so that agents on different machines know what the others are
+doing, and finished work is merged for them.
 
-## Install into a repo (once, by whoever sets Switchboard up)
+The hub is a separate package,
+[`switchboard-hub`](https://www.npmjs.com/package/switchboard-hub). One person runs it for the team.
 
-First, put the `switchboard` bin on PATH (once per machine that runs it):
-
-```sh
-cd <switchboard>/cli && npm install && npm run build && npm link
+```bash
+npm install -g switchboard-agent
 ```
 
-Without `npm link`, the same commands run as
-`node <switchboard>/cli/dist/switchboard.mjs <command> ...`.
+This gives you the `switchboard` command. You need Node 22.13 or newer, and git.
 
-Then install the hooks into the target repo:
+- [Join a repo that already uses Switchboard](#join-a-repo-that-already-uses-switchboard)
+- [Set up a repo](#set-up-a-repo)
+- [Commands](#commands)
+- [Other agents](#other-agents)
+- [What it writes in your repo](#what-it-writes-in-your-repo)
+- [What it sends to the hub](#what-it-sends-to-the-hub)
+- [What each hook does](#what-each-hook-does)
+- [Prompts for a session that has ended](#prompts-for-a-session-that-has-ended)
+- [How the tools know who is calling](#how-the-tools-know-who-is-calling)
+- [Contributing](#contributing)
 
-```sh
-cd ~/work/your-repo            # the repo your team's agents work in
-switchboard init --hub http://<hub-host>:7420 [--key <join-key>] [--base main] [--build "npm run build"] [--test "npm test"]
-git add .claude/settings.json .mcp.json .switchboard/config.json .switchboard/hook.mjs CLAUDE.md .gitignore
-git commit -m "switchboard: install hooks"
+## Join a repo that already uses Switchboard
+
+Ask whoever runs the hub for the join key. In your clone:
+
+```bash
+switchboard join --key <join-key>
+switchboard status
+claude
 ```
 
-Run on the hub machine, that is all of it: `init` finds the hub's own join key in
-its data dir and enrols this clone in the same pass.
+The first time, Claude Code asks whether you trust the folder. Say yes, or the hooks do not run.
 
-Teammate onboarding after that is: clone → `switchboard join --hub <url> --key
-<join-key>` → `claude` → accept the workspace trust dialog. Everything else
-per-clone (registration, work branch, pre-commit guard, heartbeat, MCP wiring)
-happens automatically inside the SessionStart hook.
+`join` swaps the key for a token that belongs to this one clone. Running it again does nothing. Use
+`--force` to get a new token. The hub then retires the old one, and the clone keeps its branches. Start a new
+session in your agent afterwards: one that was already open is no longer recorded or checked.
 
-## Enrolment (`switchboard join`)
+**A clone that has not joined is never blocked.** Its agent works as usual, but it is not on the board, holds
+no files, and hears nothing. The agent is told this once, when its session starts.
 
-Every `/v1/hooks/*` request carries a **clone token** — one checkout on one
-machine (`docs/AUTH.md`). `join` exchanges the hub's shared join key
-(`switchboard-hub join-key` prints it, on the hub machine — that binary exists
-only after the one-time hub build in README, and the running hub prints the
-`npx tsx` equivalent for itself at startup) for a token unique to
-this checkout and stores it in `.switchboard/local.json`, mode 0600, gitignored.
+## Set up a repo
 
-```sh
-switchboard join --hub http://<hub-host>:7420 --key <join-key>
-switchboard status        # says whether this clone is enrolled
+One person does this once. If you run `npx switchboard-hub up` at the root of the repo, it does this for you.
+By hand:
+
+```bash
+cd your-repo
+switchboard init --hub http://<hub-host>:7420 --key <join-key>
 ```
 
-Re-running `join` on an enrolled clone reports that and sends nothing; `--force`
-re-enrols (a revoked clone, a rotated key). The key can also come from
-`SWITCHBOARD_JOIN_KEY`, or from `<data-dir>/join.key` when this machine *is* the
-hub machine.
+Then commit the files it lists. Teammates get them with their next pull, and only need to join.
 
-**A clone that never joins is not blocked — it is ungated and invisible.** Its
-hook calls get 401, every one of them fails open exactly as it does when the hub
-is down, and its edits proceed normally; it holds no leases, appears on no board,
-and receives no notices. The SessionStart hook states that in the session's own
-context, once, so the condition is diagnosable rather than silent.
+Use an address that everyone can reach. It is committed in `.switchboard/config.json`, and that is where
+each clone's hooks look for the hub. On the hub's own computer you can leave out `--key`.
 
-An existing checkout that predates enrolment holds only the old `machineToken`.
-It presents that, and the hub exchanges it in place for a clone token on the next
-SessionStart; nobody has to re-clone.
+To connect only your own clone to a different hub, use `switchboard join --hub <url> --key <join-key>`, with
+`--force` if it has already joined one. The address is kept in `.switchboard/local.json`, and the committed
+file does not change.
 
-## What init writes
-
-| File | Committed | Contents |
+| Option | Default | What it does |
 | --- | --- | --- |
-| `.claude/settings.json` | yes | Hook config (merged into any existing settings): one `node .switchboard/hook.mjs <mode>` command hook per event — PreToolUse, PostToolUse, UserPromptSubmit, SessionStart, Stop, SessionEnd — with explicit short timeouts. No `http` hooks and no hub URL: this file is committed, so it can carry neither the clone token nor a secret, and the hub address lives in `config.json` alone. Plus `enabledMcpjsonServers: ["switchboard"]` and `permissions.allow: ["mcp__switchboard"]`, which pre-approve the server below and its tools — both are appended to whatever is already there. |
-| `.mcp.json` | yes | `{mcpServers: {switchboard: {type: "http", url: "<hub>/v1/mcp"}}}`, merged into any existing file. Project scope, so Claude Code reads it at startup and the `hub_*` tools exist in the **first** session in a fresh clone. Carries no secret — see below. |
-| `.switchboard/config.json` | yes | `{hubUrl, repoKey, baseBranch, liveBranch, buildCmd, testCmd}` — no secrets. Optional: `"transcripts": false` disables transcript projection (below) for every clone of the repo. |
-| `.switchboard/hook.mjs` | yes | Self-contained node bundle (zero deps) executing every hook mode. |
-| `CLAUDE.md` | yes | A marked section (`<!-- switchboard:start/end -->`) telling this repo's agents when to claim, release (the only sync trigger), talk to peers, and how to read a denial. Appended to an existing file; replaced in place on re-init; removed by `uninstall`. |
-| `.gitignore` | yes | Adds `.switchboard/local.json`, `.switchboard/*.pid`, `.switchboard/cache.json`. |
-| `.switchboard/local.json` | no (ignored, mode 0600) | Per-clone `cloneId` + **clone token** + machine token + last session id + the session's transcript path and last-acknowledged tail position. Written by `join` and by the SessionStart hook. The only file in the repo that holds a credential. |
-| `.switchboard/cache.json` | no (ignored) | L1 lease snapshot `{fetchedAt, leases}`; refreshed by every hub hook response. |
+| `--base` | `main` | Your main branch |
+| `--build`, `--test` | `npm run build`, `npm test` | Recorded in the config. What the hub runs is set on the hub |
+| `--for` | none | Other agents to set up as well. See [Other agents](#other-agents) |
+| `--no-join` | | Write the files only |
 
-Hook timeouts, as installed: PreToolUse 5 s · UserPromptSubmit 5 s · PostToolUse
-8 s · Stop 8 s · SessionStart 10 s · SessionEnd 5 s. The bundle's own hub calls cap
-at 2.5 s inside those, and the PreToolUse one at 2 s so the process always has
-room to fall back to the local snapshot before the platform's window closes.
+## Commands
 
-If `.mcp.json` matches a `.gitignore` rule already in the repo — a common default —
-init says so and keeps going: the file holds no secret, and a clone without it has
-no `hub_*` tools in its first session, so `git add -f .mcp.json` is the fix. An
-existing `.claude/settings.json` that does not parse as JSON is copied to
-`.claude/settings.json.switchboard-backup` before the hook config is written; user
-config is never silently discarded.
-
-## Hook modes (`node .switchboard/hook.mjs <mode>`)
-
-- `pre-tool-use` — the gate, both tiers in one process. Calls the hub's fast path
-  with this clone's token and answers with whatever the hub says; if the hub does
-  not answer at all — unreachable, timed out, 401, or a body that is not JSON —
-  falls back to the ≤90s-old local lease snapshot, which denies an edit to a path
-  another session holds and is otherwise silent. Neither tier can grant: silence
-  from both is a silent allow. Exits 0 in every case. (`pre-l1` is kept as an
-  alias of this mode for a settings.json written before the two hooks merged.)
-- `user-prompt-submit` — intent capture: posts the prompt to the hub with the
-  clone token and relays any context back. No local tier; an unreachable hub
-  means the prompt is simply not recorded.
-- `session-start` — auto-join: ensures `local.json`, records the session's
-  `transcript_path`, creates/switches to the `switchboard/<sid8>` work branch
-  when on the base branch, records the live merge-base, installs the L2 git
-  pre-commit guard, starts the heartbeat daemon, registers the session with the
-  hub, seeds the L1 cache, injects the hub's board-state context, and — only
-  for clones that predate the committed `.mcp.json` — registers the hub MCP
-  server at local scope once per clone.
-- `post-tool-use` — micro-commit: stages + commits the edited file
-  (`[switchboard] session=<sid> <tool>: <path>`), reports the commit / Bash exit
-  code / renames to the hub, refreshes the L1 cache, then spawns `bg-sync` detached.
-- `bg-sync` — detached: pushes the session branch to origin and fetches
-  `switchboard/live`. The blocking hooks never touch the git network themselves.
-- `stop` — reports to the hub (passing the platform's `stop_hook_active`
-  through); when the hub advises a pull, fetches + rebases
-  `origin/switchboard/live` inline (a safe point). A failed rebase is aborted and
-  reported with `pullFailed: true`. When the hub answers with `stopBlockReason` —
-  an operator's prompt queued from the board, attributed by name — the hook
-  answers `{"decision":"block","reason":<that text>}` and the session continues
-  with the operator's words; any hub error or malformed answer is a normal stop.
-- `session-end` — notifies the hub and stops the heartbeat daemon.
-- `heartbeat` — detached daemon; posts liveness every 20s; exits when its pidfile
-  disappears or after 20 consecutive failures. Also runs transcript projection
-  (below) each interval, after the heartbeat POST — a failed transcript POST
-  leaves turns pending for the next interval and never blocks the heartbeat.
-- `pre-commit` — L2 guard for human `git commit`: refuses a commit whose staged
-  files include a path leased to another session (fresh snapshot only).
-
-Every mode is fail-open: hub calls carry a 2.5s timeout, every one presents
-`Authorization: Bearer <clone token>`, and any error — including a 401 from an
-unenrolled or revoked clone — exits 0 silently. Neither a hub that is down nor a
-credential the hub refuses can brick an agent (spec §21, docs/AUTH.md).
-
-## Transcript projection (the operator view)
-
-The board's session panel shows each session's conversation
-(`docs/MULTIPLAYER.md` §2). The heartbeat daemon tails the session's own JSONL
-transcript from its last byte offset and POSTs **projected turns** — never raw
-lines — to `/v1/hooks/transcript`, authenticated by the clone's machine token.
-
-Projection is the privacy boundary (`src/transcript.ts`):
-
-- kept: role, message text (capped at 1200 chars), tool uses as name + target
-  (a repo-relative file path, or a command capped at 120 chars; a path outside
-  the repo is reduced to its basename)
-- dropped whole: `thinking` blocks, `tool_result` contents, attachment /
-  queue-operation records — file contents, command output and whatever secrets
-  passed through the session never leave the machine
-
-Turns carry a monotonic per-session `seq`, batch up to 25 per POST, and only a
-hub-acknowledged tail position is persisted — a restarted daemon re-tails from
-the last acked byte and regenerates identical seqs, so the hub can drop what it
-already holds. While the hub is unreachable the backlog is capped at the newest
-200 turns (the size of the hub's own per-session ring) and the seq gap records
-the drop.
-
-Opt-out: `"transcripts": false` in `.switchboard/config.json` disables all of
-it. The file is committed, so the choice covers every clone of the repo.
-
-## The resident resumer (`switchboard serve`)
-
-A prompt typed on the board reaches a **live** session at its next turn boundary,
-through the Stop hook. A session that has ended fires no hooks at all — and
-sessions end constantly (every `claude -p` run ends; humans close terminals). This
-daemon is what reaches those (`docs/MULTIPLAYER.md` §3, §7):
-
-```sh
-switchboard serve [--hub <url>] [--detach]   # resident; --detach forks and returns
-switchboard serve --stop
-```
-
-It registers with the hub as this clone's resumer over `POST /v1/hooks/resumer` —
-registration, liveness and the poll in one request, on the same clone token every
-other hook call presents — and when the hub hands it a prompt for an ended session
-in this clone it runs, here:
-
-```sh
-claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits --output-format json
-```
-
-The resumed process is an ordinary Claude Code run, so it fires the ordinary hooks:
-its registration, its micro-commits and its transcript reach the hub through
-exactly the paths a live session uses. The daemon adds no channel of its own.
-
-- **One per clone.** `.switchboard/serve.pid`; a second invocation names the
-  running pid and starts nothing. `reset` and `uninstall` stop it.
-- **One resume at a time**, with the rest queued (8 deep) rather than run in
-  parallel or dropped.
-- **Never over uncommitted work.** A resume does not start while the clone has
-  uncommitted changes to *tracked* files: a resumed session micro-commits each edit
-  and rebases at its safe points, which would absorb or replay over them. Untracked
-  files are not a blocker — the same boundary the Stop hook's pull uses.
-- **Nothing sits pending.** Every outcome is reported to the hub, including the
-  refusals that never spawn anything (no `claude` on PATH, a dirty tree, a session
-  id this clone has no transcript for, a full queue) and every failure (spawn
-  error, timeout, non-zero exit with its code and a stripped excerpt). The board
-  states what happened instead of showing a prompt pending forever.
-- **Enrolment required.** The daemon's only job is an authenticated poll, so an
-  unenrolled clone is told to `join` rather than left collecting 401s.
-- A hub with no resumer surface answers 404; that is stated once and polled
-  through, so an old hub is a stated degradation rather than a crash.
-
-## Other commands
-
-```sh
-switchboard join --hub <url> --key <join-key>   # enrol this clone (idempotent)
+```bash
+switchboard join [--key <key>] [--hub <url>] [--force]   # connect this clone
+switchboard status [--sessions]                   # is the hub there, and has this clone joined?
 switchboard task "Add variantId to the cart API" --area backend --paths api/cart.ts
-switchboard profile "frontend, owns the design system, prefers small PRs"
-switchboard status                        # config + hub reachability + enrolment
-switchboard status --sessions [--key <k>] # + the hub's live session table
-switchboard serve [--detach] | --stop     # resident resumer for ended sessions
-switchboard reset [--yes]                 # clear this clone between demo runs
-switchboard uninstall
+switchboard profile "frontend, prefers small PRs" # tell the hub about yourself
+switchboard run -- <command>                      # run an agent that has no hooks
+switchboard watch                                 # or watch this folder
+switchboard serve [--detach] | --stop             # wake ended sessions
+switchboard reset [--yes]                         # clear this clone's session data
+switchboard uninstall                             # remove Switchboard from this repo
 ```
 
-`--sessions` reads the hub's key-gated board stream (`/v1/board/stream`) — the
-hub's only board-state surface. The key comes from `--key`, `SWITCHBOARD_BOARD_KEY`,
-or `<data-dir>/board.key`, which exists **only on the hub machine**; with no key
-available the command prints that limitation rather than guessing.
+- `status --sessions` lists who is working. It needs the board key: pass `--key`, or set
+  `SWITCHBOARD_BOARD_KEY`. On the hub's own computer it is found for you.
+- `task` takes `--area backend|frontend|infra|tests`, `--paths a.ts,b.ts` and `--depends T-01`.
+- `reset` goes back to the base branch and deletes this clone's `switchboard/...` branches. It keeps the
+  clone's token, so there is no need to join again. It refuses if you have uncommitted changes.
+- `uninstall` removes the hooks, the settings and the token. It leaves the lines in `.gitignore`, and any
+  `switchboard/...` branches.
 
-`reset` clears this clone's `local.json` (keeping only its enrolment — a clone
-token is clone identity, not session state) and `cache.json`, stops the
-heartbeat, drops the local-scope MCP registration, returns to the base branch and
-deletes local `switchboard/*` branches. `uninstall` removes the token outright
-with the whole `.switchboard/` directory. It refuses on a dirty tree, requires `--yes` or an
-interactive confirm, and never touches the hub's data dir or `origin` — it prints
-what to run for those.
+[Environment variables](https://github.com/abc000cool/switchboard/blob/main/docs/OPERATIONS.md#agent-side-environment-variables) are listed in the operations guide.
 
-## MCP registration and identity
+## Other agents
 
-The `hub_*` tools have to work in the **first** session in a fresh clone — that
-session is the one that claims a task and calls `hub_release_scope`, and without
-those calls its work never syncs to `switchboard/live`. Claude Code reads its MCP
-server list before any hook runs, so the `claude mcp add --scope local` the
-SessionStart hook performs cannot reach the session that performs it. Hence the
-committed project-scope `.mcp.json`, which is read at startup.
-
-That file is committed, so it can carry no secret — including the per-clone
-machine token the hub used as its only MCP identity. So every `hub_*` tool now
-takes an optional **`sessionId`** argument, and the hub falls back to it whenever
-no valid token is presented; the SessionStart context states the session's own id.
-The token path is unchanged and still wins when a token *is* present.
-
-Trust posture, stated plainly: the MCP token-less path resolves identity from the
-`sessionId` + `sessionKey` pair the SessionStart context states, and that key is
-published to one clone only. The hook surface no longer trusts the LAN at all —
-every `/v1/hooks/*` request presents a clone token (`docs/AUTH.md`), so a POST
-with a guessed session id and no credential is a 401 that records nothing. What
-enrolment does *not* do is make gating mandatory: a clone that never joins is
-ungated, which is the deliberate price of never being able to block an edit.
-
-Two things are still gated by Claude Code's **one-time workspace trust dialog**
-(the honest cost of zero-config join, ARCHITECTURE §3b — the same dialog project
-hooks already need): the `permissions.allow` entry above, and project hooks. Until
-a human accepts it once in a clone, Claude Code prints `Ignoring 1
-permissions.allow entry ... this workspace has not been trusted` and prompts before
-each `hub_*` call. The tools themselves are present either way.
-
-`claude mcp add --scope local` still runs from SessionStart for clones initialised
-before `.mcp.json` existed, and only then: with the project file in play nothing is
-registered and nothing is caveated. When the fallback does run, the session that
-ran it is told in plain terms that the tools arrive next session.
-
-## Development
-
-```sh
-npm install
-npm run typecheck
-npm run build       # dist/switchboard.mjs + dist/hook.mjs
-npm test            # builds, then node:test suite (spawns the real bundles)
-```
-
-## Other harnesses (`init --for`, adapters)
-
-Claude Code is one member of the room, not the definition of it. `init` can lay
-down committed hook + MCP config for the other major harnesses:
+Claude Code is always set up. Add others with `--for`:
 
 ```bash
 switchboard init --hub <url> --for codex,cursor,gemini,opencode   # or --for all
 ```
 
-Every adapter is a TRANSLATOR onto the same closed hook surface — same
-endpoints, same clone-token identity, same fail-open posture (a dead hub never
-stalls anyone's turn). What differs per harness is only what its hooks can
-parse, and the registration says honestly what each session is (`agentKind`)
-and whether the board can steer it (`promptChannel`):
-
-| Harness | Gate | Sweep/sync | Notices in context | Board prompts / conductor |
+| Agent | Edits checked first | Work committed and synced | Hears about others | Prompts from the board |
 | --- | --- | --- | --- | --- |
-| Claude Code | ✓ | ✓ | ✓ | ✓ (Stop `decision: block`) |
-| Codex CLI | ✓ | ✓ | ✓ | ✓ (Stop `additionalContext`) |
-| Cursor (IDE + CLI) | ✓ (shell gate) | ✓ | ✓ | ✓ (`followup_message`) |
-| Gemini CLI | ✓ | ✓ | ✓ | ✗ — its turn-end hook has no injection channel; the board refuses steering with the reason |
-| OpenCode | ✓ (plugin throw) | ✓ | ✓ | ✓ (plugin injects via its client) |
-| aider / anything | advisory print | ✓ via `run`/`watch` | ✗ | ✗ |
+| Claude Code | yes | yes | yes | yes |
+| Codex CLI | yes, every file in a patch, once you trust the hooks | yes | yes | yes |
+| Cursor | no, recorded afterwards | yes | yes | yes |
+| Gemini CLI | yes | yes | yes | no, its hooks have no way to receive one |
+| OpenCode | yes | yes | yes | yes |
+| Anything else, with `run` or `watch` | no | yes | printed in the terminal | no |
 
-What `--for` writes (all committable — tokens ride env templates, never
-literals; unset, the template expands empty and identity falls back to the
-sessionId/sessionKey arguments the session-start seed states):
+**"Edits checked first" means an edit can be refused.** By default the hub refuses one only when there is
+evidence of a conflict. With `--leases strict` it refuses any file that someone else holds. A patch that
+touches several files is refused as a whole if one of them is. A file is recognised by where it is on disk, so
+it does not matter whether the path goes through a link or uses other capital letters on a Mac.
 
-- **codex**: `.codex/hooks.json` (Codex's hooks speak Claude's contract, so the
-  commands are the canonical modes with `--agent codex`) + a marked block in
-  `.codex/config.toml` registering the MCP server.
-- **cursor**: `.cursor/hooks.json` (Cursor speaks its own dialect — the
-  `cursor-*` translator modes parse `conversation_id`, per-event payloads, and
-  answer in Cursor's shapes) + `.cursor/mcp.json`.
-- **gemini**: one `.gemini/settings.json` carrying the MCP server, the hook
-  wiring (`BeforeTool`/`AfterTool`/`AfterAgent`), and `context.fileName` so
-  Gemini reads AGENTS.md.
-- **opencode**: `opencode.json` (remote MCP) + `.opencode/plugins/switchboard.js`,
-  a plugin that blocks by throw and delivers board prompts through OpenCode's
-  own client — a delivered prompt starts a real turn.
-- **AGENTS.md**: the cross-harness instruction section (Codex, Cursor, Gemini,
-  OpenCode and Amp read it natively; CLAUDE.md stays, because Claude Code does
-  not).
+- **Shell commands are never refused**, from any agent. The files they change are recorded afterwards.
+- **Codex** skips new hooks until you trust them. Run `/hooks` in Codex once in each clone.
+- **Cursor** edits are not checked, because our adapter only connects to Cursor's shell and after-edit hooks.
+- **OpenCode** runs the hooks with `node`, so `node` must be on your `PATH`. Versions 1 and 2 are supported.
+- If you set up Codex, Gemini CLI or OpenCode with an older version, run `init` again with the same `--for`
+  and commit the result. Edits are not checked until you do.
 
-`--for aider` writes nothing — aider has no hook or MCP surface — and prints
-what to do instead: run it wrapped.
+The adapters are tested with sample input in each agent's documented format, against a real hub, but not with
+the agents themselves. If one misbehaves with your version of an agent, please
+[open an issue](https://github.com/abc000cool/switchboard/issues).
 
-## Wrapping any agent (`switchboard run`, `switchboard watch`)
+| Agent | Files that `--for` writes |
+| --- | --- |
+| `codex` | `.codex/hooks.json`, and a marked block in `.codex/config.toml` |
+| `cursor` | `.cursor/hooks.json` and `.cursor/mcp.json` |
+| `gemini` | `.gemini/settings.json` |
+| `opencode` | `opencode.json` and `.opencode/plugins/switchboard.js` |
+| `aider` | Nothing. It has no hooks. Use `switchboard run -- aider` |
+
+`--for` also adds a section to `AGENTS.md`. None of these files holds a token. Cursor, Gemini CLI and OpenCode
+read it from the variable `SWITCHBOARD_CLONE_TOKEN`. Without it, their `hub_*` tools
+[identify the session another way](#how-the-tools-know-who-is-calling).
+
+To add another agent, follow [this guide](https://github.com/abc000cool/switchboard/blob/main/docs/HARNESSES.md).
+
+### `run` and `watch`
 
 ```bash
 switchboard run [--name <label>] -- aider --model sonnet
 switchboard watch [--name <label>] [--interval <ms>]
 ```
 
-`run` is the watch loop around a child command: it registers a session named
-for the tool (kind `aider`, `other`, ...), runs the command with the terminal
-untouched, sweeps while it lives, ends the session when it exits, and exits
-with the child's code. `watch` is the same loop without a child, for an agent
-someone started separately. Both micro-commit dirty edits through the same
-sweep the Bash-attribution path uses — leases taken, work synced, build gate
-and reaper apply — **and report commits the agent makes for itself** (aider
-auto-commits every edit; the sweep notices the moved HEAD and reports those
-paths without rewriting the agent's history). The room's facts land on stdout:
-neither can gate a foreign agent, and neither pretends to. An unenrolled clone
-is refused (these are clients of the closed hook surface, not a bypass), and a
-clone whose heartbeat daemon is already serving a hooked session is refused too
-— the two would fight over the clone's single heartbeat; use a separate clone.
+`run` puts a session on the board, runs the command, and commits and syncs what changes while it runs. It
+ends with the command's own exit code. `watch` does the same for an agent you started yourself. Both also
+report commits that the agent makes. They print what others are doing, but cannot stop an edit.
 
-One aider caveat worth knowing: aider commits with `--no-verify` by default,
-which bypasses the L2 pre-commit guard; `aider --git-commit-verify` restores
-it.
+Both need a clone that has joined. They refuse to start in a clone where another agent's session is active,
+so use a second clone. Aider skips git hooks by default. Start it with `--git-commit-verify` to keep the
+pre-commit check.
+
+## What it writes in your repo
+
+| File | Commit it? | What it is |
+| --- | --- | --- |
+| `.claude/settings.json` | yes | One hook command for each event, and permission to use the `hub_*` tools. Merged with your settings |
+| `.mcp.json` | yes | The `hub_*` tools. The header is `Bearer ${SWITCHBOARD_CLONE_TOKEN:-}`: the name of a variable, not a token |
+| `.switchboard/config.json` | yes | The hub's address, the branches, and [options](https://github.com/abc000cool/switchboard/blob/main/docs/OPERATIONS.md#switchboardconfigjson) |
+| `.switchboard/hook.mjs` | yes | The program that every hook runs. One file, no dependencies |
+| `CLAUDE.md` | yes | A marked section that tells agents how to work with the others |
+| `.gitignore` | yes | Five lines, for the files below |
+| `.switchboard/local.json` | **never** | **This clone's token**, and its session data. Readable only by you |
+| `.claude/settings.local.json` | **never** | **The same token**, so that Claude Code can fill in the header above. Readable only by you |
+| `.switchboard/cache.json` | no | Which files others hold, for when the hub is down |
+| `.switchboard/*.pid`, `.switchboard/transcript.lock` | no | Background processes |
+
+If `.gitignore` already hides `.mcp.json`, `init` says so. Add it with `git add -f .mcp.json`. If
+`.claude/settings.json` is not valid JSON, it is copied to `.claude/settings.json.switchboard-backup` first.
+
+It also installs a git pre-commit hook, which refuses a commit to a file that someone else holds. It does not
+replace a pre-commit hook of your own.
+
+## What it sends to the hub
+
+The names of files that change, commit ids, shell commands (up to 500 characters), your prompts, and a
+trimmed copy of the conversation, which people with an operator token can read on the board.
+
+The conversation is trimmed **before** it leaves your machine (`src/transcript.ts`):
+
+- **Sent:** messages, up to 1200 characters each, and the name and target of each tool.
+- **Never sent:** the model's thinking, and attachments.
+- **Tool results**, such as file contents and command output, are not sent by default. If
+  `"transcriptDetail": "verbose"` is in `.switchboard/config.json`, an excerpt of up to 400 characters of each
+  one is sent. That can include secrets.
+
+To send no conversations at all, put `"transcripts": false` in `.switchboard/config.json`. That file is
+committed, so it applies to everyone. Only Claude Code's conversations are sent.
+
+## What each hook does
+
+Every hook runs `node .switchboard/hook.mjs <mode>`. **If anything goes wrong, it exits with 0 and the agent
+carries on.** That includes a hub that is down and a token that is refused.
+
+| Mode | Time limit | What it does |
+| --- | --- | --- |
+| `session-start` | 10 s | Puts the session on the board, moves to a `switchboard/...` branch if you are on the base branch, and tells the agent what is going on |
+| `user-prompt-submit` | 5 s | Tells the hub what the session is about to do |
+| `pre-tool-use` | 5 s | Asks the hub before an edit. If the hub does not answer within 2 s, it uses the local copy, if that is less than 90 s old |
+| `post-tool-use` | 8 s | Commits the edit to the session's branch and reports it. Pushing happens in the background |
+| `stop` | 8 s | Takes in new shared work when the hub advises it, and delivers a prompt from the board |
+| `session-end` | 5 s | Takes the session off the board |
+
+A background process also tells the hub every 20 seconds that the session is still there.
+
+## Prompts for a session that has ended
+
+A prompt from the board normally arrives when the agent finishes its turn. A session that has ended has no
+turns, so `switchboard serve` waits for those and runs:
+
+```bash
+claude --resume <session> -p "<the prompt>" --permission-mode acceptEdits --output-format json
+```
+
+It starts by itself with each Claude Code session in a clone that has joined. **This means that someone with an
+operator token can start an agent on your machine, in that clone, with permission to edit files.** To turn it
+off for the repo, put `"resume": false` in `.switchboard/config.json`. To stop it now, run
+`switchboard serve --stop`.
+
+- One runs per clone, and it runs one prompt at a time. Up to 8 wait.
+- It does not start if tracked files have uncommitted changes, or during a rebase or merge.
+- Every result is reported to the board, including a refusal, and why.
+- An operator can cancel a run from the board.
+
+[Reading and steering agents](https://github.com/abc000cool/switchboard/blob/main/docs/MULTIPLAYER.md) has the full description.
+
+## How the tools know who is calling
+
+The `hub_*` tools let the agent claim tasks and release files. Releasing is what gets work merged, so they
+have to work from the first session. Claude Code reads its list of tools before any hook runs, which is why
+`.mcp.json` is a committed file.
+
+A committed file cannot hold a token, so it names a variable. Claude Code fills it in from
+`.claude/settings.local.json`. If it is empty, the tools use a session id and a session key instead. The agent
+is given both when its session starts.
+
+Until you trust the folder, Claude Code asks before each `hub_*` call.
+
+## Contributing
+
+Bug reports and pull requests are welcome. [Open an issue](https://github.com/abc000cool/switchboard/issues), or start with
+[CONTRIBUTING.md](https://github.com/abc000cool/switchboard/blob/main/CONTRIBUTING.md). A good first one is
+[support for another agent](https://github.com/abc000cool/switchboard/blob/main/docs/HARNESSES.md).
+
+To run it from source:
+
+```bash
+git clone https://github.com/abc000cool/switchboard.git
+cd switchboard/cli
+npm install
+npm run build
+npm test
+node dist/switchboard.mjs --help
+```
+
+## License
+
+MIT

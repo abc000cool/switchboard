@@ -88,7 +88,9 @@ export function CommandPalette({
         />
         <div className="palette-rows" ref={listRef}>
           {rows.length === 0 && <div className="empty">This board has nothing to jump to yet.</div>}
-          {rows.length > 0 && hits.length === 0 && <div className="empty">Nothing on this board matches “{query}”.</div>}
+          {rows.length > 0 && hits.length === 0 && (
+            <div className="empty">Nothing on this board matches “{query}”.</div>
+          )}
           {hits.map((row, i) => (
             <button
               key={row.nodeId}
@@ -119,8 +121,10 @@ export function CommandPalette({
             </span>
           )}
           {tier.kind === 'view' && (
-          <span className="palette-foot-tier">view-only link: opening a node shows its facts, not its conversation</span>
-        )}
+            <span className="palette-foot-tier">
+              view-only link: opening a node shows its facts, not its conversation
+            </span>
+          )}
           {/* A palette that holds more than it shows has to say so, or the twelfth row
               reads as the last thing on the board. */}
           {hits.length === PALETTE_ROWS && <span className="palette-more">first {PALETTE_ROWS} — type to narrow</span>}

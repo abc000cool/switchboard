@@ -9,7 +9,7 @@
   if (customElements.get('sb-intro')) return;
   const MONO = "'JetBrains Mono', ui-monospace, monospace";
   const DISP = "'Unbounded','Schibsted Grotesk',system-ui,sans-serif";
-  const G = '#35F096', R = '#FF5C5C', CY = '#3DC8F5', AM = '#F5B83D', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#5C5C5C', LN = '#1F1F1F';
+  const G = '#35F096', R = '#FF5C5C', CY = '#3DC8F5', AM = '#F5B83D', HI = '#EDEDED', MID = '#A3A3A3', DIM = '#808080', LN = '#1F1F1F';
   const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   const LOGO = (px, sw) => `<svg width="${px}" height="${px}" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="6.5" stroke="${G}" stroke-width="${sw}"></circle><circle cx="12" cy="12" r="2.1" fill="${G}"></circle><line x1="16.6" y1="7.4" x2="19.2" y2="4.8" stroke="${G}" stroke-width="${sw}"></line><line x1="7.4" y1="16.6" x2="4.8" y2="19.2" stroke="${G}" stroke-width="${sw}"></line><line x1="16.6" y1="16.6" x2="19.2" y2="19.2" stroke="${G}" stroke-width="${sw}"></line><circle cx="20.3" cy="3.7" r="1.5" fill="${G}"></circle><circle cx="3.7" cy="20.3" r="1.5" fill="${G}"></circle><circle cx="20.3" cy="20.3" r="1.5" fill="${G}"></circle></svg>`;
   const A = (el, kf, o) => { try { return el.animate(kf, o); } catch (e) { return null; } };
@@ -287,10 +287,10 @@
       const monWrap = this._el('div', 'flex:1;min-width:0;display:flex;flex-direction:column;align-items:center');
       const mon = this._el('div', 'width:100%;max-width:350px;box-sizing:border-box;background:#0e0e10;border:2px solid #2c2c30;border-radius:5px;padding:5px;box-shadow:0 26px 60px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.06);position:relative');
       const scr = this._el('div', 'position:relative;background:#0C0C0E;border-radius:2px;overflow:hidden;display:flex;flex-direction:column;aspect-ratio:1.68/1;min-height:0');
-      scr.appendChild(this._el('div', `display:flex;align-items:center;gap:6px;padding:3px 7px;background:#17171a;font-family:${MONO};font-size:7px;color:#8a8a8e`, `<span style="color:${CY}">⌂</span><span style="flex:1;white-space:nowrap;overflow:hidden">powershell · dev@tower</span><span style="letter-spacing:2px;color:#5C5C5C">— □ ✕</span>`));
+      scr.appendChild(this._el('div', `display:flex;align-items:center;gap:6px;padding:3px 7px;background:#17171a;font-family:${MONO};font-size:7px;color:#8a8a8e`, `<span style="color:${CY}">⌂</span><span style="flex:1;white-space:nowrap;overflow:hidden">powershell · dev@tower</span><span style="letter-spacing:2px;color:#808080">− □ ✕</span>`));
       const pcBody = this._el('div', `flex:1;min-height:0;padding:8px 10px;font-family:${MONO};font-size:${this._narrow ? 8 : 9.5}px;line-height:1.8;color:${MID}`);
       scr.appendChild(pcBody);
-      scr.appendChild(this._el('div', 'display:flex;align-items:center;gap:5px;height:9px;padding:0 6px;background:#1a1c22', `<span style="width:6px;height:6px;background:${CY}66;border-radius:1px"></span><span style="width:22px;height:3px;background:#2c2f38"></span><span style="flex:1"></span><span style="font-family:${MONO};font-size:6px;color:#5C5C5C">09:41</span>`));
+      scr.appendChild(this._el('div', 'display:flex;align-items:center;gap:5px;height:9px;padding:0 6px;background:#1a1c22', `<span style="width:6px;height:6px;background:${CY}66;border-radius:1px"></span><span style="width:22px;height:3px;background:#2c2f38"></span><span style="flex:1"></span><span style="font-family:${MONO};font-size:6px;color:#808080">09:41</span>`));
       mon.appendChild(scr);
       mon.appendChild(this._el('div', 'position:absolute;inset:5px;pointer-events:none;background:linear-gradient(105deg,rgba(255,255,255,.045),transparent 34%)'));
       mon.appendChild(this._el('div', 'position:absolute;right:9px;bottom:1px;width:4px;height:4px;border-radius:50%;background:#35F096;box-shadow:0 0 5px #35F096'));
@@ -443,7 +443,7 @@
         if (this._fx && this._fx.mode === 'pulses') (this._fx.bursts = this._fx.bursts || []).push({ i: IDX[key], t0: performance.now(), c: color });
       };
       const EVENTS = [
-        [`lease granted · payments/refunds.ts → sb_7f3a · silent`, G, [['a', 'lease · payments/* · 30m']]],
+        [`lease granted · payments/refunds.ts → sb_7f3a · silent`, G, [['a', 'lease · payments/refunds.ts · 10m']]],
         [`overlap · auth/session.ts · verdict: co_located, both proceed`, CY, [['a', 'overlap noted · both proceed'], ['pc', 'overlap noted · both proceed']]],
         [`contract settled · SearchDoc v2 · silence is consent`, CY, [['cl', 'contract fact · SearchDoc v2'], ['pc', 'contract fact · SearchDoc v2']]],
         [`gate · build green · 96 checks · merge window open`, G, [['a', 'synced @ a41f0c2'], ['b', 'synced @ a41f0c2'], ['pc', 'synced @ a41f0c2'], ['cl', 'synced @ a41f0c2']]],
@@ -600,6 +600,7 @@
       const sub = this._el('div', `margin-top:18px;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:clamp(14px,1.7vw,16.5px);line-height:1.6;color:${MID}`, 'Your team’s coding agents, all in one repo at once, without stepping on each other.');
       const dirs = this._el('div', 'display:flex;flex-wrap:wrap;justify-content:center;gap:10px 30px;margin-top:20px');
       ['LEASES, NOT LOCKS', 'VERDICTS RUN ASYNC', 'LIVE STAYS GREEN'].forEach(t => dirs.appendChild(this._el('span', `font-family:${MONO};font-size:9.5px;font-weight:500;letter-spacing:.2em;color:${DIM}`, `<span style="color:${G}">▮</span> ${t}`)));
+      dirs.appendChild(this._el('a', `font-family:${MONO};font-size:9.5px;font-weight:500;letter-spacing:.2em;color:${MID};text-decoration:none`, `<span style="color:${G}">▮</span> OPEN SOURCE · MIT ↗`)).href = 'https://github.com/abc000cool/switchboard';
       const ctas = this._el('div', 'display:flex;justify-content:center;align-items:stretch;gap:10px;margin-top:30px;flex-wrap:wrap');
       ctas.appendChild(this._el('span', '', `<a href="board" style="display:flex;align-items:center;height:46px;box-sizing:border-box;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:15px;font-weight:600;letter-spacing:-.01em;color:#062012;background:${G};border-radius:999px;padding:0 24px">View a demo board ↗</a>`));
       ctas.appendChild(this._el('span', '', `<a href="#docs" style="display:flex;align-items:center;height:46px;box-sizing:border-box;font-family:'Schibsted Grotesk',system-ui,sans-serif;font-size:15px;font-weight:600;letter-spacing:-.01em;color:${HI};border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.03);border-radius:999px;padding:0 24px">Install in a minute</a>`));
@@ -659,7 +660,7 @@
           g.save(); g.shadowColor = G; g.shadowBlur = 6;
           g.fillStyle = 'rgba(53,240,150,.8)'; g.beginPath(); g.arc(L.x1, L.y1, 2.4, 0, 7); g.fill();
           g.restore();
-          g.fillStyle = 'rgba(92,92,92,.9)'; g.font = `500 7px ${MONO}`; g.textAlign = 'center';
+          g.fillStyle = 'rgba(128,128,128,.95)'; g.font = `500 7px ${MONO}`; g.textAlign = 'center';
           g.fillText(L.id, L.x0, L.y0 + 12);
           for (let k = 0; k < 2; k++) {
             const p = (t * .5 + i * .19 + k * .5) % 1;

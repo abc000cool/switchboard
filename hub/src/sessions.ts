@@ -5,13 +5,14 @@
 
 import type { AgentKind, HubState, Session, SessionStartBody } from './types.ts'
 import { AGENT_KINDS } from './types.ts'
-import type { Store } from './state.ts'
+import { branchOwner, type Store } from './state.ts'
 import { constantTimeEquals, FIRST_KEY_EPOCH } from './identity.ts'
 import { emitExpiredDeferredNotices, isHeld, LEASE_TTL_MS } from './leases.ts'
 import { queueNotice } from './notices.ts'
 import { routeToDependents } from './routing.ts'
-import { leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
-import { cleanLabel, cleanText } from './sanitize.ts'
+import { branchNotTaken, leaseExpired, peerDisconnected, peerReconnected } from './messages.ts'
+import { cleanLabel, cleanText, oneLine } from './sanitize.ts'
+import { foldBranch, isBranchName, isPrivateBranch, isSha } from './sync/refs.ts'
 
 /**
  * Caps on the identity strings a registration supplies. They are rendered on the graph,
@@ -22,7 +23,6 @@ import { cleanLabel, cleanText } from './sanitize.ts'
  * board.
  */
 const SESSION_LABEL_CAP = 80
-const BRANCH_CAP = 200
 
 function label(value: unknown, cap: number): string {
   return typeof value === 'string' ? cleanLabel(value).slice(0, cap) : ''
@@ -110,6 +110,8 @@ export type Registration = {
   authenticated: boolean
   /** The request created the session rather than resuming a registered one. */
   created: boolean
+  /** Set when the branch it named was refused: the statement of why, for its agent. */
+  branchRefused?: string
 }
 
 /**
@@ -167,6 +169,44 @@ export function hasPromptChannel(session: Session): boolean {
   return session.promptChannel ?? session.agentKind === 'claude-code'
 }
 
+/** What the CLI sends when it could not read a branch name; nobody's branch. */
+const NO_BRANCH = new Set(['', 'unknown', 'HEAD'])
+
+type BranchPlace = { workBranch: string; refused?: { branch: string; owner: Session | null } }
+
+/**
+ * The working branch a registration gets. The name in it is the caller's word, and a release
+ * squash-merges everything on that branch.
+ *
+ * `switchboard/*` branches are private: the CLI makes one per session, so another clone
+ * naming it would land work its owner has not finished. It stays with its owner for as long
+ * as the hub keeps the owner's row, ended sessions included, because their work may still be
+ * waiting to land. That goes for every private branch the owner has worked on, not only the
+ * one it is on now. A session of the same clone takes it over: that is every one-shot run.
+ * A revoked clone owns nothing, and one that enrolled again owns what it had (retireClone).
+ *
+ * Any other branch is shared, as it is in git, and people who work on one together each
+ * register on it (docs/AUTH.md says what that means for a release). The base and live
+ * branches are where everyone's work starts and lands, so no session works on them.
+ */
+function placeBranch(state: HubState, named: unknown, cloneId: string): BranchPlace {
+  // Refused rather than cleaned: a name with a character removed is another branch.
+  if (!isBranchName(named) || oneLine(named) !== named) return { workBranch: '' }
+  if (NO_BRANCH.has(named)) return { workBranch: named }
+  const folded = foldBranch(named)
+  if (folded === foldBranch(state.repo.baseBranch) || folded === foldBranch(state.repo.liveBranch)) {
+    return { workBranch: '', refused: { branch: named, owner: null } }
+  }
+  if (!isPrivateBranch(named)) return { workBranch: named }
+  const owners = Object.values(state.sessions).filter(
+    (s) =>
+      branchOwner(s) !== null &&
+      [s.sync.workBranch, ...(s.branchClaim?.held ?? [])].some((b) => foldBranch(b) === folded),
+  )
+  const owner = owners.some((s) => branchOwner(s) === cloneId) ? undefined : owners[0]
+  return owner ? { workBranch: '', refused: { branch: named, owner } } : { workBranch: named }
+}
+
 export function registerSession(
   store: Store,
   body: SessionStartBody,
@@ -203,7 +243,18 @@ export function registerSession(
         now,
       )
     }
-    return { session: store.state.sessions[body.sessionId] as Session, authenticated: true, created: false }
+    // Asked again each time: a session refused a branch may have moved to another, or the
+    // branch may have come free. A name the CLI could not read says nothing either way.
+    const place = NO_BRANCH.has(body.workBranch) ? null : placeBranch(store.state, body.workBranch, existing.cloneId)
+    if (place && place.workBranch !== existing.sync.workBranch) {
+      store.mutate('session.branch', { sessionId: existing.id, workBranch: place.workBranch }, now)
+    }
+    return {
+      session: store.state.sessions[body.sessionId] as Session,
+      authenticated: true,
+      created: false,
+      ...(place?.refused ? { branchRefused: branchNotTaken(place.refused) } : {}),
+    }
   }
 
   const twin = sessionForClone(store.state, cloneId)
@@ -212,6 +263,9 @@ export function registerSession(
   // two names differing only by a zero-width character used to be two humans.
   const humanName = label(body.humanName, SESSION_LABEL_CAP)
   const agentKind = normalizeAgentKind(body.agentKind)
+  // It and the base sha reach git as arguments later (sync/git.ts), so neither is stored
+  // unless it is one.
+  const { workBranch, refused } = placeBranch(store.state, body.workBranch, cloneId)
   const session: Session = {
     id: body.sessionId,
     humanId: humanName.toLowerCase(),
@@ -227,8 +281,8 @@ export function registerSession(
     currentTaskId: null,
     color: colorFor(humanName.toLowerCase()),
     sync: {
-      workBranch: label(body.workBranch, BRANCH_CAP),
-      baseSha: label(body.baseSha, SESSION_LABEL_CAP),
+      workBranch,
+      baseSha: isSha(body.baseSha) ? body.baseSha : '',
       behindLive: 0,
       lastPullAt: now,
       lastPullOk: true,
@@ -241,13 +295,27 @@ export function registerSession(
     {
       entry: {
         at: now,
-        text: `${session.humanName}'s session started on ${session.machine} (${session.sync.workBranch}).`,
+        text: `${session.humanName}'s session started on ${session.machine} (${session.sync.workBranch || 'no working branch'}).`,
         sessionId: session.id,
         severity: 'info',
       },
     },
     now,
   )
+  if (refused) {
+    store.mutate(
+      'activity.add',
+      {
+        entry: {
+          at: now,
+          text: `${session.humanName}'s session on ${session.machine} named ${refused.branch}, ${refused.owner ? `which belongs to ${refused.owner.humanName}'s session` : "which is nobody's working branch"}; it is registered without a working branch.`,
+          sessionId: session.id,
+          severity: 'warn',
+        },
+      },
+      now,
+    )
+  }
   if (twin && (twin.status === 'active' || twin.status === 'idle')) {
     // One-session-per-clone assumption violated: visible on the board, never blocking.
     store.mutate(
@@ -266,7 +334,12 @@ export function registerSession(
     inheritCloneLeases(store, session, now)
     inheritCloneSyncPoint(store, session, now)
   }
-  return { session, authenticated: tokenFp !== null, created: true }
+  return {
+    session,
+    authenticated: tokenFp !== null,
+    created: true,
+    ...(refused ? { branchRefused: branchNotTaken(refused) } : {}),
+  }
 }
 
 /**
@@ -335,7 +408,7 @@ function inheritCloneLeases(store: Store, session: Session, now: number): void {
 function inheritCloneSyncPoint(store: Store, session: Session, now: number): void {
   let donor: Session | null = null
   for (const other of Object.values(store.state.sessions)) {
-    if (other.id === session.id || other.cloneId !== session.cloneId) continue
+    if (other.id === session.id || branchOwner(other) !== session.cloneId) continue
     if (!other.sync.syncedTip) continue
     if (!donor || other.lastSeen > donor.lastSeen) donor = other
   }
@@ -453,6 +526,35 @@ export function windDownSession(store: Store, session: Session, now: number, new
 }
 
 /**
+ * End everything a clone has going: its enrolment was revoked, or replaced by a new one.
+ * Its sessions stop holding the team's files, not merely their next hook: leases free,
+ * in-progress tasks return to the pool, and the board says so. Without this its leases would
+ * block peers for their full TTL with no one able to refresh or release them. Its private
+ * branches go to the heir, the enrolment that replaced it, or with none to whoever asks
+ * first. Returns how many sessions were still open.
+ */
+export function retireClone(
+  store: Store,
+  args: { cloneId: string; heir: string | null; at: number; newId: () => string },
+): number {
+  const { cloneId, heir, at, newId } = args
+  let wound = 0
+  for (const session of Object.values(store.state.sessions)) {
+    if (session.cloneId !== cloneId || session.status === 'gone') continue
+    windDownSession(store, session, at, newId)
+    wound += 1
+  }
+  releaseBranches(store, cloneId, heir, at)
+  return wound
+}
+
+/** Quiet when the clone owns nothing, so a boot can ask it of every revoked enrolment. */
+export function releaseBranches(store: Store, cloneId: string, heir: string | null, at: number): void {
+  if (!Object.values(store.state.sessions).some((s) => branchOwner(s) === cloneId)) return
+  store.mutate('clone.branches', { cloneId, owner: heir }, at)
+}
+
+/**
  * Sessions whose branch the hub should try to land, newest departure first
  * (sync/reap.ts owns the attempt; this owns the eligibility and the order).
  *
@@ -485,9 +587,12 @@ export function sessionsAwaitingReap(
   now: number,
   nudged: (sessionId: string) => boolean = () => false,
 ): Session[] {
-  const clonesWithLiveSession = new Set<string>()
+  const clonesWithLiveSession = new Set<string | null>()
+  const privateInUse = new Set<string>()
   for (const session of Object.values(state.sessions)) {
-    if (session.status !== 'gone') clonesWithLiveSession.add(session.cloneId)
+    if (session.status === 'gone') continue
+    clonesWithLiveSession.add(session.cloneId)
+    if (isPrivateBranch(session.sync.workBranch)) privateInUse.add(foldBranch(session.sync.workBranch))
   }
   const out: Session[] = []
   for (const session of Object.values(state.sessions)) {
@@ -496,7 +601,10 @@ export function sessionsAwaitingReap(
     // is no ref to merge and no name to state one by.
     if (!session.sync.workBranch) continue
     if (now - session.lastSeen < REAP_AFTER_MS && !nudged(session.id)) continue
-    if (clonesWithLiveSession.has(session.cloneId)) continue
+    // The successor may be in another clone: one that replaced this enrolment, or took up a
+    // branch a revoked one let go of.
+    if (clonesWithLiveSession.has(branchOwner(session))) continue
+    if (privateInUse.has(foldBranch(session.sync.workBranch))) continue
     out.push(session)
   }
   out.sort((a, b) => b.lastSeen - a.lastSeen)
@@ -526,9 +634,7 @@ export function pruneSessions(
     if (now - session.lastSeen <= SESSION_RETENTION_MS) continue
     if (retain(session.id)) continue
     if (Object.values(state.leases).some((l) => l.sessionId === session.id && isHeld(l, now))) continue
-    const claims = Object.values(state.tasks).some(
-      (t) => t.status === 'in_progress' && t.claimedBy === session.id,
-    )
+    const claims = Object.values(state.tasks).some((t) => t.status === 'in_progress' && t.claimedBy === session.id)
     if (claims) continue
     ids.push(session.id)
   }
@@ -561,9 +667,7 @@ export function livenessSweep(store: Store, now: number, newId: () => string): v
     if ((session.status === 'active' || session.status === 'idle') && quiet > STALE_AFTER_MS) {
       store.mutate('session.status', { sessionId: session.id, status: 'stale' }, now)
       const task = session.currentTaskId ? (store.state.tasks[session.currentTaskId] ?? null) : null
-      const lease = Object.values(store.state.leases).find(
-        (l) => l.sessionId === session.id && l.status === 'held',
-      )
+      const lease = Object.values(store.state.leases).find((l) => l.sessionId === session.id && l.status === 'held')
       const message = peerDisconnected({
         peer: session,
         sinceSeconds: Math.round(quiet / 1000),

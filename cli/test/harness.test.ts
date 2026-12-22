@@ -24,12 +24,7 @@ import {
 import { stripCursor, writeCursor } from '../src/harness/cursor.ts'
 import { GEMINI_DEFAULT_CONTEXT_FILENAMES, stripGemini, writeGemini } from '../src/harness/gemini.ts'
 import { HARNESS_NAMES, HARNESSES, parseForFlag } from '../src/harness/index.ts'
-import {
-  OPENCODE_PLUGIN_MARKER,
-  opencodePluginSource,
-  stripOpencode,
-  writeOpencode,
-} from '../src/harness/opencode.ts'
+import { OPENCODE_PLUGIN_MARKER, opencodePluginSource, stripOpencode, writeOpencode } from '../src/harness/opencode.ts'
 
 const HUB = 'http://hub.local:7420'
 const ENDPOINT = `${HUB}/v1/mcp`
@@ -91,7 +86,7 @@ describe('AGENTS.md writer', () => {
     assert.match(section, /hub_request_help/)
   })
 
-  test('upsert/replace/strip round-trip alongside a user\'s own AGENTS.md prose', () => {
+  test("upsert/replace/strip round-trip alongside a user's own AGENTS.md prose", () => {
     const root = makeRoot()
     const file = path.join(root, 'AGENTS.md')
     writeFileSync(file, '# Conventions\n\nUse tabs.\n')
@@ -142,16 +137,21 @@ describe('codex writer', () => {
 
     const hooks = readJson(root, '.codex/hooks.json')
     assert.deepEqual(Object.keys(hooks), ['hooks'])
-    assert.deepEqual(
-      Object.keys(hooks.hooks).sort(),
-      ['PostToolUse', 'PreToolUse', 'SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'],
-    )
+    assert.deepEqual(Object.keys(hooks.hooks).sort(), [
+      'PostToolUse',
+      'PreToolUse',
+      'SessionEnd',
+      'SessionStart',
+      'Stop',
+      'UserPromptSubmit',
+    ])
     assert.deepEqual(hooks.hooks.SessionStart, [
       {
         hooks: [
           {
             type: 'command',
-            command: 'node "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.switchboard/hook.mjs" session-start --agent codex',
+            command:
+              'node "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.switchboard/hook.mjs" session-start --agent codex',
             timeout: 10,
           },
         ],
@@ -296,7 +296,9 @@ describe('cursor writer', () => {
 
     const touched = stripCursor(root)
     assert.deepEqual(touched.sort(), ['.cursor/hooks.json', '.cursor/mcp.json'])
-    assert.deepEqual(readJson(root, '.cursor/mcp.json'), { mcpServers: { linear: { url: 'https://mcp.linear.app/mcp' } } })
+    assert.deepEqual(readJson(root, '.cursor/mcp.json'), {
+      mcpServers: { linear: { url: 'https://mcp.linear.app/mcp' } },
+    })
     assert.deepEqual(readJson(root, '.cursor/hooks.json'), {
       version: 1,
       hooks: { stop: [{ command: 'notify-send done', timeout: 5 }] },
@@ -326,10 +328,13 @@ describe('gemini writer', () => {
       timeout: 5000,
     })
     assert.deepEqual(settings.context.fileName, ['AGENTS.md', 'GEMINI.md'])
-    assert.deepEqual(
-      Object.keys(settings.hooks).sort(),
-      ['AfterAgent', 'AfterTool', 'BeforeTool', 'SessionEnd', 'SessionStart'],
-    )
+    assert.deepEqual(Object.keys(settings.hooks).sort(), [
+      'AfterAgent',
+      'AfterTool',
+      'BeforeTool',
+      'SessionEnd',
+      'SessionStart',
+    ])
     assert.deepEqual(settings.hooks.BeforeTool, [
       {
         matcher: 'write_file|replace|edit|run_shell_command',
@@ -398,7 +403,9 @@ describe('gemini writer', () => {
   test('context.fileName: absent gets the default, a string is lifted, an array is prepended once', () => {
     const defaults = makeRoot()
     writeGemini(defaults, config)
-    assert.deepEqual(readJson(defaults, '.gemini/settings.json').context.fileName, [...GEMINI_DEFAULT_CONTEXT_FILENAMES])
+    assert.deepEqual(readJson(defaults, '.gemini/settings.json').context.fileName, [
+      ...GEMINI_DEFAULT_CONTEXT_FILENAMES,
+    ])
 
     const lifted = makeRoot()
     mkdirSync(path.join(lifted, '.gemini'), { recursive: true })
@@ -477,7 +484,11 @@ describe('opencode writer', () => {
     writeFileSync(path.join(root, 'opencode.json'), JSON.stringify({ mcp: { linear: { type: 'remote', url: 'x' } } }))
     writeOpencode(root, config)
     const merged = readJson(root, 'opencode.json')
-    assert.equal('$schema' in merged, false, '$schema is only added on a fresh create — an existing file\'s absence is the user\'s')
+    assert.equal(
+      '$schema' in merged,
+      false,
+      "$schema is only added on a fresh create — an existing file's absence is the user's",
+    )
     assert.deepEqual(merged.mcp.linear, { type: 'remote', url: 'x' })
 
     const touched = stripOpencode(root)
@@ -531,7 +542,7 @@ describe('opencode writer', () => {
 /* ---------------------------- registry + parseFor --------------------------- */
 
 describe('harness registry', () => {
-  test('every name has a writer, and aider\'s writes nothing but says what to do instead', () => {
+  test("every name has a writer, and aider's writes nothing but says what to do instead", () => {
     assert.deepEqual(HARNESS_NAMES, ['codex', 'cursor', 'gemini', 'opencode', 'aider'])
     for (const name of HARNESS_NAMES) assert.ok(HARNESSES[name], `${name} has a registry entry`)
 

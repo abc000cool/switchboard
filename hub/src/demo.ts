@@ -5,7 +5,8 @@
 //
 //   npx switchboard-hub demo                # 2 clones in a temp dir
 //   npx switchboard-hub demo --clones 3 --dir ~/switchboard-demo
-//   npx switchboard-hub demo --stop         # stop the hub a previous run started
+//   npx switchboard-hub demo --leases strict  # refuse the second edit to a held file
+//   npx switchboard-hub demo --stop         # stop what a previous run started
 //
 // Nothing here touches real repos: everything lives under --dir, and --stop or a
 // re-run cleans up after it.
@@ -13,15 +14,100 @@
 // The self-invocation and agent-CLI seams live in demolib.ts, shared with `up` —
 // the same machinery pointed at a real repo instead of this fixture.
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
+import { agentCli, selfSpawn, sh, sleep, waitForBoardKey } from './demolib.ts'
+import { pidAlive } from './up.ts'
+import { shellArg } from './config.ts'
+import type { LeaseMode } from './types.ts'
 
-const git = (cwd: string, args: string[]): string =>
-  sh(cwd, { cmd: 'git', args: [] }, args)
+const git = (cwd: string, args: string[]): string => sh(cwd, { cmd: 'git', args: [] }, args)
+
+/** The demo's lease mode from its argv: advisory like the hub's own default, or null when unusable. */
+export function demoLeases(argv: string[]): LeaseMode | null {
+  const i = argv.indexOf('--leases')
+  if (i < 0) return 'advisory'
+  const value = argv[i + 1]
+  return value === 'advisory' || value === 'strict' ? value : null
+}
+
+/**
+ * What to try once the room is up, and what will happen: the two modes answer the same
+ * second edit differently, and a demo that promises the other one's answer reads as broken.
+ */
+export function demoSteps(args: { leases: LeaseMode; selfName: string; dirArg: string }): string {
+  const { leases, selfName, dirArg } = args
+  const same = '  Then ask two of them to edit the SAME file, e.g.:\n    "add a variantId field to src/api/cart.js"'
+  if (leases === 'strict') {
+    return `${same}
+  This hub runs with strict leases: the first edit takes the file, and the second agent's
+  edit is refused with who holds it, since when, and what else is free.`
+  }
+  return `${same}
+  This hub runs with advisory leases, the default: both edits go through, each agent is
+  told about the other, and the overlap is judged. An edit is refused only on evidence:
+  the two were judged incompatible, or that file just hit a merge conflict.
+  To see the second edit refused outright, restart the demo with strict leases:
+    ${selfName} demo --leases strict${dirArg}`
+}
+
+const STATE_FILE = '.demo-state.json'
+
+/** The command line of a running process: '' when there is none, null when it cannot be read. */
+function commandOf(pid: number): string | null {
+  const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
+  return r.error ? null : r.stdout.trim()
+}
+
+/**
+ * Stop what a demo in `dir` left running: its hub, and the resident `switchboard serve`
+ * that a session starts in each clone and that outlives it. Only this folder's own records
+ * are read, and a pid counts only while the process it names still looks like the one
+ * recorded: a pid is reused after a reboot, and this must not stop somebody's editor.
+ * Resolves once they have ended, so a new demo can take the port.
+ */
+export async function stopDemo(dir: string): Promise<{ hub: number | null; resumers: number[] }> {
+  const stop = (pid: number, looksRight: (command: string) => boolean): boolean => {
+    if (!pidAlive(pid)) return false
+    const command = commandOf(pid)
+    if (command !== null && !looksRight(command)) return false
+    try {
+      process.kill(pid, 'SIGTERM')
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const statePath = path.join(dir, STATE_FILE)
+  let hub: number | null = null
+  try {
+    const st = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { hubPid: number; dir?: string }
+    const dataDir = path.join(st.dir ?? dir, 'hub-data')
+    if (stop(st.hubPid, (command) => command.includes(dataDir))) hub = st.hubPid
+  } catch {
+    // no demo is recorded here
+  }
+  fs.rmSync(statePath, { force: true })
+
+  const resumers: number[] = []
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    let pid: number
+    try {
+      pid = Number(fs.readFileSync(path.join(dir, name, '.switchboard', 'serve.pid'), 'utf8').trim())
+    } catch {
+      continue
+    }
+    if (stop(pid, (command) => /switchboard/.test(command) && /\sserve(\s|$)/.test(command))) resumers.push(pid)
+  }
+
+  const stopped = hub === null ? resumers : [hub, ...resumers]
+  for (let i = 0; i < 50 && stopped.some(pidAlive); i++) await sleep(100)
+  return { hub, resumers }
+}
 
 export async function demoCommand(argv: string[], selfName: string): Promise<number> {
   const flag = (name: string, fallback: string): string => {
@@ -32,23 +118,27 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   const dir = path.resolve(flag('dir', path.join(os.tmpdir(), 'switchboard-demo')))
   const clones = Number(flag('clones', '2'))
   const port = Number(flag('port', '7420'))
-  const statePath = path.join(dir, '.demo-state.json')
+  const statePath = path.join(dir, STATE_FILE)
 
   if (argv.includes('--stop')) {
-    try {
-      const st = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { hubPid: number }
-      process.kill(st.hubPid, 'SIGTERM')
-      console.log(`stopped hub pid ${st.hubPid}`)
-    } catch {
-      console.log('no running demo hub recorded')
-    }
+    const { hub, resumers } = await stopDemo(dir)
+    console.log(hub === null ? `no running demo hub is recorded in ${dir}` : `stopped hub pid ${hub}`)
+    if (resumers.length > 0) console.log(`stopped switchboard serve in ${resumers.length} clone(s)`)
     return 0
+  }
+
+  // Before the rmSync below: a typo must not cost the demo that is already there.
+  const leases = demoLeases(argv)
+  if (leases === null) {
+    console.error('--leases takes advisory or strict.')
+    return 1
   }
 
   const self = selfSpawn()
   const cli = agentCli()
 
   // ---------------------------------------------------------------- fixture repo
+  await stopDemo(dir)
   fs.rmSync(dir, { recursive: true, force: true })
   fs.mkdirSync(dir, { recursive: true })
   const bare = path.join(dir, 'origin.git')
@@ -115,23 +205,42 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
   const hub = spawn(
     self.cmd,
-    [...self.args, 'start', '--repo', bare, '--port', String(port), '--data-dir', dataDir, '--test', 'npm test'],
+    [
+      ...self.args,
+      'start',
+      '--repo',
+      bare,
+      '--port',
+      String(port),
+      '--data-dir',
+      dataDir,
+      '--test',
+      'npm test',
+      '--leases',
+      leases,
+    ],
     { stdio, detached: true },
   )
   hub.unref()
+  // Recorded the moment it exists, so `demo --stop` finds it however the rest goes.
+  const record = (key: string): void =>
+    fs.writeFileSync(statePath, JSON.stringify({ hubPid: hub.pid, hubUrl, key, dir }, null, 2), { mode: 0o600 })
+  record('')
+  const fail = async (why: string): Promise<number> => {
+    await stopDemo(dir)
+    console.error(`\nThe demo is not running: ${why}\nIts hub was stopped. The hub log is ${path.join(dir, 'hub.log')}`)
+    return 1
+  }
 
   // The log is fresh — the rmSync above wiped the whole --dir — so what the wait
   // reads can only be this boot's output.
   const waited = await waitForBoardKey(path.join(dir, 'hub.log'))
   if (!waited.ok) {
-    if (waited.fatalTail !== undefined) {
-      console.error(waited.fatalTail)
-      return 1
-    }
-    console.error(`the hub did not come up; see ${path.join(dir, 'hub.log')}`)
-    return 1
+    if (waited.fatalTail !== undefined) console.error(waited.fatalTail)
+    return fail('the hub did not come up.')
   }
   const key = waited.key
+  record(key)
 
   // The join key exists only once the hub has started; every clone enrols with it.
   let joinKey = ''
@@ -141,11 +250,12 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   } catch {
     joinKey = ''
   }
-  if (!joinKey) console.error('  ! could not read the hub join key; clones will start unenrolled')
+  if (!joinKey) return fail('the join key could not be read, and no clone can join without it.')
 
   // -------------------------------------------------------------------- clones
   const names = ['maya', 'dev', 'ansh', 'sam', 'kai']
   const madeClones: Array<{ name: string; dir: string }> = []
+  let refused = 0
   for (let i = 0; i < clones; i++) {
     const name = names[i] ?? `dev${i}`
     const cdir = path.join(dir, name)
@@ -153,20 +263,32 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
     git(cdir, ['config', 'user.email', `${name}@switchboard.local`])
     git(cdir, ['config', 'user.name', name.charAt(0).toUpperCase() + name.slice(1)])
     // Each checkout enrols itself: the hook surface refuses unauthenticated
-    // callers, so a clone that never joins is ungated and invisible.
+    // callers, so a clone that never joins is ungated and invisible: a demo with one in
+    // it shows nothing of what it promises, so it is not offered as ready.
     try {
       sh(cdir, cli, ['join', '--hub', hubUrl, '--key', joinKey])
     } catch (err) {
       const e = err as { stdout?: string; message?: string }
-      console.error(`  ! ${name} could not enrol: ${String(e.stdout || e.message).slice(0, 200)}`)
+      console.error(
+        `  ! ${name} could not enrol: ${String(e.stdout || e.message)
+          .trim()
+          .slice(0, 200)}`,
+      )
+      refused += 1
     }
     madeClones.push({ name, dir: cdir })
   }
+  if (refused > 0) return fail(`${refused} of ${clones} clones could not join the hub, for the reason above.`)
 
   // --------------------------------------------------------------------- tasks
   const tasks = [
     { title: 'Add a variantId field to the cart API', area: 'backend', suggestedPaths: ['src/api/cart.js'] },
-    { title: 'Show the variant name in the cart widget', area: 'frontend', suggestedPaths: ['src/ui/CartWidget.js'], dependsOn: ['T-01'] },
+    {
+      title: 'Show the variant name in the cart widget',
+      area: 'frontend',
+      suggestedPaths: ['src/ui/CartWidget.js'],
+      dependsOn: ['T-01'],
+    },
     { title: 'Add a loading state to the button', area: 'frontend', suggestedPaths: ['src/ui/Button.js'] },
     { title: 'Record placedAt on checkout', area: 'backend', suggestedPaths: ['src/api/checkout.js'] },
   ]
@@ -193,12 +315,12 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
     console.error(`  ! only ${tasksCreated}/${tasks.length} seed tasks were created`)
   }
 
-  fs.writeFileSync(statePath, JSON.stringify({ hubPid: hub.pid, hubUrl, key, dir }, null, 2))
-
   // -------------------------------------------------------------------- report
   const line = '─'.repeat(72)
   console.log(`\n${line}\n  SWITCHBOARD DEMO READY\n${line}`)
-  console.log(`\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`)
+  console.log(
+    `\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`,
+  )
   if (opToken) {
     console.log(`  Control link — operator "demo". Drives agents: session drawer, live conversation,`)
     console.log(`  prompt composer, force-release, cancel, revert. Keep it off the screen:`)
@@ -211,14 +333,15 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   console.log(`  ${tasksCreated} tasks are on the board. Start an agent in each clone:\n`)
   for (const c of madeClones) console.log(`    cd ${c.dir} && claude`)
   console.log(`\n  Accept the workspace-trust dialog on first run in each clone.`)
-  console.log(`  Then ask two of them to edit the SAME file to show a denial, e.g.:`)
-  console.log(`    "add a variantId field to src/api/cart.js"`)
   // A non-default --dir must ride the printed stop/reset lines: --stop finds the
   // state file through the same flag, and a bare `demo --stop` would look in the
   // default dir and report no running hub.
-  const dirArg = dir === path.resolve(path.join(os.tmpdir(), 'switchboard-demo')) ? '' : ` --dir ${dir}`
+  const dirArg = dir === path.resolve(path.join(os.tmpdir(), 'switchboard-demo')) ? '' : ` --dir ${shellArg(dir)}`
+  console.log(demoSteps({ leases, selfName, dirArg }))
   console.log(`\n  Hub log:   ${path.join(dir, 'hub.log')}`)
-  console.log(`  Stop hub:  ${selfName} demo --stop${dirArg}`)
-  console.log(`  Reset all: ${selfName} demo${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`)
+  console.log(`  Stop:      ${selfName} demo --stop${dirArg}`)
+  console.log(
+    `  Reset all: ${selfName} demo${leases === 'strict' ? ' --leases strict' : ''}${dirArg}   (wipes ${dir} and starts fresh)\n${line}\n`,
+  )
   return 0
 }

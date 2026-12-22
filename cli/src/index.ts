@@ -7,7 +7,7 @@ import os from 'node:os'
 
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
 import { runJoin } from './enroll.ts'
-import { readConfig, readLocal } from './files.ts'
+import { readCommittedConfig, readConfig, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
@@ -39,6 +39,9 @@ usage:
       clone presents it. Without it the clone is ungated and invisible: its hooks
       fail open, it holds no leases, and it appears nowhere on the board.
       Already-enrolled clones report that and send nothing; --force re-enrols.
+      --hub is only needed to join a hub other than the one in the committed
+      .switchboard/config.json. It applies to this clone alone; init --hub moves
+      the repo.
 
   switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
       Puts a task on the board; suggested paths are pre-leased at claim time.
@@ -56,7 +59,7 @@ usage:
       hub knows this clone can be woken, and runs
       \`claude --resume <sessionId> -p "<the operator's words>" --permission-mode acceptEdits\`
       here whenever a prompt is sent from the board to a session in this clone that
-      has ended (docs/MULTIPLAYER.md §3). One per clone: a second invocation names
+      has ended. One per clone: a second invocation names
       the running pid and starts nothing. One resume at a time; a resume is refused
       when the clone has uncommitted changes to tracked files, when it is mid-rebase
       or mid-merge, and when its git state cannot be read at all, and every refusal
@@ -65,6 +68,8 @@ usage:
       Every session start in an enrolled clone starts this daemon if none is resident,
       so this command is for starting one by hand and for --stop; \`"resume": false\`
       in .switchboard/config.json turns the automatic start off.
+      Details: https://github.com/abc000cool/switchboard/blob/main/docs/MULTIPLAYER.md
+
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
@@ -78,7 +83,6 @@ usage:
       ends the session when it exits, exits with its code. The zero-config
       lane for agents without an adapter (aider, scripts, anything).
 
-
   switchboard reset [--yes]
       Clears this clone's switchboard state for a fresh run: local.json, cache.json,
       the heartbeat daemon, and the local switchboard/* branches. Refuses on a dirty
@@ -86,6 +90,8 @@ usage:
 
   switchboard uninstall
       Removes the Switchboard hooks from .claude/settings.json and deletes .switchboard/.
+
+docs: https://www.switchboardhq.us/docs
 `
 
 function flagValue(argv: string[], name: string): string | undefined {
@@ -107,7 +113,9 @@ async function cmdInit(argv: string[]): Promise<number> {
   }
   const harnesses = parseForFlag(flagValue(argv, 'for'))
   if (harnesses === 'invalid') {
-    console.error(`--for takes a comma list of harnesses (${HARNESS_NAMES.join(', ')}), or 'all'. Claude Code is always installed.`)
+    console.error(
+      `--for takes a comma list of harnesses (${HARNESS_NAMES.join(', ')}), or 'all'. Claude Code is always installed.`,
+    )
     return 1
   }
   const root = process.cwd()
@@ -131,10 +139,7 @@ async function cmdInit(argv: string[]): Promise<number> {
   const explicitKey = flagValue(argv, 'key')
   console.log('')
   const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true })
-  if (joined.enrolled) {
-    console.log('Teammates on other machines enrol with: switchboard join --hub <url> --key <join-key>')
-    return 0
-  }
+  if (joined.enrolled) return 0
   return explicitKey !== undefined ? joined.code : 0
 }
 
@@ -181,7 +186,11 @@ async function cmdProfile(argv: string[]): Promise<number> {
   }
   if (res.status < 200 || res.status >= 300) {
     const detail = res.body?.detail ?? res.body?.error
-    console.error(detail ? `the hub did not accept the profile: ${detail}` : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`)
+    console.error(
+      detail
+        ? `the hub did not accept the profile: ${detail}`
+        : `the hub at ${hubUrl} did not accept the profile (HTTP ${res.status})`,
+    )
     return 1
   }
   console.log(`profile stored for ${humanName}`)
@@ -202,7 +211,9 @@ async function cmdTask(argv: string[]): Promise<number> {
     .join(' ')
     .trim()
   if (title.length === 0) {
-    console.error('task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]')
+    console.error(
+      'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]',
+    )
     return 1
   }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
@@ -213,8 +224,14 @@ async function cmdTask(argv: string[]): Promise<number> {
   const body = {
     title,
     area: flagValue(argv, 'area'),
-    suggestedPaths: (flagValue(argv, 'paths') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
-    dependsOn: (flagValue(argv, 'depends') ?? '').split(',').map((p) => p.trim()).filter(Boolean),
+    suggestedPaths: (flagValue(argv, 'paths') ?? '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean),
+    dependsOn: (flagValue(argv, 'depends') ?? '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean),
   }
   const res = await hubPostRaw<{ ok?: boolean; taskId?: string; detail?: string; error?: string }>(
     hubUrl,
@@ -261,7 +278,8 @@ async function printSessions(hubUrl: string, repoKey: string, explicitKey?: stri
     // differently-named repo, board.key resolves by fallback, and the operator
     // can only tell a wrong-key from a down-hub if the source is on screen.
     console.error('')
-    if (snapshot.reason === 'unauthorized') console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`)
+    if (snapshot.reason === 'unauthorized')
+      console.error(`the board key from ${resolved.from} was rejected by ${hubUrl}`)
     else if (snapshot.reason === 'unreachable') {
       console.error(`the board stream at ${hubUrl} is unreachable (board key from ${resolved.from})`)
     } else {
@@ -284,7 +302,11 @@ async function cmdStatus(argv: string[]): Promise<number> {
     console.log('no .switchboard/config.json here — this repo is not initialized')
     return 1
   }
+  const committedHub = readCommittedConfig(root)?.hubUrl
   console.log(`hub:    ${config.hubUrl}`)
+  if (committedHub !== undefined && committedHub !== config.hubUrl) {
+    console.log(`        this clone only; the committed config.json names ${committedHub}`)
+  }
   console.log(`repo:   ${config.repoKey} (base ${config.baseBranch}, live ${config.liveBranch})`)
   console.log(`build:  ${config.buildCmd}`)
   console.log(`test:   ${config.testCmd}`)
@@ -326,6 +348,15 @@ async function cmdReset(argv: string[]): Promise<number> {
 
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
+  // Answered before dispatch: most subcommands act on flags they do not know, and
+  // `uninstall --help` must not uninstall. Arguments after `--` belong to the
+  // command `run` wraps.
+  const sep = rest.indexOf('--')
+  const ownArgs = sep < 0 ? rest : rest.slice(0, sep)
+  if (cmd === '--help' || cmd === '-h' || cmd === 'help' || ownArgs.includes('--help') || ownArgs.includes('-h')) {
+    console.log(USAGE)
+    process.exit(0)
+  }
   switch (cmd) {
     case 'init':
       process.exit(await cmdInit(rest))

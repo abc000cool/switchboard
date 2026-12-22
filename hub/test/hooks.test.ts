@@ -56,7 +56,7 @@ function platformEdit(sessionId: string, repoRelPath: string): Record<string, un
   }
 }
 
-function addSession(store: Store, id: string, humanName: string, baseSha = 'base0', at = T0): Session {
+function addSession(store: Store, id: string, humanName: string, baseSha = 'ba5e000', at = T0): Session {
   return registerSession(
     store,
     {
@@ -190,7 +190,7 @@ test('the lease snapshot ships every held path in strict mode and only enforceab
     } else {
       // An unescalated lease is advisory data; the offline tiers never see it, so
       // enforcement policy stays hub-side and the tiers stay dumb.
-      assert.deepEqual(bare, {})
+      assert.deepEqual({ ...bare }, {})
     }
 
     // Heat escalates exactly the conflicted path, while the window is open.
@@ -216,9 +216,21 @@ test('the lease snapshot ships every held path in strict mode and only enforceab
     const bystander = h.handlers.stop({ ...wire('sess-eve') }).leaseSnapshot ?? {}
     const holderView = h.handlers.stop({ ...wire('sess-holder') }).leaseSnapshot ?? {}
     if (mode === 'advisory') {
-      assert.deepEqual(Object.keys(judged).sort(), ['api/routes.ts', 'api/types.ts'], 'the judged session sees the whole armed lease')
-      assert.deepEqual(Object.keys(bystander), ['api/types.ts'], 'a bystander sees only the heat path — its edits are not escalated')
-      assert.deepEqual(Object.keys(holderView), ['api/types.ts'], "the verdict names Dev, not the holder; the holder's own lease needs no guard against itself")
+      assert.deepEqual(
+        Object.keys(judged).sort(),
+        ['api/routes.ts', 'api/types.ts'],
+        'the judged session sees the whole armed lease',
+      )
+      assert.deepEqual(
+        Object.keys(bystander),
+        ['api/types.ts'],
+        'a bystander sees only the heat path — its edits are not escalated',
+      )
+      assert.deepEqual(
+        Object.keys(holderView),
+        ['api/types.ts'],
+        "the verdict names Dev, not the holder; the holder's own lease needs no guard against itself",
+      )
     } else {
       for (const view of [judged, bystander, holderView]) {
         assert.deepEqual(Object.keys(view).sort(), ['api/routes.ts', 'api/types.ts'])
@@ -269,17 +281,21 @@ test('heartbeat and post-tool-use answer unknownSession for an unregistered id; 
 // ---- pull success / failure divergence bookkeeping (§8 recovers) ----
 
 test('stop with pullOk clears the degraded flag and stamps lastPullAt; pullFailed leaves lastPullAt alone', () => {
-  const h = makeHarness('tip1')
-  const session = addSession(h.store, 'sess-a', 'Maya', 'base0')
+  const h = makeHarness('71b1111')
+  const session = addSession(h.store, 'sess-a', 'Maya', 'ba5e000')
   const registeredPullAt = session.sync.lastPullAt
 
   h.setNow(T0 + 10_000)
   h.handlers.stop({ ...wire('sess-a'), pullFailed: true } as StopBody)
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullOk, false)
-  assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullAt, registeredPullAt, 'a failed pull never advances lastPullAt')
+  assert.equal(
+    h.store.state.sessions['sess-a']!.sync.lastPullAt,
+    registeredPullAt,
+    'a failed pull never advances lastPullAt',
+  )
 
   h.setNow(T0 + 20_000)
-  h.handlers.stop({ ...wire('sess-a'), pullOk: true, baseSha: 'tip1' } as StopBody)
+  h.handlers.stop({ ...wire('sess-a'), pullOk: true, baseSha: '71b1111' } as StopBody)
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullOk, true, 'one clean pull recovers the lane')
   assert.equal(h.store.state.sessions['sess-a']!.sync.lastPullAt, T0 + 20_000)
 })
@@ -287,17 +303,17 @@ test('stop with pullOk clears the degraded flag and stamps lastPullAt; pullFaile
 // ---- syncedTip advisory (post-squash reset marker) ----
 
 test('stop responses carry syncedTip while set; a baseSha equal to the live tip clears it', () => {
-  const h = makeHarness('livetip')
-  addSession(h.store, 'sess-a', 'Maya', 'base0')
+  const h = makeHarness('11fe71b')
+  addSession(h.store, 'sess-a', 'Maya', 'ba5e000')
   h.store.mutate('session.divergence', { sessionId: 'sess-a', syncedTip: 'branchtip' }, T0)
 
   const advised = h.handlers.stop({ ...wire('sess-a') } as StopBody)
   assert.equal(advised.pullAdvised, true)
-  assert.equal(advised.liveTip, 'livetip')
+  assert.equal(advised.liveTip, '11fe71b')
   assert.equal(advised.syncedTip, 'branchtip', 'the merged branch tip rides the advisory')
 
   // The clone reset onto live and now reports the live tip as its base.
-  const caughtUp = h.handlers.stop({ ...wire('sess-a'), baseSha: 'livetip', pullOk: true } as StopBody)
+  const caughtUp = h.handlers.stop({ ...wire('sess-a'), baseSha: '11fe71b', pullOk: true } as StopBody)
   assert.equal(h.store.state.sessions['sess-a']!.sync.syncedTip, undefined, 'caught up: the marker clears')
   assert.equal(caughtUp.pullAdvised, undefined)
   assert.equal(caughtUp.syncedTip, undefined)
@@ -306,8 +322,8 @@ test('stop responses carry syncedTip while set; a baseSha equal to the live tip 
 // ---- hub_resync's one-shot pullRequested advisory ----
 
 test('pullRequested advises a pull even when baseSha matches the live tip, exactly once', () => {
-  const h = makeHarness('tip1')
-  addSession(h.store, 'sess-a', 'Maya', 'tip1') // divergence meter reads zero
+  const h = makeHarness('71b1111')
+  addSession(h.store, 'sess-a', 'Maya', '71b1111') // divergence meter reads zero
   assert.equal(h.handlers.stop({ ...wire('sess-a') } as StopBody).pullAdvised, undefined)
 
   h.store.mutate('session.divergence', { sessionId: 'sess-a', pullRequested: true }, T0)
@@ -353,7 +369,7 @@ test('sessionEnd marks gone with no peer_disconnected; leases keep their TTL and
     humanName: 'Maya',
     cwd: '/repo',
     workBranch: 'switchboard/sess-a2',
-    baseSha: 'base0',
+    baseSha: 'ba5e000',
     agentKind: 'claude-code',
   } as SessionStartBody)
   assert.ok(successor)
@@ -375,7 +391,7 @@ test('a Bash sweep retro-grants unheld paths to the session lease and records th
     ...wire(a.id),
     toolName: 'Bash',
     paths: ['scripts/gen.ts', 'src/out.ts'],
-    commit: { sha: 'c1sha', files: ['scripts/gen.ts', 'src/out.ts'], branch: 'switchboard/sess-a' },
+    commit: { sha: 'c1c1c1c', files: ['scripts/gen.ts', 'src/out.ts'], branch: 'switchboard/sess-a' },
     exitCode: 0,
     command: 'node scripts/gen.ts',
   } as PostToolUseBody)
@@ -384,7 +400,7 @@ test('a Bash sweep retro-grants unheld paths to the session lease and records th
   const lease = Object.values(h.store.state.leases).find((l) => l.sessionId === a.id && l.status === 'held')
   assert.ok(lease, 'the sweep created a lease (ensureLease semantics)')
   assert.deepEqual([...lease!.paths].sort(), ['scripts/gen.ts', 'src/out.ts'])
-  assert.deepEqual(lease!.commitRange, { from: 'c1sha', to: 'c1sha' }, 'the sweep commit landed on the fresh lease')
+  assert.deepEqual(lease!.commitRange, { from: 'c1c1c1c', to: 'c1c1c1c' }, 'the sweep commit landed on the fresh lease')
 })
 
 test('a Bash sweep never steals paths held by another session: overlap becomes a finding to both sides', () => {
@@ -398,7 +414,7 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
     ...wire(b.id),
     toolName: 'Bash',
     paths: ['shared/config.ts', 'b-own.ts'],
-    commit: { sha: 'c2sha', files: ['shared/config.ts', 'b-own.ts'], branch: 'switchboard/sess-b' },
+    commit: { sha: 'c2c2c2c', files: ['shared/config.ts', 'b-own.ts'], branch: 'switchboard/sess-b' },
   } as PostToolUseBody)
 
   // B leases only the unheld path; A's lease is untouched.
@@ -430,7 +446,11 @@ test('a Bash sweep never steals paths held by another session: overlap becomes a
 test('an info notice queued mid-task waits for the stop; block and warn still ride the mid-task response', () => {
   const h = makeHarness()
   addSession(h.store, 'sess-a', 'Maya')
-  queued(h.store, 'sess-a', { kind: 'info', severity: 'info', message: 'The adjudication found the workstreams co-located.' })
+  queued(h.store, 'sess-a', {
+    kind: 'info',
+    severity: 'info',
+    message: 'The adjudication found the workstreams co-located.',
+  })
   queued(h.store, 'sess-a', { kind: 'finding', severity: 'warn', message: 'A Bash sweep overlapped a held path.' })
   queued(h.store, 'sess-a', { kind: 'overlap_denied', severity: 'block', message: 'The edit to api.ts was denied.' })
 
@@ -450,7 +470,11 @@ test('an info notice queued mid-task waits for the stop; block and warn still ri
   // The stop IS the boundary: the info notice delivers there, and nothing was dropped.
   const stop = h.handlers.stop({ ...wire('sess-a') } as StopBody)
   assert.match(String(stop.context), /co-located/)
-  assert.equal(pendingFor(h.store.state, 'sess-a').length, 0, 'the boundary drains everything; the filter defers, it never discards (§17)')
+  assert.equal(
+    pendingFor(h.store.state, 'sess-a').length,
+    0,
+    'the boundary drains everything; the filter defers, it never discards (§17)',
+  )
 })
 
 test('pre-tool-use remains a full drain: its context rides the edit decision, first-overlap FYI included', () => {
@@ -503,7 +527,11 @@ test('an info pile compacts at the boundary, not mid-task; an urgent pile still 
   // Mid-task, the pile cannot ship, so it must not trigger compaction either: the
   // compact hold would delay nothing deliverable and the job would run early.
   const post = h.handlers.postToolUse({ ...wire('sess-a'), toolName: 'Edit', paths: [] } as PostToolUseBody)
-  assert.equal(h.jobs.filter((j) => j.kind === 'compact').length, 0, 'a pile that cannot ship mid-task does not compact mid-task')
+  assert.equal(
+    h.jobs.filter((j) => j.kind === 'compact').length,
+    0,
+    'a pile that cannot ship mid-task does not compact mid-task',
+  )
   assert.doesNotMatch(String(post.context ?? ''), /Info fact/)
   assert.equal(pendingFor(h.store.state, 'sess-a').length, 5)
 
@@ -539,10 +567,7 @@ test('an info pile compacts at the boundary, not mid-task; an urgent pile still 
 /** A hub whose hook handlers carry the real identity, with its own store. */
 function keyedHarness(secret = 'hooks-test-secret') {
   const store = new Store(emptyState({ ...REPO }), null)
-  const identity = createSessionIdentity(
-    secret,
-    (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null,
-  )
+  const identity = createSessionIdentity(secret, (sessionId) => store.state.sessions[sessionId]?.keyBinding ?? null)
   let clockNow = T0
   const handlers = createHookHandlers({
     store,
@@ -564,7 +589,7 @@ function startBody(sessionId: string): SessionStartBody {
     humanName: 'Dev',
     cwd: '/repo',
     workBranch: `switchboard/${sessionId.slice(0, 8)}`,
-    baseSha: 'base0',
+    baseSha: 'ba5e000',
     agentKind: 'claude-code',
     at: T0,
   }
@@ -580,7 +605,7 @@ function auth(h: ReturnType<typeof keyedHarness>, cloneToken: string, cloneId: s
   return { cloneId, machine: `${cloneId}-mbp`, tokenFp: h.identity.fingerprint(cloneToken) }
 }
 
-test('the SessionStart seed states this session\'s own id and key, and no other session\'s key', () => {
+test("the SessionStart seed states this session's own id and key, and no other session's key", () => {
   const h = keyedHarness()
   const peer = addSession(h.store, 'sess-peer', 'Maya')
   h.store.mutate(
@@ -638,14 +663,14 @@ test('a session-start naming a registered session without its clone token states
 
   for (const [label, identity] of [
     ['no clone identity at all', null],
-    ['a clone token of the caller\'s own', auth(h, 'tok-attacker', 'clone-attacker')],
+    ["a clone token of the caller's own", auth(h, 'tok-attacker', 'clone-attacker')],
   ] as const) {
     const context = String(h.handlers.sessionStart(startBody('sess-victim'), identity).context)
     assert.doesNotMatch(context, /session key/, `${label}: the seed stated a key`)
     assert.ok(!context.includes(realKey), `${label}: the seed leaked the session's key`)
     // The seed still reports board state and the session's own id: this endpoint
     // fails open, and naming a session was never the thing being refused.
-    assert.match(context, /Switchboard board state at session start:/)
+    assert.match(context, /^Switchboard: Board state at session start:/)
   }
 
   // The binding is untouched, so the real clone's key is still the same key.
@@ -663,7 +688,8 @@ test('the lease snapshot names peers by human and never by session id', () => {
   const holder = addSession(h.store, 'sess-holder', 'Maya')
   ensureLease(h.store, holder, ['api/routes.ts'], 'cart route', T0, newId())
 
-  const joinerView = h.handlers.sessionStart(startBody('sess-joiner'), auth(h, 'tok-joiner', 'clone-sess-joiner')).leaseSnapshot ?? {}
+  const joinerView =
+    h.handlers.sessionStart(startBody('sess-joiner'), auth(h, 'tok-joiner', 'clone-sess-joiner')).leaseSnapshot ?? {}
   const entry = joinerView['api/routes.ts']
   assert.ok(entry, 'the held path is still reported')
   assert.equal(entry.humanName, 'Maya', "the holder's human is still named")
@@ -734,7 +760,11 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
   }
 
   for (let i = 1; i <= 20; i += 1) {
-    createTask(h.store, { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' }, T0)
+    createTask(
+      h.store,
+      { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' },
+      T0,
+    )
   }
   for (let i = 0; i < 14; i += 1) {
     addSession(h.store, `sess-${i}`, `Human${i}`)
@@ -743,20 +773,47 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
   for (let i = 0; i < 20; i += 1) {
     h.store.mutate(
       'contract.upsert',
-      { contract: { id: `c-s-${i}`, kind: 'type', name: `Settled${i}`, definedIn: 'src/t.ts', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'implemented', proposedShape: 's'.repeat(100), parties: [] } },
+      {
+        contract: {
+          id: `c-s-${i}`,
+          kind: 'type',
+          name: `Settled${i}`,
+          definedIn: 'src/t.ts',
+          consumedBy: [],
+          version: 1,
+          lastChangedBy: null,
+          lifecycle: 'implemented',
+          proposedShape: 's'.repeat(100),
+          parties: [],
+        },
+      },
       T0,
     )
   }
   for (let i = 0; i < 15; i += 1) {
     h.store.mutate(
       'contract.upsert',
-      { contract: { id: `c-p-${i}`, kind: 'env_var', name: `Proposed${i}`, definedIn: '', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'proposed', proposedShape: 'p'.repeat(150), settlesAt: T0 + 90_000, parties: [] } },
+      {
+        contract: {
+          id: `c-p-${i}`,
+          kind: 'env_var',
+          name: `Proposed${i}`,
+          definedIn: '',
+          consumedBy: [],
+          version: 1,
+          lastChangedBy: null,
+          lifecycle: 'proposed',
+          proposedShape: 'p'.repeat(150),
+          settlesAt: T0 + 90_000,
+          parties: [],
+        },
+      },
       T0,
     )
   }
 
   const seed = buildSessionSeed(seedDeps)
-  const openLine = seed.split('\n').find((l) => l.startsWith('Open tasks:'))!
+  const openLine = seed.split('\n').find((l) => l.startsWith('Switchboard: Open tasks:'))!
   assert.ok(openLine)
   assert.equal((openLine.match(/T-\d\d/g) ?? []).length, 12, 'open-task list capped at 12 entries')
   assert.match(openLine, /\+8 more open tasks on the board \(hub_get_board\)\./)
@@ -765,7 +822,7 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
   assert.equal(sessionLines.length, 10, 'session list capped at 10 lines')
   assert.match(seed, /\+4 more sessions on the board \(hub_get_board\)\./)
 
-  const settledLine = seed.split('\n').find((l) => l.startsWith('Settled contracts:'))!
+  const settledLine = seed.split('\n').find((l) => l.startsWith('Switchboard: Settled contracts:'))!
   assert.equal((settledLine.match(/Settled\d+ v1/g) ?? []).length, 15, 'settled list capped at 15 entries')
   assert.match(settledLine, /\+5 more settled contracts on the board \(hub_get_board\)\./)
 
@@ -775,12 +832,29 @@ test('buildSessionSeed caps every list with factual +N more (hub_get_board) tail
 
   // Boundedness: doubling the board only moves the +N counters, not the seed size.
   for (let i = 21; i <= 60; i += 1) {
-    createTask(h.store, { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' }, T0)
+    createTask(
+      h.store,
+      { id: `T-${String(i).padStart(2, '0')}`, title: `Task ${i} ${'x'.repeat(60)}`, area: 'backend' },
+      T0,
+    )
   }
   for (let i = 20; i < 50; i += 1) {
     h.store.mutate(
       'contract.upsert',
-      { contract: { id: `c-s-${i}`, kind: 'type', name: `Settled${i}`, definedIn: 'src/t.ts', consumedBy: [], version: 1, lastChangedBy: null, lifecycle: 'implemented', proposedShape: 's'.repeat(100), parties: [] } },
+      {
+        contract: {
+          id: `c-s-${i}`,
+          kind: 'type',
+          name: `Settled${i}`,
+          definedIn: 'src/t.ts',
+          consumedBy: [],
+          version: 1,
+          lastChangedBy: null,
+          lifecycle: 'implemented',
+          proposedShape: 's'.repeat(100),
+          parties: [],
+        },
+      },
       T0,
     )
   }

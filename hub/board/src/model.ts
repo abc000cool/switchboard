@@ -50,8 +50,7 @@ export async function postAction(body: Record<string, unknown>): Promise<{ ok: b
  * activity feed and the affected session's notice quote verbatim.
  */
 export type OpsRequest =
-  | { kind: 'force_release'; sessionId: string; reason: string }
-  | { kind: 'cancel_task'; taskId: string; reason: string }
+  { kind: 'force_release'; sessionId: string; reason: string } | { kind: 'cancel_task'; taskId: string; reason: string }
 
 export type OpsResult = { ok: boolean; detail?: string; error?: string }
 
@@ -123,9 +122,7 @@ export async function fetchLeaseMode(): Promise<LeaseMode | null> {
   }
 }
 
-export type TranscriptFetch =
-  | { ok: true; turns: TranscriptTurn[]; resumable: boolean }
-  | { ok: false; error: string }
+export type TranscriptFetch = { ok: true; turns: TranscriptTurn[]; resumable: boolean } | { ok: false; error: string }
 
 /** The session's held ring, for panel open (MULTIPLAYER §5). */
 export async function fetchTranscript(sessionId: string): Promise<TranscriptFetch> {
@@ -143,8 +140,7 @@ export async function fetchTranscript(sessionId: string): Promise<TranscriptFetc
     }
     // `resumable` says this clone runs a `switchboard serve` daemon, so an ENDED
     // session can still be steered (MULTIPLAYER §3.3). Absent on older hubs → false.
-    const resumable =
-      body !== null && typeof body === 'object' && (body as { resumable?: unknown }).resumable === true
+    const resumable = body !== null && typeof body === 'object' && (body as { resumable?: unknown }).resumable === true
     return { ok: true, turns: readTurns(body), resumable }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -265,7 +261,8 @@ export async function fetchReplaySlice(at: number): Promise<ReplaySliceFetch> {
   try {
     const res = await fetch(`/v1/board/replay?at=${at}&op=${encodeURIComponent(op)}`)
     const body: unknown = await res.json().catch(() => null)
-    if (!res.ok) return { ok: false, error: errorSentence(body) ?? `The hub answered ${res.status} for the replay slice.` }
+    if (!res.ok)
+      return { ok: false, error: errorSentence(body) ?? `The hub answered ${res.status} for the replay slice.` }
     const slice = readReplaySlice(body)
     if (slice === null) return { ok: false, error: 'The hub answered without a replay snapshot.' }
     return { ok: true, at: slice.at, snapshot: slice.snapshot }

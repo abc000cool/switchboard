@@ -18,11 +18,7 @@ export function contractAccepted(args: { contract: Contract; responder: Session 
   return `Contract ${args.contract.name} v${args.contract.version} accepted by ${args.responder.humanName}'s session.`
 }
 
-export function contractImplicitProposal(args: {
-  contract: Contract
-  editor: Session
-  settleSeconds: number
-}): string {
+export function contractImplicitProposal(args: { contract: Contract; editor: Session; settleSeconds: number }): string {
   const { contract, editor, settleSeconds } = args
   return `Contract ${contract.name} v${contract.version} entered proposed: its definer ${contract.definedIn} is under edit by ${editor.humanName}'s session without a prior proposal. Settling window closes in ${settleSeconds} seconds.`
 }

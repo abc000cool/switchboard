@@ -44,7 +44,10 @@ const KIND_RANK: Record<NodeKind, number> = { session: 0, task: 1, contract: 2, 
 const LIVE_STATES: ReadonlySet<string> = new Set(['active', 'in_progress', 'blocked', 'proposed', 'changed', 'held'])
 
 function joinTerms(parts: (string | null | undefined)[]): string {
-  return parts.filter((p): p is string => typeof p === 'string' && p !== '').join(' ').toLowerCase()
+  return parts
+    .filter((p): p is string => typeof p === 'string' && p !== '')
+    .join(' ')
+    .toLowerCase()
 }
 
 export function paletteRows(graph: Graph, snapshot: BoardSnapshot): PaletteRow[] {
@@ -63,9 +66,7 @@ export function paletteRows(graph: Graph, snapshot: BoardSnapshot): PaletteRow[]
       terms = joinTerms([terms, t?.area, t?.suggestedPaths.join(' '), claimant?.humanName])
     } else if (node.kind === 'path') {
       // The holder's name, so "maya" also finds the files Maya is holding.
-      const holder = Object.values(snapshot.leases).find(
-        (l) => l.status === 'held' && l.paths.includes(node.refId),
-      )
+      const holder = Object.values(snapshot.leases).find((l) => l.status === 'held' && l.paths.includes(node.refId))
       terms = joinTerms([terms, holder === undefined ? null : snapshot.sessions[holder.sessionId]?.humanName])
     } else {
       const c = snapshot.contracts[node.refId]
@@ -107,7 +108,10 @@ function termScore(row: PaletteRow, term: string): number | null {
  * one word does not ride in on another word's perfect match.
  */
 export function rankRows(rows: readonly PaletteRow[], query: string): PaletteRow[] {
-  const terms = query.toLowerCase().split(/\s+/).filter((t) => t !== '')
+  const terms = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t !== '')
   const scored: { row: PaletteRow; score: number }[] = []
   for (const row of rows) {
     let score = Number.POSITIVE_INFINITY
