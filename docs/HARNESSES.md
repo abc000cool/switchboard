@@ -210,12 +210,11 @@ agent differs.
 
 `null` prints nothing. When unsure, use `null`: output the agent cannot read is worse than none.
 
-One more place. Near the top of `modePreToolUse`, the hub's answer is printed unchanged for
-`claude-code`, `codex` and `opencode`. Add your agent there **only** if it reads Claude Code's format
-for tool hooks. Otherwise your `renderPreToolDeny` is used, and anything that is not a refusal is
+One more place. The hub's answer is printed in Claude Code's format for the agents in
+`PARSES_CLAUDE_SHAPE`. Add your agent there **only** if it reads that format for tool hooks. Otherwise your `renderPreToolDeny` is used, and anything that is not a refusal is
 dropped.
 
-### 4. Translate the input: `cli/src/hookmain.ts`
+### 4. Translate the input: `cli/src/hookmain.ts` and `tooluse.ts`
 
 **Field names.** If the agent does not send `session_id`, `tool_name` and `tool_input`, add modes that
 rename them, as the `cursor-*` cases in `main()` do. Add each mode to `STDIN_MODES` too, or it gets no
@@ -224,39 +223,31 @@ input. Make the config from step 1 run those modes.
 **Shell tools.** Add the agent's shell tool name to `SHELL_TOOL_NAMES`. It is then treated as `Bash`,
 which commits whatever files the command changed.
 
-**Edit tools.** This one is easy to miss, because nothing fails. The hub checks an edit only if:
-
-- `tool_name` is `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, and
-- `tool_input.file_path` (or `notebook_path`) is an **absolute** path.
-
-Anything else is allowed without a check (`preToolUse` in `hub/src/http/hooks.ts`). So rename your agent's
-edit tools in `normalizeHookStdin`. Put this next to `SHELL_TOOL_NAMES`:
+**Edit tools: `cli/src/harness/tooluse.ts`.** This one is easy to miss, because nothing fails. The hub checks
+an edit only if `tool_name` is `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, and the file is named in
+`tool_input.file_path` (`preToolUse` in `hub/src/http/hooks.ts`). Anything else is allowed without a check, so
+every edit tool has to be translated. Add your agent's tools to `EDIT_TOOLS`:
 
 ```ts
-/** Edit-tool names per harness. The hub gates on 'Edit' and an absolute file_path. */
-const EDIT_TOOL_NAMES: Partial<Record<CliAgent, ReadonlySet<string>>> = {
-  acme: new Set(['write_file', 'replace']),
-}
+acme: {
+  write_file: { toolName: 'Write', paths: fileField('file_path') },
+  apply_patch: { toolName: 'Edit', paths: patchField('patch') },
+},
 ```
 
-and this before the last `return input` of `normalizeHookStdin`:
+- `fileField` reads one path from the first of these fields that is there.
+- `patchField` reads every path out of a patch in the `*** Update File:` format that Codex and OpenCode use.
+  For another patch format, write a function that returns the paths.
+- Take the names from the agent's source or documentation, and link it in the comment at the top of the file.
 
-```ts
-const file = toolFilePath(input)
-if (typeof name === 'string' && EDIT_TOOL_NAMES[agent]?.has(name) && file !== null) {
-  const abs = path.resolve(input.cwd ?? process.cwd(), file)
-  return { ...input, tool_name: 'Edit', tool_input: { ...input.tool_input, file_path: abs } }
-}
-```
+The rest is shared. Paths are resolved from the `cwd` the agent sends, which may be a subfolder. The hub is
+asked about each file in turn, and one refusal refuses the whole edit. If the hub does not answer, the local
+copy is used. After the edit, the same paths are committed. A tool that is not in the list is not an edit: it is
+neither checked nor committed.
 
-`toolFilePath` finds the file under `file_path`, `filePath`, `notebook_path`, `path` or `absolute_path`. Add
-your agent's name for it if it is not there. If a tool takes a patch instead of a file name, you have to
-read the file names out of the patch. Until you do, that edit is neither checked nor committed.
-
-> **Open now, and a good first contribution on its own:** the Codex, Gemini CLI and OpenCode adapters do
-> not do this yet. While the hub is up, their edits are never refused, and no lease is taken, so other
-> agents are not told about them either. Cursor has no event before an edit, so it cannot refuse one,
-> and it takes no lease for the same reason.
+> **Open now:** Cursor edits are not checked. Cursor has gained a `preToolUse` hook that can refuse one, with a
+> matcher for `Write` ([documentation](https://cursor.com/docs/hooks)). Our adapter does not use it yet. The
+> page does not show what `tool_input` holds for `Write`, so start by capturing a real one.
 
 Always exit with 0, whatever happens. An agent must never be blocked by our bug. The shared modes
 already do this.
@@ -294,7 +285,7 @@ Three files. None of them needs your agent.
    - `session-start` registers with `agentKind: 'acme'` and the right `promptChannel`
    - a refusal is printed in your agent's format
    - a shell command reaches the hub as `Bash`
-   - an edit reaches the hub as `Edit`, with an absolute `file_path`
+   - an edit reaches the hub as `Edit` or `Write`, with an absolute `file_path`, and a refusal comes back
    - `stop` with a `stopBlockReason` prints the prompt, or nothing if there is no channel
    - also add your program to "kindFromCommand names only kinds the hub knows"
 3. **`hub/test/multiplayer.test.ts`**, for step 5. Add a line to "agentKind is normalized at registration".

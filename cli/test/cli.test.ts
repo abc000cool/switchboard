@@ -3029,6 +3029,76 @@ describe('switchboard join (clone enrolment)', () => {
     }
   })
 
+  test('--hub to another hub moves this clone alone: hooks follow, the committed config does not change', async () => {
+    const other = await startAuthHub()
+    const clone = installedRepo(hub.url)
+    const configFile = path.join(clone, '.switchboard', 'config.json')
+    const committed = readFileSync(configFile, 'utf8')
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-home', cloneToken: 'tok-home' } })
+    other.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-away', cloneToken: 'tok-away' } })
+    const gateCalls = (h: typeof hub) => h.requests.filter((q) => q.path === '/v1/hooks/pre-tool-use')
+    try {
+      await runCliAsync(clone, 'join', '--key', 'K')
+      assert.equal('hubUrl' in localJson(clone), false, 'the committed hub needs no override')
+
+      // An enrolled clone is never reported as enrolled with a hub it did not join.
+      const refused = await runCliAsync(clone, 'join', '--hub', other.url, '--key', 'K')
+      assert.equal(refused.status, 1)
+      assert.match(refused.stderr, new RegExp(`enrolled with ${hub.url} as clone clone-home, not with ${other.url}`))
+      assert.equal(other.requests.length, 0)
+
+      const moved = await runCliAsync(clone, 'join', '--hub', other.url, '--key', 'K', '--force')
+      assert.equal(moved.status, 0, moved.stderr)
+      assert.match(moved.stdout, /only this clone uses/)
+      assert.match(moved.stdout, new RegExp(`switchboard init --hub ${other.url}`))
+      assert.equal(readFileSync(configFile, 'utf8'), committed)
+
+      const before = gateCalls(hub).length
+      await runHook(clone, 'pre-tool-use', EDIT_STDIN(clone, 's1'))
+      assert.equal(gateCalls(hub).length, before)
+      assert.equal(gateCalls(other).at(-1)?.auth, 'Bearer tok-away')
+      assert.match((await runCliAsync(clone, 'status')).stdout, new RegExp(`this clone only; .* names ${hub.url}`))
+
+      // Joining the committed hub again drops the override.
+      await runCliAsync(clone, 'join', '--hub', hub.url, '--key', 'K', '--force')
+      assert.equal('hubUrl' in localJson(clone), false)
+      await runHook(clone, 'pre-tool-use', EDIT_STDIN(clone, 's1'))
+      assert.equal(gateCalls(hub).at(-1)?.auth, 'Bearer tok-home')
+    } finally {
+      await other.close()
+      rmSync(clone, { recursive: true, force: true })
+    }
+  })
+
+  test('a running heartbeat follows the clone to its new hub, and never sends one hub the other\'s token', async () => {
+    const other = await startAuthHub()
+    const clone = installedRepo(hub.url)
+    const state = { cloneId: 'c', machineToken: 'm'.repeat(32), cloneToken: 'tok-home' }
+    writeLocalJson(clone, state)
+    const beats = (h: typeof hub) => h.requests.filter((q) => q.path === '/v1/hooks/heartbeat')
+    const from = hub.requests.length
+    const daemon = spawn(process.execPath, [path.join(clone, '.switchboard', 'hook.mjs'), 'heartbeat', '--session', 's1'], {
+      cwd: clone,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: clone, SWITCHBOARD_HEARTBEAT_MS: '50' },
+      stdio: 'ignore',
+    })
+    const until = async (ok: () => boolean) => {
+      for (let i = 0; i < 200 && !ok(); i += 1) await new Promise((r) => setTimeout(r, 25))
+      assert.ok(ok())
+    }
+    try {
+      await until(() => hub.requests.slice(from).some((q) => q.path === '/v1/hooks/heartbeat'))
+      writeLocalJson(clone, { ...state, cloneToken: 'tok-away', hubUrl: other.url })
+      await until(() => beats(other).length > 0)
+      assert.ok(beats(other).every((q) => q.auth === 'Bearer tok-away'))
+      assert.ok(hub.requests.slice(from).every((q) => q.auth !== 'Bearer tok-away'))
+    } finally {
+      daemon.kill('SIGKILL')
+      await other.close()
+      rmSync(clone, { recursive: true, force: true })
+    }
+  })
+
   test('with no key anywhere, nothing is sent and the key source is named', async () => {
     const fresh = installedRepo(hub.url)
     try {
@@ -3089,7 +3159,7 @@ describe('init --key and the single-machine case', () => {
       assert.equal(r.status, 0, r.stderr)
       assert.equal(localJson(repo).cloneToken, 'tok-init')
       assert.match(r.stdout, /enrolled with/)
-      assert.match(r.stdout, /Teammates on other machines enrol with: switchboard join/)
+      assert.match(r.stdout, /Teammates: clone the repo, then enrol the clone[^]*switchboard join --key <join-key>/)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -3109,6 +3179,21 @@ describe('init --key and the single-machine case', () => {
     } finally {
       rmSync(repo, { recursive: true, force: true })
       rmSync(hubHome, { recursive: true, force: true })
+    }
+  })
+
+  test('init says what leaves the machine as the code decides it', async () => {
+    const repo = makeRepo()
+    try {
+      const r = await runCliAsyncWith(repo, {}, 'init', '--hub', hub.url, '--no-join')
+      const text = r.stdout.replace(/\s+/g, ' ')
+      // transcript.ts: only `true` or an absent key is on, and "verbose" sends tool results.
+      assert.match(text, /"transcripts": false.* disables all of it; so does any value other than `true`/)
+      assert.match(text, /Tool results and file contents stay on the machine unless you turn on "verbose"/)
+      assert.doesNotMatch(text, /tool results[^.]* never leave/i)
+      assert.match(text, /switchboard join --key <join-key>/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
     }
   })
 
@@ -4261,6 +4346,23 @@ describe('switchboard serve — the resident resumer (docs/MULTIPLAYER.md §3)',
       assert.match(report.detail, /No `claude` executable resolved/)
     } finally {
       await stopServe(child)
+    }
+  })
+
+  test('a resident daemon follows `join --hub` to the other hub, with that hub\'s token', async () => {
+    writeLocalJson(repo, CLONE)
+    const other = await startResumerHub()
+    const mark = hub.requests.length
+    const { child } = spawnServe(serveEnv())
+    try {
+      await waitFor(() => polls(mark).length >= 1)
+      writeLocalJson(repo, { ...CLONE, cloneToken: 'tok-away', hubUrl: other.url })
+      await waitFor(() => other.requests.length > 0)
+      assert.ok(other.requests.every((q) => q.auth === 'Bearer tok-away'))
+      assert.ok(polls(mark).every((q) => q.auth === 'Bearer tok-serve'))
+    } finally {
+      await stopServe(child)
+      await other.close()
     }
   })
 

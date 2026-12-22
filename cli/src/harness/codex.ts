@@ -215,6 +215,7 @@ export function stripCodex(root: string): string[] {
 export function codexNotes(_config: SwitchboardConfig): string[] {
   return [
     'Codex reads .codex/config.toml and .codex/hooks.json in trusted repos; the hooks speak the canonical modes with --agent codex.',
+    'Codex skips a new or changed hook until you review it: run /hooks in Codex and trust these, in every clone. Until then no edit is gated.',
     `The MCP entry carries no token: tools identify via sessionId/sessionKey until ${CLONE_TOKEN_ENV} is exported and the bearer_token_env_var line in .codex/config.toml is uncommented (optional hardening).`,
   ]
 }

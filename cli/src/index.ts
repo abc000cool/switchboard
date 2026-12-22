@@ -7,7 +7,7 @@ import os from 'node:os'
 
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
 import { runJoin } from './enroll.ts'
-import { readConfig, readLocal } from './files.ts'
+import { readCommittedConfig, readConfig, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
@@ -39,6 +39,9 @@ usage:
       clone presents it. Without it the clone is ungated and invisible: its hooks
       fail open, it holds no leases, and it appears nowhere on the board.
       Already-enrolled clones report that and send nothing; --force re-enrols.
+      --hub is only needed to join a hub other than the one in the committed
+      .switchboard/config.json. It applies to this clone alone; init --hub moves
+      the repo.
 
   switchboard task "<title>" [--area backend|frontend|infra|tests] [--paths a.ts,b.ts] [--depends T-01]
       Puts a task on the board; suggested paths are pre-leased at claim time.
@@ -134,10 +137,7 @@ async function cmdInit(argv: string[]): Promise<number> {
   const explicitKey = flagValue(argv, 'key')
   console.log('')
   const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true })
-  if (joined.enrolled) {
-    console.log('Teammates on other machines enrol with: switchboard join --hub <url> --key <join-key>')
-    return 0
-  }
+  if (joined.enrolled) return 0
   return explicitKey !== undefined ? joined.code : 0
 }
 
@@ -287,7 +287,11 @@ async function cmdStatus(argv: string[]): Promise<number> {
     console.log('no .switchboard/config.json here — this repo is not initialized')
     return 1
   }
+  const committedHub = readCommittedConfig(root)?.hubUrl
   console.log(`hub:    ${config.hubUrl}`)
+  if (committedHub !== undefined && committedHub !== config.hubUrl) {
+    console.log(`        this clone only; the committed config.json names ${committedHub}`)
+  }
   console.log(`repo:   ${config.repoKey} (base ${config.baseBranch}, live ${config.liveBranch})`)
   console.log(`build:  ${config.buildCmd}`)
   console.log(`test:   ${config.testCmd}`)

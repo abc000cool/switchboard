@@ -53,6 +53,12 @@ export type LocalState = {
    * the SessionStart hook states.
    */
   cloneToken?: string
+  /**
+   * The hub this clone joined, when that is not the one the committed config.json
+   * names (`switchboard join --hub <other>`). readConfig applies it. It lives here
+   * because config.json is shared: writing it there would move every teammate.
+   */
+  hubUrl?: string
   lastSessionId?: string
   baseSha?: string
   mcpRegistered?: boolean
@@ -140,8 +146,16 @@ export function transcriptLockPath(root: string): string {
   return path.join(switchboardDir(root), 'transcript.lock')
 }
 
-export function readConfig(root: string): SwitchboardConfig | null {
+/** config.json exactly as committed, without this clone's hub override. */
+export function readCommittedConfig(root: string): SwitchboardConfig | null {
   return readJsonFile<SwitchboardConfig>(configPath(root))
+}
+
+/** The config this clone runs on: the committed one, with the hub it joined if that differs. */
+export function readConfig(root: string): SwitchboardConfig | null {
+  const config = readCommittedConfig(root)
+  const hubUrl = config === null ? undefined : readLocal(root)?.hubUrl
+  return config !== null && typeof hubUrl === 'string' && hubUrl.length > 0 ? { ...config, hubUrl } : config
 }
 
 export function readLocal(root: string): LocalState | null {

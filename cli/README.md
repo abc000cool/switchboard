@@ -57,6 +57,10 @@ Then commit the files it lists. Teammates get them with their next pull, and onl
 Use an address that everyone can reach. It is committed in `.switchboard/config.json`, and that is where
 each clone's hooks look for the hub. On the hub's own computer you can leave out `--key`.
 
+To connect only your own clone to a different hub, use `switchboard join --hub <url> --key <join-key>`, with
+`--force` if it has already joined one. The address is kept in `.switchboard/local.json`, and the committed
+file does not change.
+
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--base` | `main` | Your main branch |
@@ -67,7 +71,7 @@ each clone's hooks look for the hub. On the hub's own computer you can leave out
 ## Commands
 
 ```bash
-switchboard join [--key <join-key>] [--force]     # connect this clone
+switchboard join [--key <key>] [--hub <url>] [--force]   # connect this clone
 switchboard status [--sessions]                   # is the hub there, and has this clone joined?
 switchboard task "Add variantId to the cart API" --area backend --paths api/cart.ts
 switchboard profile "frontend, prefers small PRs" # tell the hub about yourself
@@ -99,19 +103,25 @@ switchboard init --hub <url> --for codex,cursor,gemini,opencode   # or --for all
 | Agent | Edits checked first | Work committed and synced | Hears about others | Prompts from the board |
 | --- | --- | --- | --- | --- |
 | Claude Code | yes | yes | yes | yes |
-| Codex CLI | not for `apply_patch` | yes, patches with the next shell command | yes | yes |
-| Cursor | no | yes | yes | yes |
-| Gemini CLI | no, see below | yes | yes | no, its hooks have no way to receive one |
-| OpenCode | no, see below | yes | yes | yes |
+| Codex CLI | yes, every file in a patch, once you trust the hooks | yes | yes | yes |
+| Cursor | no, recorded afterwards | yes | yes | yes |
+| Gemini CLI | yes | yes | yes | no, its hooks have no way to receive one |
+| OpenCode | yes | yes | yes | yes |
 | Anything else, with `run` or `watch` | no | yes | printed in the terminal | no |
 
-**"Edits checked first" means an edit can be refused.** The hub recognises Claude Code's edit tools by name.
-The other adapters do not translate their tool names yet, so the hub allows those edits without a check,
-and does not record who holds the file. Changes made by their shell commands are recorded afterwards.
-Their work still goes through the same merge and build gate. Fixing this is a
-[good first contribution](https://github.com/abc000cool/switchboard/blob/main/docs/HARNESSES.md#4-translate-the-input-clisrchookmaints).
+**"Edits checked first" means an edit can be refused.** By default the hub refuses one only when there is
+evidence of a conflict. With `--leases strict` it refuses any file that someone else holds. A patch that
+touches several files is refused as a whole if one of them is.
 
-The adapters are tested with sample input. If one misbehaves with your version of an agent, please
+- **Shell commands are never refused**, from any agent. The files they change are recorded afterwards.
+- **Codex** skips new hooks until you trust them. Run `/hooks` in Codex once in each clone.
+- **Cursor** edits are not checked, because our adapter only connects to Cursor's shell and after-edit hooks.
+- **OpenCode** runs the hooks with `node`, so `node` must be on your `PATH`. Versions 1 and 2 are supported.
+- If you set up Codex, Gemini CLI or OpenCode with an older version, run `init` again with the same `--for`
+  and commit the result. Edits are not checked until you do.
+
+The adapters are tested with sample input in each agent's documented format, against a real hub, but not with
+the agents themselves. If one misbehaves with your version of an agent, please
 [open an issue](https://github.com/abc000cool/switchboard/issues).
 
 | Agent | Files that `--for` writes |

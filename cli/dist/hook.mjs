@@ -5,8 +5,8 @@ const require = createRequire(import.meta.url);
 import { spawn as spawn2, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync as existsSync2, readFileSync as readFileSync4, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import os2 from "node:os";
-import path6 from "node:path";
+import os3 from "node:os";
+import path7 from "node:path";
 
 // src/files.ts
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,8 +47,13 @@ function servePidPath(root) {
 function transcriptLockPath(root) {
   return path.join(switchboardDir(root), "transcript.lock");
 }
-function readConfig(root) {
+function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
+}
+function readConfig(root) {
+  const config = readCommittedConfig(root);
+  const hubUrl = config === null ? void 0 : readLocal(root)?.hubUrl;
+  return config !== null && typeof hubUrl === "string" && hubUrl.length > 0 ? { ...config, hubUrl } : config;
 }
 function readLocal(root) {
   return readJsonFile(localPath(root));
@@ -194,6 +199,72 @@ function stagedSummary(root) {
     }
   }
   return { files, renames };
+}
+
+// src/harness/tooluse.ts
+import os from "node:os";
+import path3 from "node:path";
+var fileField = (...fields) => (input) => {
+  for (const field of fields) {
+    const value = input[field];
+    if (typeof value === "string" && value.length > 0) return [value];
+  }
+  return [];
+};
+var patchField = (field) => (input) => {
+  const value = input[field];
+  return typeof value === "string" ? patchPaths(value) : [];
+};
+var EDIT_TOOLS = {
+  codex: {
+    apply_patch: { toolName: "Edit", paths: patchField("command") }
+  },
+  gemini: {
+    write_file: { toolName: "Write", paths: fileField("file_path") },
+    replace: { toolName: "Edit", paths: fileField("file_path") }
+  },
+  opencode: {
+    edit: { toolName: "Edit", paths: fileField("filePath", "path") },
+    write: { toolName: "Write", paths: fileField("filePath", "path") },
+    multiedit: { toolName: "MultiEdit", paths: fileField("filePath", "path") },
+    apply_patch: { toolName: "Edit", paths: patchField("patchText") },
+    patch: { toolName: "Edit", paths: patchField("patchText") }
+  }
+};
+var CANONICAL_TOOLS = {
+  Edit: { toolName: "Edit", paths: fileField("file_path") },
+  Write: { toolName: "Write", paths: fileField("file_path") },
+  MultiEdit: { toolName: "MultiEdit", paths: fileField("file_path") }
+};
+var FILE_HEADER = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/;
+var MOVE_HEADER = /^\*\*\* Move to: (.+)$/;
+function patchPaths(patch) {
+  const paths = [];
+  let inUpdate = false;
+  for (const raw of patch.split("\n")) {
+    const line = inUpdate ? raw.trimEnd() : raw.trim();
+    const header = FILE_HEADER.exec(line);
+    if (header !== null) {
+      paths.push(header[1].trim());
+      inUpdate = line.startsWith("*** Update File: ");
+      continue;
+    }
+    const move = inUpdate ? MOVE_HEADER.exec(line) : null;
+    if (move !== null) paths.push(move[1].trim());
+  }
+  return paths;
+}
+function translateEdit(args) {
+  const own = EDIT_TOOLS[args.agent];
+  if (own === void 0 || typeof args.toolName !== "string") return null;
+  const tools = { ...CANONICAL_TOOLS, ...own };
+  if (!Object.hasOwn(tools, args.toolName)) return null;
+  const tool = tools[args.toolName];
+  const paths = tool.paths(args.toolInput ?? {}).map((p) => {
+    const expanded = args.agent === "opencode" && p.startsWith("~/") ? path3.join(os.homedir(), p.slice(2)) : p;
+    return path3.resolve(args.cwd, expanded);
+  });
+  return { toolName: tool.toolName, paths: [...new Set(paths)] };
 }
 
 // src/hub.ts
@@ -393,10 +464,10 @@ function stagedLeaseViolations(args) {
 }
 
 // src/mcpjson.ts
-import path3 from "node:path";
+import path4 from "node:path";
 var MCP_SERVER_NAME = "switchboard";
 function mcpJsonPath(root) {
-  return path3.join(root, ".mcp.json");
+  return path4.join(root, ".mcp.json");
 }
 function mcpEndpoint(hubUrl) {
   return `${hubUrl.replace(/\/$/, "")}/v1/mcp`;
@@ -434,8 +505,8 @@ function pidAlive(pid) {
 // src/serve.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync as readFileSync3, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
-import os from "node:os";
-import path4 from "node:path";
+import os2 from "node:os";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 var RESUMER_ENDPOINT = "/v1/hooks/resumer";
 function envMs(name, fallback) {
@@ -502,26 +573,26 @@ function isExecutableFile(file) {
   }
 }
 function resolveExecutable(name, env) {
-  if (name.includes(path4.sep) || name.includes("/")) {
+  if (name.includes(path5.sep) || name.includes("/")) {
     return isExecutableFile(name) ? name : null;
   }
-  for (const dir of (env.PATH ?? "").split(path4.delimiter)) {
+  for (const dir of (env.PATH ?? "").split(path5.delimiter)) {
     if (dir.length === 0) continue;
-    const candidate = path4.join(dir, name);
+    const candidate = path5.join(dir, name);
     if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
 var GIT_STATUS_TIMEOUT_MS = 15e3;
 function gitDirOf(root) {
-  const dot = path4.join(root, ".git");
+  const dot = path5.join(root, ".git");
   try {
     const st = statSync(dot);
     if (st.isDirectory()) return dot;
     if (st.isFile()) {
       const m = /^gitdir:\s*(.+)$/m.exec(readFileSync3(dot, "utf8"));
       const target = m?.[1]?.trim();
-      if (target !== void 0 && target.length > 0) return path4.resolve(root, target);
+      if (target !== void 0 && target.length > 0) return path5.resolve(root, target);
     }
   } catch {
     return null;
@@ -538,7 +609,7 @@ function gitOperationInProgress(gitDir) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync(path4.join(gitDir, name))) return operation;
+    if (existsSync(path5.join(gitDir, name))) return operation;
   }
   return null;
 }
@@ -561,7 +632,7 @@ function worktreeState(root) {
   }
   if (typeof r.stdout !== "string") return why("`git status` produced no output to read");
   const gitDir = gitDirOf(root);
-  if (gitDir === null) return why(`no git directory is readable at ${path4.join(root, ".git")}`);
+  if (gitDir === null) return why(`no git directory is readable at ${path5.join(root, ".git")}`);
   const operation = gitOperationInProgress(gitDir);
   if (operation !== null) return { state: "midway", operation };
   const tokens = r.stdout.split("\0").filter((t) => t.length > 0);
@@ -579,20 +650,20 @@ function transcriptSearchDirs(args) {
   const add = (dir) => {
     if (dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
   };
-  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path4.dirname(args.recordedPath));
+  if (typeof args.recordedPath === "string" && args.recordedPath.length > 0) add(path5.dirname(args.recordedPath));
   const encoded = args.root.replace(/[^A-Za-z0-9]/g, "-");
   const configDir = args.env.CLAUDE_CONFIG_DIR;
   if (typeof configDir === "string" && configDir.trim().length > 0) {
-    add(path4.join(configDir.trim(), "projects", encoded));
+    add(path5.join(configDir.trim(), "projects", encoded));
   }
-  add(path4.join(args.homeDir, ".claude", "projects", encoded));
+  add(path5.join(args.homeDir, ".claude", "projects", encoded));
   return dirs;
 }
 function locateSessionTranscript(args) {
   const dirs = transcriptSearchDirs(args);
   const existing = [];
   for (const dir of dirs) {
-    const file = path4.join(dir, `${args.sessionId}.jsonl`);
+    const file = path5.join(dir, `${args.sessionId}.jsonl`);
     if (existsSync(file)) return { state: "found", file };
     if (existsSync(dir)) existing.push(dir);
   }
@@ -794,7 +865,7 @@ async function serveLoop(ctx) {
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-  const machine = os.hostname();
+  const machine = os2.hostname();
   let pollMs = SERVE_POLL_MS;
   let pending = [];
   const queue = [];
@@ -813,11 +884,13 @@ async function serveLoop(ctx) {
       ctx.log("the serve pidfile no longer names this process; this daemon stopped");
       return 0;
     }
-    if (readConfig(ctx.root) === null) {
+    const config = readConfig(ctx.root);
+    if (config === null) {
       ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
       rmSync(ctx.pidFile, { force: true });
       return 0;
     }
+    if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, "");
     const credential = cloneCredential(ctx.root);
     if (credential === null) {
       state("unenrolled", "this clone holds no clone token; the hub cannot be polled until it is enrolled");
@@ -984,7 +1057,7 @@ function stopServe(pidFile) {
 async function runServe(args) {
   const { root, argv } = args;
   const env = args.env ?? process.env;
-  const homeDir = args.homeDir ?? os.homedir();
+  const homeDir = args.homeDir ?? os2.homedir();
   const pidFile = servePidPath(root);
   const config = readConfig(root);
   if (config === null) {
@@ -1001,7 +1074,8 @@ async function runServe(args) {
     return 1;
   }
   rmSync(pidFile, { force: true });
-  const hubUrl = (flagValue(argv, "hub") ?? config.hubUrl).replace(/\/$/, "");
+  const hubFlag = flagValue(argv, "hub");
+  const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, "");
   const credential = cloneCredential(root);
   if (credential === null) {
     console.error(
@@ -1037,6 +1111,7 @@ async function runServe(args) {
   return serveLoop({
     root,
     hubUrl,
+    followConfig: hubFlag === void 0,
     pidFile,
     env,
     homeDir,
@@ -1046,7 +1121,7 @@ async function runServe(args) {
 
 // src/transcript.ts
 import { closeSync, openSync, readSync, statSync as statSync2 } from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 function readTranscriptDetail(value) {
   return value === "verbose" ? "verbose" : "summary";
 }
@@ -1096,7 +1171,7 @@ function scrubCommandPaths(command, root) {
   return command.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
     const rel = repoRelative(root, match);
     if (rel !== null) return rel;
-    const base = path5.basename(match);
+    const base = path6.basename(match);
     return base.length > 0 ? base : match;
   });
 }
@@ -1105,7 +1180,7 @@ function toolTarget(input, root) {
   const i = input;
   const fp = i.file_path ?? i.notebook_path;
   if (typeof fp === "string" && fp.length > 0) {
-    return capTarget(repoRelative(root, fp) ?? path5.basename(fp));
+    return capTarget(repoRelative(root, fp) ?? path6.basename(fp));
   }
   if (typeof i.command === "string" && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root));
   return void 0;
@@ -1241,6 +1316,7 @@ function tailTranscriptFile(file, state, root, fallbackAt, detail = "summary") {
 // src/hookmain.ts
 var STOP_FETCH_TIMEOUT_MS = 3e3;
 var PRE_TOOL_HUB_TIMEOUT_MS = 2e3;
+var PRE_TOOL_PATCH_BUDGET_MS = 3500;
 var HEARTBEAT_INTERVAL_MS = (() => {
   const n = Number(process.env.SWITCHBOARD_HEARTBEAT_MS ?? "");
   return Number.isFinite(n) && n > 0 ? n : 2e4;
@@ -1323,13 +1399,32 @@ var SHELL_TOOL_NAMES = /* @__PURE__ */ new Set([
   "run_terminal_cmd"
   // cursor's internal spelling
 ]);
-function normalizeHookStdin(agent, input) {
-  if (agent === "claude-code") return input;
-  const name = input.tool_name;
-  if (typeof name === "string" && name !== "Bash" && SHELL_TOOL_NAMES.has(name)) {
-    return { ...input, tool_name: "Bash" };
+function findInstallRoot(cwd) {
+  for (let dir = path7.resolve(cwd); ; dir = path7.dirname(dir)) {
+    if (existsSync2(configPath(dir))) return dir;
+    if (existsSync2(path7.join(dir, ".git")) || path7.dirname(dir) === dir) return null;
   }
-  return input;
+}
+function normalizeHookStdin(agent, input) {
+  if (agent === "claude-code") return { input, edit: void 0 };
+  const cwd = input.cwd ?? process.cwd();
+  const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd });
+  const root = findInstallRoot(cwd);
+  if (root !== null) process.env.CLAUDE_PROJECT_DIR = root;
+  const name = input.tool_name;
+  const isShell = typeof name === "string" && SHELL_TOOL_NAMES.has(name);
+  return {
+    input: {
+      ...input,
+      ...root !== null ? { cwd: root } : {},
+      ...isShell ? { tool_name: "Bash" } : edit !== null ? { tool_name: edit.toolName } : {}
+    },
+    edit
+  };
+}
+function editedPaths(root, input, edit) {
+  const claimed = edit === void 0 ? [toolFilePath(input)] : edit?.paths ?? [];
+  return claimed.map((p) => p === null ? null : repoRelative(root, p)).filter((rel) => rel !== null);
 }
 function ownSessionIds(stdinSessionId, local) {
   const ids = [];
@@ -1358,12 +1453,12 @@ function hookCommon(sessionId, local, now) {
   return {
     sessionId,
     cloneId: local?.cloneId ?? "unknown",
-    machine: os2.hostname(),
+    machine: os3.hostname(),
     at: now
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path6.join(root, ".switchboard", "hook.mjs");
+  const hookPath = path7.join(root, ".switchboard", "hook.mjs");
   if (!existsSync2(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
@@ -1393,6 +1488,7 @@ function platformAnswer(reply) {
   const body = reply.body;
   return typeof body === "object" && body !== null && !Array.isArray(body) ? body : null;
 }
+var PARSES_CLAUDE_SHAPE = /* @__PURE__ */ new Set(["claude-code", "codex", "opencode"]);
 function denyReasonFrom(answer) {
   const hso = answer.hookSpecificOutput;
   if (typeof hso !== "object" || hso === null) return null;
@@ -1446,10 +1542,11 @@ function renderStopContext(agent, context) {
       return { hookSpecificOutput: { hookEventName: "Stop", additionalContext: context } };
   }
 }
-async function modePreToolUse(input, agent = "claude-code") {
+async function modePreToolUse(input, agent = "claude-code", edit) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
+  if (edit) return gateTranslatedEdit({ root, config, local, input, agent, edit });
   const hubAnswer = config === null ? null : platformAnswer(
     await hubCallRaw({
       root,
@@ -1461,7 +1558,7 @@ async function modePreToolUse(input, agent = "claude-code") {
     })
   );
   if (hubAnswer !== null) {
-    if (agent === "claude-code" || agent === "codex" || agent === "opencode") {
+    if (PARSES_CLAUDE_SHAPE.has(agent)) {
       if (Object.keys(hubAnswer).length > 0) emitAndExit(hubAnswer);
       process.exit(0);
     }
@@ -1469,16 +1566,66 @@ async function modePreToolUse(input, agent = "claude-code") {
     if (denyReason !== null) emitAndExit(renderPreToolDeny(agent, denyReason));
     process.exit(0);
   }
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   const reason = decidePreL1({
-    relPath,
+    relPath: editedPaths(root, input, edit)[0] ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local)
   });
   if (reason === null) process.exit(0);
   emitAndExit(renderPreToolDeny(agent, reason));
+}
+async function gateTranslatedEdit(args) {
+  const { root, config, local, input, agent, edit } = args;
+  const cache = readCache(root);
+  const snapshotReason = (relPath) => decidePreL1({ relPath, cache, now: Date.now(), ownSessionIds: ownSessionIds(input.session_id, local) });
+  const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS;
+  const ask = async (relPath) => {
+    const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now());
+    if (config === null || timeoutMs <= 0) return null;
+    const tool_input = relPath === null ? {} : { file_path: path7.join(root, relPath) };
+    return platformAnswer(
+      await hubCallRaw({
+        root,
+        hubUrl: config.hubUrl,
+        endpoint: "/v1/hooks/pre-tool-use",
+        body: { ...platformBody(input, "PreToolUse"), tool_input },
+        timeoutMs,
+        local
+      })
+    );
+  };
+  const relPaths = editedPaths(root, input, edit);
+  const held = relPaths.filter((p) => snapshotReason(p) !== null);
+  const ordered = [...held, ...relPaths.filter((p) => !held.includes(p))];
+  if (ordered.length === 0) ordered.push(null);
+  const context = [];
+  let hubAnswers = true;
+  let denied = null;
+  for (const relPath of ordered) {
+    const answer = hubAnswers ? await ask(relPath) : null;
+    if (answer === null) {
+      hubAnswers = false;
+      denied = relPath === null ? null : snapshotReason(relPath);
+    } else {
+      const text = answer.hookSpecificOutput?.additionalContext;
+      if (typeof text === "string" && text.length > 0) context.push(text);
+      denied = denyReasonFrom(answer);
+    }
+    if (denied !== null) break;
+  }
+  if (!PARSES_CLAUDE_SHAPE.has(agent)) {
+    if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied));
+    process.exit(0);
+  }
+  if (denied === null && context.length === 0) process.exit(0);
+  emitAndExit({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      ...denied !== null ? { permissionDecision: "deny", permissionDecisionReason: denied } : {},
+      ...context.length > 0 ? { additionalContext: context.join("\n\n") } : {}
+    }
+  });
 }
 async function modeUserPromptSubmit(input) {
   const root = resolveRoot(input);
@@ -1519,7 +1666,7 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path6.resolve(root, gitDir.out, "hooks", "pre-commit");
+  const hookFile = path7.resolve(root, gitDir.out, "hooks", "pre-commit");
   if (existsSync2(hookFile)) {
     const current = readFileSync4(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
@@ -1605,7 +1752,7 @@ async function modeSessionStart(input, agent = "claude-code") {
   const now = Date.now();
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os2.userInfo().username,
+    humanName: gitUserName(root) ?? os3.userInfo().username,
     cwd: root,
     workBranch,
     baseSha,
@@ -1641,7 +1788,7 @@ async function reRegisterSession(root, config, sessionId) {
   const kind = local?.agentKind !== void 0 && CLI_AGENTS.has(local.agentKind) ? local.agentKind : "claude-code";
   const body = {
     ...hookCommon(sessionId, local, now),
-    humanName: gitUserName(root) ?? os2.userInfo().username,
+    humanName: gitUserName(root) ?? os3.userInfo().username,
     cwd: root,
     workBranch: currentBranch(root) ?? "unknown",
     baseSha: mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? local?.baseSha ?? "unknown",
@@ -1661,11 +1808,13 @@ function bashExitCode(toolResponse) {
   if (r.is_error === true || r.interrupted === true) return 1;
   return void 0;
 }
-function microCommit(root, sessionId, toolName, relPath) {
-  if (!git(root, "add", "--", relPath).ok) return {};
+function microCommit(root, sessionId, toolName, relPaths) {
+  const added = relPaths.filter((p) => git(root, "add", "--", p).ok);
+  if (added.length === 0) return {};
   const { files, renames } = stagedSummary(root);
   if (files.length === 0) return {};
-  const message = `[switchboard] session=${sessionId} ${toolName}: ${relPath}`;
+  const what = added.length === 1 ? added[0] : `${added.length} files`;
+  const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`;
   if (!git(root, "commit", "--no-verify", "-m", message).ok) return {};
   const head = headShaAndBranch(root);
   if (head === null) return {};
@@ -1703,17 +1852,15 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   if (config === null || !sessionId) process.exit(0);
   const local = readLocal(root);
   const toolName = input.tool_name ?? "unknown";
-  const filePath = toolFilePath(input);
-  const relPath = filePath === null ? null : repoRelative(root, filePath);
   let commitInfo = {};
-  let paths = relPath !== null ? [relPath] : [];
+  let paths = editedPaths(root, input, opts.edit);
   if (toolName === "Bash") {
     commitInfo = microCommitSweep(root, sessionId);
     if (commitInfo.commit) {
       paths = sweptPaths(commitInfo.commit.files, commitInfo.renames ?? []);
     }
-  } else if (relPath !== null) {
-    commitInfo = microCommit(root, sessionId, toolName, relPath);
+  } else if (paths.length > 0) {
+    commitInfo = microCommit(root, sessionId, toolName, paths);
   }
   const command = toolName === "Bash" && typeof input.tool_input?.command === "string" ? input.tool_input.command : void 0;
   const exitCode = toolName === "Bash" ? bashExitCode(input.tool_response) : void 0;
@@ -1742,7 +1889,7 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   process.exit(0);
 }
 function bgSyncRerunPath(root) {
-  return path6.join(root, ".switchboard", "bgsync-rerun.pid");
+  return path7.join(root, ".switchboard", "bgsync-rerun.pid");
 }
 var BG_SYNC_MAX_PASSES = 4;
 function bgSyncPass(root, config) {
@@ -1952,19 +2099,19 @@ async function modeTranscriptPump() {
 }
 async function modeHeartbeat(argv) {
   const root = resolveRoot({});
-  const config = readConfig(root);
+  let config = readConfig(root);
   const sessionId = flag(argv, "session");
   if (config === null || !sessionId) process.exit(0);
   const claudePid = Number(flag(argv, "claude-pid") ?? "");
   const pidFile = heartbeatPidPath(root);
   writeFileSync3(pidFile, String(process.pid) + "\n");
-  const pump = async () => {
+  const pump = async (config2) => {
     try {
-      await runTranscriptPump(root, config);
+      await runTranscriptPump(root, config2);
     } catch {
     }
   };
-  await pump();
+  await pump(config);
   let consecutiveFailures = 0;
   const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
   for (; ; ) {
@@ -1975,6 +2122,7 @@ async function modeHeartbeat(argv) {
       process.exit(0);
     }
     const local = readLocal(root);
+    config = readConfig(root) ?? config;
     const res = await hubCall({
       root,
       hubUrl: config.hubUrl,
@@ -1988,7 +2136,7 @@ async function modeHeartbeat(argv) {
       rmSync2(pidFile, { force: true });
       process.exit(0);
     }
-    await pump();
+    await pump(config);
   }
 }
 async function modeServe(argv) {
@@ -2038,7 +2186,7 @@ async function main() {
   const mode = argv[0] ?? "";
   const agent = agentFromArgv(argv);
   const raw = STDIN_MODES.has(mode) ? parseStdin(await readStdin()) : {};
-  const input = normalizeHookStdin(agent, raw);
+  const { input, edit } = normalizeHookStdin(agent, raw);
   switch (mode) {
     case "pre-tool-use":
     // `pre-l1` is what a settings.json written before the L0/L1 merge invokes.
@@ -2048,13 +2196,13 @@ async function main() {
     // `http` group alongside it simply 401s and contributes nothing. Re-running
     // `switchboard init` replaces both with the single hook.
     case "pre-l1":
-      return modePreToolUse(input, agent);
+      return modePreToolUse(input, agent, edit);
     case "user-prompt-submit":
       return modeUserPromptSubmit(input);
     case "session-start":
       return modeSessionStart(input, agent);
     case "post-tool-use":
-      return modePostToolUse(input, agent);
+      return modePostToolUse(input, agent, { edit });
     case "stop":
       return modeStop(input, agent);
     case "session-end":

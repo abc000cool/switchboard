@@ -11,12 +11,20 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { LocalState } from './files.ts'
-import { localSettingsPath, readConfig, readJsonFile, readLocal, writeLocal, writeLocalSettings } from './files.ts'
+import {
+  localSettingsPath,
+  readCommittedConfig,
+  readConfig,
+  readJsonFile,
+  readLocal,
+  writeLocal,
+  writeLocalSettings,
+} from './files.ts'
 import { gitUserName } from './git.ts'
 import { hubPostRaw } from './hub.ts'
 import { hubDataDirCandidates, readKeyFile } from './hubdir.ts'
 import { appendGitignore } from './init.ts'
-import { CLONE_TOKEN_ENV } from './mcpjson.ts'
+import { CLONE_TOKEN_ENV, removeLocalMcpRegistration } from './mcpjson.ts'
 import { mergeLocalSettings } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
 import type { EnrollBody, EnrollResponse } from './wire.ts'
@@ -98,11 +106,26 @@ export async function enrollWithHub(args: {
  * that second copy is what binds MCP identity from the FIRST session in this
  * clone, where before it the first connection was token-less. Both files are
  * gitignored; appendGitignore ran before this in every caller.
+ *
+ * `hubUrl` is set only for a hub other than the committed one, and its absence
+ * clears an earlier override: a token works on the hub that issued it and nowhere
+ * else, so the address and the token are always written together.
  */
-export function storeEnrolment(root: string, enrolled: { cloneId: string; cloneToken: string }): LocalState {
+export function storeEnrolment(
+  root: string,
+  enrolled: { cloneId: string; cloneToken: string; hubUrl?: string },
+): LocalState {
   const existing = readLocal(root)
+  const { hubUrl: previousHub, ...kept }: Partial<LocalState> = existing ?? {}
+  // A local-scope MCP registration names the hub it was made for, and would win
+  // over the committed one. The next session start registers again if it must.
+  if (previousHub !== enrolled.hubUrl && existing?.mcpRegistered) {
+    if (process.env.SWITCHBOARD_SKIP_MCP !== '1') removeLocalMcpRegistration(root)
+    delete kept.mcpRegistered
+  }
   const local: LocalState = {
-    ...(existing ?? {}),
+    ...kept,
+    ...(enrolled.hubUrl !== undefined ? { hubUrl: enrolled.hubUrl } : {}),
     cloneId: enrolled.cloneId,
     cloneToken: enrolled.cloneToken,
     machineToken: existing?.machineToken ?? randomBytes(16).toString('hex'),
@@ -131,6 +154,10 @@ export type JoinResult = { code: number; enrolled: boolean }
  * nothing is sent — re-running never mints a second clone identity for the same
  * checkout. `force` is the deliberate re-enrolment (a revoked clone, a rotated
  * join key), and it is the only way past that.
+ *
+ * A hub other than the committed one is this clone's business alone: the address is
+ * kept in local.json, next to the token it belongs to, and config.json is left as
+ * it is for everyone else. `init --hub` is how a repo moves.
  */
 export async function runJoin(args: {
   root: string
@@ -151,6 +178,12 @@ export async function runJoin(args: {
   }
 
   const local = readLocal(root)
+  const currentHub = config?.hubUrl.replace(/\/$/, '')
+  if (local?.cloneToken && args.force !== true && currentHub !== undefined && currentHub !== hubUrl) {
+    console.error(`this clone is enrolled with ${currentHub} as clone ${local.cloneId}, not with ${hubUrl}; nothing was sent.`)
+    console.error(`\`switchboard join --hub ${hubUrl} --force\` moves this clone there.`)
+    return { code: 1, enrolled: false }
+  }
   if (local?.cloneToken && args.force !== true) {
     console.log(`this clone is already enrolled with ${hubUrl} as clone ${local.cloneId}; nothing was sent.`)
     console.log('--force re-enrols it (a revoked clone, a rotated join key), replacing the stored token.')
@@ -190,12 +223,25 @@ export async function runJoin(args: {
     return { code: 1, enrolled: false }
   }
 
+  const committedHub = readCommittedConfig(root)?.hubUrl.replace(/\/$/, '')
+  const isOverride = committedHub !== undefined && committedHub !== hubUrl
   appendGitignore(root)
-  storeEnrolment(root, { cloneId: outcome.cloneId, cloneToken: outcome.cloneToken })
+  storeEnrolment(root, {
+    cloneId: outcome.cloneId,
+    cloneToken: outcome.cloneToken,
+    ...(isOverride ? { hubUrl } : {}),
+  })
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`)
   console.log('The clone token is stored in .switchboard/local.json (mode 0600) and as the')
   console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json — both gitignored.`)
   console.log('MCP connections from this clone now authenticate with an Authorization header.')
+  if (isOverride) {
+    console.log('')
+    console.log(`.switchboard/config.json names another hub, ${committedHub}. That file is shared, so it was not changed:`)
+    console.log(`only this clone uses ${hubUrl}. To move the whole repo, run \`switchboard init --hub ${hubUrl}\` and commit it.`)
+    console.log('The committed MCP files still name the old address: Claude Code gets its own entry at the next')
+    console.log('session start, but the hub_* tools in other agents stay on the committed hub.')
+  }
   if (args.quiet !== true) {
     console.log('Every hook call from this clone now presents it; sessions from here appear on the board and hold leases.')
   }

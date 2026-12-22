@@ -24,6 +24,7 @@ import {
 } from './files.ts'
 import { currentBranch, git } from './git.ts'
 import { GITIGNORE_LINES } from './init.ts'
+import { removeLocalMcpRegistration } from './mcpjson.ts'
 
 /**
  * The files `switchboard init` itself installs. A freshly-installed clone has all
@@ -260,6 +261,7 @@ export async function runReset(args: {
       cloneId: priorLocal.cloneId,
       machineToken: priorLocal.machineToken,
       cloneToken: priorLocal.cloneToken,
+      ...(priorLocal.hubUrl !== undefined ? { hubUrl: priorLocal.hubUrl } : {}),
     })
     console.log(`kept     ${path.relative(root, localPath(root))} enrolment only (clone ${priorLocal.cloneId})`)
   }
@@ -269,13 +271,8 @@ export async function runReset(args: {
   // name that already exists and report the failure it cannot distinguish from a
   // missing binary. Best-effort: an absent `claude` is fine here.
   if (process.env.SWITCHBOARD_SKIP_MCP !== '1') {
-    const r = spawnSync('claude', ['mcp', 'remove', '--scope', 'local', 'switchboard'], {
-      cwd: root,
-      timeout: 8000,
-      stdio: 'ignore',
-    })
     console.log(
-      !r.error && r.status === 0
+      removeLocalMcpRegistration(root)
         ? 'removed the local-scope switchboard MCP registration'
         : 'no local-scope switchboard MCP registration was removed (claude unavailable or not registered)',
     )
