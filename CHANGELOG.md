@@ -7,6 +7,8 @@ The two packages have separate version numbers. The format follows
 
 ## Unreleased
 
+## Hub 2.3.1 and Agent 2.2.1 (2026-12-22)
+
 ### Hub 2.3.1
 
 **Security. Everyone who runs a hub should upgrade.**
