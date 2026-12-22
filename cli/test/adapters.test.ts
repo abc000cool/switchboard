@@ -11,7 +11,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -451,12 +451,28 @@ test('patchPaths: every file a patch writes, both ends of a move, and nothing a 
   assert.deepEqual(patchPaths('not a patch'), [])
 })
 
+test('patchPaths: reads a header the way the harness that wrote it does', () => {
+  const both = (line: string) => [patchPaths(patchText(line), 'codex'), patchPaths(patchText(line), 'opencode')]
+  // OpenCode 1.x wants no space after the colon. Codex does, and refuses the whole patch without it.
+  assert.deepEqual(both('*** Add File:a.ts'), [[], ['a.ts']])
+  assert.deepEqual(both('*** Delete File:\ta.ts'), [[], ['a.ts']])
+  // Codex keeps everything after that one space; OpenCode trims it.
+  assert.deepEqual(both('*** Add File:  a.ts'), [[' a.ts'], ['a.ts']])
+  // Rust trims U+0085 and JavaScript does not; with U+FEFF it is the other way round.
+  assert.deepEqual(both('*** Add File: a.ts\u0085'), [['a.ts'], ['a.ts\u0085']])
+  assert.deepEqual(both('*** Add File: a.ts\ufeff'), [['a.ts\ufeff'], ['a.ts']])
+  assert.deepEqual(both('\u2028*** Delete File: a\rb\u2029c.ts'), [['a\rb\u2029c.ts'], ['a\rb\u2029c.ts']])
+  assert.deepEqual(both('*** Update File: '), [[], []])
+})
+
 test('translateEdit: names a harness does not use for edits, and Claude Code, are left alone', () => {
   const of = (agent: string, toolName: string, toolInput: Record<string, unknown>) =>
     translateEdit({ agent, toolName, toolInput, cwd: '/r/sub' })
   assert.deepEqual(of('gemini', 'replace', { file_path: '../a.ts' }), { toolName: 'Edit', paths: ['/r/a.ts'] })
   assert.deepEqual(of('opencode', 'write', { path: '/r/a.ts' }), { toolName: 'Write', paths: ['/r/a.ts'] })
-  assert.deepEqual(of('codex', 'apply_patch', { command: 7 }), { toolName: 'Edit', paths: [] })
+  assert.deepEqual(of('codex', 'apply_patch', { command: 7 }), { toolName: 'Edit', paths: [], unread: 'apply_patch' })
+  // A patch that writes nothing is not one we failed to read.
+  assert.deepEqual(of('codex', 'apply_patch', { command: patchText() }), { toolName: 'Edit', paths: [] })
   assert.equal(of('opencode', 'read', { filePath: '/r/a.ts' }), null)
   assert.equal(of('codex', 'toString', {}), null)
   assert.equal(of('claude-code', 'Edit', { file_path: '/r/a.ts' }), null)
@@ -763,10 +779,10 @@ test('claude code is not translated: its payload reaches the hub exactly as it w
   const repo = makeRepo(hub.url)
   const stdin = {
     session_id: 's1',
-    cwd: path.join(repo, 'src'),
+    cwd: repo,
     hook_event_name: 'PreToolUse',
     tool_name: 'Edit',
-    tool_input: { file_path: path.join(repo, 'a.ts'), old_string: 'a', new_string: 'b' },
+    tool_input: { file_path: path.join(repo, 'src/a.ts'), old_string: 'a', new_string: 'b' },
   }
   const r = await runHook(repo, ['pre-tool-use'], stdin)
   assert.deepEqual(JSON.parse(r.stdout), deny('held'))
@@ -774,6 +790,144 @@ test('claude code is not translated: its payload reaches the hub exactly as it w
   // Even a tool name another harness uses for edits means nothing here.
   await runHook(repo, ['pre-tool-use'], { ...stdin, tool_name: 'write_file' })
   assert.equal(gated(hub)[1].tool_name, 'write_file')
+  await hub.close()
+})
+
+test('claude code after a cd, or through a link: the hub is asked about the file as the repo names it', async () => {
+  const hub = await startMockHub(new Map([[GATE, {}]]))
+  const repo = makeRepo(hub.url)
+  mkdirSync(path.join(repo, 'src'))
+  writeFileSync(path.join(repo, 'src/n.ipynb'), '{}')
+  symlinkSync('src', path.join(repo, 'lnk'))
+  const calls: [string, string, string, string][] = [
+    ['Edit', 'file_path', path.join(repo, 'src'), path.join(repo, 'src/new.ts')],
+    ['Write', 'file_path', repo, path.join(repo, 'lnk/new.ts')],
+    ['NotebookEdit', 'notebook_path', path.join(repo, 'src'), path.join(repo, 'src/n.ipynb')],
+  ]
+  for (const [tool_name, field, cwd, file] of calls) {
+    await runHook(repo, ['pre-tool-use'], { session_id: 's1', cwd, tool_name, tool_input: { [field]: file } })
+  }
+  const asked = gated(hub).map((b) => [b.tool_name, path.relative(b.cwd, b.tool_input.file_path)])
+  assert.deepEqual(asked, [
+    ['Edit', 'src/new.ts'],
+    ['Write', 'src/new.ts'],
+    ['NotebookEdit', 'src/n.ipynb'],
+  ])
+  await hub.close()
+})
+
+test('the local snapshot refuses a held file through a link too, and in another case where the disk takes both', async () => {
+  const hub = await startMockHub(new Map([[GATE, () => undefined]]))
+  const repo = makeRepo(hub.url)
+  await hub.close() // nobody answers: only the snapshot is left
+  mkdirSync(path.join(repo, 'src'))
+  symlinkSync('src', path.join(repo, 'lnk'))
+  writeCacheFile(repo, 'src/New.ts') // someone else's new file, not on this disk or in this index
+  const files = ['lnk/New.ts', ...(existsSync(path.join(repo, 'SRC')) ? ['SRC/new.ts'] : [])]
+  for (const file of files) {
+    for (const agent of ['claude-code', 'gemini']) {
+      const r = await runHook(repo, ['pre-tool-use', '--agent', agent], {
+        session_id: 's1',
+        cwd: repo,
+        tool_name: agent === 'gemini' ? 'write_file' : 'Write',
+        tool_input: { file_path: path.join(repo, file), content: 'x' },
+      })
+      assert.match(r.stdout, /src\/New\.ts.*Maya/, `${agent} ${file}`)
+    }
+  }
+})
+
+test('post-tool-use commits and reports the file the gate asked about', async () => {
+  const hub = await startMockHub(
+    new Map([
+      [GATE, {}],
+      ['/v1/hooks/post-tool-use', {}],
+    ]),
+  )
+  const repo = makeRepo(hub.url)
+  mkdirSync(path.join(repo, 'src'))
+  writeFileSync(path.join(repo, 'src/a.ts'), 'a\n')
+  gitOut(repo, 'add', 'src')
+  gitOut(repo, 'commit', '-m', 'a')
+  symlinkSync('src', path.join(repo, 'lnk'))
+  const elsewhere = mkdtempSync(path.join(os.tmpdir(), 'swb-else-'))
+  const abs = (f: string) => path.join(repo, f)
+  const calls: [string, string, Record<string, unknown>, string][] = [
+    ['claude-code', 'Edit', { file_path: abs('lnk/a.ts') }, path.join(repo, 'src')],
+    ['gemini', 'write_file', { file_path: 'lnk/a.ts' }, repo],
+    [
+      'codex',
+      'apply_patch',
+      { command: patchText(`*** Update File: ${abs('src/a.ts')}`, '@@', '-a', '+b') },
+      elsewhere,
+    ],
+  ]
+  if (existsSync(abs('SRC'))) calls.push(['opencode', 'write', { filePath: abs('SRC/A.ts') }, repo])
+  for (const [i, [agent, tool_name, tool_input, cwd]] of calls.entries()) {
+    const stdin = { session_id: 's1', cwd, tool_name, tool_input }
+    await runHook(repo, ['pre-tool-use', '--agent', agent], stdin)
+    writeFileSync(abs('src/a.ts'), `edit ${i}\n`)
+    await runHook(repo, ['post-tool-use', '--agent', agent], stdin)
+    const { body } = hub.requests.filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
+    const asked = gated(hub).at(-1)
+    assert.equal(path.relative(asked.cwd, asked.tool_input.file_path), 'src/a.ts', agent)
+    assert.deepEqual(body.paths, ['src/a.ts'], agent)
+    assert.deepEqual(body.commit?.files, ['src/a.ts'], agent)
+  }
+  await hub.close()
+})
+
+test('deleting a link asks about the link and the file behind it, and commits the link', async () => {
+  const hub = await startMockHub(
+    new Map([
+      [GATE, {}],
+      ['/v1/hooks/post-tool-use', {}],
+    ]),
+  )
+  const repo = makeRepo(hub.url)
+  writeFileSync(path.join(repo, 'real.ts'), 'a\n')
+  symlinkSync('real.ts', path.join(repo, 'link.ts'))
+  gitOut(repo, 'add', '.')
+  gitOut(repo, 'commit', '-m', 'a')
+  const stdin = {
+    session_id: 's1',
+    cwd: repo,
+    tool_name: 'apply_patch',
+    tool_input: { command: patchText('*** Delete File: link.ts') },
+  }
+  await runHook(repo, ['pre-tool-use', '--agent', 'codex'], stdin)
+  assert.deepEqual(
+    gated(hub)
+      .map((b) => path.basename(b.tool_input.file_path))
+      .sort(),
+    ['link.ts', 'real.ts'],
+  )
+  rmSync(path.join(repo, 'link.ts'))
+  await runHook(repo, ['post-tool-use', '--agent', 'codex'], stdin)
+  const { body } = hub.requests.filter((q) => q.path === '/v1/hooks/post-tool-use').at(-1)!
+  assert.deepEqual(body.commit?.files, ['link.ts'])
+  await hub.close()
+})
+
+test('an edit whose files cannot be read goes ahead, and the agent or its user is told it was not checked', async () => {
+  const hub = await startMockHub(new Map([[GATE, {}]]))
+  const repo = makeRepo(hub.url)
+  const pre = async (agent: string, tool_name: string, tool_input: unknown) => {
+    const r = await runHook(repo, ['pre-tool-use', '--agent', agent], {
+      session_id: 's1',
+      cwd: repo,
+      tool_name,
+      tool_input,
+    })
+    return r.stdout === '' ? null : JSON.parse(r.stdout)
+  }
+  const strange = { command: '*** Begin Patch\n*** Rewrite File => a.ts\n+x\n*** End Patch' }
+  const codex = await pre('codex', 'apply_patch', strange)
+  assert.equal(codex.hookSpecificOutput.permissionDecision, undefined)
+  assert.match(codex.hookSpecificOutput.additionalContext, /apply_patch.*not checked/s)
+  assert.match((await pre('gemini', 'write_file', { target: 'a.ts' })).systemMessage, /write_file.*not checked/s)
+  // Nothing to write, nothing to say.
+  assert.equal(await pre('codex', 'apply_patch', { command: patchText() }), null)
   await hub.close()
 })
 

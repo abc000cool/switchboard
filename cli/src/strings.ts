@@ -20,6 +20,14 @@ export function l1LeaseDenied(args: { path: string; holderName: string; expiresA
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`
 }
 
+/** An edit call in a shape the adapter does not know. The edit goes ahead, so this is the only trace of it. */
+export function editNotChecked(toolName: string): string {
+  return (
+    `Switchboard could not tell which files this ${toolName} call writes, so they were not checked against ` +
+    "other sessions' work. The agent may have changed its tool format since this adapter was written."
+  )
+}
+
 export function commitBlockedByLeases(violations: { path: string; holderName: string; expiresAt: number }[]): string {
   const lines = violations.map(
     (v) =>

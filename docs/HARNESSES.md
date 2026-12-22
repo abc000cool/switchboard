@@ -231,19 +231,24 @@ every edit tool has to be translated. Add your agent's tools to `EDIT_TOOLS`:
 ```ts
 acme: {
   write_file: { toolName: 'Write', paths: fileField('file_path') },
-  apply_patch: { toolName: 'Edit', paths: patchField('patch') },
+  apply_patch: { toolName: 'Edit', paths: patchField('patch', 'codex') },
 },
 ```
 
-- `fileField` reads one path from the first of these fields that is there.
+- `fileField` reads the path in each of these fields that is there.
 - `patchField` reads every path out of a patch in the `*** Update File:` format that Codex and OpenCode use.
-  For another patch format, write a function that returns the paths.
+  The two parsers differ in small ways, so say which one. For another patch format, write a function that
+  returns the paths, or `null` if it cannot tell.
+- If the agent changes a path before it opens the file, as Gemini CLI does, add the same steps to
+  `PATH_READERS`.
 - Take the names from the agent's source or documentation, and link it in the comment at the top of the file.
 
-The rest is shared. Paths are resolved from the `cwd` the agent sends, which may be a subfolder. The hub is
-asked about each file in turn, and one refusal refuses the whole edit. If the hub does not answer, the local
-copy is used. After the edit, the same paths are committed. A tool that is not in the list is not an edit: it is
-neither checked nor committed.
+The rest is shared. Paths are resolved from the `cwd` the agent sends, which may be a subfolder or outside the
+repo. Links are followed, and on a disk that ignores case the name is spelled as git spells it
+(`cli/src/targets.ts`). The hub is asked about each file in turn, and one refusal refuses the whole edit. If the
+hub does not answer, the local copy is used. If the paths cannot be read at all, the edit goes ahead, and the
+agent or its user is told that it was not checked. After the edit, the same paths are committed. A tool that is
+not in the list is not an edit: it is neither checked nor committed.
 
 > **Open now:** Cursor edits are not checked. Cursor has gained a `preToolUse` hook that can refuse one, with a
 > matcher for `Write` ([documentation](https://cursor.com/docs/hooks)). Our adapter does not use it yet. The

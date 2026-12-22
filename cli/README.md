@@ -37,7 +37,8 @@ claude
 The first time, Claude Code asks whether you trust the folder. Say yes, or the hooks do not run.
 
 `join` swaps the key for a token that belongs to this one clone. Running it again does nothing. Use
-`--force` to get a new token.
+`--force` to get a new token. The hub then retires the old one, and the clone keeps its branches. Start a new
+session in your agent afterwards: one that was already open is no longer recorded or checked.
 
 **A clone that has not joined is never blocked.** Its agent works as usual, but it is not on the board, holds
 no files, and hears nothing. The agent is told this once, when its session starts.
@@ -111,7 +112,8 @@ switchboard init --hub <url> --for codex,cursor,gemini,opencode   # or --for all
 
 **"Edits checked first" means an edit can be refused.** By default the hub refuses one only when there is
 evidence of a conflict. With `--leases strict` it refuses any file that someone else holds. A patch that
-touches several files is refused as a whole if one of them is.
+touches several files is refused as a whole if one of them is. A file is recognised by where it is on disk, so
+it does not matter whether the path goes through a link or uses other capital letters on a Mac.
 
 - **Shell commands are never refused**, from any agent. The files they change are recorded afterwards.
 - **Codex** skips new hooks until you trust them. Run `/hooks` in Codex once in each clone.

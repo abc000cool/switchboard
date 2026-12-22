@@ -22,9 +22,13 @@ export type EnrollBody = {
   joinKey: string
   machine: string
   cloneHint?: string
+  /** The clone token this checkout held until now, for the hub to retire. Only ever sent to the hub that issued it. */
+  replaces?: string
 }
 
 export type EnrollResponse = {
+  /** The hub retired the enrolment named by `replaces`. */
+  replaced?: boolean
   cloneId?: string
   cloneToken?: string
   ok?: boolean

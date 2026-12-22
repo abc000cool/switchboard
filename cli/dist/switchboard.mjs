@@ -427,21 +427,29 @@ var init_pid = __esm({
 });
 
 // src/harness/tooluse.ts
+import { existsSync as existsSync8 } from "node:fs";
 import os2 from "node:os";
 import path15 from "node:path";
-function patchPaths(patch) {
+function rustTrim(line, start) {
+  let from = start ?? 0;
+  let to = line.length;
+  while (to > from && new RegExp("\\p{White_Space}", "u").test(line[to - 1])) to--;
+  while (start === void 0 && from < to && new RegExp("\\p{White_Space}", "u").test(line[from])) from++;
+  return line.slice(from, to);
+}
+function patchPaths(patch, dialect = "codex") {
+  const read = PATCH_DIALECTS[dialect];
   const paths = [];
   let inUpdate = false;
   for (const raw of patch.split("\n")) {
-    const line = inUpdate ? raw.trimEnd() : raw.trim();
-    const header = FILE_HEADER.exec(line);
-    if (header !== null) {
-      paths.push(header[1].trim());
-      inUpdate = line.startsWith("*** Update File: ");
-      continue;
-    }
-    const move = inUpdate ? MOVE_HEADER.exec(line) : null;
-    if (move !== null) paths.push(move[1].trim());
+    if (!raw.includes("***")) continue;
+    const line = inUpdate ? read.trimEnd(raw) : read.trim(raw);
+    const header = read.header.exec(line);
+    const found = header?.[2] ?? (inUpdate ? read.move.exec(line)?.[1] : void 0);
+    const file = found === void 0 ? "" : read.path(found);
+    if (file === "") continue;
+    paths.push(file);
+    if (header !== null) inUpdate = header[1] === "Update";
   }
   return paths;
 }
@@ -451,30 +459,31 @@ function translateEdit(args) {
   const tools = { ...CANONICAL_TOOLS, ...own };
   if (!Object.hasOwn(tools, args.toolName)) return null;
   const tool = tools[args.toolName];
-  const paths = tool.paths(args.toolInput ?? {}).map((p) => {
-    const expanded = args.agent === "opencode" && p.startsWith("~/") ? path15.join(os2.homedir(), p.slice(2)) : p;
-    return path15.resolve(args.cwd, expanded);
-  });
+  const input = args.toolInput ?? {};
+  const named2 = tool.paths(input);
+  if (named2 === null) return { toolName: tool.toolName, paths: [], unread: args.toolName };
+  const read = PATH_READERS[args.agent] ?? (({ cwd, file }) => path15.resolve(cwd, file));
+  const paths = named2.map((file) => read({ cwd: args.cwd, file, toolName: args.toolName, input }));
   return { toolName: tool.toolName, paths: [...new Set(paths)] };
 }
-var fileField, patchField, EDIT_TOOLS, CANONICAL_TOOLS, FILE_HEADER, MOVE_HEADER;
+var fileField, patchField, EDIT_TOOLS, CANONICAL_TOOLS, EMPTY_PATCH, PATCH_DIALECTS, openCodePath, geminiPath, PATH_READERS;
 var init_tooluse = __esm({
   "src/harness/tooluse.ts"() {
     "use strict";
+    init_git();
     fileField = (...fields) => (input) => {
-      for (const field of fields) {
-        const value = input[field];
-        if (typeof value === "string" && value.length > 0) return [value];
-      }
-      return [];
+      const found = fields.map((f) => input[f]).filter((v) => typeof v === "string" && v.length > 0);
+      return found.length > 0 ? found : null;
     };
-    patchField = (field) => (input) => {
+    patchField = (field, dialect) => (input) => {
       const value = input[field];
-      return typeof value === "string" ? patchPaths(value) : [];
+      if (typeof value !== "string") return null;
+      const paths = patchPaths(value, dialect);
+      return paths.length > 0 || EMPTY_PATCH.test(value) ? paths : null;
     };
     EDIT_TOOLS = {
       codex: {
-        apply_patch: { toolName: "Edit", paths: patchField("command") }
+        apply_patch: { toolName: "Edit", paths: patchField("command", "codex") }
       },
       gemini: {
         write_file: { toolName: "Write", paths: fileField("file_path") },
@@ -484,8 +493,8 @@ var init_tooluse = __esm({
         edit: { toolName: "Edit", paths: fileField("filePath", "path") },
         write: { toolName: "Write", paths: fileField("filePath", "path") },
         multiedit: { toolName: "MultiEdit", paths: fileField("filePath", "path") },
-        apply_patch: { toolName: "Edit", paths: patchField("patchText") },
-        patch: { toolName: "Edit", paths: patchField("patchText") }
+        apply_patch: { toolName: "Edit", paths: patchField("patchText", "opencode") },
+        patch: { toolName: "Edit", paths: patchField("patchText", "opencode") }
       }
     };
     CANONICAL_TOOLS = {
@@ -493,8 +502,50 @@ var init_tooluse = __esm({
       Write: { toolName: "Write", paths: fileField("file_path") },
       MultiEdit: { toolName: "MultiEdit", paths: fileField("file_path") }
     };
-    FILE_HEADER = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/;
-    MOVE_HEADER = /^\*\*\* Move to: (.+)$/;
+    EMPTY_PATCH = /^\s*(?:\*\*\* Begin Patch\s*\*\*\* End Patch\s*)?$/;
+    PATCH_DIALECTS = {
+      codex: {
+        header: /^\*\*\* (Add|Update|Delete) File: (.+)$/s,
+        move: /^\*\*\* Move to: (.+)$/s,
+        trim: (line) => rustTrim(line),
+        trimEnd: (line) => rustTrim(line, 0),
+        path: (rest) => rest
+      },
+      opencode: {
+        header: /^\*\*\* (Add|Update|Delete) File:(.+)$/s,
+        move: /^\*\*\* Move to:(.+)$/s,
+        trim: (line) => line.trim(),
+        trimEnd: (line) => line.trimEnd(),
+        path: (rest) => rest.trim()
+      }
+    };
+    openCodePath = ({ cwd, file }) => {
+      const local = file.replace(/^local:(?=[/~])/, "");
+      const home = local === "~" || local.startsWith("~/");
+      return home ? path15.join(os2.homedir(), local.slice(1)) : path15.resolve(cwd, local);
+    };
+    geminiPath = ({ cwd, file, toolName, input }) => {
+      let name = file.replaceAll("\0", "");
+      if (/^@./s.test(name) && !existsSync8(path15.resolve(cwd, name))) {
+        const bare = name.slice(1).replace(/^[\\/]+/, "");
+        const first = bare.split(/[\\/]/)[0];
+        if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync8(path15.resolve(cwd, `@${first}`)))) name = bare;
+      }
+      let direct = path15.resolve(cwd, name);
+      try {
+        direct = path15.resolve(decodeURIComponent(direct));
+      } catch {
+      }
+      if (toolName !== "replace" || input.old_string === "" || existsSync8(direct)) return direct;
+      const wanted = name.replaceAll("\\", "/");
+      const base = path15.basename(name);
+      const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
+      const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+      const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path15.join(cwd, f)) : [];
+      const matches = found.filter((f) => path15.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
+      return matches.length === 1 ? matches[0] : direct;
+    };
+    PATH_READERS = { gemini: geminiPath, opencode: openCodePath };
   }
 });
 
@@ -507,6 +558,9 @@ function clock(at) {
 }
 function l1LeaseDenied(args) {
   return `${args.path} is leased by ${args.holderName}'s session; that lease lapses at ${clock(args.expiresAt)} if no further edit refreshes it (local lease snapshot).`;
+}
+function editNotChecked(toolName) {
+  return `Switchboard could not tell which files this ${toolName} call writes, so they were not checked against other sessions' work. The agent may have changed its tool format since this adapter was written.`;
 }
 function commitBlockedByLeases(violations) {
   const lines = violations.map(
@@ -627,7 +681,7 @@ var init_l1 = __esm({
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync4 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync8, readFileSync as readFileSync10, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync9, readFileSync as readFileSync10, rmSync as rmSync8, statSync, writeFileSync as writeFileSync7 } from "node:fs";
 import os3 from "node:os";
 import path16 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -721,7 +775,7 @@ function gitOperationInProgress(gitDir) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync8(path16.join(gitDir, name))) return operation;
+    if (existsSync9(path16.join(gitDir, name))) return operation;
   }
   return null;
 }
@@ -776,8 +830,8 @@ function locateSessionTranscript(args) {
   const existing = [];
   for (const dir of dirs) {
     const file = path16.join(dir, `${args.sessionId}.jsonl`);
-    if (existsSync8(file)) return { state: "found", file };
-    if (existsSync8(dir)) existing.push(dir);
+    if (existsSync9(file)) return { state: "found", file };
+    if (existsSync9(dir)) existing.push(dir);
   }
   return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
 }
@@ -1254,9 +1308,125 @@ var init_serve = __esm({
   }
 });
 
+// src/targets.ts
+import { existsSync as existsSync10, lstatSync, readFileSync as readFileSync11, readlinkSync, realpathSync } from "node:fs";
+import path17 from "node:path";
+function realTarget(file, links = 0) {
+  try {
+    return realpathSync.native(file);
+  } catch {
+  }
+  const parent = path17.dirname(file);
+  if (parent === file) return file;
+  try {
+    if (links < MAX_LINKS && lstatSync(file).isSymbolicLink()) {
+      return realTarget(path17.resolve(parent, readlinkSync(file)), links + 1);
+    }
+  } catch {
+  }
+  return path17.join(realTarget(parent, links), path17.basename(file));
+}
+function findInstallRoot(dir) {
+  for (let at = path17.resolve(dir); ; at = path17.dirname(at)) {
+    if (existsSync10(configPath(at))) return at;
+    if (existsSync10(path17.join(at, ".git")) || path17.dirname(at) === at) return null;
+  }
+}
+function targetsOf(root, file, leased = () => []) {
+  const real = realTarget(file);
+  const itself = path17.join(realTarget(path17.dirname(file)), path17.basename(file));
+  let isLink = false;
+  try {
+    isLink = lstatSync(itself).isSymbolicLink();
+  } catch {
+  }
+  return (isLink ? [real, itself] : [real]).flatMap((at) => {
+    const target = locate(root, at, leased);
+    return target === null ? [] : [target];
+  });
+}
+function locate(root, real, leased) {
+  const realRoot = realTarget(path17.resolve(root));
+  const install = findInstallRoot(path17.dirname(real));
+  if (install !== null && install !== realRoot) {
+    if (!readLocal(install)?.cloneToken) return null;
+    return named(install, install, real, leased);
+  }
+  return named(root, realRoot, real, leased);
+}
+function named(root, realRoot, real, leased) {
+  const rel = path17.relative(realRoot, real);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path17.sep}`) || path17.isAbsolute(rel)) return null;
+  const relPath = rel.split(path17.sep).join("/");
+  if (!existsSync10(path17.join(realRoot, ".git")) || !existsSync10(path17.join(realRoot, ".GIT"))) return { root, relPath };
+  const tracked = trackedName(realRoot, relPath);
+  if (tracked !== null) return { root, relPath: tracked };
+  const held = leased(root).find((p) => fold(p) === fold(relPath));
+  return { root, relPath: held ?? relPath.normalize("NFC") };
+}
+function trackedName(root, relPath) {
+  const index = readIndex(root);
+  if (index !== null) {
+    if (indexNames(index, relPath)) return relPath;
+    const searchable = index.length > 8 && index.readUInt32BE(4) < 4 && !index.includes("link");
+    if (searchable && /^[\x00-\x7f]*$/.test(relPath)) {
+      if (!foldedIndex(root, index).includes(`${relPath.toLowerCase()}\0`)) return null;
+    }
+  }
+  const r = git(root, "ls-files", "-z", "--", `:(icase,literal)${relPath}`);
+  if (!r.ok) return null;
+  const names = r.out.split("\0").filter((p) => fold(p) === fold(relPath));
+  return names.includes(relPath) ? relPath : names[0] ?? null;
+}
+function foldedIndex(root, index) {
+  const folded = foldedIndexes.get(root) ?? index.toString("latin1").toLowerCase();
+  foldedIndexes.set(root, folded);
+  return folded;
+}
+function readIndex(root) {
+  const known = indexes.get(root);
+  if (known !== void 0) return known;
+  const index = loadIndex(root);
+  indexes.set(root, index);
+  return index;
+}
+function loadIndex(root) {
+  try {
+    let gitDir = path17.join(root, ".git");
+    if (lstatSync(gitDir).isFile()) {
+      gitDir = path17.resolve(
+        root,
+        readFileSync11(gitDir, "utf8").replace(/^gitdir: /, "").trim()
+      );
+    }
+    return readFileSync11(path17.join(gitDir, "index"));
+  } catch {
+    return null;
+  }
+}
+function indexNames(index, relPath) {
+  const name = Buffer.from(`${relPath}\0`);
+  for (let at = index.indexOf(name); at >= 2; at = index.indexOf(name, at + 1)) {
+    if ((index.readUInt16BE(at - 2) & 4095) === name.length - 1) return true;
+  }
+  return false;
+}
+var MAX_LINKS, fold, indexes, foldedIndexes;
+var init_targets = __esm({
+  "src/targets.ts"() {
+    "use strict";
+    init_files();
+    init_git();
+    MAX_LINKS = 40;
+    fold = (p) => p.normalize("NFC").toLowerCase();
+    indexes = /* @__PURE__ */ new Map();
+    foldedIndexes = /* @__PURE__ */ new Map();
+  }
+});
+
 // src/transcript.ts
 import { closeSync, openSync, readSync, statSync as statSync2 } from "node:fs";
-import path17 from "node:path";
+import path18 from "node:path";
 function readTranscriptDetail(value) {
   return value === "verbose" ? "verbose" : "summary";
 }
@@ -1295,7 +1465,7 @@ function scrubCommandPaths(command2, root) {
   return command2.replace(/(?<![A-Za-z0-9._~:/-])\/[^\s'"`|;&<>()]+/g, (match) => {
     const rel = repoRelative(root, match);
     if (rel !== null) return rel;
-    const base = path17.basename(match);
+    const base = path18.basename(match);
     return base.length > 0 ? base : match;
   });
 }
@@ -1304,7 +1474,7 @@ function toolTarget(input, root) {
   const i = input;
   const fp = i.file_path ?? i.notebook_path;
   if (typeof fp === "string" && fp.length > 0) {
-    return capTarget(repoRelative(root, fp) ?? path17.basename(fp));
+    return capTarget(repoRelative(root, fp) ?? path18.basename(fp));
   }
   if (typeof i.command === "string" && i.command.length > 0) return capTarget(scrubCommandPaths(i.command, root));
   return void 0;
@@ -1472,9 +1642,9 @@ __export(hookmain_exports, {
 });
 import { spawn as spawn2, spawnSync as spawnSync5 } from "node:child_process";
 import { randomBytes as randomBytes2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync9, readFileSync as readFileSync11, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
+import { existsSync as existsSync11, readFileSync as readFileSync12, rmSync as rmSync9, statSync as statSync3, writeFileSync as writeFileSync8 } from "node:fs";
 import os4 from "node:os";
-import path18 from "node:path";
+import path19 from "node:path";
 function agentFromArgv(argv) {
   const v = flag(argv, "agent");
   return CLI_AGENTS.has(v) ? v : "claude-code";
@@ -1517,17 +1687,20 @@ function toolFilePath(input) {
   const p = ti.file_path ?? ti.filePath ?? ti.notebook_path ?? ti.path ?? ti.absolute_path;
   return typeof p === "string" && p.length > 0 ? p : null;
 }
-function findInstallRoot(cwd) {
-  for (let dir = path18.resolve(cwd); ; dir = path18.dirname(dir)) {
-    if (existsSync9(configPath(dir))) return dir;
-    if (existsSync9(path18.join(dir, ".git")) || path18.dirname(dir) === dir) return null;
+function foreignRoot(cwd, edit) {
+  const around = findInstallRoot(cwd) ?? findInstallRoot(realTarget(path19.resolve(cwd)));
+  if (around !== null) return around;
+  for (const file of edit?.paths ?? []) {
+    const root = findInstallRoot(path19.dirname(realTarget(file)));
+    if (root !== null) return root;
   }
+  return null;
 }
 function normalizeHookStdin(agent, input) {
   if (agent === "claude-code") return { input, edit: void 0 };
   const cwd = input.cwd ?? process.cwd();
   const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd });
-  const root = findInstallRoot(cwd);
+  const root = foreignRoot(cwd, edit);
   if (root !== null) process.env.CLAUDE_PROJECT_DIR = root;
   const name = input.tool_name;
   const isShell = typeof name === "string" && SHELL_TOOL_NAMES.has(name);
@@ -1540,9 +1713,20 @@ function normalizeHookStdin(agent, input) {
     edit
   };
 }
-function editedPaths(root, input, edit) {
-  const claimed = edit === void 0 ? [toolFilePath(input)] : edit?.paths ?? [];
-  return claimed.map((p) => p === null ? null : repoRelative(root, p)).filter((rel) => rel !== null);
+function editTargets(root, input, edit, leased) {
+  const file = edit === void 0 ? toolFilePath(input) : null;
+  const files = file === null ? edit?.paths ?? [] : [path19.resolve(input.cwd ?? root, file)];
+  const targets = files.flatMap((f) => targetsOf(root, f, leased));
+  return targets.filter((t, i) => targets.findIndex((u) => u.root === t.root && u.relPath === t.relPath) === i);
+}
+function respelled(root, input, targets) {
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  if (!WIRE_EDIT_TOOLS.has(input.tool_name ?? "") || typeof file !== "string" || file === "") return null;
+  const read = path19.relative(input.cwd ?? "", file).split(path19.sep).join("/");
+  const only = targets.length === 1 ? targets[0] : void 0;
+  if (only !== void 0 && only.root === root && only.relPath === read) return null;
+  if (targets.length === 0 && (read.startsWith("..") || path19.isAbsolute(read))) return null;
+  return { toolName: input.tool_name, paths: [] };
 }
 function ownSessionIds(stdinSessionId, local) {
   const ids = [];
@@ -1576,8 +1760,8 @@ function hookCommon(sessionId, local, now) {
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path18.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync9(hookPath)) return null;
+  const hookPath = path19.join(root, ".switchboard", "hook.mjs");
+  if (!existsSync11(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -1663,7 +1847,9 @@ async function modePreToolUse(input, agent = "claude-code", edit) {
   const root = resolveRoot(input);
   const config = readConfig(root);
   const local = readLocal(root);
-  if (edit) return gateTranslatedEdit({ root, config, local, input, agent, edit });
+  const targets = editTargets(root, input, edit, leasedIn);
+  const asked = edit ?? respelled(root, input, targets);
+  if (asked) return gateTargets({ root, input, agent, edit: asked, targets });
   const hubAnswer = config === null ? null : platformAnswer(
     await hubCallRaw({
       root,
@@ -1684,7 +1870,7 @@ async function modePreToolUse(input, agent = "claude-code", edit) {
     process.exit(0);
   }
   const reason = decidePreL1({
-    relPath: editedPaths(root, input, edit)[0] ?? null,
+    relPath: targets[0]?.relPath ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local)
@@ -1692,38 +1878,49 @@ async function modePreToolUse(input, agent = "claude-code", edit) {
   if (reason === null) process.exit(0);
   emitAndExit(renderPreToolDeny(agent, reason));
 }
-async function gateTranslatedEdit(args) {
-  const { root, config, local, input, agent, edit } = args;
-  const cache = readCache(root);
-  const snapshotReason = (relPath) => decidePreL1({ relPath, cache, now: Date.now(), ownSessionIds: ownSessionIds(input.session_id, local) });
+async function gateTargets(args) {
+  const { root, input, agent, edit, targets } = args;
+  const checkouts = /* @__PURE__ */ new Map();
+  const checkout = (at) => {
+    const known = checkouts.get(at);
+    if (known !== void 0) return known;
+    const opened = { config: readConfig(at), local: readLocal(at), cache: readCache(at), answers: true };
+    checkouts.set(at, opened);
+    return opened;
+  };
+  const snapshotReason = (t) => {
+    const { cache, local } = checkout(t.root);
+    const ids = ownSessionIds(input.session_id, local);
+    return decidePreL1({ relPath: t.relPath, cache, now: Date.now(), ownSessionIds: ids });
+  };
   const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS;
-  const ask = async (relPath) => {
+  const ask = async (at, relPath) => {
+    const { config, local } = checkout(at);
     const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now());
     if (config === null || timeoutMs <= 0) return null;
-    const tool_input = relPath === null ? {} : { file_path: path18.join(root, relPath) };
+    const tool_input = relPath === null ? {} : { file_path: path19.join(at, relPath) };
     return platformAnswer(
       await hubCallRaw({
-        root,
+        root: at,
         hubUrl: config.hubUrl,
         endpoint: "/v1/hooks/pre-tool-use",
-        body: { ...platformBody(input, "PreToolUse"), tool_input },
+        body: { ...platformBody({ ...input, cwd: at }, "PreToolUse"), tool_name: edit.toolName, tool_input },
         timeoutMs,
         local
       })
     );
   };
-  const relPaths = editedPaths(root, input, edit);
-  const held = relPaths.filter((p) => snapshotReason(p) !== null);
-  const ordered = [...held, ...relPaths.filter((p) => !held.includes(p))];
+  const held = targets.filter((t) => snapshotReason(t) !== null);
+  const ordered = [...held, ...targets.filter((t) => !held.includes(t))];
   if (ordered.length === 0) ordered.push(null);
   const context = [];
-  let hubAnswers = true;
   let denied = null;
-  for (const relPath of ordered) {
-    const answer = hubAnswers ? await ask(relPath) : null;
+  for (const target of ordered) {
+    const at = target?.root ?? root;
+    const answer = checkout(at).answers ? await ask(at, target?.relPath ?? null) : null;
     if (answer === null) {
-      hubAnswers = false;
-      denied = relPath === null ? null : snapshotReason(relPath);
+      checkout(at).answers = false;
+      denied = target === null ? null : snapshotReason(target);
     } else {
       const text = answer.hookSpecificOutput?.additionalContext;
       if (typeof text === "string" && text.length > 0) context.push(text);
@@ -1731,10 +1928,15 @@ async function gateTranslatedEdit(args) {
     }
     if (denied !== null) break;
   }
+  const unread = edit.unread ? editNotChecked(edit.unread) : null;
+  if (unread !== null) process.stderr.write(`[switchboard] ${unread}
+`);
   if (!PARSES_CLAUDE_SHAPE.has(agent)) {
     if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied));
+    if (unread !== null) return emitAndExit({ systemMessage: unread });
     process.exit(0);
   }
+  if (unread !== null) context.push(unread);
   if (denied === null && context.length === 0) process.exit(0);
   emitAndExit({
     hookSpecificOutput: {
@@ -1783,9 +1985,9 @@ function ensureWorkBranch(root, config, sessionId) {
 function installPreCommitGuard(root) {
   const gitDir = git(root, "rev-parse", "--git-dir");
   if (!gitDir.ok) return;
-  const hookFile = path18.resolve(root, gitDir.out, "hooks", "pre-commit");
-  if (existsSync9(hookFile)) {
-    const current = readFileSync11(hookFile, "utf8");
+  const hookFile = path19.resolve(root, gitDir.out, "hooks", "pre-commit");
+  if (existsSync11(hookFile)) {
+    const current = readFileSync12(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
   const script = [
@@ -1964,7 +2166,7 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   const local = readLocal(root);
   const toolName = input.tool_name ?? "unknown";
   let commitInfo = {};
-  let paths = editedPaths(root, input, opts.edit);
+  let paths = editTargets(root, input, opts.edit).filter((t) => t.root === root).map((t) => t.relPath);
   if (toolName === "Bash") {
     commitInfo = microCommitSweep(root, sessionId);
     if (commitInfo.commit) {
@@ -2006,7 +2208,7 @@ async function modePostToolUse(input, agent = "claude-code", opts = {}) {
   process.exit(0);
 }
 function bgSyncRerunPath(root) {
-  return path18.join(root, ".switchboard", "bgsync-rerun.pid");
+  return path19.join(root, ".switchboard", "bgsync-rerun.pid");
 }
 function bgSyncPass(root, config) {
   const branch = currentBranch(root);
@@ -2036,7 +2238,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync9(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync9(rerunFile)) break;
+      if (!existsSync11(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
@@ -2391,7 +2593,7 @@ async function main() {
       process.exit(0);
   }
 }
-var STOP_FETCH_TIMEOUT_MS, PRE_TOOL_HUB_TIMEOUT_MS, PRE_TOOL_PATCH_BUDGET_MS, HEARTBEAT_INTERVAL_MS, TRANSCRIPT_LOCK_STALE_MS, STDIN_MODES, CLI_AGENTS, PROMPT_CHANNEL, SHELL_TOOL_NAMES, PARSES_CLAUDE_SHAPE, BG_SYNC_MAX_PASSES;
+var STOP_FETCH_TIMEOUT_MS, PRE_TOOL_HUB_TIMEOUT_MS, PRE_TOOL_PATCH_BUDGET_MS, HEARTBEAT_INTERVAL_MS, TRANSCRIPT_LOCK_STALE_MS, STDIN_MODES, CLI_AGENTS, PROMPT_CHANNEL, SHELL_TOOL_NAMES, leasedIn, WIRE_EDIT_TOOLS, PARSES_CLAUDE_SHAPE, BG_SYNC_MAX_PASSES;
 var init_hookmain = __esm({
   "src/hookmain.ts"() {
     "use strict";
@@ -2404,6 +2606,7 @@ var init_hookmain = __esm({
     init_mcpjson();
     init_pid();
     init_serve();
+    init_targets();
     init_strings();
     init_transcript();
     STOP_FETCH_TIMEOUT_MS = 3e3;
@@ -2449,6 +2652,8 @@ var init_hookmain = __esm({
       "run_terminal_cmd"
       // cursor's internal spelling
     ]);
+    leasedIn = (root) => Object.keys(readCache(root)?.leases ?? {});
+    WIRE_EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
     PARSES_CLAUDE_SHAPE = /* @__PURE__ */ new Set(["claude-code", "codex", "opencode"]);
     BG_SYNC_MAX_PASSES = 4;
     if (!("__switchboardHookmainAsLibrary" in globalThis)) main().catch(() => process.exit(0));
@@ -3755,7 +3960,8 @@ async function enrollWithHub(args) {
   const body = {
     joinKey: args.joinKey,
     machine: args.machine,
-    ...args.cloneHint !== void 0 ? { cloneHint: args.cloneHint } : {}
+    ...args.cloneHint !== void 0 ? { cloneHint: args.cloneHint } : {},
+    ...args.replaces !== void 0 ? { replaces: args.replaces } : {}
   };
   const reply = await hubPostRaw(args.hubUrl, "/v1/enroll", body, ENROLL_TIMEOUT_MS);
   if (reply === null) return { ok: false, reason: "unreachable" };
@@ -3768,7 +3974,12 @@ async function enrollWithHub(args) {
   const cloneToken = reply.body?.cloneToken;
   const cloneId = reply.body?.cloneId;
   if (typeof cloneToken !== "string" || cloneToken.length === 0) return { ok: false, reason: "malformed" };
-  return { ok: true, cloneToken, cloneId: typeof cloneId === "string" && cloneId.length > 0 ? cloneId : randomUUID() };
+  return {
+    ok: true,
+    cloneToken,
+    cloneId: typeof cloneId === "string" && cloneId.length > 0 ? cloneId : randomUUID(),
+    replaced: reply.body?.replaced === true
+  };
 }
 function storeEnrolment(root, enrolled) {
   const existing = readLocal(root);
@@ -3830,11 +4041,13 @@ async function runJoin(args) {
     return { code: 1, enrolled: false };
   }
   const humanName = gitUserName(root) ?? os.userInfo().username;
+  const old = local?.cloneToken ? { cloneId: local.cloneId, hub: currentHub } : null;
   const outcome = await enrollWithHub({
     hubUrl,
     joinKey: resolved.key,
     machine: os.hostname(),
-    cloneHint: `${humanName}/${path13.basename(root)}`
+    cloneHint: `${humanName}/${path13.basename(root)}`,
+    ...old !== null && old.hub === hubUrl ? { replaces: local?.cloneToken } : {}
   });
   if (!outcome.ok) {
     if (outcome.reason === "unreachable") {
@@ -3859,6 +4072,11 @@ async function runJoin(args) {
     ...isOverride ? { hubUrl } : {}
   });
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`);
+  if (outcome.replaced) {
+    console.log(`The old enrolment, clone ${old?.cloneId}, was retired; its branches belong to this one now.`);
+  } else if (old !== null && old.hub !== void 0 && old.hub !== hubUrl) {
+    console.log(`clone ${old.cloneId} is still enrolled with ${old.hub}: only that hub's operator can revoke it.`);
+  }
   console.log("The clone token is stored in .switchboard/local.json (mode 0600) and as the");
   console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json \u2014 both gitignored.`);
   console.log("MCP connections from this clone now authenticate with an Authorization header.");
@@ -3872,6 +4090,11 @@ async function runJoin(args) {
     );
     console.log("The committed MCP files still name the old address: Claude Code gets its own entry at the next");
     console.log("session start, but the hub_* tools in other agents stay on the committed hub.");
+  }
+  if (old !== null) {
+    console.log("");
+    console.log("Sessions already open in this clone are not carried over: the hub no longer records or checks them.");
+    console.log("Start a new session in your agent to go on, rather than resuming the old one.");
   }
   if (args.quiet !== true) {
     console.log(
@@ -4090,7 +4313,7 @@ async function runReset(args) {
 
 // src/run.ts
 import { spawn as spawn3 } from "node:child_process";
-import path19 from "node:path";
+import path20 from "node:path";
 
 // src/watchcore.ts
 init_auth();
@@ -4298,7 +4521,7 @@ async function openWatchSession(args) {
 // src/run.ts
 var RUN_INTERVAL_MS = 2e3;
 function kindFromCommand(cmd) {
-  const base = path19.basename(cmd).toLowerCase();
+  const base = path20.basename(cmd).toLowerCase();
   if (base === "aider") return "aider";
   if (base === "codex") return "codex";
   if (base === "gemini") return "gemini";
@@ -4326,14 +4549,14 @@ async function runCommand(argv) {
   const kind = kindFromCommand(cmd[0]);
   if (ADAPTER_KINDS.has(kind)) {
     console.log(
-      `${path19.basename(cmd[0])} has a native switchboard adapter \u2014 \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
+      `${path20.basename(cmd[0])} has a native switchboard adapter \u2014 \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
     );
     console.log("Running under `run` anyway: presence and sync only, no gating inside the agent.");
   }
   const opened = await openWatchSession({
     name: rawName,
     kind,
-    namePrefix: path19.basename(cmd[0])
+    namePrefix: path20.basename(cmd[0])
   });
   if (typeof opened === "number") return opened;
   const session = opened;

@@ -20,7 +20,6 @@ import path from 'node:path'
 import { applyCloneUpgrade, bearerToken } from './auth.ts'
 import {
   bgSyncPidPath,
-  configPath,
   heartbeatPidPath,
   PRE_COMMIT_MARKER,
   readCache,
@@ -42,7 +41,6 @@ import {
   headShaAndBranch,
   mergeBaseWithLive,
   pushSessionBranch,
-  repoRelative,
   stagedFiles,
   stagedSummary,
 } from './git.ts'
@@ -54,9 +52,12 @@ import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
 import { pidAlive, readPid } from './pid.ts'
 import { runServe } from './serve.ts'
+import { findInstallRoot, realTarget, targetsOf } from './targets.ts'
+import type { Target } from './targets.ts'
 import {
   cloneNotEnrolled,
   commitBlockedByLeases,
+  editNotChecked,
   mcpRegistrationIncomplete,
   mcpToolsFromNextSession,
 } from './strings.ts'
@@ -240,17 +241,20 @@ const SHELL_TOOL_NAMES = new Set([
 ])
 
 /**
- * The clone a foreign harness is working in: the nearest directory at or above
- * `cwd` with an install, never looking past the enclosing git repo. Unlike Claude
- * Code, which names its project root in CLAUDE_PROJECT_DIR, these harnesses report
- * where they happen to be — a subdirectory when started in one, and in Codex's
- * case the directory a single patch was applied from.
+ * The clone a foreign harness is working in: the one around `cwd`, or failing that the
+ * one around the first file the call writes. Unlike Claude Code, which names its
+ * project root in CLAUDE_PROJECT_DIR, these harnesses report where they happen to be:
+ * a subdirectory when started in one, and in Codex's case the directory a single patch
+ * was applied from, which can be outside the repo or in another one inside it.
  */
-function findInstallRoot(cwd: string): string | null {
-  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
-    if (existsSync(configPath(dir))) return dir
-    if (existsSync(path.join(dir, '.git')) || path.dirname(dir) === dir) return null
+function foreignRoot(cwd: string, edit: CanonicalEdit | null): string | null {
+  const around = findInstallRoot(cwd) ?? findInstallRoot(realTarget(path.resolve(cwd)))
+  if (around !== null) return around
+  for (const file of edit?.paths ?? []) {
+    const root = findInstallRoot(path.dirname(realTarget(file)))
+    if (root !== null) return root
   }
+  return null
 }
 
 /**
@@ -270,7 +274,7 @@ function normalizeHookStdin(
   if (agent === 'claude-code') return { input, edit: undefined }
   const cwd = input.cwd ?? process.cwd()
   const edit = translateEdit({ agent, toolName: input.tool_name, toolInput: input.tool_input, cwd })
-  const root = findInstallRoot(cwd)
+  const root = foreignRoot(cwd, edit)
   // Through the environment, so resolveRoot and every detached child agree on it.
   if (root !== null) process.env.CLAUDE_PROJECT_DIR = root
   const name = input.tool_name
@@ -285,10 +289,45 @@ function normalizeHookStdin(
   }
 }
 
-/** The repo-relative files a call writes. Files outside the repo are nobody's to lease and drop out here. */
-function editedPaths(root: string, input: HookStdin, edit: CanonicalEdit | null | undefined): string[] {
-  const claimed = edit === undefined ? [toolFilePath(input)] : (edit?.paths ?? [])
-  return claimed.map((p) => (p === null ? null : repoRelative(root, p))).filter((rel): rel is string => rel !== null)
+/**
+ * Every file a call writes, in whichever checkout it is (targets.ts). A file that is in
+ * none is nobody's to lease and drops out here.
+ */
+function editTargets(
+  root: string,
+  input: HookStdin,
+  edit: CanonicalEdit | null | undefined,
+  leased?: (root: string) => string[],
+): Target[] {
+  const file = edit === undefined ? toolFilePath(input) : null
+  const files = file === null ? (edit?.paths ?? []) : [path.resolve(input.cwd ?? root, file)]
+  const targets = files.flatMap((f) => targetsOf(root, f, leased))
+  return targets.filter((t, i) => targets.findIndex((u) => u.root === t.root && u.relPath === t.relPath) === i)
+}
+
+/** The names the last snapshot has as held: how a file this clone does not have yet is spelled. */
+const leasedIn = (root: string): string[] => Object.keys(readCache(root)?.leases ?? {})
+
+/** The wire's own edit tools (hub/src/http/hooks.ts EDIT_TOOLS). */
+const WIRE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
+/**
+ * Claude Code's payload is passed on as it is whenever the hub would read the right file
+ * from it. The hub measures `file_path` from `cwd`, by text alone, and that is wrong once
+ * Claude has changed directory, or when the path goes through a link or uses another
+ * case. Such a call is asked about by the file's real name instead; null for the rest.
+ */
+function respelled(root: string, input: HookStdin, targets: Target[]): CanonicalEdit | null {
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path
+  if (!WIRE_EDIT_TOOLS.has(input.tool_name ?? '') || typeof file !== 'string' || file === '') return null
+  const read = path
+    .relative(input.cwd ?? '', file)
+    .split(path.sep)
+    .join('/')
+  const only = targets.length === 1 ? targets[0] : undefined
+  if (only !== undefined && only.root === root && only.relPath === read) return null
+  if (targets.length === 0 && (read.startsWith('..') || path.isAbsolute(read))) return null
+  return { toolName: input.tool_name as CanonicalEdit['toolName'], paths: [] }
 }
 
 function ownSessionIds(stdinSessionId: string | undefined, local: LocalState | null): string[] {
@@ -507,7 +546,9 @@ async function modePreToolUse(
   const root = resolveRoot(input)
   const config = readConfig(root)
   const local = readLocal(root)
-  if (edit) return gateTranslatedEdit({ root, config, local, input, agent, edit })
+  const targets = editTargets(root, input, edit, leasedIn)
+  const asked = edit ?? respelled(root, input, targets)
+  if (asked) return gateTargets({ root, input, agent, edit: asked, targets })
 
   const hubAnswer =
     config === null
@@ -536,13 +577,21 @@ async function modePreToolUse(
   }
 
   const reason = decidePreL1({
-    relPath: editedPaths(root, input, edit)[0] ?? null,
+    relPath: targets[0]?.relPath ?? null,
     cache: readCache(root),
     now: Date.now(),
     ownSessionIds: ownSessionIds(input.session_id, local),
   })
   if (reason === null) process.exit(0)
   emitAndExit(renderPreToolDeny(agent, reason))
+}
+
+/** What one checkout brings to a decision, and whether its hub is still answering. */
+type Checkout = {
+  config: SwitchboardConfig | null
+  local: LocalState | null
+  cache: ReturnType<typeof readCache>
+  answers: boolean
 }
 
 /**
@@ -559,51 +608,61 @@ async function modePreToolUse(
  * Once the hub fails to answer it is not asked again; the snapshot answers for the
  * rest, exactly as it does for a single file.
  */
-async function gateTranslatedEdit(args: {
+async function gateTargets(args: {
   root: string
-  config: SwitchboardConfig | null
-  local: LocalState | null
   input: HookStdin
   agent: CliAgent
   edit: CanonicalEdit
+  targets: Target[]
 }): Promise<void> {
-  const { root, config, local, input, agent, edit } = args
-  const cache = readCache(root)
-  const snapshotReason = (relPath: string) =>
-    decidePreL1({ relPath, cache, now: Date.now(), ownSessionIds: ownSessionIds(input.session_id, local) })
+  const { root, input, agent, edit, targets } = args
+  // Almost always one checkout. A patch that reaches into another is asked about there too.
+  const checkouts = new Map<string, Checkout>()
+  const checkout = (at: string): Checkout => {
+    const known = checkouts.get(at)
+    if (known !== undefined) return known
+    const opened = { config: readConfig(at), local: readLocal(at), cache: readCache(at), answers: true }
+    checkouts.set(at, opened)
+    return opened
+  }
+  const snapshotReason = (t: Target) => {
+    const { cache, local } = checkout(t.root)
+    const ids = ownSessionIds(input.session_id, local)
+    return decidePreL1({ relPath: t.relPath, cache, now: Date.now(), ownSessionIds: ids })
+  }
   const deadline = Date.now() + PRE_TOOL_PATCH_BUDGET_MS
-  const ask = async (relPath: string | null) => {
+  const ask = async (at: string, relPath: string | null) => {
+    const { config, local } = checkout(at)
     const timeoutMs = Math.min(PRE_TOOL_HUB_TIMEOUT_MS, deadline - Date.now())
     if (config === null || timeoutMs <= 0) return null
     // The path and nothing else: the hub reads no more of an edit than that, so
     // the patch text and the file contents stay on the machine.
-    const tool_input = relPath === null ? {} : { file_path: path.join(root, relPath) }
+    const tool_input = relPath === null ? {} : { file_path: path.join(at, relPath) }
     return platformAnswer(
       await hubCallRaw<Record<string, unknown>>({
-        root,
+        root: at,
         hubUrl: config.hubUrl,
         endpoint: '/v1/hooks/pre-tool-use',
-        body: { ...platformBody(input, 'PreToolUse'), tool_input },
+        body: { ...platformBody({ ...input, cwd: at }, 'PreToolUse'), tool_name: edit.toolName, tool_input },
         timeoutMs,
         local,
       }),
     )
   }
 
-  const relPaths = editedPaths(root, input, edit)
-  const held = relPaths.filter((p) => snapshotReason(p) !== null)
-  const ordered: (string | null)[] = [...held, ...relPaths.filter((p) => !held.includes(p))]
+  const held = targets.filter((t) => snapshotReason(t) !== null)
+  const ordered: (Target | null)[] = [...held, ...targets.filter((t) => !held.includes(t))]
   // An edit entirely outside the repo still tells the hub the session is alive.
   if (ordered.length === 0) ordered.push(null)
 
   const context: string[] = []
-  let hubAnswers = true
   let denied: string | null = null
-  for (const relPath of ordered) {
-    const answer = hubAnswers ? await ask(relPath) : null
+  for (const target of ordered) {
+    const at = target?.root ?? root
+    const answer = checkout(at).answers ? await ask(at, target?.relPath ?? null) : null
     if (answer === null) {
-      hubAnswers = false
-      denied = relPath === null ? null : snapshotReason(relPath)
+      checkout(at).answers = false
+      denied = target === null ? null : snapshotReason(target)
     } else {
       const text = (answer.hookSpecificOutput as Record<string, unknown> | undefined)?.additionalContext
       if (typeof text === 'string' && text.length > 0) context.push(text)
@@ -612,11 +671,19 @@ async function gateTranslatedEdit(args: {
     if (denied !== null) break
   }
 
+  // A harness that changes its payload would otherwise lose its gate without a word. Not
+  // a refusal: the hooks fail open, and most such calls are ones the harness rejects too.
+  const unread = edit.unread ? editNotChecked(edit.unread) : null
+  if (unread !== null) process.stderr.write(`[switchboard] ${unread}\n`)
+
   // As in modePreToolUse: the other dialects take a denial and have no context channel.
   if (!PARSES_CLAUDE_SHAPE.has(agent)) {
     if (denied !== null) return emitAndExit(renderPreToolDeny(agent, denied))
+    // Gemini CLI shows this one to its user (docs/hooks/reference.md, common output fields).
+    if (unread !== null) return emitAndExit({ systemMessage: unread })
     process.exit(0)
   }
+  if (unread !== null) context.push(unread)
   if (denied === null && context.length === 0) process.exit(0)
   emitAndExit({
     hookSpecificOutput: {
@@ -1005,7 +1072,10 @@ async function modePostToolUse(
   const toolName = input.tool_name ?? 'unknown'
 
   let commitInfo: ReturnType<typeof microCommit> = {}
-  let paths = editedPaths(root, input, opts.edit)
+  // This session's checkout only: in another one it holds no lease and has no branch.
+  let paths = editTargets(root, input, opts.edit)
+    .filter((t) => t.root === root)
+    .map((t) => t.relPath)
   if (toolName === 'Bash') {
     commitInfo = microCommitSweep(root, sessionId)
     if (commitInfo.commit) {

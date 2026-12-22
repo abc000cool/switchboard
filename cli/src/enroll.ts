@@ -65,7 +65,7 @@ export function discoverJoinKey(args: {
 }
 
 export type EnrollOutcome =
-  | { ok: true; cloneId: string; cloneToken: string }
+  | { ok: true; cloneId: string; cloneToken: string; replaced: boolean }
   | { ok: false; reason: 'unreachable' | 'rejected' | 'refused' | 'malformed'; detail?: string }
 
 /** One POST /v1/enroll. Never throws; every failure is a reason the caller can state. */
@@ -74,11 +74,13 @@ export async function enrollWithHub(args: {
   joinKey: string
   machine: string
   cloneHint?: string
+  replaces?: string
 }): Promise<EnrollOutcome> {
   const body: EnrollBody = {
     joinKey: args.joinKey,
     machine: args.machine,
     ...(args.cloneHint !== undefined ? { cloneHint: args.cloneHint } : {}),
+    ...(args.replaces !== undefined ? { replaces: args.replaces } : {}),
   }
   const reply = await hubPostRaw<EnrollResponse>(args.hubUrl, '/v1/enroll', body, ENROLL_TIMEOUT_MS)
   if (reply === null) return { ok: false, reason: 'unreachable' }
@@ -91,7 +93,12 @@ export async function enrollWithHub(args: {
   const cloneToken = reply.body?.cloneToken
   const cloneId = reply.body?.cloneId
   if (typeof cloneToken !== 'string' || cloneToken.length === 0) return { ok: false, reason: 'malformed' }
-  return { ok: true, cloneToken, cloneId: typeof cloneId === 'string' && cloneId.length > 0 ? cloneId : randomUUID() }
+  return {
+    ok: true,
+    cloneToken,
+    cloneId: typeof cloneId === 'string' && cloneId.length > 0 ? cloneId : randomUUID(),
+    replaced: reply.body?.replaced === true,
+  }
 }
 
 /**
@@ -204,11 +211,16 @@ export async function runJoin(args: {
   }
 
   const humanName = gitUserName(root) ?? os.userInfo().username
+  // The old enrolment is retired with the new one, so its branches and sessions move
+  // over instead of staying with a clone that no longer exists. The token is the proof,
+  // and it goes back only to the hub that issued it.
+  const old = local?.cloneToken ? { cloneId: local.cloneId, hub: currentHub } : null
   const outcome = await enrollWithHub({
     hubUrl,
     joinKey: resolved.key,
     machine: os.hostname(),
     cloneHint: `${humanName}/${path.basename(root)}`,
+    ...(old !== null && old.hub === hubUrl ? { replaces: local?.cloneToken } : {}),
   })
   if (!outcome.ok) {
     if (outcome.reason === 'unreachable') {
@@ -234,6 +246,11 @@ export async function runJoin(args: {
     ...(isOverride ? { hubUrl } : {}),
   })
   console.log(`enrolled with ${hubUrl} as clone ${outcome.cloneId} (join key from ${resolved.from}).`)
+  if (outcome.replaced) {
+    console.log(`The old enrolment, clone ${old?.cloneId}, was retired; its branches belong to this one now.`)
+  } else if (old !== null && old.hub !== undefined && old.hub !== hubUrl) {
+    console.log(`clone ${old.cloneId} is still enrolled with ${old.hub}: only that hub's operator can revoke it.`)
+  }
   console.log('The clone token is stored in .switchboard/local.json (mode 0600) and as the')
   console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json — both gitignored.`)
   console.log('MCP connections from this clone now authenticate with an Authorization header.')
@@ -247,6 +264,13 @@ export async function runJoin(args: {
     )
     console.log('The committed MCP files still name the old address: Claude Code gets its own entry at the next')
     console.log('session start, but the hub_* tools in other agents stay on the committed hub.')
+  }
+  if (old !== null) {
+    // A session belongs to the clone that registered it, so the hub refuses its calls
+    // under the new token and the hooks go quiet: worth saying before it looks like a fault.
+    console.log('')
+    console.log('Sessions already open in this clone are not carried over: the hub no longer records or checks them.')
+    console.log('Start a new session in your agent to go on, rather than resuming the old one.')
   }
   if (args.quiet !== true) {
     console.log(

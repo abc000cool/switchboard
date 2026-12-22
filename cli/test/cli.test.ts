@@ -3092,11 +3092,15 @@ describe('switchboard join (clone enrolment)', () => {
     assert.equal(localJson(repo).cloneToken, 'tok-1')
   })
 
-  test('--force re-enrols and replaces the stored token', async () => {
-    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-abc', cloneToken: 'tok-2' } })
+  test('--force re-enrols, replaces the stored token, and hands the old one in to be retired', async () => {
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-abc', cloneToken: 'tok-2', replaced: true } })
     const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY', '--force')
     assert.equal(r.status, 0, r.stderr)
     assert.equal(localJson(repo).cloneToken, 'tok-2')
+    const enrolments = hub.requests.filter((q) => q.path === '/v1/enroll').map((q) => q.body.replaces)
+    assert.deepEqual(enrolments, [undefined, 'tok-1'])
+    assert.match(r.stdout, /The old enrolment, clone clone-abc, was retired/)
+    assert.match(r.stdout, /Start a new session/)
   })
 
   test('a rejected join key changes nothing on disk', async () => {
@@ -3141,6 +3145,9 @@ describe('switchboard join (clone enrolment)', () => {
       const moved = await runCliAsync(clone, 'join', '--hub', other.url, '--key', 'K', '--force')
       assert.equal(moved.status, 0, moved.stderr)
       assert.match(moved.stdout, /only this clone uses/)
+      // The old token belongs to the other hub, so this one is not shown it.
+      assert.equal('replaces' in other.requests.at(-1)!.body, false)
+      assert.match(moved.stdout, new RegExp(`clone clone-home is still enrolled with ${hub.url}`))
       assert.match(moved.stdout, new RegExp(`switchboard init --hub ${other.url}`))
       assert.equal(readFileSync(configFile, 'utf8'), committed)
 

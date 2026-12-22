@@ -18,6 +18,7 @@ The two packages have separate version numbers. The format follows
 - A badly formed task can no longer switch off strict leases.
 - Text passed on from another session can no longer look like a prompt from an operator.
 - A clone can no longer take over another session's private branch.
+- Removing an operator now also ends the conversations they have open.
 - The database is now readable only by the user who runs the hub.
 - Prompt text that operators send is no longer visible with the board link alone.
 - Build and test commands no longer receive the hub's model keys.
@@ -45,6 +46,11 @@ Fixed:
 - Edits from Codex CLI, Gemini CLI and OpenCode are now checked with the hub before they
   happen. Until now they were only recorded afterwards. **To get this, run `switchboard init`
   again with the same `--for` list and commit the result.**
+- Edits made after an agent changes into a subfolder, or through a symlink or another spelling
+  of a path, are checked against the right file.
+- A clone on the live branch no longer pushes to it without going through the build gate.
+- `switchboard join --force` keeps your own branches and retires the old enrolment. Start a new
+  session afterwards.
 - The OpenCode plugin loads in OpenCode 2.
 
 Changed:
