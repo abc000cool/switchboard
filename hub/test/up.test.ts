@@ -10,7 +10,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { boardLinkLines, repoKeyFrom, withoutUrlPassword } from '../src/config.ts'
+import { boardLinkLines, repoKeyFrom } from '../src/config.ts'
+import { HubRepo } from '../src/sync/git.ts'
+import { withoutUrlPassword } from '../src/sync/remote-url.ts'
 import {
   passthroughArgs,
   pidAlive,
@@ -361,9 +363,27 @@ test('a repo URL is printed without its password, however it was written', () =>
     ['ssh://git:p/w@d@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
     ['ssh://git@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
     ['git@example.com:a/b.git', 'git@example.com:a/b.git'],
+    ['me:s3cret-pw@example.com:a/b.git', 'me@example.com:a/b.git'],
     ['/srv/git/what?#.git', '/srv/git/what?#.git'],
   ]
   for (const [given, printed] of cases) assert.equal(withoutUrlPassword(given), printed)
+})
+
+test("git's own error about a repo URL does not repeat its password", async () => {
+  const remotes = [
+    'https://me:s3cret-pw@127.0.0.1:1/a.git',
+    'https://me:s3cret-pw/x@y@127.0.0.1:1/a.git',
+    'http://127.0.0.1:1/a.git?token=s3cret-pw',
+    'https://s3cret-pw@127.0.0.1:1/a.git',
+    'me:s3cret-pw@127.0.0.1:a.git',
+  ]
+  for (const remote of remotes) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-remote-'))
+    const r = await new HubRepo({ remote, dataDir, baseBranch: 'main', liveBranch: 'live' }).ensureClone()
+    assert.equal(r.ok, false)
+    assert.doesNotMatch(r.ok ? '' : r.reason, /s3cret/, remote)
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
 })
 
 test('a hub started by hand still prints the link with its key, and never a password in the repo URL', () => {

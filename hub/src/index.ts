@@ -10,7 +10,6 @@ import {
   boardLinkLines,
   lanAddresses,
   SAVED_LOG_ENV,
-  withoutUrlPassword,
   loadConfig,
   loadEnvFile,
   loadOrCreateSecret,
@@ -52,6 +51,7 @@ import {
 } from './transcripts.ts'
 import { toRoom, toSession } from './routing.ts'
 import { HubRepo } from './sync/git.ts'
+import { withoutUrlPassword } from './sync/remote-url.ts'
 import { runGate } from './sync/buildgate.ts'
 import { performSync } from './sync/engine.ts'
 import { createReaper } from './sync/reap.ts'

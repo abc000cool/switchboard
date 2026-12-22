@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { ensurePrivateDir } from '../private-files.ts'
 import { isBranchName, isSha } from './refs.ts'
+import { hideRemotePassword } from './remote-url.ts'
 import { withoutHubSecrets } from './buildgate.ts'
 
 export type HubRepoConfig = {
@@ -184,11 +185,12 @@ export class HubRepo {
           (err, stdout, stderr) => {
             const timedOut = !!err && (err as { killed?: boolean }).killed === true
             const timeoutLine = `git ${args[0] ?? 'command'} exceeded its ${Math.round(timeoutMs / 1000)}s hub timeout and was stopped.`
-            const detail = String(stderr).trim()
+            const said = hideRemotePassword(String(stderr), this.remote)
+            const detail = said.trim()
             resolve({
               ok: !err,
               stdout: String(stdout),
-              stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : String(stderr),
+              stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : said,
             })
           },
         )
