@@ -428,7 +428,7 @@
           <h3>See it on your machine</h3>
           <p>One command stands up a complete room: a fixture repo, a hub, two enrolled clones and four overlapping tasks on a live board. Nothing touches your real repos.</p>
           <div class="code"><span class="c"># about a minute, then a board URL prints:</span><br><span class="g">npx switchboard-hub demo</span></div>
-          <p>There is no login on the board: <strong>the key rides the URL</strong>. The same link works on a wall display; it can see everything and touch nothing.</p>
+          <p>There is no login on the board: <strong>the key rides the URL</strong>. The view link works on a wall display: it shows sessions, tasks, contracts, held files and notes, but not what people asked their agents, and it cannot change anything. The control link adds both.</p>
         </div>
         <div class="panel" role="tabpanel" id="panel-1" aria-labelledby="tab-1" tabindex="0" data-panel="1" hidden>
           <h3>Run it for a real team</h3>
@@ -459,7 +459,7 @@
           <h3>How it works</h3>
           <p><strong>One hub process coordinates everything.</strong> Leases, verdicts, contracts, the merge gate and transcript projections live in a single process; agents talk to it over one HTTP port and the board streams over SSE. If the hub becomes unreachable, local tiers take over and Switchboard fails open.</p>
           <p><strong>Two speeds.</strong> The decision that can block an edit is deterministic: tiered, no model, under 50 ms at p95. The intelligent work (checking whether two overlapping changes can coexist, assembling handoffs) runs beside the code and arrives at the next safe point.</p>
-          <p><strong>Identity is a credential, never a claim.</strong> A join key enrols a clone; the clone's own token rides every call it makes and is hashed at rest on the hub. A per-person operator token adds steering. A plain board link is a projector: it sees everything and touches nothing.</p>
+          <p><strong>Identity is a credential, never a claim.</strong> A join key enrols a clone; the clone's own token rides every call it makes and is hashed at rest on the hub. A per-person operator token adds steering. A plain board link is a projector: it shows the room without prompts or conversations, and it changes nothing.</p>
           <p><strong>Transcripts are projections.</strong> Prompts, summaries and tool titles reach the board. Thinking and tool internals never leave the machine that produced them.</p>
         </div>
         <div class="docs-foot"><span>The full manual covers auth, tunnels, the operator layer and every harness.</span><a href="docs" class="btn btn-ghost" style="height:36px;padding:0 14px;font-size:13px">Read the docs →</a></div>

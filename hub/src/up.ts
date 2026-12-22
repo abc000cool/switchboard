@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { lanAddresses, repoKeyFrom } from './config.ts'
+import { lanAddresses, repoKeyFrom, SAVED_LOG_ENV } from './config.ts'
 import { ensurePrivateDir } from './private-files.ts'
 import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
 
@@ -226,7 +226,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   if (existing !== null && pidAlive(existing.hubPid)) {
     console.log(`a hub for this repo is already running (pid ${existing.hubPid})`)
     // A record with no key is a run interrupted between spawn and banner; the banner
-    // exists by now, so the key is in the log — read it back and repair the record.
+    // exists by now and says where the key is — read it back and repair the record.
     let boardKey = existing.key
     if (boardKey === '') {
       const waited = await waitForBoardKey(logPath)
@@ -267,17 +267,17 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
 
   // ---------------------------------------------------------------------- hub
   ensurePrivateDir(dataDir)
-  // 'w', not 'a': the data dir persists across runs, and a stale `#k=` (or a stale
+  // 'w', not 'a': the data dir persists across runs, and a stale banner (or a stale
   // `fatal`) from an earlier boot would answer the wait below for the new process.
-  // 0600 like every other file beside it: the log's banner prints the BOARD KEY, and
-  // the mode argument only applies on creation, so an older 0644 file is re-clamped.
+  // 0600 like every other file beside it, and the mode argument only applies on
+  // creation, so an older 0644 file is re-clamped.
   const hubLog = fs.openSync(logPath, 'w', 0o600)
   fs.chmodSync(logPath, 0o600)
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
   const hub = spawn(
     self.cmd,
     [...self.args, 'start', '--repo', remote, '--port', String(port), ...passthroughArgs(argv)],
-    { stdio, detached: true },
+    { stdio, detached: true, env: { ...process.env, [SAVED_LOG_ENV]: '1' } },
   )
   hub.unref()
 

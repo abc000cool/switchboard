@@ -11,8 +11,8 @@ cannot steer an agent.
 
 | Tier | Credential | What it can do |
 | --- | --- | --- |
-| **view** | the board key, `#k=` in the link | See the graph, tasks, contracts, notices and activity. Ask a session to resync, and post a note |
-| **control** | an operator token, added as `&op=` | Everything above. Also: read a conversation, send a prompt, cancel a resume, force-release, cancel a task, revert, replay, pause the conductor |
+| **view** | the board key, `#k=` in the link | See the graph, tasks, contracts, notices and activity. It changes nothing |
+| **control** | an operator token, added as `&op=` | Everything above. Also: read a conversation, send a prompt or a note, ask a session to resync, cancel a resume, force-release, cancel a task, revert, replay, pause the conductor |
 
 The board key is meant to be shown on a projector. Anything that can drive an agent on
 someone else's laptop must not be readable off a wall, so it needs its own credential.
@@ -144,6 +144,7 @@ An agent whose work is being steered is told so, as a fact:
 
 - A prompt arrives with the operator's name.
 - A force-release, a cancelled task or a revert names the operator and gives the reason.
+- A note from the board, or a request to resync, names the operator.
 
 Each action also appears in the activity feed. Silent remote control of a running agent would
 make this tool impossible to trust.
@@ -162,8 +163,9 @@ make this tool impossible to trust.
 | POST | `/v1/ops/resume/cancel` | operator | Stop a running resume (§8) |
 | GET | `/v1/ops/whoami` | operator | Check a token |
 
-`revert` on `/v1/board/actions` needs the operator token as well as the board key. `resync` and
-`note` need only the board key.
+`POST /v1/board/actions` carries the board's `note`, `resync` and `revert`. All three need an
+operator token, because a note and a resync request end up in front of an agent. Up to 2.3.1,
+`note` and `resync` needed only the board key.
 
 ## 6. Wire seams
 

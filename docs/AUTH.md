@@ -13,13 +13,13 @@ the damage each can do is different, and none can stand in for another.
 
 | Credential | Held by | What it allows |
 | --- | --- | --- |
-| **Board key**, `#k=` in the board link | anyone you show the board to | Read the board. Ask a session to resync, and post a note |
-| **Operator token**, `&op=` | one named person | Everything above. Also: read conversations and prompts, send prompts, force-release, cancel, revert, replay, pause the conductor, list and revoke clones |
+| **Board key**, `#k=` in the board link | anyone you show the board to | Read the board. Nothing else |
+| **Operator token**, `&op=` | one named person | Everything above. Also: read conversations and prompts, send prompts and notes, ask a session to resync, force-release, cancel, revert, replay, pause the conductor, list and revoke clones |
 | **Clone token** | one checkout on one machine | Act as that checkout: register sessions, take leases, report edits, create tasks, use the `hub_*` tools |
 | **Join key** | everyone you invite | Trade it for a clone token. Nothing else |
 
-**The board key** is made to be shown to a room, so nothing behind it can control an
-agent, and nothing people said to one is shown. The hub leaves out the text of prompts sent
+**The board key** is made to be shown to a room, so it changes nothing: every action on the
+board takes an operator token. Nothing people said to an agent is shown either. The hub leaves out the text of prompts sent
 from the board, what each person asked their agent, and conversations. The board still
 shows that a prompt was sent, by whom, and what became of it. Task titles, file names, notes
 and contracts are shown to everyone. So is a model's one-sentence reason for calling two

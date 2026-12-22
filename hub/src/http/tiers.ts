@@ -13,6 +13,10 @@ export type ControlDeps = {
   verifyOperator: (token: string | undefined) => string | null
 }
 
+/** The refusal every control route gives, so what was missing reads the same everywhere. */
+export const NO_CONTROL_ERROR =
+  'The request carries no valid operator token. Control endpoints take one as the `op` query parameter or an Authorization bearer header; the board key alone is the view tier.'
+
 export type RequestTiers = {
   /** The request proved view: the board key matched, or control (which subsumes it). */
   view: boolean

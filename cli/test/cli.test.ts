@@ -1462,6 +1462,8 @@ describe('init + hook bundle against a real repo and mock hub', () => {
         path.join(deadRepo, '.switchboard', 'config.json'),
         JSON.stringify({ ...cfg, hubUrl: 'http://127.0.0.1:9' }), // nothing listens on port 9
       )
+      gitOut(deadRepo, 'add', '.')
+      gitOut(deadRepo, 'commit', '-m', 'install')
       const cp = spawnSync(process.execPath, [path.join(repo, '.switchboard', 'hook.mjs'), 'post-tool-use'], {
         cwd: deadRepo,
         encoding: 'utf8',
@@ -1762,6 +1764,29 @@ describe('switchboard reset', () => {
     assert.match(r.stdout, /absent {2}\.switchboard\/local\.json/)
     assert.match(r.stdout, /no local switchboard\/\* branches/)
     assert.match(r.stdout, /already on main/)
+  })
+
+  test('a file the hooks leave out does not stop a reset, and is left alone', () => {
+    const notes = path.join(repo, 'private notes.txt')
+    const env = path.join(repo, '.env')
+    const record = path.join(repo, '.switchboard', 'untracked-s1.pid')
+    writeFileSync(notes, 'mine\n')
+    writeFileSync(env, 'KEY=1\n')
+    gitOut(repo, 'add', 'private notes.txt')
+    const files = { 'private notes.txt': '1:1:1:1' }
+    writeFileSync(record, JSON.stringify({ v: 1, files, untold: {} }))
+    try {
+      const r = runCli(repo, 'reset', '--yes')
+      assert.equal(r.status, 0, r.stderr)
+      assert.match(r.stdout, /left alone \(.*private notes\.txt/)
+      assert.ok(existsSync(notes) && existsSync(env))
+      assert.ok(!existsSync(record))
+      assert.equal(gitOut(repo, 'diff', '--cached', '--name-only'), 'private notes.txt')
+    } finally {
+      gitOut(repo, 'rm', '-q', '--cached', 'private notes.txt')
+      rmSync(notes, { force: true })
+      rmSync(env, { force: true })
+    }
   })
 
   test('the enrolment survives a reset; everything session-shaped does not', () => {
@@ -3240,6 +3265,104 @@ describe('switchboard join (clone enrolment)', () => {
       rmSync(onHubMachine, { recursive: true, force: true })
       rmSync(hubHome, { recursive: true, force: true })
     }
+  })
+})
+
+describe('init in a repo that is already set up', () => {
+  const HUB = 'http://10.0.0.5:7420'
+  const team = {
+    hubUrl: HUB,
+    repoKey: 'renamed-by-hand',
+    baseBranch: 'develop',
+    liveBranch: 'team/live',
+    buildCmd: 'make',
+    testCmd: 'make test',
+    transcripts: false,
+    transcriptDetail: 'verbose',
+    resume: false,
+    somethingNewer: { keep: [1, 2] },
+  }
+  const setUp = (config: unknown): { repo: string; file: string } => {
+    const repo = makeRepo()
+    const file = path.join(repo, '.switchboard', 'config.json')
+    mkdirSync(path.dirname(file))
+    writeFileSync(file, typeof config === 'string' ? config : JSON.stringify(config))
+    return { repo, file }
+  }
+  const init = (repo: string, ...args: string[]) => runCli(repo, 'init', '--no-join', ...args)
+
+  test('every setting without a flag survives, and so does one init does not know', () => {
+    const { repo, file } = setUp(team)
+    const r = init(repo, '--hub', HUB)
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(readJson(file), team)
+    assert.match(readFileSync(path.join(repo, 'CLAUDE.md'), 'utf8'), /develop/)
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('a flag changes its own setting and no other', () => {
+    const { repo, file } = setUp(team)
+    const r = init(repo, '--hub', 'http://10.0.0.9:7420/', '--test', 'npm run check')
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(readJson(file), { ...team, hubUrl: 'http://10.0.0.9:7420', testCmd: 'npm run check' })
+    assert.match(r.stdout, /hub: +http:\/\/10\.0\.0\.9:7420 {2}\(was http:\/\/10\.0\.0\.5:7420\)/)
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('an empty command stays empty', () => {
+    const { repo, file } = setUp({ ...team, buildCmd: undefined, testCmd: undefined })
+    assert.equal(init(repo, '--hub', HUB, '--build', '', '--test', '').status, 0)
+    assert.equal(init(repo, '--hub', HUB).status, 0)
+    const { buildCmd, testCmd } = readJson(file)
+    assert.deepEqual([buildCmd, testCmd], ['', ''])
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('without --hub the address stays', () => {
+    const { repo, file } = setUp(team)
+    const r = runCliWith(repo, { SWITCHBOARD_HUB: '' }, 'init', '--no-join')
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(readJson(file), team)
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('it says what is shared, as it left it', () => {
+    const off = setUp(team)
+    const quiet = init(off.repo, '--hub', HUB).stdout
+    assert.match(quiet, /transcripts: off/)
+    assert.match(quiet, /resume: +off/)
+    assert.doesNotMatch(quiet, /stream to the hub/)
+    rmSync(off.repo, { recursive: true, force: true })
+
+    const on = setUp({ ...team, transcripts: true, resume: undefined })
+    const loud = init(on.repo, '--hub', HUB).stdout
+    assert.match(loud, /transcripts: on, with excerpts of tool results/)
+    assert.match(loud, /resume: +on/)
+    rmSync(on.repo, { recursive: true, force: true })
+  })
+
+  test('a config that cannot be read stops it, because the opt-outs in it cannot be kept', () => {
+    for (const text of ['{ "transcripts": false, }', '[]', 'null']) {
+      const { repo, file } = setUp(text)
+      const r = init(repo, '--hub', HUB)
+      assert.equal(r.status, 1, text)
+      assert.match(r.stderr, /config\.json/)
+      assert.equal(readFileSync(file, 'utf8'), text)
+      assert.ok(!existsSync(path.join(repo, '.mcp.json')), 'nothing else was written')
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('agents set up earlier are named when --for leaves them out', () => {
+    const repo = makeRepo()
+    assert.equal(init(repo, '--hub', HUB, '--for', 'codex,gemini').status, 0)
+    const hooks = readFileSync(path.join(repo, '.codex', 'hooks.json'), 'utf8')
+    const r = init(repo, '--hub', HUB)
+    assert.equal(readFileSync(path.join(repo, '.codex', 'hooks.json'), 'utf8'), hooks)
+    assert.match(r.stdout, /codex, gemini/)
+    assert.match(r.stdout, /--for codex,gemini/)
+    assert.doesNotMatch(init(repo, '--hub', HUB, '--for', 'codex,gemini').stdout, /set up earlier/)
+    rmSync(repo, { recursive: true, force: true })
   })
 })
 

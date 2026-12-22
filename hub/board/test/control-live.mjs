@@ -407,6 +407,25 @@ async function openViaPalette(page, query) {
   await page.close()
 }
 
+// ---- 1c. a note from a control link reaches the room, with its sender's name ----
+{
+  const page = await open(CONTROL_URL)
+  await page.locator('.note-input input').fill('demo at 5')
+  await page.locator('.note-input button').click()
+  await page.waitForFunction(() => /Note from operator .+ on the board: demo at 5/.test(document.body.innerText), {
+    timeout: 5000,
+  })
+  check('a control link can send a note', true)
+  await page.route('**/v1/board/actions*', (route) =>
+    route.fulfill({ status: 401, contentType: 'application/json', body: '{"ok":false,"error":"refused: test"}' }),
+  )
+  await page.locator('.note-input input').fill('second')
+  await page.locator('.note-input button').click()
+  await sleep(400)
+  check('a refused note says so and keeps its text', /refused: test/.test(await text(page, '.notices')))
+  await page.close()
+}
+
 // ---- 2. optimistic feedback on a send ----
 {
   const page = await open(CONTROL_URL)

@@ -463,8 +463,19 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
     })
     assert.equal(opsView.status, 401, 'the board key still reaches the escape hatches')
 
-    // /v1/board/actions: note passes through to board.ts at view tier, body intact.
-    const note = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, { kind: 'note', text: 'demo at 5' })
+    // /v1/board/actions: the board key alone is refused for every kind…
+    for (const body of [
+      { kind: 'note', text: 'demo at 5' },
+      { kind: 'resync', sessionId: sess.id },
+      { kind: 'anything' },
+    ]) {
+      const refused = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, body)
+      assert.equal(refused.status, 401, body.kind)
+      assert.match(((await refused.json()) as { error: string }).error, /no valid operator token/)
+    }
+    assert.deepEqual(h.boardActionCalls, [])
+    // …and an operator's note passes through to board.ts, body intact.
+    const note = await postJson(`${h.base}/v1/board/actions?op=${OP_TOKEN}`, { kind: 'note', text: 'demo at 5' })
     assert.equal(note.status, 200)
     assert.deepEqual(await note.json(), { ok: true, via: 'board' })
     assert.deepEqual(
@@ -473,7 +484,7 @@ test('tier enforcement: the board key opens none of the control endpoints; the o
       'the replayed body reached board.ts intact',
     )
 
-    // …but REVERT is a control action now: the view tier is refused before any work.
+    // A revert is handled in server.ts, and refused there before any work.
     const revertView = await postJson(`${h.base}/v1/board/actions?k=${BOARD_KEY}`, {
       kind: 'revert',
       taskId: 'T-01',

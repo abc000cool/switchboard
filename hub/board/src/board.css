@@ -1393,6 +1393,12 @@ button.chip:disabled {
   margin-top: 3px;
 }
 
+.note-line {
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  flex: 0 0 auto;
+}
+
 .note-input {
   display: flex;
   gap: 8px;

@@ -592,6 +592,7 @@ function App() {
       {panels.has('notices') && !drawerUp && (
         <NotificationsPanel
           snapshot={viewSnapshot}
+          tier={tier}
           sevFilter={sevFilter}
           onToggleSev={(sev) =>
             setSevFilter((cur) => {

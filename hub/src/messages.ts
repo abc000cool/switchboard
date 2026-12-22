@@ -353,9 +353,15 @@ export function moreOnBoard(count: number, noun: string): string {
   return `+${count} more ${noun}${count === 1 ? '' : 's'} on the board (hub_get_board).`
 }
 
+/** A note typed on the board. It reaches agents, so it says who typed it. */
+export function noteFromBoard(args: { text: string; operator: string }): string {
+  return `Note from operator ${args.operator} on the board: ${args.text}`
+}
+
 /** The §24 board control fired for one session: what the hub did, stated as state. */
-export function resyncRequestedFromBoard(liveBranch: string): string {
-  return `A pause-and-resync was requested for this session from the board. A pull of ${liveBranch} is advised for this clone at its next safe point, and the hub_resync tool returns the compacted change summary.`
+export function resyncRequestedFromBoard(args: { liveBranch: string; operator: string }): string {
+  const { liveBranch, operator } = args
+  return `Operator ${operator} requested a pause-and-resync for this session from the board. A pull of ${liveBranch} is advised for this clone at its next safe point, and the hub_resync tool returns the compacted change summary.`
 }
 
 export function revertLanded(args: { task: Task; by: string; reason: string }): string {

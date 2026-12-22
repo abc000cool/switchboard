@@ -21,6 +21,27 @@ export function git(root: string, ...args: string[]): GitResult {
   return gitTimed(root, 15_000, ...args)
 }
 
+/**
+ * git with its output untrimmed and unlimited, one character per byte (latin1), so
+ * that a list of paths comes back exactly and can be sent back on stdin. git() trims,
+ * which eats the first column of a porcelain line, and stops at 1 MB of names.
+ */
+export function gitRaw(
+  root: string,
+  args: string[],
+  opts: { input?: string; env?: Record<string, string> } = {},
+): GitResult {
+  const r = spawnSync('git', args, {
+    cwd: root,
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024 * 1024,
+    ...(opts.input !== undefined ? { input: Buffer.from(opts.input, 'latin1') } : {}),
+    ...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
+  })
+  if (r.error || r.status !== 0) return { ok: false, out: `${r.stderr ?? ''}${r.stdout ?? ''}`.trim() }
+  return { ok: true, out: r.stdout.toString('latin1') }
+}
+
 export function currentBranch(root: string): string | null {
   const r = git(root, 'rev-parse', '--abbrev-ref', 'HEAD')
   return r.ok ? r.out : null
@@ -200,12 +221,26 @@ export function hasStagedChanges(root: string): boolean {
  * Reads the index against HEAD, so unstaged worktree noise cannot appear here.
  */
 export function stagedSummary(root: string): { files: string[]; renames: { from: string; to: string }[] } {
-  const empty = { files: [], renames: [] }
-  const r = git(root, 'diff', '--cached', '--name-status', '-z', '--find-renames')
-  if (!r.ok || r.out === '') return empty
-  const tokens = r.out.split('\0').filter((s) => s.length > 0)
+  const { files, renames } = stagedChanges(root, () => false)
+  return { files, renames }
+}
+
+/**
+ * stagedSummary without the new files `leaveOut` names, which come back in `held`.
+ * A held file that git paired with a deleted one leaves only the deletion. `leaveOut`
+ * and `held` use git's raw path bytes (gitRaw).
+ */
+export function stagedChanges(
+  root: string,
+  leaveOut: (rawPath: string) => boolean,
+): { files: string[]; renames: { from: string; to: string }[]; held: string[] } {
   const files: string[] = []
   const renames: { from: string; to: string }[] = []
+  const held: string[] = []
+  const r = gitRaw(root, ['diff', '--cached', '--name-status', '-z', '--find-renames'])
+  if (!r.ok || r.out === '') return { files, renames, held }
+  const text = (raw: string) => Buffer.from(raw, 'latin1').toString('utf8')
+  const tokens = r.out.split('\0').filter((s) => s.length > 0)
   for (let i = 0; i < tokens.length; i += 1) {
     const status = tokens[i] as string
     const isPair = status.startsWith('R') || status.startsWith('C')
@@ -214,15 +249,21 @@ export function stagedSummary(root: string): { files: string[]; renames: { from:
     if (isPair) {
       const to = tokens[i + 2]
       if (to === undefined) break
-      renames.push({ from, to })
-      files.push(to)
+      if (leaveOut(to)) {
+        held.push(to)
+        if (status.startsWith('R')) files.push(text(from))
+      } else {
+        renames.push({ from: text(from), to: text(to) })
+        files.push(text(to))
+      }
       i += 2
     } else {
-      files.push(from)
+      if (status === 'A' && leaveOut(from)) held.push(from)
+      else files.push(text(from))
       i += 1
     }
   }
-  return { files, renames }
+  return { files, renames, held }
 }
 
 /** Staged renames from `git status --porcelain -z` (entries whose X status is R). */

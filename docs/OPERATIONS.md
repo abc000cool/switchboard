@@ -175,7 +175,7 @@ The variables for a model are under [Model provider](#model-provider-slow-path-o
 | `repo/` | The hub's own clone. Never work in it: the hub resets it |
 | `board.key`, `join.key`, `session.key` | Secrets, readable only by you |
 | `operators.json`, `enrolments.json` | Operators and clones. Tokens are stored as hashes |
-| `up-state.json`, `hub.log` | Written by `up` |
+| `up-state.json`, `hub.log` | Written by `up`. The log names `board.key` instead of printing the key |
 
 Deleting the folder is a full reset. Every clone then has to join again. Back up the folder to
 keep the history.
@@ -193,6 +193,18 @@ If your build needs one of them, set it inside the command: `--test "OPENAI_API_
 Other secrets in the environment, such as `NPM_TOKEN`, are passed on, because builds use them. Start
 the hub without the ones your build does not need. This is not a sandbox: see
 [AUTH.md](AUTH.md#what-is-not-protected).
+
+### What the hub's git can see
+
+The hub's own git commands get the same reduced environment. Git still uses your credential
+helpers, SSH agent, proxies and `GIT_*` variables to reach the repo.
+
+In its own clone, the hub never runs git hooks, neither yours nor the repo's, so a global
+`core.hooksPath` or husky cannot stop a merge. It also ignores your settings for signing commits and
+for how merges are made. If the repo's rules need signed commits on the live branch, the hub cannot
+push there.
+
+Filters and merge drivers named in `.gitattributes` do run, because Git LFS depends on them.
 
 ### No build gate
 
@@ -530,7 +542,8 @@ To reset the hub, stop it, delete its data folder and start it again.
 Sometimes a session dies holding a file, or a task belongs to a clone that is not coming back. Both
 can be fixed on the board with an operator link: click the session or the task, then use the control
 on its card. To make an operator link, run `npx switchboard-hub operator add <name>` and add
-`&op=<token>` to the board link.
+`&op=<token>` to the board link. The same link lets you send a note to every agent and ask a session
+to resync.
 
 Or call the hub:
 
@@ -565,7 +578,7 @@ because an agent that could release someone else's file could take it.
   session was last seen.
 - An operator reverts a task.
 
-`hub_resync` and the board's resync button do not merge anything. They ask a session to pull the
+`hub_resync` and the board's resync button, which takes an operator link, do not merge anything. They ask a session to pull the
 live branch at its next safe point.
 
 **What can happen:**
@@ -700,7 +713,7 @@ See [RELEASING.md](RELEASING.md).
 | Claude Code asks before every `hub_*` call | The trust dialog was not accepted in that clone | Accept it once |
 | A task is finished but nothing merged | The agent never called `hub_release_scope {taskDone: true}` | Check the `CLAUDE.md` section is there, and ask the agent to release. If the session has ended, the hub merges what it pushed |
 | `status --sessions` finds no key | The key is only on the hub machine | Pass `--key` with the `k=` value from the board link |
-| A session says `degraded` | A pull failed | Its work is safe. Ask it to resync, or resolve the rebase by hand |
+| A session says `degraded` | A pull failed | Its work is safe. Ask it to resync from an operator link, or resolve the rebase by hand |
 | A session that has gone still holds a file | Its lease has not run out | Wait up to 10 minutes, or force-release it |
 | A session shows as stale but is working | Its background process died | Its next edit brings it back |
 | The build says `unknown` | The hub has no `--build` or `--test` | Restart it with a gate |

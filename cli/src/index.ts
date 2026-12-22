@@ -23,7 +23,8 @@ const USAGE = `switchboard — multi-machine agent coordination for one repo
 
 usage:
   switchboard init --hub <url> [--key <join-key>] [--for codex,cursor,gemini,opencode|all] [--base main] [--build "npm run build"] [--test "npm test"]
-      Run at the target repo root. Installs the Claude Code hook config,
+      Run at the target repo root. On a repo that is set up already, a flag left
+      out keeps the setting as it is. Installs the Claude Code hook config,
       the .switchboard/ hook bundle + config, and the .gitignore entries.
       --for adds other harnesses on top: committed hook + MCP config per
       harness (.codex/, .cursor/, .gemini/settings.json, opencode.json +
@@ -106,11 +107,7 @@ function flagValue(argv: string[], name: string): string | undefined {
 }
 
 async function cmdInit(argv: string[]): Promise<number> {
-  const hubUrl = flagValue(argv, 'hub') ?? process.env.SWITCHBOARD_HUB
-  if (!hubUrl) {
-    console.error('init needs --hub <url> (or SWITCHBOARD_HUB in the environment)')
-    return 1
-  }
+  const hubUrl = flagValue(argv, 'hub') ?? (process.env.SWITCHBOARD_HUB || undefined)
   const harnesses = parseForFlag(flagValue(argv, 'for'))
   if (harnesses === 'invalid') {
     console.error(
@@ -122,9 +119,9 @@ async function cmdInit(argv: string[]): Promise<number> {
   const installed = runInit({
     root,
     hubUrl,
-    baseBranch: flagValue(argv, 'base') ?? 'main',
-    buildCmd: flagValue(argv, 'build') ?? 'npm run build',
-    testCmd: flagValue(argv, 'test') ?? 'npm test',
+    baseBranch: flagValue(argv, 'base'),
+    buildCmd: flagValue(argv, 'build'),
+    testCmd: flagValue(argv, 'test'),
     harnesses,
   })
   if (installed !== 0) return installed
@@ -138,7 +135,12 @@ async function cmdInit(argv: string[]): Promise<number> {
   // stated an intent that did not happen.
   const explicitKey = flagValue(argv, 'key')
   console.log('')
-  const joined = await runJoin({ root, hubUrl, joinKey: explicitKey, quiet: true })
+  const joined = await runJoin({
+    root,
+    hubUrl: hubUrl ?? readCommittedConfig(root)?.hubUrl,
+    joinKey: explicitKey,
+    quiet: true,
+  })
   if (joined.enrolled) return 0
   return explicitKey !== undefined ? joined.code : 0
 }

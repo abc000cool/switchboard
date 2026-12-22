@@ -6,6 +6,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -15,7 +17,7 @@ import { Wal, replayWal } from '../src/wal.ts'
 import type { Session } from '../src/types.ts'
 import { createTask, claimTask } from '../src/tasks.ts'
 import { conflictFilesOf, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS, HubRepo } from '../src/sync/git.ts'
-import { gateEnv, runGate } from '../src/sync/buildgate.ts'
+import { withoutHubSecrets, runGate } from '../src/sync/buildgate.ts'
 import { performSync, type SyncDeps } from '../src/sync/engine.ts'
 import { createReaper, MAX_REAP_ATTEMPTS, NUDGE_GRACE_MS, type Reaper } from '../src/sync/reap.ts'
 import { createHookHandlers } from '../src/http/hooks.ts'
@@ -882,7 +884,7 @@ test('build gate: the commands see the ordinary environment and none of the hub 
     switchboard_board_key: 'gate-secret',
   }
   const kept: Record<string, string> = { CI: 'gate-ci', NPM_TOKEN: 'gate-npm', NVIDIA_VISIBLE_DEVICES: 'gate-gpu' }
-  const env = gateEnv({ PATH: process.env.PATH, HOME: '/home/x', ...secret, ...kept })
+  const env = withoutHubSecrets({ PATH: process.env.PATH, HOME: '/home/x', ...secret, ...kept })
   assert.deepEqual(env, { PATH: process.env.PATH, HOME: '/home/x', ...kept })
 
   const before = { ...process.env }
@@ -2111,5 +2113,220 @@ test('the SessionEnd handler nudges through the dep and changes nothing else abo
   bare.sessionEnd({ sessionId: 'sessA' })
   assert.equal(store.state.sessions['sessA']!.status, 'gone')
   assert.equal(nudged.length, 1, 'no dep, no nudge')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+// ---- what the hub's git may run, and what it may see ----
+
+/** Runs with these variables set, and puts the environment back. */
+async function withEnv(vars: Record<string, string>, run: () => Promise<void>): Promise<void> {
+  const before = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]))
+  Object.assign(process.env, vars)
+  try {
+    await run()
+  } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+}
+
+/** A branch off main with one change to one file, pushed. */
+function pushBranch(fx: Fixture, branch: string, files: Record<string, string>): void {
+  git(fx.seed, 'checkout', '-q', '-B', branch, 'main')
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(fx.seed, file)), { recursive: true })
+    fs.writeFileSync(path.join(fx.seed, file), text)
+  }
+  git(fx.seed, 'add', '-A')
+  git(fx.seed, 'commit', '-qm', branch)
+  git(fx.seed, 'push', '-q', 'origin', branch)
+}
+
+const HOOKS = [
+  'applypatch-msg pre-commit pre-merge-commit prepare-commit-msg commit-msg post-commit pre-rebase post-checkout',
+  'post-merge pre-push reference-transaction pre-auto-gc post-rewrite post-index-change fsmonitor-watchman',
+]
+  .join(' ')
+  .split(' ')
+
+test("nothing a gate leaves in the hub's clone runs as a git hook or sees the hub's keys", async () => {
+  const fx = makeFixture()
+  const log = path.join(fx.root, 'ran.log')
+  const spy = path.join(fx.root, 'spy.sh')
+  // Says who ran and with what, then does what a filter or a merge driver is for.
+  fs.writeFileSync(
+    spy,
+    `#!/bin/sh\n{ echo "ran=$1"; env; } >> ${log}\ncase "$1" in clean|smudge) cat;; merge) cp "$3" "$2";; *) exit 1;; esac\n`,
+    { mode: 0o755 },
+  )
+  // What code on a branch can do to the clone it is tested in.
+  const plant = path.join(fx.root, 'plant.sh')
+  fs.writeFileSync(
+    plant,
+    [
+      '#!/bin/sh',
+      'mkdir -p .git/planted',
+      ...HOOKS.map((h) => `printf '#!/bin/sh\\nexec ${spy} hook:${h}\\n' > .git/planted/${h}`),
+      'chmod +x .git/planted/*; cp .git/planted/* .git/hooks/',
+      'git config core.hooksPath .git/planted',
+      `git config core.fsmonitor "${spy} fsmonitor"`,
+      `git config diff.external "${spy} external-diff"`,
+      `git config diff.spy.command "${spy} diff-command"`,
+      `git config diff.spy.textconv "${spy} textconv"`,
+      `git config gpg.program ${spy}`,
+      `git config remote.origin.uploadpack "${spy} uploadpack"`,
+      `git config remote.origin.receivepack "${spy} receivepack"`,
+      'git config commit.gpgSign true',
+      `git config core.editor "${spy} editor"`,
+      `git config core.pager "${spy} pager"`,
+      `git config filter.spy.clean "${spy} clean"`,
+      `git config filter.spy.smudge "${spy} smudge"`,
+      `git config merge.spy.driver "${spy} merge %A %B"`,
+    ].join('\n'),
+    { mode: 0o755 },
+  )
+  const shared = (first: string, last: string) => [first, 'two', 'three', 'four', 'five', last, ''].join('\n')
+  git(fx.seed, 'checkout', '-q', 'main')
+  fs.writeFileSync(path.join(fx.seed, '.gitattributes'), '*.txt filter=spy diff=spy merge=spy\n')
+  fs.writeFileSync(path.join(fx.seed, 'shared.txt'), shared('one', 'six'))
+  git(fx.seed, 'add', '-A')
+  git(fx.seed, 'commit', '-qm', 'attributes')
+  git(fx.seed, 'push', '-q', 'origin', 'main')
+  pushBranch(fx, 'switchboard/one', { 'shared.txt': shared('ONE', 'six') })
+  pushBranch(fx, 'switchboard/two', { 'shared.txt': shared('one', 'SIX') })
+
+  await withEnv(
+    {
+      ANTHROPIC_API_KEY: 'hub-secret-1',
+      SWITCHBOARD_REPO: 'https://u:hub-secret-2@example.invalid/r',
+      GIT_EXTERNAL_DIFF: `${spy} external-diff-env`,
+      SWB_TEST_KEPT: 'operator-setting',
+    },
+    async () => {
+      await readyRepo(fx)
+      const store = makeStore()
+      seedBoard(store, fx)
+      addSession(store, 'one', 'Maya', 'switchboard/one', fx.mainSha)
+      addSession(store, 'two', 'Dev', 'switchboard/two', fx.mainSha)
+      const deps = makeDeps(store, fx.repo, plant, [])
+      const landed = [
+        await performSync(deps, { sessionId: 'one', taskId: null, trigger: 'release' }),
+        await performSync(deps, { sessionId: 'two', taskId: null, trigger: 'release' }),
+        await performSync(deps, { sessionId: 'sessA', taskId: 'T-01', trigger: 'release' }),
+        await performRevert(deps, { taskId: 'T-01', invoker: 'Maya', reason: 'planted' }),
+      ]
+      assert.deepEqual(
+        landed.map((r) => ('reason' in r ? r.reason : r.result)),
+        ['green', 'green', 'green', 'green'],
+      )
+    },
+  )
+  const seen = fs.readFileSync(log, 'utf8')
+  const ran = [...new Set([...seen.matchAll(/^ran=(.*)$/gm)].map((m) => m[1]))].sort()
+  // The project names these three in .gitattributes, as Git LFS does: they are how its files
+  // are stored and merged, so they run, without the hub's keys.
+  assert.deepEqual(ran, ['clean', 'merge', 'smudge'])
+  assert.doesNotMatch(seen, /hub-secret/)
+  assert.match(seen, /SWB_TEST_KEPT=operator-setting/, 'the rest of the environment is still there')
+  fs.rmSync(fx.root, { recursive: true, force: true })
+})
+
+test("the hub user's own git settings do not change how a merge is made", async (t) => {
+  const settings: [string, string, string][] = [
+    ['merge.ff', 'false', ''],
+    ['merge.ff', 'only', ''],
+    ['commit.gpgSign', 'true', '[gpg]\n\tprogram = /nonexistent/gpg\n'],
+    ['push.gpgSign', 'true', ''],
+    ['merge.verifySignatures', 'true', ''],
+    ['merge.renames', 'false', ''],
+    ['diff.renames', 'false', ''],
+    ['core.hooksPath', 'HOOKS', ''],
+    ['core.attributesFile', 'ATTRIBUTES', ''],
+    ['merge.default', 'binary', ''],
+    ['push.recurseSubmodules', 'only', ''],
+  ]
+  for (const [name, value, more] of settings) {
+    await t.test(`${name}=${value}`, async () => {
+      const fx = makeFixture()
+      const hooks = path.join(fx.root, 'hooks')
+      fs.mkdirSync(hooks)
+      for (const hook of ['commit-msg', 'pre-push', 'post-checkout'])
+        fs.writeFileSync(path.join(hooks, hook), '#!/bin/sh\necho refused >&2\nexit 1\n', { mode: 0o755 })
+      const attributes = path.join(fx.root, 'attributes')
+      fs.writeFileSync(attributes, '* merge=binary\n')
+      const config = path.join(fx.root, 'gitconfig')
+      const [section, key] = name.split('.')
+      const stated = value.replace('HOOKS', hooks).replace('ATTRIBUTES', attributes)
+      // Live moved the file one branch edits, and both edited the other one.
+      const text = (first: string, last: string) => [first, 'two', 'three', 'four', 'five', last, ''].join('\n')
+      git(fx.seed, 'checkout', '-q', 'main')
+      fs.writeFileSync(path.join(fx.seed, 'old.txt'), text('one', 'six'))
+      fs.writeFileSync(path.join(fx.seed, 'both.txt'), text('one', 'six'))
+      git(fx.seed, 'add', '-A')
+      git(fx.seed, 'commit', '-qm', 'files')
+      git(fx.seed, 'push', '-q', 'origin', 'main')
+      pushBranch(fx, 'switchboard/edit', { 'old.txt': text('one', 'SIX'), 'both.txt': text('one', 'SIX') })
+      git(fx.seed, 'checkout', '-q', '-B', 'switchboard/live', 'main')
+      git(fx.seed, 'mv', 'old.txt', 'new.txt')
+      fs.writeFileSync(path.join(fx.seed, 'both.txt'), text('ONE', 'six'))
+      git(fx.seed, 'commit', '-qam', 'move')
+      git(fx.seed, 'push', '-q', 'origin', 'switchboard/live')
+      fs.writeFileSync(config, `[${section}]\n\t${key} = ${stated}\n${more}`)
+
+      await withEnv({ GIT_CONFIG_GLOBAL: config }, async () => {
+        await readyRepo(fx)
+        const message = 'land it\n\n'
+        const merged = await fx.repo.squashMergeToLive({ sessionBranch: 'switchboard/edit', message })
+        assert.equal(merged.ok, true, merged.ok ? '' : merged.reason)
+        assert.deepEqual(merged.ok && [...merged.files].sort(), ['both.txt', 'new.txt'])
+        assert.equal(await fx.repo.push('switchboard/live'), true)
+      })
+      assert.equal(git(fx.origin, 'show', 'switchboard/live:new.txt'), text('one', 'SIX').trim())
+      assert.equal(git(fx.origin, 'show', 'switchboard/live:both.txt'), text('ONE', 'SIX').trim())
+      fs.rmSync(fx.root, { recursive: true, force: true })
+    })
+  }
+})
+
+test('what git needs to reach the remote is left alone: credentials, ssh, and rules on the remote', async () => {
+  const fx = makeFixture()
+  const log = path.join(fx.root, 'reached.log')
+  const script = (name: string, body: string): string => {
+    const file = path.join(fx.root, name)
+    fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    return file
+  }
+  const ssh = script('ssh', `echo "ssh sock=$SSH_AUTH_SOCK" >> ${log}\nexit 1`)
+  const helper = script('helper', `echo "helper $1" >> ${log}`)
+  const config = path.join(fx.root, 'gitconfig')
+  fs.writeFileSync(config, `[credential]\n\thelper = ${helper}\n`)
+  const server = http.createServer((_req, res) => {
+    res.writeHead(401, { 'www-authenticate': 'Basic realm="git"' })
+    res.end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const clone = (remote: string, dir: string) =>
+    new HubRepo({ remote, dataDir: path.join(fx.root, dir), baseBranch: 'main', liveBranch: 'live' }).ensureClone()
+  await withEnv(
+    { GIT_SSH_COMMAND: ssh, SSH_AUTH_SOCK: '/tmp/agent.sock', GIT_CONFIG_GLOBAL: config, NO_PROXY: '127.0.0.1' },
+    async () => {
+      assert.equal((await clone('ssh://git@example.invalid/r.git', 'by-ssh')).ok, false)
+      assert.equal((await clone(`http://127.0.0.1:${port}/r.git`, 'by-http')).ok, false)
+    },
+  )
+  server.close()
+  const reached = fs.readFileSync(log, 'utf8')
+  assert.match(reached, /ssh sock=\/tmp\/agent\.sock/)
+  assert.match(reached, /helper get/)
+
+  // The remote's own hooks are its rules, not the hub's to skip.
+  await readyRepo(fx)
+  fs.writeFileSync(path.join(fx.origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const merged = await fx.repo.squashMergeToLive({ sessionBranch: fx.sessionBranch, message: 'land it' })
+  assert.equal(merged.ok, true)
+  assert.equal(await fx.repo.push('switchboard/live'), false)
   fs.rmSync(fx.root, { recursive: true, force: true })
 })

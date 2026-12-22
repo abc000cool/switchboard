@@ -1,6 +1,7 @@
 // Notifications panel (spec §24): the operational stream — every notice addressed
 // to the dashboard, filterable by severity, with per-session drill-down driven by the
-// focused graph node. Hosts the one-line note input (the third and last human control).
+// focused graph node. Hosts the one-line note input (the third and last human control),
+// for an operator: a note reaches every agent, so a view link gets the reason instead.
 //
 // Two lanes, not one. Event notices (a denial, a conflict, a sync) are news and read at
 // full contrast; `progress` notices are inferred ambient status on a throttle (§18), so
@@ -11,6 +12,7 @@ import { useState } from 'react'
 import type { NoticeSeverity } from '../../../src/types.ts'
 import { dashboardNotices, fmtClock, laneColor, postAction, type BoardSnapshot } from '../model.ts'
 import { ambientCount, isAmbient, noticeMark, noticeRowClass } from '../readouts.ts'
+import { noteGate, type OperatorTier } from '../session.ts'
 
 const SEVERITIES: NoticeSeverity[] = ['block', 'warn', 'info']
 
@@ -22,6 +24,7 @@ export function NotificationsPanel({
   onToggleProgress,
   drillId,
   onClearDrill,
+  tier,
 }: {
   snapshot: BoardSnapshot
   sevFilter: ReadonlySet<NoticeSeverity>
@@ -30,9 +33,12 @@ export function NotificationsPanel({
   onToggleProgress: () => void
   drillId: string | null
   onClearDrill: () => void
+  tier: OperatorTier
 }) {
   const [note, setNote] = useState('')
   const [sending, setSending] = useState(false)
+  const [error, setError] = useState('')
+  const gate = noteGate(tier)
 
   const all = dashboardNotices(snapshot)
   const counts = { block: 0, warn: 0, info: 0 } as Record<NoticeSeverity, number>
@@ -50,9 +56,11 @@ export function NotificationsPanel({
     const text = note.trim()
     if (!text || sending) return
     setSending(true)
+    setError('')
     const res = await postAction({ kind: 'note', text })
     setSending(false)
     if (res.ok) setNote('')
+    else setError(res.error ?? 'The hub did not accept the note.')
   }
 
   return (
@@ -110,20 +118,25 @@ export function NotificationsPanel({
           </div>
         ))}
       </div>
-      <div className="note-input">
-        <input
-          type="text"
-          placeholder="note to the room…"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void sendNote()
-          }}
-        />
-        <button className="btn" disabled={sending || note.trim() === ''} onClick={() => void sendNote()}>
-          send
-        </button>
-      </div>
+      {error !== '' && <div className="card-note bad note-line">{error}</div>}
+      {gate !== null ? (
+        <div className="card-note note-line">{gate}</div>
+      ) : (
+        <div className="note-input">
+          <input
+            type="text"
+            placeholder="note to the room…"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void sendNote()
+            }}
+          />
+          <button className="btn" disabled={sending || note.trim() === ''} onClick={() => void sendNote()}>
+            send
+          </button>
+        </div>
+      )}
     </div>
   )
 }

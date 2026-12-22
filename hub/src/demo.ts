@@ -21,10 +21,13 @@ import path from 'node:path'
 
 import { agentCli, selfSpawn, sh, sleep, waitForBoardKey } from './demolib.ts'
 import { pidAlive } from './up.ts'
-import { shellArg } from './config.ts'
+import { SAVED_LOG_ENV, shellArg } from './config.ts'
 import type { LeaseMode } from './types.ts'
 
-const git = (cwd: string, args: string[]): string => sh(cwd, { cmd: 'git', args: [] }, args)
+// Without the user's hooks and signing: these are the demo's own commits, and a global
+// pre-commit hook or a signing prompt would fail them.
+const QUIET_GIT = ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false']
+const git = (cwd: string, args: string[]): string => sh(cwd, { cmd: 'git', args: QUIET_GIT }, args)
 
 /** The demo's lease mode from its argv: advisory like the hub's own default, or null when unusable. */
 export function demoLeases(argv: string[]): LeaseMode | null {
@@ -219,7 +222,7 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
       '--leases',
       leases,
     ],
-    { stdio, detached: true },
+    { stdio, detached: true, env: { ...process.env, [SAVED_LOG_ENV]: '1' } },
   )
   hub.unref()
   // Recorded the moment it exists, so `demo --stop` finds it however the rest goes.
@@ -323,7 +326,7 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   )
   if (opToken) {
     console.log(`  Control link — operator "demo". Drives agents: session drawer, live conversation,`)
-    console.log(`  prompt composer, force-release, cancel, revert. Keep it off the screen:`)
+    console.log(`  prompt composer, notes, force-release, cancel, revert. Keep it off the screen:`)
     console.log(`    ${hubUrl}/board#k=${key}&op=${opToken}\n`)
   } else {
     console.log(`  There is no control link: minting an operator token failed, so the board opens`)

@@ -14,15 +14,16 @@ const WITHHELD =
   /^(SWITCHBOARD_|ANTHROPIC_|OPENAI_|AZURE_OPENAI_|HQ_|CLAUDE_CODE_OAUTH_TOKEN$|NVIDIA_\w*(KEY|TOKEN|SECRET))/i
 
 /**
- * The environment the gate's commands run in: the hub's, minus its credentials. The
- * commands are the operator's, but the code they run is whatever a session branch holds,
- * and a test file can print its environment. All of SWITCHBOARD_* goes, not only the
+ * The environment for anything that can run a session branch's code: the hub's, minus its
+ * credentials. That is the gate's commands, which are the operator's but run whatever the
+ * branch holds, and git (git.ts), which runs what the gate left configured in the clone. A
+ * test file can print its environment. All of SWITCHBOARD_* goes, not only the
  * keys, because a repo URL and a webhook URL are credentials too.
  *
  * This is not a sandbox. The code still runs as the hub's user and can read its files
  * (docs/AUTH.md), and a token the build itself needs, such as NPM_TOKEN, still reaches it.
  */
-export function gateEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function withoutHubSecrets(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !WITHHELD.test(name)))
 }
 
@@ -59,7 +60,7 @@ function runOne(
     // (a killed shell alone would orphan them and they'd keep running).
     const child = spawn(cmd, {
       cwd,
-      env: gateEnv(process.env),
+      env: withoutHubSecrets(process.env),
       shell: true,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],

@@ -315,7 +315,7 @@ This table is the reference for every route. The credentials are explained in
 | any | `/healthz` | none | Readiness and live counters |
 | GET, HEAD | `/board`, `/board/`, `/board/app.js`, `/board/board.css` | none | The board's files. They hold no data |
 | GET | `/v1/board/stream` | board key | SSE: a full snapshot on connect, then one per change, at most every 250 ms |
-| POST | `/v1/board/actions` | board key; `revert` needs operator | `resync`, `note`, `revert` |
+| POST | `/v1/board/actions` | operator | `resync`, `note`, `revert` |
 | GET | `/v1/board/replay?at=` | operator | The board as of a moment. Without `at`, only the time range |
 | GET | `/v1/ops/whoami` | operator | The operator's name |
 | POST | `/v1/ops` | operator | `force_release` and `cancel_task`. Both need a reason |

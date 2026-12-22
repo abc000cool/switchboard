@@ -176,7 +176,7 @@ Deliberately **not** built: per-edit real-time code sync. Pulling half-finished 
 
 **What it does:** a way out when a person feels an agent drifting. It is cheaper than killing the session, which destroys all its accumulated context.
 
-**How it functions:** invoked as `hub_resync` over MCP by the agent itself, or by a person from the board. The session:
+**How it functions:** invoked as `hub_resync` over MCP by the agent itself, or by an operator from the board. The session:
 1. Pulls `switchboard/live` at its next safe point.
 2. Receives a summary of what changed since its last sync: files, contracts and their states, and recent merges and reverts.
 3. Resumes with fresh ground truth and its working memory intact.
@@ -377,9 +377,9 @@ These parts of the original design hold:
 - **The activity feed** is newest first, and includes notes and contract negotiations between agents.
 - **Notifications** are separate from the activity feed: disconnects, agent errors, gate failures and help requests, filterable by severity.
 - **The flash zone:** a denial, a semantic conflict or a contract proposal takes over a large region for three seconds.
-- **Human controls** at view tier are resync and a one-line note.
+- **Human controls** include resync and a one-line note.
 
-The spec also said "the board is a window, not a control panel". That changed on purpose. With an operator token a person can read a session's conversation, send it a prompt, revert, force-release and cancel ([MULTIPLAYER.md](MULTIPLAYER.md)). The plain board link still cannot.
+The spec also said "the board is a window, not a control panel". That changed on purpose. With an operator token a person can read a session's conversation, send it a prompt, revert, force-release and cancel ([MULTIPLAYER.md](MULTIPLAYER.md)). The plain board link only shows the room: resync and notes take an operator token too.
 
 ## 25. Task management
 

@@ -38,12 +38,14 @@ type Harness = {
 }
 
 /** A hub serving the board routes and /v1/ops off the SAME key, as index.ts wires it. */
-async function boot(boardKey: string): Promise<Harness> {
+async function boot(boardKey: string, opToken?: string): Promise<Harness> {
+  const verifyOperator = (token: string | undefined) => (token && token === opToken ? 'ansh' : null)
   const store = new Store(emptyState({ ...REPO }), null)
   const actions: Harness['actions'] = { resync: [], revert: [], notes: [] }
   const deps: BoardDeps = {
     store,
     boardKey,
+    verifyOperator,
     actions: {
       resync: async (sessionId) => {
         actions.resync.push(sessionId)
@@ -82,9 +84,9 @@ async function boot(boardKey: string): Promise<Harness> {
     boardHandle: (req, res, url) => board.handle(req, res, url),
     // No hook endpoint is under test here; the gate refuses everything (docs/AUTH.md).
     cloneGate: REFUSING_GATE,
-    // No operator is registered in this harness: the control tier resolves to nobody,
-    // exactly like a hub whose operators.json is empty.
-    control: { boardKey, verifyOperator: () => null },
+    // With no token given, the control tier resolves to nobody, exactly like a hub whose
+    // operators.json is empty.
+    control: { boardKey, verifyOperator },
     ops: {
       forceRelease: () => ({ ok: true, detail: 'released' }),
       cancelTask: () => ({ ok: true, detail: 'cancelled' }),
@@ -190,14 +192,54 @@ test('a configured board key still admits the right key and refuses every other'
     // shortcut around it.
     assert.equal((await firstSseFrame(`${hub.baseUrl}/v1/board/stream?k=${KEY.slice(0, -1)}`)).status, 401)
     assert.equal((await firstSseFrame(`${hub.baseUrl}/v1/board/stream?k=${KEY}x`)).status, 401)
-
-    const ok = await postAction(hub.baseUrl, `?k=${KEY}`, { kind: 'note', text: 'from the board' })
-    assert.equal(ok.status, 200)
-    assert.deepEqual(hub.actions.notes, ['from the board'])
-    assert.equal((await postAction(hub.baseUrl, '?k=nope', { kind: 'note', text: 'nope' })).status, 401)
-    assert.deepEqual(hub.actions.notes, ['from the board'])
   } finally {
     await hub.close()
+  }
+})
+
+test('a board action takes an operator token, and the board key is neither enough nor needed', async () => {
+  const KEY = 'board-key-fixture-a1b2c3'
+  const OP = 'operator-token-fixture'
+  const hub = await boot(KEY, OP)
+  try {
+    const note = { kind: 'note', text: 'from the board' }
+    for (const query of ['', `?k=${KEY}`, `?k=${KEY}&op=`, `?k=${KEY}&op=${KEY}`, '?op=nope'])
+      for (const body of [note, { kind: 'resync', sessionId: 's-1' }])
+        assert.equal((await postAction(hub.baseUrl, query, body)).status, 401, `${query} ${body.kind}`)
+    assert.deepEqual(hub.actions, { resync: [], revert: [], notes: [] })
+    assert.equal((await postAction(hub.baseUrl, `?k=${KEY}&op=${OP}`, note)).status, 200)
+    assert.equal((await postAction(hub.baseUrl, `?op=${OP}`, { kind: 'resync', sessionId: 's-1' })).status, 200)
+    assert.deepEqual(hub.actions, { resync: ['s-1'], revert: [], notes: ['from the board'] })
+  } finally {
+    await hub.close()
+  }
+})
+
+test('the board routes refuse every action on their own when no operator check is wired', async () => {
+  const board = createBoardRoutes({
+    store: new Store(emptyState({ ...REPO }), null),
+    boardKey: 'k',
+    actions: {
+      resync: async () => assert.fail('ran'),
+      revert: async () => assert.fail('ran'),
+      note: () => assert.fail('ran'),
+    },
+  })
+  const server = http.createServer((req, res) => {
+    board.handle(req, res, new URL(req.url ?? '/', 'http://hub'))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    for (const body of [
+      { kind: 'note', text: 'x' },
+      { kind: 'resync', sessionId: 's' },
+      { kind: 'revert', taskId: 'T-01', reason: 'x' },
+    ])
+      assert.equal((await postAction(base, '?k=k&op=x', body)).status, 401, body.kind)
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
 

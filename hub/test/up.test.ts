@@ -10,7 +10,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { repoKeyFrom } from '../src/config.ts'
+import { boardLinkLines, repoKeyFrom } from '../src/config.ts'
+import { HubRepo } from '../src/sync/git.ts'
+import { withoutUrlPassword } from '../src/sync/remote-url.ts'
 import {
   passthroughArgs,
   pidAlive,
@@ -292,4 +294,114 @@ test('a demo whose clones cannot enrol fails, says so, and leaves no hub running
   assert.match(r.stderr, /The demo is not running/)
   assert.equal(spawnSync('pgrep', ['-f', dir]).status, 1, 'a process of the failed demo is still running')
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test("up prints the board link and keeps the board key out of the hub's log", { timeout: 90_000 }, () => {
+  const root = tmp()
+  // As the OS names it: the hub's own checks compare real paths.
+  const home = fs.realpathSync(root)
+  const cli = path.join(home, 'cli.mjs')
+  fs.writeFileSync(cli, '')
+  const bare = path.join(home, 'origin.git')
+  const seed = path.join(home, 'seed')
+  git(home, 'init', '-q', '--bare', '--initial-branch=main', bare)
+  git(home, 'init', '-q', '--initial-branch=main', seed)
+  fs.writeFileSync(path.join(seed, 'README.md'), 'hello\n')
+  git(seed, 'add', '-A')
+  git(
+    seed,
+    '-c',
+    'user.name=T',
+    '-c',
+    'user.email=t@example.invalid',
+    '-c',
+    'commit.gpgSign=false',
+    'commit',
+    '-qm',
+    'x',
+  )
+  git(seed, 'remote', 'add', 'origin', bare)
+  git(seed, 'push', '-q', 'origin', 'main')
+  const port = 20_000 + Math.floor(Math.random() * 20_000)
+  const up = (...args: string[]) =>
+    spawnSync(
+      process.execPath,
+      ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../src/index.ts'), 'up', ...args],
+      {
+        encoding: 'utf8',
+        cwd: seed,
+        env: { ...process.env, HOME: home, SWITCHBOARD_AGENT_CLI: cli, SWITCHBOARD_ENV_FILE: '/dev/null' },
+      },
+    )
+  const dataDir = path.join(home, '.switchboard-hub', repoKeyFrom(bare))
+  try {
+    const first = up('--port', String(port))
+    assert.equal(first.status, 0, first.stdout + first.stderr)
+    const key = fs.readFileSync(path.join(dataDir, 'board.key'), 'utf8').trim()
+    assert.ok(first.stdout.includes(`/board#k=${key}`))
+    const log = fs.readFileSync(path.join(dataDir, 'hub.log'), 'utf8')
+    assert.match(log, new RegExp(`\\[hub\\] board: http://localhost:${port}/board\\n`))
+    assert.ok(!log.includes(key), 'the board key is in the saved log')
+
+    // A run interrupted before it recorded the key finds it again.
+    const statePath = path.join(dataDir, UP_STATE_FILE)
+    fs.writeFileSync(statePath, JSON.stringify({ ...readUpState(statePath), key: '' }))
+    const again = up('--port', String(port))
+    assert.match(again.stdout, /already running/)
+    assert.ok(again.stdout.includes(`/board#k=${key}`))
+  } finally {
+    up('--stop')
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a repo URL is printed without its password, however it was written', () => {
+  const cases: [string, string][] = [
+    ['https://ghp_abc@example.com/a/b.git', 'https://example.com/a/b.git'],
+    ['https://me:pa/s@s@example.com/a/b.git', 'https://example.com/a/b.git'],
+    ['https://example.com/a/b.git?token=abc', 'https://example.com/a/b.git'],
+    ['ssh://git:p/w@d@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
+    ['ssh://git@example.com:22/a/b.git', 'ssh://git@example.com:22/a/b.git'],
+    ['git@example.com:a/b.git', 'git@example.com:a/b.git'],
+    ['me:s3cret-pw@example.com:a/b.git', 'me@example.com:a/b.git'],
+    ['/srv/git/what?#.git', '/srv/git/what?#.git'],
+  ]
+  for (const [given, printed] of cases) assert.equal(withoutUrlPassword(given), printed)
+})
+
+test("git's own error about a repo URL does not repeat its password", async () => {
+  const remotes = [
+    'https://me:s3cret-pw@127.0.0.1:1/a.git',
+    'https://me:s3cret-pw/x@y@127.0.0.1:1/a.git',
+    'http://127.0.0.1:1/a.git?token=s3cret-pw',
+    'https://s3cret-pw@127.0.0.1:1/a.git',
+    'me:s3cret-pw@127.0.0.1:a.git',
+  ]
+  for (const remote of remotes) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-remote-'))
+    const r = await new HubRepo({ remote, dataDir, baseBranch: 'main', liveBranch: 'live' }).ensureClone()
+    assert.equal(r.ok, false)
+    assert.doesNotMatch(r.ok ? '' : r.reason, /s3cret/, remote)
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('a hub started by hand still prints the link with its key, and never a password in the repo URL', () => {
+  const lines = (saved: boolean) =>
+    boardLinkLines({ port: 7420, publicUrl: undefined, boardKey: 'bk', dataDir: '/d', lan: ['10.0.0.5'], saved })
+  assert.deepEqual(lines(false), [
+    'board: http://localhost:7420/board#k=bk',
+    '  from another machine: http://10.0.0.5:7420/board#k=bk',
+  ])
+  assert.deepEqual(lines(true), [
+    'board: http://localhost:7420/board',
+    '  from another machine: http://10.0.0.5:7420/board',
+    `board key: left out of this log, kept in ${path.join('/d', 'board.key')}`,
+  ])
+  assert.equal(withoutUrlPassword('https://user:pw@example.com/a/b.git'), 'https://example.com/a/b.git')
+  assert.equal(withoutUrlPassword('https://tok@example.com/a.git'), 'https://example.com/a.git')
+  assert.equal(withoutUrlPassword('ssh://git@example.com/a.git'), 'ssh://git@example.com/a.git')
+  assert.equal(withoutUrlPassword('ssh://git:pw@example.com/a.git'), 'ssh://git@example.com/a.git')
+  for (const plain of ['git@example.com:a/b.git', '/srv/a@b/r.git', 'https://example.com/a@b.git'])
+    assert.equal(withoutUrlPassword(plain), plain)
 })

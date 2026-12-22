@@ -3,8 +3,9 @@
 // panel and enables its controls. Position is clamped on both axes so the card flips
 // side rather than leaving the viewport (spec §24: nothing important off-screen).
 //
-// Controls come in two tiers. The three §24 human controls (resync, revert, note) sit in
-// the open on the pinned card, because the board is meant to offer them. The operator
+// Every control takes an operator token, and they show in two ranks. The §24 human
+// controls (resync, revert) sit in the open on the pinned card, because the board is
+// meant to offer them. The operator
 // escape hatches — force-release and cancel — take another session's scope away, so they
 // live folded behind one small line: the board stays a window that happens to have a
 // hatch, not a control panel (spec §24). Both hatches ask for a typed reason and a

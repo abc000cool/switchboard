@@ -13,6 +13,7 @@ import { bearerToken } from './auth.ts'
 import { heartbeatPidPath, readConfig, readLocal, writeCache, writeLocal } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { currentBranch, git, gitUserName, headSha, mergeBaseWithLive } from './git.ts'
+import { recordUntracked, takeNotice } from './leftout.ts'
 import { pidAlive, readPid } from './pid.ts'
 import type { AgentKind, HookResponse, PostToolUseBody, SessionStartBody } from './wire.ts'
 
@@ -137,6 +138,8 @@ function foreignCommitPaths(root: string, lastHead: string, head: string): strin
 export async function sweepOnce(session: WatchSession): Promise<void> {
   const { hm, root, config, sessionId, state } = session
   const commitInfo = hm.microCommitSweep(root, sessionId)
+  const leftOut = takeNotice(root, sessionId)
+  if (leftOut !== null) console.log(leftOut)
   let body: PostToolUseBody | null = null
   let announced = ''
   if (commitInfo.commit) {
@@ -266,6 +269,7 @@ export async function openWatchSession(args: {
   const baseSha = mergeBaseWithLive(root, config.liveBranch) ?? headSha(root) ?? 'unknown'
   local.baseSha = baseSha
   writeLocal(root, local)
+  recordUntracked(root, sessionId)
 
   const reply = await hm.hubCallRaw<HookResponse>({
     root,
@@ -308,7 +312,7 @@ export async function openWatchSession(args: {
     kind: args.kind,
     workBranch,
     state: { lastHead: headSha(root) },
-    context: typeof res?.context === 'string' && res.context.length > 0 ? res.context : null,
+    context: [res?.context, takeNotice(root, sessionId)].filter(Boolean).join('\n\n') || null,
     async end() {
       if (ended) return
       ended = true

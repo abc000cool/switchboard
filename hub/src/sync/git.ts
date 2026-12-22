@@ -9,6 +9,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { ensurePrivateDir } from '../private-files.ts'
 import { isBranchName, isSha } from './refs.ts'
+import { hideRemotePassword } from './remote-url.ts'
+import { withoutHubSecrets } from './buildgate.ts'
 
 export type HubRepoConfig = {
   remote: string
@@ -48,6 +50,40 @@ const NON_INTERACTIVE_GIT_ENV = {
   GIT_ASKPASS: '',
   GCM_INTERACTIVE: 'never',
 }
+
+/**
+ * Stated on every call, where they outrank the user's git config and this clone's own. The
+ * clone's is not to be trusted: the build gate runs branch code in it, which can write a
+ * setting (husky does, on `npm ci`) that this process would then act on.
+ *
+ * The first two stop git running a program at a moment nobody chose. The rest are settings a
+ * person keeps for their own commits, and each of them made a hub merge fail or come out
+ * differently. Everything about reaching the remote (credential helpers, ssh, proxies, url
+ * rewrites) stays the user's, and so do filters and merge drivers, because a repo that names
+ * one in .gitattributes, as Git LFS does, needs it to run.
+ */
+const HUB_GIT_CONFIG = [
+  'core.hooksPath=/dev/null',
+  'core.fsmonitor=false',
+  'core.attributesFile=/dev/null',
+  'diff.ignoreSubmodules=none',
+  'commit.gpgSign=false',
+  'push.gpgSign=false',
+  'push.recurseSubmodules=no',
+  'merge.ff=true',
+  'merge.verifySignatures=false',
+  'merge.default=text',
+  'merge.renames=true',
+  'merge.directoryRenames=conflict',
+  'merge.renormalize=false',
+].flatMap((setting) => ['-c', setting])
+
+/**
+ * The program git starts at the other end, which for a local path is this machine. These
+ * have to be arguments: for this setting git keeps the first value it reads, the clone's.
+ */
+const FETCH_PROGRAM = '--upload-pack=git-upload-pack'
+const PUSH_PROGRAM = '--receive-pack=git-receive-pack'
 
 /** squashMergeToLive failure reason when the branch adds nothing over live. */
 export const NO_CHANGES = 'no_changes'
@@ -129,28 +165,32 @@ export class HubRepo {
    * passed after `--end-of-options`. checkout is the exception: git 2.34 reads the
    * marker as a pathspec there, and the only branches it is given are the hub's own
    * configuration.
+   *
+   * Whatever git itself starts (a filter, a merge driver, an ssh command) gets this
+   * environment too, so it is the one the build gate gets: without the hub's keys.
    */
   private exec(args: string[], cwd = this.dir, timeoutMs = this.timeoutMs): Promise<ExecResult> {
     return new Promise((resolve) => {
       try {
         execFile(
           'git',
-          args,
+          [...HUB_GIT_CONFIG, ...args],
           {
             cwd,
             maxBuffer: 16 * 1024 * 1024,
             timeout: timeoutMs,
             killSignal: 'SIGKILL',
-            env: { ...process.env, ...NON_INTERACTIVE_GIT_ENV },
+            env: { ...withoutHubSecrets(process.env), ...NON_INTERACTIVE_GIT_ENV },
           },
           (err, stdout, stderr) => {
             const timedOut = !!err && (err as { killed?: boolean }).killed === true
             const timeoutLine = `git ${args[0] ?? 'command'} exceeded its ${Math.round(timeoutMs / 1000)}s hub timeout and was stopped.`
-            const detail = String(stderr).trim()
+            const said = hideRemotePassword(String(stderr), this.remote)
+            const detail = said.trim()
             resolve({
               ok: !err,
               stdout: String(stdout),
-              stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : String(stderr),
+              stderr: timedOut ? [detail, timeoutLine].filter(Boolean).join(' ') : said,
             })
           },
         )
@@ -164,13 +204,12 @@ export class HubRepo {
   private async ensureIdentity(): Promise<void> {
     await this.exec(['config', 'user.name', 'switchboard-hub'])
     await this.exec(['config', 'user.email', 'hub@switchboard.invalid'])
-    await this.exec(['config', 'commit.gpgsign', 'false'])
   }
 
   async ensureClone(): Promise<{ ok: true } | { ok: false; reason: string }> {
     if (fs.existsSync(path.join(this.dir, '.git'))) {
       await this.ensureIdentity()
-      const f = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
+      const f = await this.exec(['fetch', FETCH_PROGRAM, 'origin', '--prune'], this.dir, this.networkTimeoutMs)
       return f.ok ? { ok: true } : { ok: false, reason: reasonOf(f) }
     }
     ensurePrivateDir(this.dataDir)
@@ -181,7 +220,7 @@ export class HubRepo {
   }
 
   async fetch(): Promise<boolean> {
-    const r = await this.exec(['fetch', 'origin', '--prune'], this.dir, this.networkTimeoutMs)
+    const r = await this.exec(['fetch', FETCH_PROGRAM, 'origin', '--prune'], this.dir, this.networkTimeoutMs)
     return r.ok
   }
 
@@ -207,7 +246,11 @@ export class HubRepo {
     if (!base.ok) return { ok: false, reason: `origin/${this.baseBranch} not found` }
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.baseBranch}`])
     if (!co.ok) return { ok: false, reason: reasonOf(co) }
-    const push = await this.exec(['push', '-u', 'origin', this.liveBranch], this.dir, this.networkTimeoutMs)
+    const push = await this.exec(
+      ['push', PUSH_PROGRAM, '-u', 'origin', this.liveBranch],
+      this.dir,
+      this.networkTimeoutMs,
+    )
     if (!push.ok) return { ok: false, reason: reasonOf(push) }
     return { ok: true, sha: base.stdout.trim(), created: true }
   }
@@ -307,7 +350,11 @@ export class HubRepo {
 
   async push(branch: string): Promise<boolean> {
     if (!isBranchName(branch)) return false
-    const r = await this.exec(['push', '--end-of-options', 'origin', branch], this.dir, this.networkTimeoutMs)
+    const r = await this.exec(
+      ['push', PUSH_PROGRAM, '--end-of-options', 'origin', branch],
+      this.dir,
+      this.networkTimeoutMs,
+    )
     return r.ok
   }
 

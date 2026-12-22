@@ -18,6 +18,7 @@ import {
   servePidPath,
   switchboardDir,
   writeJsonFile,
+  readCommittedConfig,
 } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
@@ -25,6 +26,7 @@ import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
 import type { McpJson } from './mcpjson.ts'
 import { mergeSettings, stripLocalSettings, stripSwitchboardHooks } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
+import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 
 // .mcp.json is deliberately NOT here: it is meant to be committed (mcpjson.ts —
 // it holds no secret, and a clone that does not have it has no hub_* tools in
@@ -76,17 +78,36 @@ export function appendGitignore(root: string): void {
   writeFileSync(file, current + sep + missing.join('\n') + '\n')
 }
 
+/** Where each harness writer puts its hooks. aider has none. */
+const HARNESS_HOOK_FILES: Partial<Record<HarnessName, string>> = {
+  codex: '.codex/hooks.json',
+  cursor: '.cursor/hooks.json',
+  gemini: '.gemini/settings.json',
+  opencode: '.opencode/plugins/switchboard.js',
+}
+
+function isSetUp(root: string, name: HarnessName): boolean {
+  const file = HARNESS_HOOK_FILES[name]
+  if (file === undefined) return false
+  try {
+    return readFileSync(path.join(root, file), 'utf8').includes('.switchboard')
+  } catch {
+    return false
+  }
+}
+
 export function runInit(args: {
   root: string
-  hubUrl: string
-  baseBranch: string
-  buildCmd: string
-  testCmd: string
+  /** Each of these is undefined when its flag was not given: the repo keeps what it has. */
+  hubUrl?: string | undefined
+  baseBranch?: string | undefined
+  buildCmd?: string | undefined
+  testCmd?: string | undefined
   /** Extra harnesses to write committed config for (`--for`, parseForFlag).
    *  Claude Code is not listable here — its config is always installed above. */
   harnesses?: HarnessName[]
 }): number {
-  const { root, hubUrl, baseBranch, buildCmd, testCmd } = args
+  const { root } = args
   const harnesses = args.harnesses ?? []
   if (!existsSync(path.join(root, '.git'))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`)
@@ -100,14 +121,36 @@ export function runInit(args: {
     return 1
   }
 
-  const config: SwitchboardConfig = {
-    hubUrl: hubUrl.replace(/\/$/, ''),
-    repoKey: deriveRepoKey(root),
-    baseBranch,
-    liveBranch: 'switchboard/live',
-    buildCmd,
-    testCmd,
+  // Upgrading means running init again, so whatever the team has set stays unless a flag
+  // changes it, keys this version does not know included. Rebuilding the file from
+  // defaults once turned conversation sharing back on for teams that had it off.
+  const before = readCommittedConfig(root)
+  if (existsSync(configPath(root)) && (typeof before !== 'object' || before === null || Array.isArray(before))) {
+    console.error(
+      `${configPath(root)} is not a valid JSON object, so its settings cannot be kept. Nothing was changed.\n` +
+        'Fix the file, or delete it to start with the defaults, and run init again.',
+    )
+    return 1
   }
+  const kept = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.length > 0 ? value : undefined
+  // A repo with nothing to build or test says so with an empty command.
+  const keptCommand = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+  const hubUrl = args.hubUrl ?? kept(before?.hubUrl)
+  if (hubUrl === undefined) {
+    console.error('init needs --hub <url> (or SWITCHBOARD_HUB in the environment)')
+    return 1
+  }
+  const config: SwitchboardConfig = {
+    ...before,
+    hubUrl: hubUrl.replace(/\/$/, ''),
+    repoKey: kept(before?.repoKey) ?? deriveRepoKey(root),
+    baseBranch: args.baseBranch ?? kept(before?.baseBranch) ?? 'main',
+    liveBranch: kept(before?.liveBranch) ?? 'switchboard/live',
+    buildCmd: args.buildCmd ?? keptCommand(before?.buildCmd) ?? 'npm run build',
+    testCmd: args.testCmd ?? keptCommand(before?.testCmd) ?? 'npm test',
+  }
+  const earlier = HARNESS_NAMES.filter((name) => !harnesses.includes(name) && isSetUp(root, name))
   writeJsonFile(configPath(root), config)
 
   mkdirSync(switchboardDir(root), { recursive: true })
@@ -163,7 +206,8 @@ export function runInit(args: {
   }
 
   console.log(`switchboard installed in ${root}`)
-  console.log(`  hub:        ${config.hubUrl}`)
+  const moved = kept(before?.hubUrl) !== undefined && before?.hubUrl !== config.hubUrl
+  console.log(`  hub:        ${config.hubUrl}${moved ? `  (was ${before?.hubUrl})` : ''}`)
   console.log(`  repoKey:    ${config.repoKey}`)
   console.log(`  base:       ${config.baseBranch}  (live: ${config.liveBranch})`)
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`)
@@ -175,31 +219,49 @@ export function runInit(args: {
   console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret —`)
   console.log('              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each')
   console.log('              clone fills from .claude/settings.local.json after `switchboard join`)')
-  console.log('  transcripts: while a session runs, projected conversation turns (role, capped text,')
-  console.log('              tool names + targets) stream to the hub for the operator view. Tool')
-  console.log('              results and file contents stay on the machine unless you turn on')
-  console.log('              "verbose" below. Thinking blocks never leave it.')
-  console.log('              A target is a file path — repo-relative, or its basename when it is')
-  console.log('              outside the repo — or a COMMAND LINE, whose absolute paths are reduced')
-  console.log('              the same way and whose remaining arguments are sent as written.')
-  console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;')
-  console.log('              so does any value other than `true`. Leaving the key out means on.')
-  console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided')
-  console.log('              excerpt of each tool RESULT to those turns — command output and file')
-  console.log('              contents then leave the machine, capped. The default, `"summary"`, sends')
-  console.log('              none. Thinking blocks are dropped at both levels. Both settings live in')
-  console.log('              the committed config, so they apply to every clone of this repo and')
-  console.log('              there is no per-clone override; `switchboard status` states the current')
-  console.log('              one from inside any clone.')
-  console.log("  resume:     a session start brings up this clone's resident resumer, which runs")
-  console.log('              `claude --resume` here for prompts the board sends to a session that has')
-  console.log('              ended. One per clone, outliving its sessions; `switchboard serve --stop`')
-  console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.')
+  if (transcriptsEnabled(config.transcripts)) {
+    console.log(
+      `  transcripts: on${readTranscriptDetail(config.transcriptDetail) === 'verbose' ? ', with excerpts of tool results' : ''}`,
+    )
+    console.log('              while a session runs, projected conversation turns (role, capped text,')
+    console.log('              tool names + targets) stream to the hub for the operator view. Tool')
+    console.log('              results and file contents stay on the machine unless you turn on')
+    console.log('              "verbose" below. Thinking blocks never leave it.')
+    console.log('              A target is a file path — repo-relative, or its basename when it is')
+    console.log('              outside the repo — or a COMMAND LINE, whose absolute paths are reduced')
+    console.log('              the same way and whose remaining arguments are sent as written.')
+    console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;')
+    console.log('              so does any value other than `true`. Leaving the key out means on.')
+    console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided')
+    console.log('              excerpt of each tool RESULT to those turns — command output and file')
+    console.log('              contents then leave the machine, capped. The default, `"summary"`, sends')
+    console.log('              none. Thinking blocks are dropped at both levels. Both settings live in')
+    console.log('              the committed config, so they apply to every clone of this repo and')
+    console.log('              there is no per-clone override; `switchboard status` states the current')
+    console.log('              one from inside any clone.')
+  } else {
+    console.log('  transcripts: off, as set in .switchboard/config.json. No conversation is sent to the hub.')
+  }
+  if (config.resume !== false) {
+    console.log('  resume:     on')
+    console.log("              a session start brings up this clone's resident resumer, which runs")
+    console.log('              `claude --resume` here for prompts the board sends to a session that has')
+    console.log('              ended. One per clone, outliving its sessions; `switchboard serve --stop`')
+    console.log('              stops it and `"resume": false` in .switchboard/config.json opts out.')
+  } else {
+    console.log('  resume:     off, as set in .switchboard/config.json. The board cannot wake an ended session.')
+  }
   for (const block of harnessBlocks) {
     console.log('')
     console.log(`  ${block.name}:`)
     for (const file of block.files) console.log(`    wrote ${file}`)
     for (const note of block.notes) console.log(`    ${note}`)
+  }
+
+  if (earlier.length > 0) {
+    console.log('')
+    console.log(`  Also set up earlier, and not changed by this run: ${earlier.join(', ')}.`)
+    console.log(`  \`--for ${[...harnesses, ...earlier].join(',')}\` updates their files too.`)
   }
 
   // Only files actually written appear in the commit line: a harness that wrote
