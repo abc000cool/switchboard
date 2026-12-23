@@ -32,6 +32,9 @@ const git = (cwd: string, ...args: string[]): void => {
   execFileSync('git', args, { cwd, stdio: 'ignore' })
 }
 
+/** Below 32768, where Linux starts handing out ports by itself: a hub whose port is taken never comes up. */
+const freePort = (): number => 20_000 + Math.floor(Math.random() * 12_000)
+
 // ------------------------------------------------------------ target resolution
 
 test('up refuses outside a git repository root, naming what it needs', () => {
@@ -274,7 +277,7 @@ test('a demo whose clones cannot enrol fails, says so, and leaves no hub running
     "import fs from 'node:fs'\nif (process.argv[2] === 'join') { console.log('enrolment refused: test'); process.exit(1) }\nfs.writeFileSync('installed', '')\n",
   )
   const dir = path.join(root, 'demo')
-  const port = 20_000 + Math.floor(Math.random() * 20_000)
+  const port = freePort()
   const r = spawnSync(
     process.execPath,
     // By its own address: the demo runs its commands again from other folders.
@@ -343,7 +346,7 @@ const upRoom = () => {
   return {
     bare,
     dataDir,
-    port: 20_000 + Math.floor(Math.random() * 20_000),
+    port: freePort(),
     statePath: path.join(dataDir, UP_STATE_FILE),
     up,
     close: () => {

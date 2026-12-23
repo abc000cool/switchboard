@@ -426,6 +426,31 @@ async function openViaPalette(page, query) {
   await page.close()
 }
 
+// ---- 1d. a prompt that is not sent yet survives the panel ----
+{
+  const page = await open(CONTROL_URL)
+  const box = page.locator('.composer textarea')
+  await openViaPalette(page, 'maya')
+  await box.fill('half a prompt for maya')
+  await page.locator('.drawer-head .card-x').click()
+  await page.waitForSelector('.drawer', { state: 'detached', timeout: 3000 })
+  await openViaPalette(page, 'maya')
+  check('a draft is still there after the panel closed', (await box.inputValue()) === 'half a prompt for maya')
+  await openViaPalette(page, 'dev')
+  check('…and does not show up in another session', (await box.inputValue()) === '')
+  await box.fill('one for dev')
+  await openViaPalette(page, 'maya')
+  check('each session keeps its own draft', (await box.inputValue()) === 'half a prompt for maya')
+  await page.route('**/v1/ops/prompt*', (route) =>
+    route.fulfill({ status: 401, contentType: 'application/json', body: '{"ok":false,"error":"refused: test"}' }),
+  )
+  await page.locator('.composer button').click()
+  await openViaPalette(page, 'dev')
+  await openViaPalette(page, 'maya')
+  check('a sent draft does not come back', (await box.inputValue()) === '')
+  await page.close()
+}
+
 // ---- 2. optimistic feedback on a send ----
 {
   const page = await open(CONTROL_URL)

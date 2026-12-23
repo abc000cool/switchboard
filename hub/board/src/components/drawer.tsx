@@ -26,6 +26,7 @@ import {
 } from '../model.ts'
 import {
   controlGate,
+  getSessionDraft,
   mergeTurns,
   orderConversation,
   pendingMark,
@@ -38,6 +39,7 @@ import {
   reconcilePending,
   resumeCommand,
   resumeControlState,
+  setSessionDraft,
   toolChip,
   type OperatorTier,
   type PendingPrompt,
@@ -319,6 +321,9 @@ function Conversation({
   )
 }
 
+/** Keeps unsent prompt text per session when the drawer closes or switches sessions. */
+const sessionDrafts = new Map<string, string>()
+
 /**
  * The prompt composer. It hands the words to the drawer and clears in the same tick: the
  * row that carries them from there is already on screen (PendingRow), so the operator can
@@ -327,11 +332,13 @@ function Conversation({
  * report, and it reports it in either direction.
  */
 function Composer({
+  sessionId,
   humanName,
   composeSeq,
   armed,
   onSend,
 }: {
+  sessionId: string
   humanName: string
   /** Bumped when the caret was asked for from outside — the command palette's ⌘⏎. */
   composeSeq: number
@@ -339,8 +346,13 @@ function Composer({
   armed: boolean
   onSend: (text: string) => void
 }) {
-  const [draft, setDraft] = useState('')
+  const [draft, setDraft] = useState(() => getSessionDraft(sessionDrafts, sessionId))
   const boxRef = useRef<HTMLTextAreaElement | null>(null)
+
+  const updateDraft = (next: string): void => {
+    setSessionDraft(sessionDrafts, sessionId, next)
+    setDraft(next)
+  }
 
   // Only on a bump that names this session: the drawer opens over a graph a person may be
   // reading, and a panel that steals the caret on sight steals their next keystroke too.
@@ -351,7 +363,7 @@ function Composer({
   const send = (): void => {
     const text = draft.trim()
     if (text === '') return
-    setDraft('')
+    updateDraft('')
     onSend(text)
   }
 
@@ -362,7 +374,7 @@ function Composer({
         rows={2}
         placeholder={`prompt for ${humanName}'s agent — sent in your name`}
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => updateDraft(e.target.value)}
         onKeyDown={(e) => {
           // isComposing: an IME uses Enter to commit the characters being chosen. Without
           // this an operator typing Japanese, Chinese or Korean cannot write a prompt at
@@ -591,6 +603,7 @@ export function SessionDrawer({
               </div>
               <Composer
                 key={s.id}
+                sessionId={s.id}
                 humanName={s.humanName}
                 composeSeq={composeSeq}
                 armed={composeFor === s.id}
@@ -611,6 +624,7 @@ export function SessionDrawer({
           ) : (
             <Composer
               key={s.id}
+              sessionId={s.id}
               humanName={s.humanName}
               composeSeq={composeSeq}
               armed={composeFor === s.id}

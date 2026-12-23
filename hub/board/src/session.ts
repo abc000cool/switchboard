@@ -342,8 +342,7 @@ export function readTurns(data: unknown): TranscriptTurn[] {
 
 /** One entry in the interleaved conversation timeline. */
 export type ConversationEntry =
-  | { kind: 'turn'; at: number; turn: TranscriptTurn }
-  | { kind: 'prompt'; at: number; prompt: OperatorPrompt }
+  { kind: 'turn'; at: number; turn: TranscriptTurn } | { kind: 'prompt'; at: number; prompt: OperatorPrompt }
 
 /**
  * Merge transcript turns (preserving `seq` order) with delivered prompts (ordered by
@@ -355,9 +354,7 @@ export function orderConversation(turns: TranscriptTurn[], prompts: OperatorProm
   const delivered = prompts
     .filter((p) => p.delivered)
     .sort((a, b) => (a.deliveredAt ?? a.at) - (b.deliveredAt ?? b.at) || a.id.localeCompare(b.id))
-  const undelivered = prompts
-    .filter((p) => !p.delivered)
-    .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  const undelivered = prompts.filter((p) => !p.delivered).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
 
   const entries: ConversationEntry[] = []
   let ti = 0
@@ -388,6 +385,17 @@ export function orderConversation(turns: TranscriptTurn[], prompts: OperatorProm
     entries.push({ kind: 'prompt', at: prompt.at, prompt })
   }
   return entries
+}
+
+/** Save or remove a per-session prompt draft; empty text deletes the entry. */
+export function setSessionDraft(drafts: Map<string, string>, sessionId: string, text: string): void {
+  if (text === '') drafts.delete(sessionId)
+  else drafts.set(sessionId, text)
+}
+
+/** Read a saved per-session prompt draft, defaulting to empty string. */
+export function getSessionDraft(drafts: Map<string, string>, sessionId: string): string {
+  return drafts.get(sessionId) ?? ''
 }
 
 /**
