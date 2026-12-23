@@ -559,6 +559,7 @@ export async function bootHub(fx: Fixture): Promise<HubHandle> {
     // from git on the request path.
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: LIVE_BRANCH,
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,

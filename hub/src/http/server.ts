@@ -27,6 +27,8 @@ import type { createHookHandlers } from './hooks.ts'
 export type HubHealth = {
   /** True only when the clone and the live branch are both established. */
   ok: boolean
+  /** A random id for this start of the hub, so `up` can tell it from another one. Not a secret. */
+  instance: string
   clone: boolean
   liveBranch: string | null
   /** Sessions the hub currently tracks as live (gone sessions excluded). */

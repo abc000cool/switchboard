@@ -12,13 +12,14 @@
 // join line instead (docs/OPERATIONS.md).
 
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { lanAddresses, repoKeyFrom, SAVED_LOG_ENV } from './config.ts'
+import { INSTANCE_ENV, lanAddresses, repoKeyFrom, SAVED_LOG_ENV } from './config.ts'
 import { ensurePrivateDir } from './private-files.ts'
-import { agentCli, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
+import { agentCli, commandOf, selfSpawn, sh, waitForBoardKey } from './demolib.ts'
 
 export type UpTarget = { ok: true; remote: string; dataDir: string } | { ok: false; refusal: string }
 
@@ -63,7 +64,17 @@ export function resolveUpTarget(cwd: string, homeDir: string = os.homedir()): Up
 /** What `up` records for its own --stop and second run — the demo's .demo-state.json
  *  pattern, kept under the hub's data dir because the repo itself is not ours to
  *  write into (a stray untracked file gets swept into a session's micro-commit). */
-export type UpState = { hubPid: number; hubUrl: string; key: string; remote: string }
+export type UpState = {
+  hubPid: number
+  hubUrl: string
+  key: string
+  remote: string
+  /** Where the hub listens on this machine: hubUrl can be a public address. */
+  port?: number
+  /** What this start of the hub answers as `instance` on /healthz. */
+  instance?: string
+  // Hub 2.3.2 and older recorded neither of the last two.
+}
 
 export const UP_STATE_FILE = 'up-state.json'
 
@@ -87,6 +98,8 @@ export function readUpState(statePath: string): UpState | null {
       hubUrl: parsed.hubUrl,
       key: typeof parsed.key === 'string' ? parsed.key : '',
       remote: typeof parsed.remote === 'string' ? parsed.remote : '',
+      ...(typeof parsed.port === 'number' ? { port: parsed.port } : {}),
+      ...(typeof parsed.instance === 'string' && parsed.instance ? { instance: parsed.instance } : {}),
     }
   } catch {
     return null
@@ -101,6 +114,37 @@ export function pidAlive(pid: number): boolean {
   } catch {
     return false
   }
+}
+
+const startArgs = (remote: string, port: number | ''): string[] => ['start', '--repo', remote, '--port', String(port)]
+
+/**
+ * Whether the recorded pid is still the hub `up` started. A pid alone does not say: after
+ * a reboot or a crash the system gives it to another program, and `--stop` would end that.
+ *
+ * The hub's own answer on /healthz settles it. No answer does not settle the opposite: a
+ * hub that is still cloning, or one an older version recorded, cannot confirm an id. Those
+ * are told by the command line `up` started them with. 'unknown' is a live process that
+ * neither says anything about, where `ps` is missing for example; nobody may signal it.
+ */
+export async function recordedHub(
+  state: UpState,
+  read: (pid: number) => string | null = commandOf,
+): Promise<'running' | 'gone' | 'unknown'> {
+  if (!pidAlive(state.hubPid)) return 'gone'
+  if (state.port !== undefined && state.instance !== undefined) {
+    const answer = await fetch(`http://127.0.0.1:${state.port}/healthz`, { signal: AbortSignal.timeout(1500) })
+      .then((r) => r.json() as Promise<{ instance?: unknown } | null>)
+      .catch(() => null)
+    if (answer?.instance === state.instance) return 'running'
+  }
+  const command = read(state.hubPid)
+  if (!command) return pidAlive(state.hubPid) ? 'unknown' : 'gone'
+  // The space ends the port, so that 7420 is not found in 74200.
+  const started = startArgs(state.remote, state.port ?? '')
+    .join(' ')
+    .trimEnd()
+  return `${command} `.includes(`${started} `) ? 'running' : 'gone'
 }
 
 /** The flags `up` forwards verbatim to `start` (default) or to the agent CLI's
@@ -199,17 +243,31 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   const statePath = path.join(dataDir, UP_STATE_FILE)
   const logPath = path.join(dataDir, 'hub.log')
 
+  const existing = readUpState(statePath)
+  const found = existing === null ? 'gone' : await recordedHub(existing)
+  if (existing !== null && found === 'unknown') {
+    console.error(
+      `cannot tell whether pid ${existing.hubPid} is this repo's hub: it does not answer as the hub, and its command line cannot be read. Nothing was stopped or started. If it is not the hub, delete ${statePath} and run this again; if it is, stop it yourself first.`,
+    )
+    return 1
+  }
+  // The pid is dead or somebody else's now, so the record says nothing any more.
+  if (found === 'gone') fs.rmSync(statePath, { force: true })
+
   if (argv.includes('--stop')) {
-    const st = readUpState(statePath)
-    if (st === null) {
+    if (existing === null) {
       console.log('no running hub is recorded for this repo')
       return 0
     }
+    if (found === 'gone') {
+      console.log(`no hub is running for this repo: the recorded one (pid ${existing.hubPid}) has ended`)
+      return 0
+    }
     try {
-      process.kill(st.hubPid, 'SIGTERM')
-      console.log(`stopped hub pid ${st.hubPid}`)
+      process.kill(existing.hubPid, 'SIGTERM')
+      console.log(`stopped hub pid ${existing.hubPid}`)
     } catch {
-      console.log(`the recorded hub (pid ${st.hubPid}) was already gone`)
+      console.log(`the recorded hub (pid ${existing.hubPid}) was already gone`)
     }
     fs.rmSync(statePath, { force: true })
     return 0
@@ -222,8 +280,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
 
   // Idempotence: a hub this command already started and still alive is a success to
   // restate, not a failure — re-running `up` is how people find their links again.
-  const existing = readUpState(statePath)
-  if (existing !== null && pidAlive(existing.hubPid)) {
+  if (existing !== null && found === 'running') {
     console.log(`a hub for this repo is already running (pid ${existing.hubPid})`)
     // A record with no key is a run interrupted between spawn and banner; the banner
     // exists by now and says where the key is — read it back and repair the record.
@@ -274,18 +331,19 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   const hubLog = fs.openSync(logPath, 'w', 0o600)
   fs.chmodSync(logPath, 0o600)
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
-  const hub = spawn(
-    self.cmd,
-    [...self.args, 'start', '--repo', remote, '--port', String(port), ...passthroughArgs(argv)],
-    { stdio, detached: true, env: { ...process.env, [SAVED_LOG_ENV]: '1' } },
-  )
+  const instance = crypto.randomUUID()
+  const hub = spawn(self.cmd, [...self.args, ...startArgs(remote, port), ...passthroughArgs(argv)], {
+    stdio,
+    detached: true,
+    env: { ...process.env, [SAVED_LOG_ENV]: '1', [INSTANCE_ENV]: instance },
+  })
   hub.unref()
 
   // Recorded the moment it exists: a wait that fails (timeout, fatal, Ctrl-C between
   // here and success) must leave `up --stop` able to find the pid, never an orphaned
   // hub no state file names. The key is filled in once the banner states it.
   if (typeof hub.pid === 'number' && hub.pid > 0) {
-    writeUpState(statePath, { hubPid: hub.pid, hubUrl: base, key: '', remote })
+    writeUpState(statePath, { hubPid: hub.pid, hubUrl: base, key: '', remote, port, instance })
   }
 
   const waited = await waitForBoardKey(logPath)
@@ -335,7 +393,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
   }
 
   if (typeof hub.pid === 'number' && hub.pid > 0) {
-    writeUpState(statePath, { hubPid: hub.pid, hubUrl: base, key: boardKey, remote })
+    writeUpState(statePath, { hubPid: hub.pid, hubUrl: base, key: boardKey, remote, port, instance })
   }
 
   // -------------------------------------------------------------------- report

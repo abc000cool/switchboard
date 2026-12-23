@@ -66,6 +66,7 @@ async function boot(boardKey: string, opToken?: string): Promise<Harness> {
     } as unknown as Parameters<typeof createServer>[0]['hooks'],
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: REPO.liveBranch,
       sessions: 0,

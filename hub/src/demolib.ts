@@ -13,7 +13,7 @@
 //   SWITCHBOARD_AGENT_CLI points at a local switchboard.mjs for repo development,
 //   where the network round-trip would test npm instead of the caller.
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 
 export type Invocation = { cmd: string; args: string[] }
@@ -29,6 +29,12 @@ export const sh = (cwd: string, inv: Invocation, args: string[], env?: Record<st
   }).trim()
 
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/** The command line of a running process: '' when there is none, null when it cannot be read. */
+export function commandOf(pid: number): string | null {
+  const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
+  return r.error ? null : r.stdout.trim()
+}
 
 export function selfSpawn(): Invocation {
   return { cmd: process.execPath, args: [...process.execArgv, process.argv[1] ?? ''] }

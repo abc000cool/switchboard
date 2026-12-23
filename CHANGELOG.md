@@ -7,6 +7,12 @@ The two packages have separate version numbers. The format follows
 
 ## Unreleased
 
+### Hub
+
+- `up` and `up --stop` check that the process they recorded is still this repo's hub. After a reboot
+  or a crash another program could have its process id: `up` then said the hub was running, and
+  `up --stop` stopped that program.
+
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
 ### Hub 2.3.2

@@ -138,6 +138,7 @@ test('1. session-start registers A and B; the seed context carries board state; 
   assert.equal(health.status, 200)
   assert.deepEqual(await health.json(), {
     ok: true,
+    instance: 'test',
     clone: true,
     liveBranch: H.LIVE_BRANCH,
     sessions: 2,
