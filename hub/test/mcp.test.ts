@@ -1119,3 +1119,55 @@ test('a gone session id is refused, and a valid token outranks any sessionId arg
   assert.match(relayed.message, /^Note from Ansh's session: /, 'the token-bound session is the author')
   assert.equal(noticesFor(SESS_A).length, noticesBefore, 'the argument did not re-target the call')
 })
+
+test('every MCP tool argument carries a description, hub_get_notices drops readOnlyHint, and hub_send_note omits room', async () => {
+  const { tools } = await client.listTools()
+  assert.ok(tools.length >= 12)
+  for (const tool of tools) {
+    const props = (tool.inputSchema as { properties?: Record<string, { description?: string }> }).properties ?? {}
+    for (const [arg, schema] of Object.entries(props)) {
+      assert.ok(
+        typeof schema.description === 'string' && schema.description.trim().length > 0,
+        `${tool.name}.${arg} is missing a description`,
+      )
+    }
+  }
+  const noticesTool = tools.find((t) => t.name === 'hub_get_notices')
+  assert.ok(noticesTool)
+  assert.notEqual(noticesTool.annotations?.readOnlyHint, true)
+
+  const sendNoteTool = tools.find((t) => t.name === 'hub_send_note')
+  assert.ok(sendNoteTool)
+  const noteProps = (sendNoteTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}
+  assert.equal('room' in noteProps, false)
+})
+
+test('blank inputs are refused factually and legacy room argument on hub_send_note is tolerated', async () => {
+  const blankNote = await client.callTool({ name: 'hub_send_note', arguments: { text: '   ' } })
+  assert.equal((blankNote.structuredContent as { queued: boolean }).queued, false)
+  assert.match(String((blankNote.content as { text: string }[])[0]?.text), /cannot be empty/i)
+
+  const legacyRoom = await client.callTool({
+    name: 'hub_send_note',
+    arguments: { text: 'legacy caller check', toSessionId: SESS_B, room: false },
+  })
+  assert.equal((legacyRoom.structuredContent as { queued: boolean }).queued, true)
+
+  const blankContractName = await client.callTool({
+    name: 'hub_propose_contract',
+    arguments: { kind: 'type', name: '  ', shape: '{ id: string }' },
+  })
+  assert.equal((blankContractName.structuredContent as { ok: boolean }).ok, false)
+
+  const blankContractShape = await client.callTool({
+    name: 'hub_propose_contract',
+    arguments: { kind: 'type', name: 'EmptyShape', shape: '' },
+  })
+  assert.equal((blankContractShape.structuredContent as { ok: boolean }).ok, false)
+
+  const blankFinding = await client.callTool({ name: 'hub_report_finding', arguments: { text: ' ' } })
+  assert.equal((blankFinding.structuredContent as { queued: boolean }).queued, false)
+
+  const blankHelp = await client.callTool({ name: 'hub_request_help', arguments: { text: '' } })
+  assert.equal((blankHelp.structuredContent as { queued: boolean }).queued, false)
+})
