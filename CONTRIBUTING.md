@@ -84,6 +84,12 @@ section of [docs/SPEC.md](docs/SPEC.md).
 - Support for another coding agent. [docs/HARNESSES.md](docs/HARNESSES.md) is a step-by-step guide.
 - Anything in the docs that confused you. If it confused you, it is a bug.
 
+## Pick an issue
+
+Leave a comment on the issue saying you would like it, and how you plan to fix it. We will assign
+it to you, so two people do not write the same fix. If someone else is already assigned, pick
+another one. An issue with no news for ten days may go to someone else.
+
 ## Open a pull request
 
 1. Branch from `main`, and keep the pull request to one topic.
@@ -91,6 +97,12 @@ section of [docs/SPEC.md](docs/SPEC.md).
 3. Update the docs if you change a flag, a command, a default or a message.
 4. Add a line under "Unreleased" in [CHANGELOG.md](CHANGELOG.md) if users will notice.
 5. Say what you changed, why, and how you checked it.
+
+Two things you will see on your first pull request:
+
+- The checks wait until a maintainer has read the change and started them.
+- The Vercel check fails with "Authorization required". It is about previews of the website, not
+  your change, and it does not block merging.
 
 If you used an AI agent to write the change, that is fine. Read it and test it before you
 send it, because you are the one answering for it.
