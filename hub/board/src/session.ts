@@ -346,21 +346,47 @@ export type ConversationEntry =
   | { kind: 'prompt'; at: number; prompt: OperatorPrompt }
 
 /**
- * Interleave transcript turns and board prompts in chronological order (`at` ascending).
- * Equal timestamps place turns before prompts, then keep `seq` / `id` order stable.
+ * Merge transcript turns (preserving `seq` order) with delivered prompts (ordered by
+ * `deliveredAt`, falling back to `at`). On equal timestamps the prompt goes first.
+ * Undelivered prompts stay at the bottom, after all turns (above browser-pending rows).
  */
 export function orderConversation(turns: TranscriptTurn[], prompts: OperatorPrompt[]): ConversationEntry[] {
-  const entries: ConversationEntry[] = [
-    ...turns.map((turn): ConversationEntry => ({ kind: 'turn', at: turn.at, turn })),
-    ...prompts.map((prompt): ConversationEntry => ({ kind: 'prompt', at: prompt.at, prompt })),
-  ]
-  entries.sort((a, b) => {
-    if (a.at !== b.at) return a.at - b.at
-    if (a.kind !== b.kind) return a.kind === 'turn' ? -1 : 1
-    if (a.kind === 'turn' && b.kind === 'turn') return a.turn.seq - b.turn.seq
-    if (a.kind === 'prompt' && b.kind === 'prompt') return a.prompt.id.localeCompare(b.prompt.id)
-    return 0
-  })
+  const orderedTurns = [...turns].sort((a, b) => a.seq - b.seq)
+  const delivered = prompts
+    .filter((p) => p.delivered)
+    .sort((a, b) => (a.deliveredAt ?? a.at) - (b.deliveredAt ?? b.at) || a.id.localeCompare(b.id))
+  const undelivered = prompts
+    .filter((p) => !p.delivered)
+    .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+
+  const entries: ConversationEntry[] = []
+  let ti = 0
+  let pi = 0
+  while (ti < orderedTurns.length && pi < delivered.length) {
+    const turn = orderedTurns[ti] as TranscriptTurn
+    const prompt = delivered[pi] as OperatorPrompt
+    const promptAt = prompt.deliveredAt ?? prompt.at
+    if (promptAt <= turn.at) {
+      entries.push({ kind: 'prompt', at: promptAt, prompt })
+      pi += 1
+    } else {
+      entries.push({ kind: 'turn', at: turn.at, turn })
+      ti += 1
+    }
+  }
+  while (ti < orderedTurns.length) {
+    const turn = orderedTurns[ti] as TranscriptTurn
+    entries.push({ kind: 'turn', at: turn.at, turn })
+    ti += 1
+  }
+  while (pi < delivered.length) {
+    const prompt = delivered[pi] as OperatorPrompt
+    entries.push({ kind: 'prompt', at: prompt.deliveredAt ?? prompt.at, prompt })
+    pi += 1
+  }
+  for (const prompt of undelivered) {
+    entries.push({ kind: 'prompt', at: prompt.at, prompt })
+  }
   return entries
 }
 
