@@ -14,12 +14,12 @@
 // The self-invocation and agent-CLI seams live in demolib.ts, shared with `up` —
 // the same machinery pointed at a real repo instead of this fixture.
 
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { agentCli, selfSpawn, sh, sleep, waitForBoardKey } from './demolib.ts'
+import { agentCli, commandOf, selfSpawn, sh, sleep, waitForBoardKey } from './demolib.ts'
 import { pidAlive } from './up.ts'
 import { SAVED_LOG_ENV, shellArg } from './config.ts'
 import type { LeaseMode } from './types.ts'
@@ -58,12 +58,6 @@ export function demoSteps(args: { leases: LeaseMode; selfName: string; dirArg: s
 }
 
 const STATE_FILE = '.demo-state.json'
-
-/** The command line of a running process: '' when there is none, null when it cannot be read. */
-function commandOf(pid: number): string | null {
-  const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
-  return r.error ? null : r.stdout.trim()
-}
 
 /**
  * Stop what a demo in `dir` left running: its hub, and the resident `switchboard serve`

@@ -7,6 +7,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -17,6 +19,7 @@ import {
   passthroughArgs,
   pidAlive,
   readUpState,
+  recordedHub,
   resolveUpTarget,
   teammateUrls,
   UP_STATE_FILE,
@@ -107,8 +110,11 @@ test('readUpState round-trips what upCommand records', () => {
   const dir = tmp()
   const statePath = path.join(dir, UP_STATE_FILE)
   const state = { hubPid: 4242, hubUrl: 'http://127.0.0.1:7421', key: 'k1', remote: 'https://example.com/a.git' }
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2))
-  assert.deepEqual(readUpState(statePath), state)
+  // Without a port and an id: what hub 2.3.2 and older recorded.
+  for (const recorded of [state, { ...state, port: 7421, instance: 'i1' }]) {
+    fs.writeFileSync(statePath, JSON.stringify(recorded, null, 2))
+    assert.deepEqual(readUpState(statePath), recorded)
+  }
 })
 
 test('pidAlive: this process yes; 0/-1 never probed; an exited child no', () => {
@@ -296,7 +302,8 @@ test('a demo whose clones cannot enrol fails, says so, and leaves no hub running
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test("up prints the board link and keeps the board key out of the hub's log", { timeout: 90_000 }, () => {
+/** A clone with an origin, a home folder of its own, and `up` run in it as a person would. */
+const upRoom = () => {
   const root = tmp()
   // As the OS names it: the hub's own checks compare real paths.
   const home = fs.realpathSync(root)
@@ -322,7 +329,7 @@ test("up prints the board link and keeps the board key out of the hub's log", { 
   )
   git(seed, 'remote', 'add', 'origin', bare)
   git(seed, 'push', '-q', 'origin', 'main')
-  const port = 20_000 + Math.floor(Math.random() * 20_000)
+  const dataDir = path.join(home, '.switchboard-hub', repoKeyFrom(bare))
   const up = (...args: string[]) =>
     spawnSync(
       process.execPath,
@@ -333,7 +340,21 @@ test("up prints the board link and keeps the board key out of the hub's log", { 
         env: { ...process.env, HOME: home, SWITCHBOARD_AGENT_CLI: cli, SWITCHBOARD_ENV_FILE: '/dev/null' },
       },
     )
-  const dataDir = path.join(home, '.switchboard-hub', repoKeyFrom(bare))
+  return {
+    bare,
+    dataDir,
+    port: 20_000 + Math.floor(Math.random() * 20_000),
+    statePath: path.join(dataDir, UP_STATE_FILE),
+    up,
+    close: () => {
+      up('--stop')
+      fs.rmSync(root, { recursive: true, force: true })
+    },
+  }
+}
+
+test("up prints the board link and keeps the board key out of the hub's log", { timeout: 90_000 }, () => {
+  const { dataDir, port, statePath, up, close } = upRoom()
   try {
     const first = up('--port', String(port))
     assert.equal(first.status, 0, first.stdout + first.stderr)
@@ -344,16 +365,120 @@ test("up prints the board link and keeps the board key out of the hub's log", { 
     assert.ok(!log.includes(key), 'the board key is in the saved log')
 
     // A run interrupted before it recorded the key finds it again.
-    const statePath = path.join(dataDir, UP_STATE_FILE)
     fs.writeFileSync(statePath, JSON.stringify({ ...readUpState(statePath), key: '' }))
     const again = up('--port', String(port))
     assert.match(again.stdout, /already running/)
     assert.ok(again.stdout.includes(`/board#k=${key}`))
   } finally {
-    up('--stop')
-    fs.rmSync(root, { recursive: true, force: true })
+    close()
   }
 })
+
+// ------------------------------------------- a recorded pid that is not the hub
+
+test('up --stop leaves a process alone when it only has the pid a hub used to have', { timeout: 60_000 }, () => {
+  const { bare, dataDir, port, statePath, up, close } = upRoom()
+  // A pid the system has handed to somebody else since the hub ended.
+  const reused = waiting('unrelated')
+  const hubUrl = `http://127.0.0.1:${port}`
+  try {
+    fs.mkdirSync(dataDir, { recursive: true })
+    for (const state of [
+      { hubPid: reused.pid, hubUrl, key: 'k', remote: bare, port, instance: 'a-hub-that-ended' },
+      // What a version that recorded neither the port nor the id left behind.
+      { hubPid: reused.pid, hubUrl, key: 'k', remote: bare },
+    ]) {
+      fs.writeFileSync(statePath, JSON.stringify(state))
+      const r = up('--stop')
+      assert.equal(r.status, 0, r.stdout + r.stderr)
+      assert.match(r.stdout, /no hub is running/)
+      assert.ok(pidAlive(reused.pid), 'a process that is not the hub was stopped')
+      assert.ok(!fs.existsSync(statePath), 'the stale record is still there')
+    }
+  } finally {
+    reused.kill()
+    close()
+  }
+})
+
+test('a recorded pid is the hub only if it answers with the id, or was started as the hub', async () => {
+  const remote = 'https://example.com/a.git'
+  let answer = JSON.stringify({ ok: true, instance: 'i1' })
+  const server = http.createServer((_req, res) => res.end(answer))
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  const old = { hubPid: process.pid, hubUrl: 'https://hub.example.invalid', key: 'k', remote }
+  const state = { ...old, port, instance: 'i1' }
+  const started = `node switchboard-hub start --repo ${remote} --port ${port}`
+  const says = (command: string | null) => () => command
+  try {
+    assert.equal(await recordedHub(state, says('unrelated')), 'running')
+    assert.equal(await recordedHub(state, says(null)), 'running')
+
+    // Another hub on that port, a hub too old to have an id, and something else entirely.
+    for (const other of [JSON.stringify({ ok: true, instance: 'i2' }), '{"ok":true}', 'null', '<html>']) {
+      answer = other
+      assert.equal(await recordedHub(state, says('unrelated')), 'gone', other)
+      assert.equal(await recordedHub(state, says(null)), 'unknown', other)
+      assert.equal(await recordedHub(state, says('')), 'unknown', other)
+      // Started by `up` and not answering yet.
+      assert.equal(await recordedHub(state, says(started)), 'running', other)
+      assert.equal(await recordedHub(state, says(`${started} --build make`)), 'running', other)
+    }
+    assert.equal(await recordedHub(state, says(`${started}0`)), 'gone')
+    assert.equal(await recordedHub(state, says(started.replace('a.git', 'b.git'))), 'gone')
+
+    assert.equal(await recordedHub(old, says(started)), 'running')
+    assert.equal(await recordedHub(old, says('unrelated')), 'gone')
+  } finally {
+    server.close()
+  }
+})
+
+test('up --stop stops a hub that is still starting and does not answer yet', { timeout: 60_000 }, async () => {
+  const { bare, dataDir, port, statePath, up, close } = upRoom()
+  const hub = waiting('switchboard-hub', 'start', '--repo', bare, '--port', String(port))
+  try {
+    fs.mkdirSync(dataDir, { recursive: true })
+    const state = { hubPid: hub.pid, hubUrl: `http://127.0.0.1:${port}`, key: '', remote: bare, port, instance: 'i1' }
+    fs.writeFileSync(statePath, JSON.stringify(state))
+    assert.match(up('--stop').stdout, new RegExp(`stopped hub pid ${hub.pid}`))
+    await hub.ended
+  } finally {
+    hub.kill()
+    close()
+  }
+})
+
+for (const extra of [[], ['--public-url', 'https://hub.example.invalid']]) {
+  const how = extra.length > 0 ? ' with --public-url' : ''
+  test(`up${how} starts a hub over a reused pid, finds it again, and stops it`, { timeout: 90_000 }, async () => {
+    const { bare, dataDir, port, statePath, up, close } = upRoom()
+    const reused = waiting('unrelated')
+    try {
+      fs.mkdirSync(dataDir, { recursive: true })
+      const stale = { hubPid: reused.pid, hubUrl: `http://127.0.0.1:${port}`, key: 'k', remote: bare }
+      fs.writeFileSync(statePath, JSON.stringify(stale))
+
+      const first = up('--port', String(port), ...extra)
+      assert.equal(first.status, 0, first.stdout + first.stderr)
+      assert.doesNotMatch(first.stdout, /already running/)
+      const hubPid = readUpState(statePath)?.hubPid as number
+      assert.notEqual(hubPid, reused.pid)
+      assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200)
+
+      assert.match(up().stdout, new RegExp(`already running \\(pid ${hubPid}\\)`))
+
+      assert.match(up('--stop').stdout, new RegExp(`stopped hub pid ${hubPid}`))
+      for (let i = 0; i < 50 && pidAlive(hubPid); i++) await new Promise((r) => setTimeout(r, 100))
+      assert.equal(pidAlive(hubPid), false, 'the hub is still running')
+      assert.ok(pidAlive(reused.pid), 'a process that is not the hub was stopped')
+    } finally {
+      reused.kill()
+      close()
+    }
+  })
+}
 
 test('a repo URL is printed without its password, however it was written', () => {
   const cases: [string, string][] = [

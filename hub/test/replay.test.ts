@@ -74,6 +74,7 @@ async function bootServer(provider: ReplayProvider | null): Promise<{ baseUrl: s
     } as unknown as Parameters<typeof createServer>[0]['hooks'],
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: REPO.liveBranch,
       sessions: 0,

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import {
   gateCommands,
   boardLinkLines,
+  INSTANCE_ENV,
   lanAddresses,
   SAVED_LOG_ENV,
   loadConfig,
@@ -221,6 +222,7 @@ async function start(): Promise<void> {
   // What /healthz reports. Set once here, read on every request: the health path
   // never shells out to git.
   const readiness: { clone: boolean; liveBranch: string | null } = { clone: false, liveBranch: null }
+  const instance = process.env[INSTANCE_ENV] || newId()
   // The resolved gate, computed once. With none configured every merge lands on the
   // live branch with nothing having checked it, which is a legitimate configuration and
   // a fact the banner, /healthz and the board's build status all have to carry — the
@@ -467,6 +469,7 @@ async function start(): Promise<void> {
     hooks,
     health: () => ({
       ok: readiness.clone && readiness.liveBranch !== null,
+      instance,
       clone: readiness.clone,
       liveBranch: readiness.liveBranch,
       sessions: Object.values(store.state.sessions).filter((s) => s.status !== 'gone').length,

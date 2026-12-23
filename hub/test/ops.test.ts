@@ -309,6 +309,7 @@ test('POST /v1/ops runs both actions behind the operator token; the board key is
     hooks,
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: REPO.liveBranch,
       sessions: 2,

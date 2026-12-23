@@ -92,6 +92,7 @@ async function boot(opts: { legacyUpgrade?: boolean } = {}): Promise<Harness> {
     hooks,
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: REPO.liveBranch,
       sessions: 0,

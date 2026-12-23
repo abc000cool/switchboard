@@ -305,6 +305,7 @@ async function bootHttp(): Promise<HttpHarness> {
     hooks,
     health: () => ({
       ok: true,
+      instance: 'test',
       clone: true,
       liveBranch: REPO.liveBranch,
       sessions: 0,

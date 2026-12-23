@@ -354,7 +354,7 @@ Rules that apply across the table:
 - A hook body that gives two different session ids, or an id that is not a plain string, gets
   400.
 
-`GET /healthz` returns `ok`, `clone`, `liveBranch`, `sessions`, `rev`,
+`GET /healthz` returns `ok`, `instance`, `clone`, `liveBranch`, `sessions`, `rev`,
 `fastPath {count, total, p50, p95, max}`, `buildGate {configured, commands}`,
 `model {provider, keyOk}`, `reap {landed, held, nothing, unfinished}`, `leases`,
 `conductor`, `replay` and `webhook {configured, delivered, failed}`. `ok` is true only

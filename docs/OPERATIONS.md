@@ -68,7 +68,9 @@ teammates run. Commit the files it adds.
   settings use `start`, or the environment variables below, which `up` passes on. Do not set
   `SWITCHBOARD_DATA_DIR` with `up`: it always uses the default data folder.
 - Running `up` again while the hub is running prints the links again.
-- `npx switchboard-hub up --stop`, at the same repo root, stops it.
+- `npx switchboard-hub up --stop`, at the same repo root, stops it. `up` checks first that the
+  process it recorded is still this repo's hub, because after a reboot another program can have
+  the same process id. If it cannot tell, it says so and stops nothing.
 - It refuses if the folder is not a git repo, has no `origin`, or if something already answers on
   the port.
 
@@ -292,6 +294,7 @@ Turn off query-string logging, and treat the link like a password.
 | Field | Meaning |
 | --- | --- |
 | `ok` | True only when the clone and the live branch are both ready |
+| `instance` | A random id for this start of the hub. `up` uses it to recognise the hub it started. It is not a secret |
 | `clone`, `liveBranch` | Those two facts on their own |
 | `sessions`, `rev` | Registered sessions, and the event count |
 | `fastPath` | `{count, total, p50, p95, max}`: how long edit decisions take, in ms |

@@ -381,6 +381,12 @@ export function loadConfig(argv: string[]): HubConfig {
  */
 export const SAVED_LOG_ENV = 'SWITCHBOARD_LOG_IS_SAVED'
 
+/**
+ * Set by `up` to an id it made for this one start and wrote in its state file. /healthz
+ * returns it, which is how a later `up` tells that hub from anything else on its port.
+ */
+export const INSTANCE_ENV = 'SWITCHBOARD_HUB_INSTANCE'
+
 /** The banner's lines about the board: where it is, and its key or where the key is kept. */
 export function boardLinkLines(args: {
   port: number
