@@ -61,7 +61,7 @@
   <h2 id="hub">Running the hub</h2>
   <p class="kicker">one process, one machine, plain http on :7420</p>
   <div class="code"><span class="g">npx switchboard-hub start --repo &lt;git-url-or-path&gt; --build "npm run build" --test "npm test"</span></div>
-  <p>The startup banner prints the board link, the join line for teammates, and the resolved lease mode, build gate and model provider. The flags that matter:</p>
+  <p>The startup banner prints the board link, a <code>switchboard init --hub &lt;address&gt;</code> line for teammates (without the join key, which only <code>up</code> prints), and the resolved lease mode, build gate and model provider. The flags that matter:</p>
   <div class="tbl">
     <div class="frow"><span class="n">--repo</span><span class="d">Required. Git remote <strong>or local path</strong> of the repo the hub coordinates.</span></div>
     <div class="frow"><span class="n">--base</span><span class="d">Branch the shared live branch is created from. Default <code>main</code>.</span></div>
@@ -79,7 +79,7 @@
   <h2 id="enrol">Enrolling clones</h2>
   <p class="kicker">the hook surface is closed · unenrolled = ungated + invisible, never blocked</p>
   <div class="code"><span class="c"># once, at the repo root (writes the committed hook config + bundle):</span><br>npm install -g switchboard-agent<br><span class="g">switchboard init --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span><br><span class="c"># every teammate afterwards, in their own clone:</span><br><span class="g">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span></div>
-  <p>The join key comes from the hub's banner, or <code>npx switchboard-hub join-key</code> on the hub machine. <code>join</code> exchanges it for this clone's <strong>own token</strong>, stored locally and never committed; every hook request afterwards authenticates with it. <code>switchboard status</code> says whether the clone you are standing in is enrolled; <code>switchboard uninstall</code> removes everything init added.</p>
+  <p>Only <code>up</code> prints the join key in its banner; with <code>start</code>, run <code>npx switchboard-hub join-key</code> on the hub machine to get it. <code>join</code> exchanges it for this clone's <strong>own token</strong>, stored locally and never committed; every hook request afterwards authenticates with it. <code>switchboard status</code> says whether the clone you are standing in is enrolled; <code>switchboard uninstall</code> removes the hooks, the settings and the token, but leaves the <code>.gitignore</code> lines and any <code>switchboard/*</code> branches, and <code>.claude/settings.json</code> can be left as <code>{}</code>.</p>
   <p>When the hub is unreachable, the hooks <strong>fail open</strong> through two local tiers: a cached lease snapshot answers first, then a pre-commit guard backstops it. An agent is never stalled by a dead hub; it just loses the room's knowledge until the hub is back.</p>
 
   <h2 id="ladder">The lease escalation ladder</h2>
@@ -108,7 +108,7 @@
   <h2 id="harnesses">Every harness</h2>
   <p class="kicker">switchboard init --for · Codex, Cursor, Gemini, OpenCode as members, not guests</p>
   <div class="code"><span class="g">switchboard init --hub &lt;url&gt; --for codex,cursor,gemini,opencode</span><br><span class="c"># or --for all. Committed hook + MCP config per harness, plus an AGENTS.md section they all read.</span></div>
-  <p>Each adapter translates that harness's own hooks onto the same closed surface: same endpoints, same clone-token identity, same fail-open posture. <strong>Codex</strong> speaks Claude's hook contract and gets everything: gate, sweep, notices, board prompts, the conductor. <strong>Cursor</strong> (IDE and CLI) joins through its own dialect: edits are swept and prompts arrive via its stop hook, but its file edits are recorded after they happen, not checked first. <strong>Gemini</strong> is gated and swept and receives notices, but its turn-end hook cannot inject a prompt, so its sessions register <code>promptChannel: false</code> and the board refuses steering with the reason instead of queueing words that could never land. <strong>OpenCode</strong> gets a plugin: denials by throw, board prompts delivered as a real turn. Nothing written is a secret: auth headers are env templates that expand empty and degrade to session-key identity.</p>
+  <p>Each adapter translates that harness's own hooks onto the same closed surface: same endpoints, same clone-token identity, same fail-open posture. <strong>Codex</strong> speaks Claude's hook contract and gets everything (gate, sweep, notices, board prompts, the conductor) once you trust the hooks. Run <code>/hooks</code> in Codex once in each clone. Until you do, its edits are not checked. <strong>Cursor</strong> (IDE and CLI) joins through its own dialect: edits are swept and prompts arrive via its stop hook, but its file edits are recorded after they happen, not checked first. <strong>Gemini</strong> is gated and swept and receives notices, but its turn-end hook cannot inject a prompt, so its sessions register <code>promptChannel: false</code> and the board refuses steering with the reason instead of queueing words that could never land. <strong>OpenCode</strong> gets a plugin: denials by throw, board prompts delivered as a real turn. Nothing written is a secret: auth headers are env templates that expand empty and degrade to session-key identity.</p>
 
   <h2 id="watch">Anything else, wrapped</h2>
   <p class="kicker">switchboard run / switchboard watch · presence + sync + awareness, no gating pretence</p>
@@ -146,8 +146,8 @@
   <p><strong>A TLS reverse proxy</strong>: front the hub with Caddy or similar, terminate HTTPS there, and keep SSE unbuffered (Caddy: <code>flush_interval -1</code>). Either way: <strong>never expose the bare port to the internet.</strong></p>
 
   <h2 id="healthz">Health</h2>
-  <p class="kicker">GET /healthz · the one unauthenticated route</p>
-  <p>Clone and live-branch readiness, session count, lease mode, build gate, reap tallies since boot (<code>{landed, held, nothing, unfinished}</code>; "checked and found nothing" and "never ran" read differently on purpose), and fast-path latency percentiles. It never shells out to git, so it is safe to poll. Everything else (hooks, tasks, MCP) requires the per-clone token.</p>
+  <p class="kicker">GET /healthz · no credential needed</p>
+  <p>Clone and live-branch readiness, session count, lease mode, build gate, reap tallies since boot (<code>{landed, held, nothing, unfinished}</code>; "checked and found nothing" and "never ran" read differently on purpose), and fast-path latency percentiles. It never shells out to git, so it is safe to poll. The board's page files and <code>POST /v1/enroll</code> need no token either; the board and operator routes use their own keys, and hooks, tasks and MCP require the per-clone token.</p>
 
   <h2 id="help">Getting help</h2>
   <p>Bugs, questions, ideas: <a href="https://github.com/abc000cool/switchboard/issues">open an issue on GitHub</a>. Useful in a bug report: package versions, <code>node -v</code>, what you ran, what you expected, <code>/healthz</code> and the end of the hub log. <strong>Read the log before you paste it.</strong> Remove the board key (everything after <code>#k=</code>) and any password or token in the repo URL. The log that <code>up</code> and <code>demo</code> save leaves both out since hub 2.3.2; the output of <code>start</code> still has the board key.</p>
