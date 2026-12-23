@@ -74,7 +74,7 @@ export function CatchUpPanel({
             <button
               className={`sev-btn${since.kind === 'away' ? ' on' : ''}`}
               onClick={() => onSetSince({ kind: 'away', at: awayAt })}
-              title="From the moment this browser tab went to the background — the only span this page can vouch for having missed."
+              title="From the moment this browser tab went to the background: the only span this page can vouch for having missed."
             >
               away
             </button>
@@ -126,7 +126,7 @@ export function CatchUpPanel({
             })}
             {c.moreEntries > 0 && (
               <div className="catchup-more">
-                +{c.moreEntries} more in the activity log — the panel holds the loudest {c.entries.length}
+                +{c.moreEntries} more in the activity log; the panel holds the loudest {c.entries.length}
               </div>
             )}
           </div>
@@ -137,7 +137,7 @@ export function CatchUpPanel({
       {!c.complete && c.coversFrom !== null && (
         <div className="catchup-gap">
           This hub's record starts at {fmtClock(c.coversFrom)}. Anything between {fmtClock(mark)} and then either
-          happened before the hub was recording or has aged out of its capped logs — it is not in this snapshot, so
+          happened before the hub was recording or has aged out of its capped logs. It is not in this snapshot, so
           nothing above counts it.
         </div>
       )}

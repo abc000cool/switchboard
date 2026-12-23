@@ -331,7 +331,7 @@ export function SessionBody({
     <>
       {!compact && <Row k="machine" v={`${s.machine} · ${s.agentKind}`} />}
       <Row k="status" v={`${s.status} · ${s.health.state.replace(/_/g, '-')}`} />
-      <Row k="task" v={task ? `${task.id} — ${task.title}` : 'none claimed'} />
+      <Row k="task" v={task ? `${task.id}: ${task.title}` : 'none claimed'} />
       {/* The two alarm rows sit directly under the identity rows, ahead of the file list
           and the controls. In the drawer this block scrolls at a 720p projector height,
           and what falls below the fold has to be the inventory, never the warnings —
@@ -430,8 +430,8 @@ function TaskBody({
             <div className="card-note">{CONTROL_HINT}</div>
           ) : t.status === 'done' ? (
             <div className="card-note">
-              {t.id} is done: its work is on {snapshot.repo.liveBranch}, so revert is what unmakes it — the revert
-              commit goes through the build gate, and cancel touches no git at all.
+              {t.id} is done: its work is on {snapshot.repo.liveBranch}, so revert is what unmakes it. The revert commit
+              goes through the build gate, and cancel touches no git at all.
             </div>
           ) : (
             <CancelTaskControl taskId={t.id} />
@@ -530,7 +530,7 @@ function PathBody({
           ))}
         </>
       ) : (
-        <Row k="held" v="free — nobody is editing it (no live lease)" />
+        <Row k="held" v="free: nobody is editing it (no live lease)" />
       )}
       {denials.length > 0 && (
         <div className="card-denials">

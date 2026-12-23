@@ -2103,11 +2103,11 @@ test('a resumed prompt never claims the run happened: hand-off, run and outcome 
   // 'delivered' on a resume means the daemon HAS THE WORDS (§7 marks at hand-off). Saying
   // "delivered as context" there — what this said before — describes a delivery that did
   // not happen, on the one path where the difference is a process on someone else's laptop.
-  assert.equal(promptStatusText(resumed()), 'handed to switchboard serve — no report yet')
+  assert.equal(promptStatusText(resumed()), 'handed to switchboard serve: no report yet')
   assert.equal(promptStatusText(resumed({ state: 'started', at: 300 })), 'running under claude --resume')
   assert.equal(promptStatusText(resumed({ state: 'finished', at: 400 })), 'the resumed run finished')
   assert.equal(promptStatusText(resumed({ state: 'failed', at: 400 })), 'the resumed run failed')
-  assert.match(promptStatusText(resumed({ state: 'cancelling', at: 400 })), /^cancelling — the daemon has not reported/)
+  assert.match(promptStatusText(resumed({ state: 'cancelling', at: 400 })), /^cancelling: the daemon has not reported/)
   assert.equal(promptStatusText(resumed({ state: 'cancelled', at: 400 })), 'the resumed run was cancelled')
   // Shape, not colour alone (board.css): each phase has its own mark.
   assert.equal(promptMark(prompt('p')), '◌')
@@ -2321,7 +2321,7 @@ test('opening a session drawer shows THAT session: its human, machine, task, lea
   const r = renderedDrawers()
   assert.match(r.control!, /drawer-name[^>]*>Maya</)
   assert.match(r.control!, /active · maya-mbp/)
-  assert.match(r.control!, /T-01 — Add variantId to the cart API/)
+  assert.match(r.control!, /T-01: Add variantId to the cart API/)
   assert.match(r.control!, /src\/api\/cart\.ts/)
   assert.match(r.control!, /3<\/b> commits behind live/)
   assert.match(r.control!, /refused behind this lease/)
@@ -2400,7 +2400,7 @@ test('a cancel already asked for reads as cancelling, and is not offered again',
   // Honest about who has it: the hub, until the daemon's next poll answers.
   assert.match(r.resumeCancelling!, /takes it on its next poll/)
   assert.ok(!r.resumeCancelling!.includes('stop this resume'), 'a second stop must not be offered')
-  assert.match(r.resumeCancelling!, /⟳ cancelling — the daemon has not reported the kill yet/)
+  assert.match(r.resumeCancelling!, /⟳ cancelling: the daemon has not reported the kill yet/)
 
   // Settled: the control is gone and the daemon's own account of the kill is shown.
   assert.ok(!r.resumeCancelled!.includes('drawer-resume'), 'a cancelled run has nothing left to stop')

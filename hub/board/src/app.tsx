@@ -537,7 +537,7 @@ function App() {
             <>
               <span className="replay-time">{fmtReplayStamp(replay.at)}</span>
               {replay.shown === null && replay.error === null && (
-                <span className="replay-note">fetching that instant — the map below is still live</span>
+                <span className="replay-note">fetching that instant; the map below is still live</span>
               )}
               <input
                 className="replay-scrub"

@@ -119,7 +119,7 @@ export function promptStatusText(p: OperatorPrompt): string {
   // Delivered via the resident resumer (§7). It is marked delivered at HAND-OFF, so
   // "delivered" here says the daemon has the words — not that the run has happened.
   const resume = p.resume
-  if (resume === undefined) return 'handed to switchboard serve — no report yet'
+  if (resume === undefined) return 'handed to switchboard serve: no report yet'
   switch (resume.state) {
     case 'started':
       return 'running under claude --resume'
@@ -128,7 +128,7 @@ export function promptStatusText(p: OperatorPrompt): string {
     case 'failed':
       return 'the resumed run failed'
     case 'cancelling':
-      return 'cancelling — the daemon has not reported the kill yet'
+      return 'cancelling: the daemon has not reported the kill yet'
     case 'cancelled':
       return 'the resumed run was cancelled'
     default:
@@ -266,11 +266,11 @@ export function pendingMark(p: PendingPrompt): string {
 export function pendingStatusText(p: PendingPrompt, waitedMs: number): string {
   switch (p.phase) {
     case 'sending':
-      return 'sending — the hub has not answered yet'
+      return 'sending: the hub has not answered yet'
     case 'queued':
       return waitedMs >= PENDING_SETTLE_MS
         ? 'the hub took it; no board frame has carried it back yet'
-        : 'the hub took it — waiting for the next board frame'
+        : 'the hub took it, waiting for the next board frame'
     case 'failed':
       return 'not sent'
   }

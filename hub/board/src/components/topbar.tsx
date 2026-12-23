@@ -239,7 +239,7 @@ export function TopBar({
             title={
               replayOn
                 ? 'leave replay and return to the live room'
-                : "scrub the room's recorded history — the map freezes at the instant you pick"
+                : "scrub the room's recorded history; the map freezes at the instant you pick"
             }
           >
             replay
@@ -262,7 +262,7 @@ export function TopBar({
             {PANEL_LABELS[key]}
           </button>
         ))}
-        <button className="toggle prio-3" onClick={onAllOff} title="collapse every panel — the graph goes full-bleed">
+        <button className="toggle prio-3" onClick={onAllOff} title="collapse every panel so the graph goes full-bleed">
           full-bleed
         </button>
       </div>

@@ -918,11 +918,11 @@ export function GraphSurface({
         <div className="graph-empty">
           <div className="graph-empty-title">No sessions have registered with this hub.</div>
           <div className="graph-empty-sub">
-            This board is a live map of the coding agents working in <b>{snapshot.repo.name}</b> — who is active, which
+            This board is a live map of the coding agents working in <b>{snapshot.repo.name}</b>: who is active, which
             files they hold, what is blocked, and what just changed. It fills in as sessions join.
           </div>
           <div className="graph-empty-next">
-            A teammate joins by cloning the repo and starting <code className="mono">claude</code> in it — the session
+            A teammate joins by cloning the repo and starting <code className="mono">claude</code> in it. The session
             registers itself and appears here. (First time on a repo:{' '}
             <code className="mono">
               switchboard init --hub {typeof window === 'undefined' ? '<hub-url>' : window.location.origin}
