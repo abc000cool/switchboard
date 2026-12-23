@@ -243,7 +243,16 @@ export class HubRepo {
       return { ok: true, sha: live.stdout.trim(), created: false }
     }
     const base = await this.exec(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${this.baseBranch}`])
-    if (!base.ok) return { ok: false, reason: `origin/${this.baseBranch} not found` }
+    if (!base.ok) {
+      const refs = await this.exec(['for-each-ref', '--format=%(refname)', 'refs/remotes/origin'])
+      if (refs.ok && lines(refs.stdout).length === 0) {
+        return {
+          ok: false,
+          reason: `origin has no commits yet. Push a first commit to ${this.baseBranch}, then run this again.`,
+        }
+      }
+      return { ok: false, reason: `origin/${this.baseBranch} not found` }
+    }
     const co = await this.exec(['checkout', '-B', this.liveBranch, `origin/${this.baseBranch}`])
     if (!co.ok) return { ok: false, reason: reasonOf(co) }
     const push = await this.exec(
