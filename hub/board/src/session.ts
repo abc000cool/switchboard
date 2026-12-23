@@ -340,6 +340,17 @@ export function readTurns(data: unknown): TranscriptTurn[] {
   return out
 }
 
+/** Save or remove a per-session prompt draft; empty text deletes the entry. */
+export function setSessionDraft(drafts: Map<string, string>, sessionId: string, text: string): void {
+  if (text === '') drafts.delete(sessionId)
+  else drafts.set(sessionId, text)
+}
+
+/** Read a saved per-session prompt draft, defaulting to empty string. */
+export function getSessionDraft(drafts: Map<string, string>, sessionId: string): string {
+  return drafts.get(sessionId) ?? ''
+}
+
 /**
  * The factual statement of why the conversation pane and controls are absent at this
  * tier; null at the control tier, where nothing is absent. One source, so every place
