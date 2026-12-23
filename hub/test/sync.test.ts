@@ -2330,3 +2330,78 @@ test('what git needs to reach the remote is left alone: credentials, ssh, and ru
   assert.equal(await fx.repo.push('switchboard/live'), false)
   fs.rmSync(fx.root, { recursive: true, force: true })
 })
+
+test('ensureLiveBranch explains when origin has no commits yet and succeeds after the first push', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-empty-origin-'))
+  try {
+    const origin = path.join(root, 'origin.git')
+    fs.mkdirSync(origin)
+    git(origin, 'init', '--bare', '--initial-branch=main')
+
+    const repo = new HubRepo({
+      remote: origin,
+      dataDir: path.join(root, 'hub'),
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+    })
+    assert.equal((await repo.ensureClone()).ok, true)
+
+    const empty = await repo.ensureLiveBranch()
+    assert.equal(empty.ok, false)
+    assert.match(empty.reason, /origin has no commits yet\. Push a first commit to main/i)
+
+    // Pushing a first commit to main lets the same HubRepo clone establish liveBranch.
+    const seed = path.join(root, 'seed')
+    fs.mkdirSync(seed)
+    git(seed, 'init', '--initial-branch=main')
+    git(seed, 'config', 'user.name', 'Test')
+    git(seed, 'config', 'user.email', 'test@example.invalid')
+    git(seed, 'config', 'commit.gpgsign', 'false')
+    fs.writeFileSync(path.join(seed, 'README.md'), 'first\n')
+    git(seed, 'add', '.')
+    git(seed, 'commit', '-m', 'first')
+    git(seed, 'remote', 'add', 'origin', origin)
+    git(seed, 'push', '-u', 'origin', 'main')
+
+    const ready = await repo.ensureLiveBranch()
+    assert.equal(ready.ok, true)
+    assert.equal(ready.created, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('ensureLiveBranch keeps origin/<base> not found when origin has another branch', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'swb-other-branch-'))
+  try {
+    const origin = path.join(root, 'origin.git')
+    fs.mkdirSync(origin)
+    git(origin, 'init', '--bare', '--initial-branch=trunk')
+
+    const seed = path.join(root, 'seed')
+    fs.mkdirSync(seed)
+    git(seed, 'init', '--initial-branch=trunk')
+    git(seed, 'config', 'user.name', 'Test')
+    git(seed, 'config', 'user.email', 'test@example.invalid')
+    git(seed, 'config', 'commit.gpgsign', 'false')
+    fs.writeFileSync(path.join(seed, 'README.md'), 'trunk\n')
+    git(seed, 'add', '.')
+    git(seed, 'commit', '-m', 'init')
+    git(seed, 'remote', 'add', 'origin', origin)
+    git(seed, 'push', '-u', 'origin', 'trunk')
+
+    const repo = new HubRepo({
+      remote: origin,
+      dataDir: path.join(root, 'hub'),
+      baseBranch: 'main',
+      liveBranch: 'switchboard/live',
+    })
+    assert.equal((await repo.ensureClone()).ok, true)
+
+    const res = await repo.ensureLiveBranch()
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, 'origin/main not found')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
