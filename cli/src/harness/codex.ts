@@ -42,11 +42,11 @@ export function codexHooksJsonPath(root: string): string {
  */
 export function codexTomlBlock(hubUrl: string): string {
   return [
-    `${CODEX_TOML_START} — managed by \`switchboard init\`; edits inside are overwritten`,
+    `${CODEX_TOML_START} managed by \`switchboard init\`; edits inside are overwritten`,
     '[mcp_servers.switchboard]',
     `url = "${mcpEndpoint(hubUrl)}"`,
     `# Uncomment after \`export ${CLONE_TOKEN_ENV}=$(cat .switchboard/local.json | ...)\``,
-    '# — optional hardening; without it the tools identify via sessionId/sessionKey args.',
+    '# Optional hardening; without it the tools identify via sessionId/sessionKey args.',
     `# bearer_token_env_var = "${CLONE_TOKEN_ENV}"`,
     CODEX_TOML_END,
   ].join('\n')

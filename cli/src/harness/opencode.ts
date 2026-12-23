@@ -96,10 +96,10 @@ export function stripOpencodeJson(existing: OpencodeJson | null): OpencodeJson |
  *    else (https://opencode.ai/docs/build/plugins/migrate-v1)
  */
 export function opencodePluginSource(): string {
-  return `// switchboard:plugin — managed by \`switchboard init\`; edits are overwritten.
+  return `// switchboard:plugin managed by \`switchboard init\`; edits are overwritten.
 // Carries OpenCode plugin events to the Switchboard hook surface: node
 // .switchboard/hook.mjs <mode>, JSON on stdin, Claude-shaped JSON out. Identity
-// rides the clone token that hook.mjs attaches — nothing here is a credential.
+// rides the clone token that hook.mjs attaches; nothing here is a credential.
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -184,7 +184,7 @@ function bridge(directory, { addContext, startTurn }) {
       if (!sessionID) return
       const res = await hook("stop", sessionID)
       if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
-        // A delivered prompt STARTS a turn — that is delivery, the same contract
+        // A delivered prompt STARTS a turn. That is delivery, the same contract
         // as Claude's stop decision:block. The hub marks it delivered, so the
         // idle that follows this turn cannot re-deliver the same words.
         try { await startTurn(sessionID, res.reason) } catch {}

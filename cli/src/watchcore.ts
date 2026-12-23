@@ -228,7 +228,7 @@ export async function openWatchSession(args: {
   const root = process.cwd()
   const config = readConfig(root)
   if (config === null) {
-    console.error('no .switchboard/config.json here — run switchboard init first')
+    console.error('no .switchboard/config.json here. Run switchboard init first.')
     return 1
   }
   if (bearerToken(readLocal(root)) === undefined) {
@@ -249,7 +249,7 @@ export async function openWatchSession(args: {
   if (standingPid !== null && pidAlive(standingPid)) {
     const prior = readLocal(root)
     console.error(
-      `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ''}) — probably a live hooked session.`,
+      `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ''}), probably a live hooked session.`,
     )
     console.error('this command would displace it and the board would show that session going stale.')
     console.error('Run it in its own clone, or end the hooked session first.')
@@ -282,7 +282,7 @@ export async function openWatchSession(args: {
   // command IS the turn, so the same answer is a refusal it can state plainly.
   if (reply?.status === 401) {
     console.error(
-      `the hub at ${config.hubUrl} refused this clone's credential — re-enrol with switchboard join --hub <url> --key <join-key>`,
+      `the hub at ${config.hubUrl} refused this clone's credential. Re-enrol with switchboard join --hub <url> --key <join-key>`,
     )
     return 1
   }
@@ -290,11 +290,11 @@ export async function openWatchSession(args: {
   // agent's turn must never stall, but this command IS the turn, and a session that
   // prints "registered" over a dead hub would loop invisibly for hours.
   if (reply === null) {
-    console.error(`the hub at ${config.hubUrl} did not answer — is it running? \`switchboard status\` checks.`)
+    console.error(`the hub at ${config.hubUrl} did not answer. Is it running? \`switchboard status\` checks.`)
     return 1
   }
   if (reply.status < 200 || reply.status >= 300) {
-    console.error(`the hub at ${config.hubUrl} answered ${reply.status} to the registration — see its log.`)
+    console.error(`the hub at ${config.hubUrl} answered ${reply.status} to the registration. See its log.`)
     return 1
   }
   const res = reply.body

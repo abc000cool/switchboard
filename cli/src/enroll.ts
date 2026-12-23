@@ -180,7 +180,7 @@ export async function runJoin(args: {
   const config = readConfig(root)
   const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, '')
   if (!hubUrl) {
-    console.error('no hub configured here — run switchboard init first, or pass --hub <url>')
+    console.error('no hub configured here. Run switchboard init first, or pass --hub <url>')
     return { code: 1, enrolled: false }
   }
 
@@ -252,7 +252,7 @@ export async function runJoin(args: {
     console.log(`clone ${old.cloneId} is still enrolled with ${old.hub}: only that hub's operator can revoke it.`)
   }
   console.log('The clone token is stored in .switchboard/local.json (mode 0600) and as the')
-  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json — both gitignored.`)
+  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json. Both are gitignored.`)
   console.log('MCP connections from this clone now authenticate with an Authorization header.')
   if (isOverride) {
     console.log('')

@@ -1741,7 +1741,7 @@ describe('switchboard reset', () => {
     assert.equal(gitOut(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
     assert.equal(gitOut(repo, 'branch', '--list', 'switchboard/*'), '')
     // The hub's data dir is another machine's business: printed, never deleted.
-    assert.match(r.stdout, /hub's own state — it lives on the hub machine/)
+    assert.match(r.stdout, /hub's own state: it lives on the hub machine/)
     assert.match(r.stdout, /rm -rf/)
   })
 

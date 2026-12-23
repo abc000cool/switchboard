@@ -161,7 +161,7 @@ export function cloneNotEnrolled(hubUrl: string): string {
   return (
     `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, ` +
     'so this session is not on the board, holds no leases, and receives no hub notices or peer findings. ' +
-    'Edits are ungated and unaffected — every hook call fails open, exactly as it does when the hub is unreachable. ' +
+    'Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. ' +
     '`switchboard join --hub <url> --key <join-key>` enrols this clone; the join key is printed by `switchboard-hub join-key` on the hub machine.'
   )
 }

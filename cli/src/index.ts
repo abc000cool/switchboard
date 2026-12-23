@@ -19,7 +19,7 @@ import { watchCommand } from './watch.ts'
 import { runServe } from './serve.ts'
 import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 
-const USAGE = `switchboard — multi-machine agent coordination for one repo
+const USAGE = `switchboard: multi-machine agent coordination for one repo
 
 usage:
   switchboard init --hub <url> [--key <join-key>] [--for codex,cursor,gemini,opencode|all] [--base main] [--build "npm run build"] [--test "npm test"]
@@ -29,7 +29,7 @@ usage:
       --for adds other harnesses on top: committed hook + MCP config per
       harness (.codex/, .cursor/, .gemini/settings.json, opencode.json +
       plugin) and an AGENTS.md section they all read. No file written by
-      --for carries a secret — tokens ride env templates, filled per clone.
+      --for carries a secret. Tokens ride env templates, filled per clone.
       --key also enrols this clone in the same pass; on the hub machine the
       key is read from the hub's own data dir when --key is absent.
       --no-join installs without enrolling.
@@ -74,7 +74,7 @@ usage:
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
-      syncs detected edits — commits the agent makes for itself included —
+      syncs detected edits (commits the agent makes for itself included)
       and prints the room's facts. It cannot gate a foreign agent and does
       not pretend to. Ctrl-C ends the session.
 
@@ -169,7 +169,7 @@ async function cmdProfile(argv: string[]): Promise<number> {
   const root = process.cwd()
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(root)?.hubUrl
   if (!hubUrl) {
-    console.error('no hub configured here — run switchboard init first, or pass --hub <url>')
+    console.error('no hub configured here. Run switchboard init first, or pass --hub <url>')
     return 1
   }
   const humanName = gitUserName(root) ?? os.userInfo().username
@@ -220,7 +220,7 @@ async function cmdTask(argv: string[]): Promise<number> {
   }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
   if (!hubUrl) {
-    console.error('no hub configured here — run switchboard init first, or pass --hub <url>')
+    console.error('no hub configured here. Run switchboard init first, or pass --hub <url>')
     return 1
   }
   const body = {
@@ -301,7 +301,7 @@ async function cmdStatus(argv: string[]): Promise<number> {
   const root = process.cwd()
   const config = readConfig(root)
   if (config === null) {
-    console.log('no .switchboard/config.json here — this repo is not initialized')
+    console.log('no .switchboard/config.json here. This repo is not initialized.')
     return 1
   }
   const committedHub = readCommittedConfig(root)?.hubUrl
@@ -319,8 +319,8 @@ async function cmdStatus(argv: string[]): Promise<number> {
     local?.cloneToken
       ? `clone:  enrolled as ${local.cloneId}`
       : local?.machineToken
-        ? 'clone:  not enrolled — local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)'
-        : 'clone:  not enrolled — hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)',
+        ? 'clone:  not enrolled. local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)'
+        : 'clone:  not enrolled: hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)',
   )
   // What this clone discloses while a session runs. `transcripts` and
   // `transcriptDetail` are repo-wide and committed, so a teammate inherits both by
@@ -328,13 +328,13 @@ async function cmdStatus(argv: string[]): Promise<number> {
   // is nameable from inside the clone that is doing the sending.
   const detail = readTranscriptDetail(config.transcriptDetail)
   if (!transcriptsEnabled(config.transcripts)) {
-    console.log('turns:  off — no conversation turns leave this clone ("transcripts" in .switchboard/config.json)')
+    console.log('turns:  off. No conversation turns leave this clone ("transcripts" in .switchboard/config.json)')
   } else if (detail === 'verbose') {
-    console.log('turns:  on, VERBOSE — role, capped text, tool names and targets, PLUS a 400-character')
+    console.log('turns:  on, VERBOSE: role, capped text, tool names and targets, PLUS a 400-character')
     console.log('        excerpt of every tool result: command output and file contents leave this clone.')
     console.log('        Set repo-wide in the committed .switchboard/config.json; there is no per-clone override.')
   } else {
-    console.log('turns:  on, summary — role, capped text and tool names with targets leave this clone;')
+    console.log('turns:  on, summary: role, capped text and tool names with targets leave this clone;')
     console.log('        tool results, file contents and thinking blocks do not.')
   }
   const health = await hubGet<Record<string, unknown>>(config.hubUrl, '/healthz', 3000)

@@ -58,7 +58,7 @@ export async function runCommand(argv: string[]): Promise<number> {
   const kind = kindFromCommand(cmd[0])
   if (ADAPTER_KINDS.has(kind)) {
     console.log(
-      `${path.basename(cmd[0])} has a native switchboard adapter — \`switchboard init --for ${kind === 'claude-code' ? 'claude' : kind}\` gates live and delivers prompts.`,
+      `${path.basename(cmd[0])} has a native switchboard adapter. \`switchboard init --for ${kind === 'claude-code' ? 'claude' : kind}\` gates live and delivers prompts.`,
     )
     console.log('Running under `run` anyway: presence and sync only, no gating inside the agent.')
   }

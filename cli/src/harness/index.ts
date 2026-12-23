@@ -73,7 +73,7 @@ function aiderNotes(_config: SwitchboardConfig): string[] {
   return [
     'aider (0.86.x) has no hook or MCP surface, so nothing was written; run it as `switchboard run -- aider` for presence, the sweep, and advisory lease facts.',
     'aider auto-commits with --no-verify, which bypasses the L2 pre-commit guard; `aider --git-commit-verify` restores it.',
-    'aider does not read AGENTS.md natively; the line `read: [AGENTS.md]` in .aider.conf.yml adds it (stated here, not written — .aider.conf.yml is user-owned YAML).',
+    'aider does not read AGENTS.md natively; the line `read: [AGENTS.md]` in .aider.conf.yml adds it (stated here, not written: .aider.conf.yml is user-owned YAML).',
   ]
 }
 
