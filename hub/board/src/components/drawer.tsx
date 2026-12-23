@@ -319,6 +319,9 @@ function Conversation({
   )
 }
 
+/** Keeps unsent prompt text per session when the drawer closes or switches sessions. */
+const sessionDrafts = new Map<string, string>()
+
 /**
  * The prompt composer. It hands the words to the drawer and clears in the same tick: the
  * row that carries them from there is already on screen (PendingRow), so the operator can
@@ -326,9 +329,6 @@ function Conversation({
  * textarea's contents by the time it empties. Whether the send landed is the row's news to
  * report, and it reports it in either direction.
  */
-/** Keeps unsent prompt text per session when the drawer closes or switches sessions. */
-const sessionDrafts = new Map<string, string>()
-
 function Composer({
   sessionId,
   humanName,
