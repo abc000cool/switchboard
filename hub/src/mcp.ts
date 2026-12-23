@@ -850,7 +850,7 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
     {
       title: 'Report a finding',
       description:
-        'Queues a structured finding — a bug in shared code, a build gotcha, a needed env var. Routed to sessions touching the related path or contract, else the room.',
+        'Queues a structured finding: a bug in shared code, a build gotcha, or a needed env var. Routed to sessions touching the related path or contract, else the room.',
       inputSchema: {
         text: z.string(),
         relatedPath: z.string().optional(),

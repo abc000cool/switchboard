@@ -143,5 +143,5 @@ export function modelBanner(env: Record<string, string | undefined>, envFile: st
   const p = resolveProvider(env)
   if (p.kind !== 'none') return `model: ${providerLabel(env)}${envFile ? ` (key from ${envFile})` : ''}`
   const fallbacks = 'adjudication, semantic conflicts and packets use their deterministic fallbacks'
-  return p.reason ? `model: none: ${p.reason}; ${fallbacks}` : `model: none — ${fallbacks}`
+  return p.reason ? `model: none: ${p.reason}; ${fallbacks}` : `model: none: ${fallbacks}`
 }

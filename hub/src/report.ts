@@ -323,11 +323,11 @@ export function renderReport(report: CoordinationReport): string {
   out.push(line)
   out.push('')
   if (report.period.logBegins) {
-    out.push(`  The event log begins ${report.period.logBegins} — the window before that is unobserved, not quiet.`)
+    out.push(`  The event log begins ${report.period.logBegins}. The window before that is unobserved, not quiet.`)
     out.push('')
   }
   if (report.period.logEmpty) {
-    out.push('  The event log holds no events at all — every count below is unobserved, not quiet.')
+    out.push('  The event log holds no events at all. Every count below is unobserved, not quiet.')
     out.push('')
   }
   out.push(
@@ -339,7 +339,7 @@ export function renderReport(report: CoordinationReport): string {
     `    ${report.landed.merges} gated merge${report.landed.merges === 1 ? '' : 's'} to the live branch, touching ${report.landed.files} file${report.landed.files === 1 ? '' : 's'}`,
   )
   if (report.landed.ungated > 0) {
-    out.push(`    ${report.landed.ungated} of them ungated — this hub ran no build/test command for them`)
+    out.push(`    ${report.landed.ungated} of them ungated: this hub ran no build/test command for them`)
   }
   out.push(
     `    ${report.landed.rescuedByReaper} abandoned session${report.landed.rescuedByReaper === 1 ? "'s work" : "s' work"} rescued and landed by the hub unattended`,
@@ -351,7 +351,7 @@ export function renderReport(report: CoordinationReport): string {
   out.push(`  COORDINATION`)
   const c = report.coordination
   out.push(
-    `    ${c.overlapsObserved} overlap${c.overlapsObserved === 1 ? '' : 's'} observed (two sessions in one file) — allowed and tracked`,
+    `    ${c.overlapsObserved} overlap${c.overlapsObserved === 1 ? '' : 's'} observed (two sessions in one file), allowed and tracked`,
   )
   out.push(`    ${c.denials} edit${c.denials === 1 ? '' : 's'} denied`)
   if (c.verdicts.co_located + c.verdicts.incompatible > 0) {

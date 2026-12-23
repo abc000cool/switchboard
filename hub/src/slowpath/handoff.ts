@@ -14,7 +14,7 @@ export type HandoffPayload = { taskId: string }
 
 const HANDOFF_SYSTEM =
   'A task completed and dependent tasks build on it. Produce a handoff packet for the dependent agents: ' +
-  'under 600 characters, factual statements only — no imperatives, no second person — covering what changed ' +
+  'under 600 characters, factual statements only (no imperatives, no second person), covering what changed ' +
   'in files and contracts and which dependent tasks are no longer blocked.'
 
 export async function runHandoff(deps: SlowPathDeps, payload: HandoffPayload): Promise<void> {
