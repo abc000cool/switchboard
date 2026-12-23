@@ -340,6 +340,53 @@ export function readTurns(data: unknown): TranscriptTurn[] {
   return out
 }
 
+/** One entry in the interleaved conversation timeline. */
+export type ConversationEntry =
+  { kind: 'turn'; at: number; turn: TranscriptTurn } | { kind: 'prompt'; at: number; prompt: OperatorPrompt }
+
+/**
+ * Merge transcript turns (preserving `seq` order) with delivered prompts (ordered by
+ * `deliveredAt`, falling back to `at`). On equal timestamps the prompt goes first.
+ * Undelivered prompts stay at the bottom, after all turns (above browser-pending rows).
+ */
+export function orderConversation(turns: TranscriptTurn[], prompts: OperatorPrompt[]): ConversationEntry[] {
+  const orderedTurns = [...turns].sort((a, b) => a.seq - b.seq)
+  const delivered = prompts
+    .filter((p) => p.delivered)
+    .sort((a, b) => (a.deliveredAt ?? a.at) - (b.deliveredAt ?? b.at) || a.id.localeCompare(b.id))
+  const undelivered = prompts.filter((p) => !p.delivered).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+
+  const entries: ConversationEntry[] = []
+  let ti = 0
+  let pi = 0
+  while (ti < orderedTurns.length && pi < delivered.length) {
+    const turn = orderedTurns[ti] as TranscriptTurn
+    const prompt = delivered[pi] as OperatorPrompt
+    const promptAt = prompt.deliveredAt ?? prompt.at
+    if (promptAt <= turn.at) {
+      entries.push({ kind: 'prompt', at: promptAt, prompt })
+      pi += 1
+    } else {
+      entries.push({ kind: 'turn', at: turn.at, turn })
+      ti += 1
+    }
+  }
+  while (ti < orderedTurns.length) {
+    const turn = orderedTurns[ti] as TranscriptTurn
+    entries.push({ kind: 'turn', at: turn.at, turn })
+    ti += 1
+  }
+  while (pi < delivered.length) {
+    const prompt = delivered[pi] as OperatorPrompt
+    entries.push({ kind: 'prompt', at: prompt.deliveredAt ?? prompt.at, prompt })
+    pi += 1
+  }
+  for (const prompt of undelivered) {
+    entries.push({ kind: 'prompt', at: prompt.at, prompt })
+  }
+  return entries
+}
+
 /** Save or remove a per-session prompt draft; empty text deletes the entry. */
 export function setSessionDraft(drafts: Map<string, string>, sessionId: string, text: string): void {
   if (text === '') drafts.delete(sessionId)
