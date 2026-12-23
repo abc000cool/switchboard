@@ -340,6 +340,30 @@ export function readTurns(data: unknown): TranscriptTurn[] {
   return out
 }
 
+/** One entry in the interleaved conversation timeline. */
+export type ConversationEntry =
+  | { kind: 'turn'; at: number; turn: TranscriptTurn }
+  | { kind: 'prompt'; at: number; prompt: OperatorPrompt }
+
+/**
+ * Interleave transcript turns and board prompts in chronological order (`at` ascending).
+ * Equal timestamps place turns before prompts, then keep `seq` / `id` order stable.
+ */
+export function orderConversation(turns: TranscriptTurn[], prompts: OperatorPrompt[]): ConversationEntry[] {
+  const entries: ConversationEntry[] = [
+    ...turns.map((turn): ConversationEntry => ({ kind: 'turn', at: turn.at, turn })),
+    ...prompts.map((prompt): ConversationEntry => ({ kind: 'prompt', at: prompt.at, prompt })),
+  ]
+  entries.sort((a, b) => {
+    if (a.at !== b.at) return a.at - b.at
+    if (a.kind !== b.kind) return a.kind === 'turn' ? -1 : 1
+    if (a.kind === 'turn' && b.kind === 'turn') return a.turn.seq - b.turn.seq
+    if (a.kind === 'prompt' && b.kind === 'prompt') return a.prompt.id.localeCompare(b.prompt.id)
+    return 0
+  })
+  return entries
+}
+
 /**
  * The factual statement of why the conversation pane and controls are absent at this
  * tier; null at the control tier, where nothing is absent. One source, so every place

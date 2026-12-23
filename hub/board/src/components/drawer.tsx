@@ -27,6 +27,7 @@ import {
 import {
   controlGate,
   mergeTurns,
+  orderConversation,
   pendingMark,
   pendingStatusText,
   promptDetailText,
@@ -284,12 +285,13 @@ function Conversation({
             (`"transcripts": false` in .switchboard/config.json).
           </div>
         )}
-        {turns.map((t) => (
-          <TurnRow key={t.seq} turn={t} humanName={humanName} color={color} />
-        ))}
-        {prompts.map((p) => (
-          <PromptRow key={p.id} prompt={p} />
-        ))}
+        {orderConversation(turns, prompts).map((entry) =>
+          entry.kind === 'turn' ? (
+            <TurnRow key={`t:${entry.turn.seq}`} turn={entry.turn} humanName={humanName} color={color} />
+          ) : (
+            <PromptRow key={`p:${entry.prompt.id}`} prompt={entry.prompt} />
+          ),
+        )}
         {pending.map((p) => (
           <PendingRow
             key={p.key}
