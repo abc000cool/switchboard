@@ -6,7 +6,6 @@ The two packages have separate version numbers. The format follows
 [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
-
 - The hub rejects unknown dependencies and areas when creating a task. Omitting the area still selects `backend`.
 
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
