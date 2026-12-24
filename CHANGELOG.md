@@ -6,7 +6,6 @@ The two packages have separate version numbers. The format follows
 [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
-- The hub rejects unknown dependencies and areas when creating a task. Omitting the area still selects `backend`.
 
 ### Hub
 
@@ -16,6 +15,12 @@ The two packages have separate version numbers. The format follows
 - When `origin` has no commits yet, the hub says so and says what to do, instead of `origin/main not found`.
 - On the board, a prompt you have not sent yet is still there after the session panel closes or shows
   someone else.
+- The hub refuses a task with an unknown dependency or area, and says which one. It used to drop the
+  dependency and use `backend`, without a word. Leaving the area out still selects `backend`.
+- In a session's conversation, the board shows prompts and replies in the order they happened.
+- Every argument of the hub's MCP tools has a description. Blank notes, findings, help requests and
+  contract names or shapes are refused. `hub_send_note` no longer lists `room`, which did nothing, and
+  `hub_get_notices` is no longer marked read-only, because it marks notices as delivered.
 
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
