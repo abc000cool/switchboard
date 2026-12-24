@@ -336,7 +336,9 @@ test(
       { title: 'Depends on nothing real', dependsOn: PROTOTYPE_NAMES },
       'token-maya',
     )
-    assert.deepEqual(h.store.state.tasks[String(made.json.taskId)]?.dependsOn, [])
+    assert.equal(made.json.ok, false)
+    assert.match(String(made.json.detail), /No task .* is on the board/)
+    assert.deepEqual(Object.keys(h.store.state.tasks), [])
     assert.equal(({} as Record<string, unknown>).status, undefined)
   }),
 )

@@ -6,6 +6,7 @@ The two packages have separate version numbers. The format follows
 [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
+- The hub rejects unknown dependencies and areas when creating a task. Omitting the area still selects `backend`.
 
 ### Hub
 
