@@ -2566,6 +2566,7 @@ input[type='text']:focus {
    because app.tsx unmounts it rather than a keyframe fading it. */
 @media (prefers-reduced-motion: reduce) {
   .node .ring.pulse,
+  .node .ring.orbit,
   .edge.flow,
   .edge-conflict.flow,
   .edge-conflict-wash,
