@@ -240,7 +240,7 @@ export function decidePreToolUse(store: Store, repoTree: string[], input: FastPa
 
     const deniedLine =
       escalated === 'strict'
-        ? `Denied: ${session.humanName}'s edit to ${path} is leased by ${holder.humanName}'s session.`
+        ? `Denied: ${session.humanName}'s edit to ${path}. The path is leased by ${holder.humanName}'s session.`
         : escalatedDenialLine({ denied: session, holder, path, evidence: escalated })
     // Part VIII open problem 3: every Tier-1 denial is logged with both intents so the
     // false-denial rate is measurable afterwards. The adjudication job this hook

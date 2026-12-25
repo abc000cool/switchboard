@@ -102,7 +102,7 @@ export function escalatedDenialLine(args: {
     evidence === 'verdict'
       ? 'the recorded intents were adjudicated incompatible'
       : 'a recent merge conflict on the path is recorded'
-  return `Denied: ${denied.humanName}'s edit to ${path} is leased by ${holder.humanName}'s session; ${why}.`
+  return `Denied: ${denied.humanName}'s edit to ${path}. The path is leased by ${holder.humanName}'s session; ${why}.`
 }
 
 /**

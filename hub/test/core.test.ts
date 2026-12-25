@@ -651,7 +651,7 @@ test('fast path: a deny queues a dashboard overlap_denied notice (§24 flash), d
   assert.equal(denied[0]?.severity, 'block')
   assert.equal(denied[0]?.relatedSessionId, 'sess-b')
   assert.deepEqual(denied[0]?.relatedPaths, ['src/cart.ts'])
-  assert.match(denied[0]!.message, /Denied: Dev's edit to src\/cart\.ts is leased by Maya's session\./)
+  assert.match(denied[0]!.message, /Denied: Dev's edit to src\/cart\.ts\. The path is leased by Maya's session\./)
   // The denial reason travels in the hook response; the denied agent gets no notice.
   assert.equal(pendingFor(store.state, 'sess-b').length, 0)
 
