@@ -204,15 +204,15 @@ export function overlapVerdictStatement(o: OverlapReadout, view: OverlapViewpoin
   if (o.verdict === undefined) return null
   if (o.verdict === 'co_located') return 'adjudicated: co-located.'
   const only = o.paths.length === 1 ? o.paths[0] : undefined
-  if (view === 'path') return `adjudicated: incompatible — ${o.otherName}'s next edit here is refused.`
+  if (view === 'path') return `adjudicated: incompatible. ${o.otherName}'s next edit here is refused.`
   if (view === 'holder') {
     return only !== undefined
-      ? `adjudicated: incompatible — ${o.otherName}'s next edit to ${only} is refused.`
-      : `adjudicated: incompatible — ${o.otherName}'s next edit under this lease is refused.`
+      ? `adjudicated: incompatible. ${o.otherName}'s next edit to ${only} is refused.`
+      : `adjudicated: incompatible. ${o.otherName}'s next edit under this lease is refused.`
   }
   return only !== undefined
-    ? `adjudicated: incompatible — this session's next edit to ${only} is refused.`
-    : `adjudicated: incompatible — this session's next edit under ${o.holderName}'s lease is refused.`
+    ? `adjudicated: incompatible. This session's next edit to ${only} is refused.`
+    : `adjudicated: incompatible. This session's next edit under ${o.holderName}'s lease is refused.`
 }
 
 // ---- the lease mode ----
@@ -234,7 +234,7 @@ export function readLeaseMode(body: unknown): LeaseMode | null {
 export function leaseModeTitle(mode: LeaseMode): string {
   return mode === 'strict'
     ? 'This hub reports strict leases at /healthz: a cross-clone edit to a leased path is denied pre-emptively while the lease is held.'
-    : "This hub reports advisory leases at /healthz: a cross-clone overlap is allowed and recorded on the holder's lease, and an edit is denied only on recorded evidence — an incompatible adjudication verdict for the pair, or a recent merge conflict on the path."
+    : "This hub reports advisory leases at /healthz: a cross-clone overlap is allowed and recorded on the holder's lease, and an edit is denied only on recorded evidence (an incompatible adjudication verdict for the pair, or a recent merge conflict on the path)."
 }
 
 /**
@@ -482,7 +482,7 @@ export function catchUpPhrases(c: CatchUp): string[] {
   if (c.notes > 0) out.push(`${plural(c.notes, 'note', 'notes')}`)
   if (c.merged > 0) out.push(`${plural(c.merged, 'merge', 'merges')} to live`)
   if (c.reverted > 0) out.push(`${plural(c.reverted, 'revert', 'reverts')}`)
-  if (c.ungated > 0) out.push(`${plural(c.ungated, 'of them', 'of them')} unverified — this hub runs no build gate`)
+  if (c.ungated > 0) out.push(`${plural(c.ungated, 'of them', 'of them')} unverified: this hub runs no build gate`)
   if (c.droppedOut.length > 0) out.push(`${c.droppedOut.join(', ')} out of contact`)
   if (c.prompts > 0) out.push(`${plural(c.prompts, 'operator prompt', 'operator prompts')} queued`)
   return out

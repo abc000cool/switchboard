@@ -127,7 +127,7 @@ export function CommandPalette({
           )}
           {/* A palette that holds more than it shows has to say so, or the twelfth row
               reads as the last thing on the board. */}
-          {hits.length === PALETTE_ROWS && <span className="palette-more">first {PALETTE_ROWS} — type to narrow</span>}
+          {hits.length === PALETTE_ROWS && <span className="palette-more">first {PALETTE_ROWS}; type to narrow</span>}
         </div>
       </div>
     </div>

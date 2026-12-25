@@ -316,7 +316,7 @@ function Conversation({
           ↓ jump to newest
         </button>
       )}
-      {!streamUp && <div className="convo-net">the turn stream dropped — reconnecting</div>}
+      {!streamUp && <div className="convo-net">the turn stream dropped; reconnecting</div>}
     </div>
   )
 }
@@ -372,7 +372,7 @@ function Composer({
       <textarea
         ref={boxRef}
         rows={2}
-        placeholder={`prompt for ${humanName}'s agent — sent in your name`}
+        placeholder={`prompt for ${humanName}'s agent, sent in your name`}
         value={draft}
         onChange={(e) => updateDraft(e.target.value)}
         onKeyDown={(e) => {

@@ -7,12 +7,12 @@ const NODE_ROWS: { glyph: string; title: string; body: string }[] = [
   {
     glyph: '●',
     title: 'person',
-    body: 'one teammate’s coding agent (a session) — pulsing ring: working right now · dashed ring: out of contact · outline only: gone',
+    body: 'one teammate’s coding agent (a session). Pulsing ring: working right now · dashed ring: out of contact · outline only: gone',
   },
   {
     glyph: '■',
     title: 'task',
-    body: 'a piece of work — outline: open for anyone · ▶ someone is on it · ▬ blocked · ✓ done',
+    body: 'a piece of work. Outline: open for anyone · ▶ someone is on it · ▬ blocked · ✓ done',
   },
   {
     glyph: '◆',
@@ -22,7 +22,7 @@ const NODE_ROWS: { glyph: string; title: string; body: string }[] = [
   {
     glyph: '▭',
     title: 'file',
-    body: 'a repo path — filled: someone is holding it (a lease) · outline: free to edit · dashed second outline: another session is also editing under its lease (an overlap)',
+    body: 'a repo path. Filled: someone is holding it (a lease) · outline: free to edit · dashed second outline: another session is also editing under its lease (an overlap)',
   },
 ]
 
@@ -59,13 +59,13 @@ export function Legend() {
       <div className="legend-body">
         <div className="legend-intro">
           The <b>shape</b> says what a thing is, the small <b>word</b> under it says its state, and the <b>colour</b>{' '}
-          says whose it is — each person gets one colour that marks everything they hold.
+          says whose it is. Each person gets one colour that marks everything they hold.
         </div>
         {NODE_ROWS.map((r) => (
           <div className="legend-row" key={r.title}>
             <span className={`legend-glyph ${r.title}`}>{r.glyph}</span>
             <span>
-              <b>{r.title}</b> — {r.body}
+              <b>{r.title}</b>: {r.body}
             </span>
           </div>
         ))}
@@ -75,7 +75,7 @@ export function Legend() {
               <path className={`edge ${r.cls}`} d="M 1 6 L 33 6" />
             </svg>
             <span>
-              <b>{r.title}</b> — {r.body}
+              <b>{r.title}</b>: {r.body}
             </span>
           </div>
         ))}

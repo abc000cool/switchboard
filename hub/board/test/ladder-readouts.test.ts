@@ -184,23 +184,23 @@ describe('overlap wording: a single-path lease may say "this file"; a multi-path
 
   test('an incompatible verdict states the consequence the hub enforces in either mode', () => {
     const o: OverlapReadout = { ...single, verdict: 'incompatible' }
-    assert.equal(overlapVerdictStatement(o, 'path'), "adjudicated: incompatible — Dev's next edit here is refused.")
+    assert.equal(overlapVerdictStatement(o, 'path'), "adjudicated: incompatible. Dev's next edit here is refused.")
     assert.equal(
       overlapVerdictStatement(o, 'holder'),
-      "adjudicated: incompatible — Dev's next edit to src/a.ts is refused.",
+      "adjudicated: incompatible. Dev's next edit to src/a.ts is refused.",
     )
     assert.equal(
       overlapVerdictStatement(o, 'editor'),
-      "adjudicated: incompatible — this session's next edit to src/a.ts is refused.",
+      "adjudicated: incompatible. This session's next edit to src/a.ts is refused.",
     )
     const m: OverlapReadout = { ...multi, verdict: 'incompatible' }
     assert.equal(
       overlapVerdictStatement(m, 'holder'),
-      "adjudicated: incompatible — Dev's next edit under this lease is refused.",
+      "adjudicated: incompatible. Dev's next edit under this lease is refused.",
     )
     assert.equal(
       overlapVerdictStatement(m, 'editor'),
-      "adjudicated: incompatible — this session's next edit under Ansh's lease is refused.",
+      "adjudicated: incompatible. This session's next edit under Ansh's lease is refused.",
     )
   })
 })
