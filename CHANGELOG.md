@@ -21,6 +21,7 @@ The two packages have separate version numbers. The format follows
 - Every argument of the hub's MCP tools has a description. Blank notes, findings, help requests and
   contract names or shapes are refused. `hub_send_note` no longer lists `room`, which did nothing, and
   `hub_get_notices` is no longer marked read-only, because it marks notices as delivered.
+- On the board, the ring around a running task no longer orbits when reduced motion is on.
 
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
