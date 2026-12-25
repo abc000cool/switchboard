@@ -835,7 +835,7 @@ function mcpToolsFromNextSession() {
   return 'The switchboard MCP server was registered in this clone during this session start, so the hub_* tools load from the next Claude Code session in this clone and are absent from this one. The switchboard CLI reaches the same hub from the shell in the meantime: `switchboard status --sessions` reports board state, `switchboard task "<title>"` puts a task on the board.';
 }
 function cloneNotEnrolled(hubUrl) {
-  return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected \u2014 every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
+  return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
 }
 function resumeNoClaudeBinary() {
   return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
@@ -2117,7 +2117,7 @@ async function runServe(args) {
   const pidFile = servePidPath(root);
   const config = readConfig(root);
   if (config === null) {
-    console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
+    console.error("no .switchboard/config.json here. This repo is not initialized.");
     return 1;
   }
   if (argv.includes("--stop")) return stopServe(pidFile);
@@ -2163,7 +2163,7 @@ async function runServe(args) {
     console.log("`switchboard serve --stop` stops it.");
     return 0;
   }
-  console.log(`switchboard serve \u2014 clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`);
+  console.log(`switchboard serve: clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`);
   return serveLoop({
     root,
     hubUrl,
@@ -3534,14 +3534,14 @@ function switchboardClaudeMdSection(args) {
     "## Switchboard (multi-agent coordination)",
     "",
     "Several Claude Code sessions edit this repo in parallel, coordinated by a",
-    `Switchboard hub at ${args.hubUrl}. The session-start context carries the board \u2014`,
-    "open tasks, peers, held paths \u2014 and is authoritative when the session begins;",
+    `Switchboard hub at ${args.hubUrl}. The session-start context carries the board`,
+    "(open tasks, peers, held paths) and is authoritative when the session begins;",
     "a `hub_get_board` call at that point reads the same state again.",
     "",
     "Four `hub_*` tools cover the common path:",
     "",
     '- `hub_release_scope {taskDone: true, summary: "..."}` when the work is done.',
-    "  This call is what runs the build gate and the merge to `switchboard/live` \u2014",
+    "  This call is what runs the build gate and the merge to `switchboard/live`:",
     "  the sync engine has no timer, and unreleased work never reaches the other",
     "  machines.",
     "- `hub_get_board` re-reads the board mid-task, once the seed is stale.",
@@ -3555,13 +3555,13 @@ function switchboardClaudeMdSection(args) {
     "",
     "A denial is rare and evidence-backed: adjudicated incompatible intents, a",
     "path that recently produced a real merge conflict, or a hub running strict",
-    "leases. The denial names free work \u2014 that work is the productive next step.",
+    "leases. The denial names free work: that work is the productive next step.",
     "",
     "If a `hub_*` tool answers that it cannot identify the calling session, every",
-    "`hub_*` tool accepts this session's id as `sessionId` \u2014 the SessionStart",
+    "`hub_*` tool accepts this session's id as `sessionId`, and the SessionStart",
     "context states the id.",
     "",
-    `The \`switchboard/*\` branches belong to the hub \u2014 it merges them, and a human`,
+    `The \`switchboard/*\` branches belong to the hub. It merges them, and a human`,
     `opens the PR from \`switchboard/live\` to \`${args.baseBranch}\`.`,
     CLAUDE_MD_END
   ].join("\n");
@@ -3653,11 +3653,11 @@ function codexHooksJsonPath(root) {
 }
 function codexTomlBlock(hubUrl) {
   return [
-    `${CODEX_TOML_START} \u2014 managed by \`switchboard init\`; edits inside are overwritten`,
+    `${CODEX_TOML_START} managed by \`switchboard init\`; edits inside are overwritten`,
     "[mcp_servers.switchboard]",
     `url = "${mcpEndpoint(hubUrl)}"`,
     `# Uncomment after \`export ${CLONE_TOKEN_ENV}=$(cat .switchboard/local.json | ...)\``,
-    "# \u2014 optional hardening; without it the tools identify via sessionId/sessionKey args.",
+    "# Optional hardening; without it the tools identify via sessionId/sessionKey args.",
     `# bearer_token_env_var = "${CLONE_TOKEN_ENV}"`,
     CODEX_TOML_END
   ].join("\n");
@@ -4061,10 +4061,10 @@ function stripOpencodeJson(existing) {
   return out;
 }
 function opencodePluginSource() {
-  return `// switchboard:plugin \u2014 managed by \`switchboard init\`; edits are overwritten.
+  return `// switchboard:plugin managed by \`switchboard init\`; edits are overwritten.
 // Carries OpenCode plugin events to the Switchboard hook surface: node
 // .switchboard/hook.mjs <mode>, JSON on stdin, Claude-shaped JSON out. Identity
-// rides the clone token that hook.mjs attaches \u2014 nothing here is a credential.
+// rides the clone token that hook.mjs attaches; nothing here is a credential.
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -4149,7 +4149,7 @@ function bridge(directory, { addContext, startTurn }) {
       if (!sessionID) return
       const res = await hook("stop", sessionID)
       if (res && res.decision === "block" && typeof res.reason === "string" && res.reason.length > 0) {
-        // A delivered prompt STARTS a turn \u2014 that is delivery, the same contract
+        // A delivered prompt STARTS a turn. That is delivery, the same contract
         // as Claude's stop decision:block. The hub marks it delivered, so the
         // idle that follows this turn cannot re-deliver the same words.
         try { await startTurn(sessionID, res.reason) } catch {}
@@ -4297,7 +4297,7 @@ function aiderNotes(_config) {
   return [
     "aider (0.86.x) has no hook or MCP surface, so nothing was written; run it as `switchboard run -- aider` for presence, the sweep, and advisory lease facts.",
     "aider auto-commits with --no-verify, which bypasses the L2 pre-commit guard; `aider --git-commit-verify` restores it.",
-    "aider does not read AGENTS.md natively; the line `read: [AGENTS.md]` in .aider.conf.yml adds it (stated here, not written \u2014 .aider.conf.yml is user-owned YAML)."
+    "aider does not read AGENTS.md natively; the line `read: [AGENTS.md]` in .aider.conf.yml adds it (stated here, not written: .aider.conf.yml is user-owned YAML)."
   ];
 }
 function parseForFlag(raw) {
@@ -4556,10 +4556,10 @@ Fix the file, or delete it to start with the defaults, and run init again.`
   console.log(`  build/test: ${config.buildCmd}  /  ${config.testCmd}`);
   console.log(`  CLAUDE.md:  ${claudeMd} (${path13.relative(root, claudeMdPath(root))})`);
   if (agentsMd !== null) {
-    console.log(`  AGENTS.md:  ${agentsMd} \u2014 the harness-neutral twin of the CLAUDE.md section, read by`);
+    console.log(`  AGENTS.md:  ${agentsMd}, the harness-neutral twin of the CLAUDE.md section, read by`);
     console.log("              the harnesses below (Claude Code keeps reading CLAUDE.md)");
   }
-  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret \u2014`);
+  console.log(`  MCP:        .mcp.json -> ${config.hubUrl}/v1/mcp (project scope, committed, no secret;`);
   console.log("              the Authorization header is a ${SWITCHBOARD_CLONE_TOKEN:-} template each");
   console.log("              clone fills from .claude/settings.local.json after `switchboard join`)");
   if (transcriptsEnabled(config.transcripts)) {
@@ -4570,13 +4570,13 @@ Fix the file, or delete it to start with the defaults, and run init again.`
     console.log("              tool names + targets) stream to the hub for the operator view. Tool");
     console.log("              results and file contents stay on the machine unless you turn on");
     console.log('              "verbose" below. Thinking blocks never leave it.');
-    console.log("              A target is a file path \u2014 repo-relative, or its basename when it is");
-    console.log("              outside the repo \u2014 or a COMMAND LINE, whose absolute paths are reduced");
+    console.log("              A target is a file path (repo-relative, or its basename when it is");
+    console.log("              outside the repo) or a COMMAND LINE, whose absolute paths are reduced");
     console.log("              the same way and whose remaining arguments are sent as written.");
     console.log('              `"transcripts": false` in .switchboard/config.json disables all of it;');
     console.log("              so does any value other than `true`. Leaving the key out means on.");
     console.log('              `"transcriptDetail": "verbose"` there adds a 400-character, middle-elided');
-    console.log("              excerpt of each tool RESULT to those turns \u2014 command output and file");
+    console.log("              excerpt of each tool RESULT to those turns: command output and file");
     console.log('              contents then leave the machine, capped. The default, `"summary"`, sends');
     console.log("              none. Thinking blocks are dropped at both levels. Both settings live in");
     console.log("              the committed config, so they apply to every clone of this repo and");
@@ -4777,7 +4777,7 @@ async function runJoin(args) {
   const config = readConfig(root);
   const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, "");
   if (!hubUrl) {
-    console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
+    console.error("no hub configured here. Run switchboard init first, or pass --hub <url>");
     return { code: 1, enrolled: false };
   }
   const local = readLocal(root);
@@ -4842,7 +4842,7 @@ async function runJoin(args) {
     console.log(`clone ${old.cloneId} is still enrolled with ${old.hub}: only that hub's operator can revoke it.`);
   }
   console.log("The clone token is stored in .switchboard/local.json (mode 0600) and as the");
-  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json \u2014 both gitignored.`);
+  console.log(`${CLONE_TOKEN_ENV} env var in .claude/settings.local.json. Both are gitignored.`);
   console.log("MCP connections from this clone now authenticate with an Authorization header.");
   if (isOverride) {
     console.log("");
@@ -4976,7 +4976,7 @@ async function runReset(args) {
   const { root } = args;
   const config = readConfig(root);
   if (config === null) {
-    console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
+    console.error("no .switchboard/config.json here. This repo is not initialized.");
     return 1;
   }
   if (!existsSync9(path17.join(root, ".git"))) {
@@ -5077,10 +5077,10 @@ async function runReset(args) {
   }
   console.log("");
   console.log("Left in place on purpose:");
-  console.log("  .switchboard/config.json + hook.mjs + .claude/settings.json \u2014 the committed install");
-  console.log("  this clone's enrolment (clone id + token) \u2014 `switchboard uninstall` removes it with the directory");
-  console.log(`  origin's switchboard/* branches \u2014 shared; \`git push origin --delete <branch>\` removes one`);
-  console.log("  the hub's own state \u2014 it lives on the hub machine. A full hub reset there:");
+  console.log("  .switchboard/config.json + hook.mjs + .claude/settings.json: the committed install");
+  console.log("  this clone's enrolment (clone id + token): `switchboard uninstall` removes it with the directory");
+  console.log(`  origin's switchboard/* branches (shared): \`git push origin --delete <branch>\` removes one`);
+  console.log("  the hub's own state: it lives on the hub machine. A full hub reset there:");
   console.log("    1. stop switchboard-hub");
   console.log("    2. rm -rf <the --data-dir it was started with, default ~/.switchboard-hub/<repoKey>-<hash>>");
   console.log("    3. start switchboard-hub again (it re-clones and prints a fresh board key)");
@@ -5210,7 +5210,7 @@ async function openWatchSession(args) {
   const root = process.cwd();
   const config = readConfig(root);
   if (config === null) {
-    console.error("no .switchboard/config.json here \u2014 run switchboard init first");
+    console.error("no .switchboard/config.json here. Run switchboard init first.");
     return 1;
   }
   if (bearerToken(readLocal(root)) === void 0) {
@@ -5225,7 +5225,7 @@ async function openWatchSession(args) {
   if (standingPid !== null && pidAlive(standingPid)) {
     const prior = readLocal(root);
     console.error(
-      `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ""}) \u2014 probably a live hooked session.`
+      `a heartbeat daemon is already beating in this clone (pid ${standingPid}${prior?.lastSessionId ? `, session ${prior.lastSessionId.slice(0, 8)}` : ""}), probably a live hooked session.`
     );
     console.error("this command would displace it and the board would show that session going stale.");
     console.error("Run it in its own clone, or end the hooked session first.");
@@ -5250,16 +5250,16 @@ async function openWatchSession(args) {
   });
   if (reply?.status === 401) {
     console.error(
-      `the hub at ${config.hubUrl} refused this clone's credential \u2014 re-enrol with switchboard join --hub <url> --key <join-key>`
+      `the hub at ${config.hubUrl} refused this clone's credential. Re-enrol with switchboard join --hub <url> --key <join-key>`
     );
     return 1;
   }
   if (reply === null) {
-    console.error(`the hub at ${config.hubUrl} did not answer \u2014 is it running? \`switchboard status\` checks.`);
+    console.error(`the hub at ${config.hubUrl} did not answer. Is it running? \`switchboard status\` checks.`);
     return 1;
   }
   if (reply.status < 200 || reply.status >= 300) {
-    console.error(`the hub at ${config.hubUrl} answered ${reply.status} to the registration \u2014 see its log.`);
+    console.error(`the hub at ${config.hubUrl} answered ${reply.status} to the registration. See its log.`);
     return 1;
   }
   const res = reply.body;
@@ -5330,7 +5330,7 @@ async function runCommand(argv) {
   const kind = kindFromCommand(cmd[0]);
   if (ADAPTER_KINDS.has(kind)) {
     console.log(
-      `${path22.basename(cmd[0])} has a native switchboard adapter \u2014 \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
+      `${path22.basename(cmd[0])} has a native switchboard adapter. \`switchboard init --for ${kind === "claude-code" ? "claude" : kind}\` gates live and delivers prompts.`
     );
     console.log("Running under `run` anyway: presence and sync only, no gating inside the agent.");
   }
@@ -5440,7 +5440,7 @@ async function watchCommand(argv) {
 // src/index.ts
 init_serve();
 init_transcript();
-var USAGE = `switchboard \u2014 multi-machine agent coordination for one repo
+var USAGE = `switchboard: multi-machine agent coordination for one repo
 
 usage:
   switchboard init --hub <url> [--key <join-key>] [--for codex,cursor,gemini,opencode|all] [--base main] [--build "npm run build"] [--test "npm test"]
@@ -5450,7 +5450,7 @@ usage:
       --for adds other harnesses on top: committed hook + MCP config per
       harness (.codex/, .cursor/, .gemini/settings.json, opencode.json +
       plugin) and an AGENTS.md section they all read. No file written by
-      --for carries a secret \u2014 tokens ride env templates, filled per clone.
+      --for carries a secret. Tokens ride env templates, filled per clone.
       --key also enrols this clone in the same pass; on the hub machine the
       key is read from the hub's own data dir when --key is absent.
       --no-join installs without enrolling.
@@ -5495,7 +5495,7 @@ usage:
   switchboard watch [--name <label>] [--interval <ms>]
       Presence + sync + awareness for any agent that edits through git, in an
       enrolled clone: registers a session on the board, micro-commits and
-      syncs detected edits \u2014 commits the agent makes for itself included \u2014
+      syncs detected edits (commits the agent makes for itself included)
       and prints the room's facts. It cannot gate a foreign agent and does
       not pretend to. Ctrl-C ends the session.
 
@@ -5576,7 +5576,7 @@ async function cmdProfile(argv) {
   const root = process.cwd();
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(root)?.hubUrl;
   if (!hubUrl) {
-    console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
+    console.error("no hub configured here. Run switchboard init first, or pass --hub <url>");
     return 1;
   }
   const humanName = gitUserName(root) ?? os6.userInfo().username;
@@ -5619,7 +5619,7 @@ async function cmdTask(argv) {
   }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
   if (!hubUrl) {
-    console.error("no hub configured here \u2014 run switchboard init first, or pass --hub <url>");
+    console.error("no hub configured here. Run switchboard init first, or pass --hub <url>");
     return 1;
   }
   const body = {
@@ -5681,7 +5681,7 @@ async function cmdStatus(argv) {
   const root = process.cwd();
   const config = readConfig(root);
   if (config === null) {
-    console.log("no .switchboard/config.json here \u2014 this repo is not initialized");
+    console.log("no .switchboard/config.json here. This repo is not initialized.");
     return 1;
   }
   const committedHub = readCommittedConfig(root)?.hubUrl;
@@ -5694,17 +5694,17 @@ async function cmdStatus(argv) {
   console.log(`test:   ${config.testCmd}`);
   const local = readLocal(root);
   console.log(
-    local?.cloneToken ? `clone:  enrolled as ${local.cloneId}` : local?.machineToken ? "clone:  not enrolled \u2014 local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)" : "clone:  not enrolled \u2014 hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)"
+    local?.cloneToken ? `clone:  enrolled as ${local.cloneId}` : local?.machineToken ? "clone:  not enrolled. local.json holds only the legacy machine token, which the hub upgrades on first contact (switchboard join --key <join-key> enrols it now)" : "clone:  not enrolled: hooks fail open, no leases are held, and this clone appears on no board (switchboard join --key <join-key>)"
   );
   const detail = readTranscriptDetail(config.transcriptDetail);
   if (!transcriptsEnabled(config.transcripts)) {
-    console.log('turns:  off \u2014 no conversation turns leave this clone ("transcripts" in .switchboard/config.json)');
+    console.log('turns:  off. No conversation turns leave this clone ("transcripts" in .switchboard/config.json)');
   } else if (detail === "verbose") {
-    console.log("turns:  on, VERBOSE \u2014 role, capped text, tool names and targets, PLUS a 400-character");
+    console.log("turns:  on, VERBOSE: role, capped text, tool names and targets, PLUS a 400-character");
     console.log("        excerpt of every tool result: command output and file contents leave this clone.");
     console.log("        Set repo-wide in the committed .switchboard/config.json; there is no per-clone override.");
   } else {
-    console.log("turns:  on, summary \u2014 role, capped text and tool names with targets leave this clone;");
+    console.log("turns:  on, summary: role, capped text and tool names with targets leave this clone;");
     console.log("        tool results, file contents and thinking blocks do not.");
   }
   const health = await hubGet(config.hubUrl, "/healthz", 3e3);
