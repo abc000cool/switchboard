@@ -1,7 +1,17 @@
 // Reading/writing the .switchboard/* files. Everything here is best-effort:
 // missing or corrupt files return null so the hook tiers fail open.
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 
 import type { TranscriptDetail } from './transcript.ts'
@@ -99,6 +109,42 @@ export function readJsonFile<T>(file: string): T | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Copy a config file next to itself before it is rewritten, and say so. An earlier
+ * copy is never replaced: it can be the only original left, when init was stopped
+ * halfway through a write or two of them ran at once. The copy is 0600 and ignored
+ * by git (init.ts GITIGNORE_LINES): one of settings.local.json can hold the clone token.
+ */
+export function backUp(file: string, why: string): void {
+  let backupFile = `${file}.switchboard-backup`
+  for (let n = 2; ; n++) {
+    try {
+      copyFileSync(file, backupFile, constants.COPYFILE_EXCL)
+      break
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+      backupFile = `${file}.${n}.switchboard-backup`
+    }
+  }
+  try {
+    chmodSync(backupFile, 0o600)
+  } catch {
+    // no POSIX modes here (Windows, some network mounts)
+  }
+  console.log(`${file} ${why}; the original was saved to ${backupFile} before it was rewritten.`)
+}
+
+/**
+ * Read a config file that is about to be merged into and written back. null means
+ * there is nothing to merge: the file is missing, or it does not parse (a comment,
+ * a trailing comma) and has been backed up, because the write that follows replaces it.
+ */
+export function readJsonToMerge<T>(file: string): T | null {
+  const existing = readJsonFile<T>(file)
+  if (existing === null && existsSync(file)) backUp(file, 'is not parseable JSON')
+  return existing
 }
 
 export function writeJsonFile(file: string, value: unknown): void {

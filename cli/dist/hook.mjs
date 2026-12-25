@@ -4,12 +4,22 @@ const require = createRequire(import.meta.url);
 // src/hookmain.ts
 import { spawn as spawn2, spawnSync as spawnSync3 } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync as existsSync6, readFileSync as readFileSync7, rmSync as rmSync5, statSync as statSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync7, readFileSync as readFileSync7, rmSync as rmSync5, statSync as statSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import os3 from "node:os";
 import path10 from "node:path";
 
 // src/files.ts
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import path from "node:path";
 function switchboardDir(root) {
   return path.join(root, ".switchboard");
@@ -230,7 +240,7 @@ function stagedChanges(root, leaveOut) {
 }
 
 // src/harness/tooluse.ts
-import { existsSync } from "node:fs";
+import { existsSync as existsSync2 } from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
 var fileField = (...fields) => (input) => {
@@ -311,17 +321,17 @@ var openCodePath = ({ cwd, file }) => {
 };
 var geminiPath = ({ cwd, file, toolName, input }) => {
   let name = file.replaceAll("\0", "");
-  if (/^@./s.test(name) && !existsSync(path3.resolve(cwd, name))) {
+  if (/^@./s.test(name) && !existsSync2(path3.resolve(cwd, name))) {
     const bare = name.slice(1).replace(/^[\\/]+/, "");
     const first = bare.split(/[\\/]/)[0];
-    if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync(path3.resolve(cwd, `@${first}`)))) name = bare;
+    if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync2(path3.resolve(cwd, `@${first}`)))) name = bare;
   }
   let direct = path3.resolve(cwd, name);
   try {
     direct = path3.resolve(decodeURIComponent(direct));
   } catch {
   }
-  if (toolName !== "replace" || input.old_string === "" || existsSync(direct)) return direct;
+  if (toolName !== "replace" || input.old_string === "" || existsSync2(direct)) return direct;
   const wanted = name.replaceAll("\\", "/");
   const base = path3.basename(name);
   const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
@@ -346,7 +356,7 @@ function translateEdit(args) {
 }
 
 // src/heldindex.ts
-import { existsSync as existsSync2, readFileSync as readFileSync3, rmSync as rmSync2, statSync } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3, rmSync as rmSync2, statSync } from "node:fs";
 import path4 from "node:path";
 
 // src/pid.ts
@@ -386,11 +396,11 @@ function gitDir(root) {
   }
 }
 function isRebasing(root) {
-  return ["rebase-merge", "rebase-apply"].some((name) => existsSync2(path4.join(gitDir(root), name)));
+  return ["rebase-merge", "rebase-apply"].some((name) => existsSync3(path4.join(gitDir(root), name)));
 }
 function isMidway(root) {
   const traces = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
-  return isRebasing(root) || traces.some((name) => existsSync2(path4.join(gitDir(root), name)));
+  return isRebasing(root) || traces.some((name) => existsSync3(path4.join(gitDir(root), name)));
 }
 function stagedLines(root) {
   const r = gitRaw(root, ["ls-files", "--stage", "-z"]);
@@ -421,7 +431,7 @@ function setAside(root, files) {
 }
 function restoreIndex(root) {
   const file = journalPath(root);
-  if (!existsSync2(file)) return true;
+  if (!existsSync3(file)) return true;
   let journal;
   try {
     journal = JSON.parse(readFileSync3(file, "utf8"));
@@ -714,7 +724,7 @@ function stagedLeaseViolations(args) {
 }
 
 // src/leftout.ts
-import { copyFileSync, existsSync as existsSync3, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, rmSync as rmSync3, statSync as statSync2 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync4, lstatSync, mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, rmSync as rmSync3, statSync as statSync2 } from "node:fs";
 import path5 from "node:path";
 var SECRET_NAMES = /* @__PURE__ */ new Set([
   ".env",
@@ -742,7 +752,7 @@ function looksSecret(file) {
   return SECRET_NAMES.has(name) || SECRET_EXTENSIONS.test(name) || SECRET_PATHS.test(lower);
 }
 function isOwnState(file) {
-  return file === ".claude/settings.local.json" || file.startsWith(".switchboard/") && file !== ".switchboard/config.json" && file !== ".switchboard/hook.mjs";
+  return file === ".claude/settings.local.json" || file.endsWith(".switchboard-backup") || file.startsWith(".switchboard/") && file !== ".switchboard/config.json" && file !== ".switchboard/hook.mjs";
 }
 var decode = (raw) => Buffer.from(raw, "latin1").toString("utf8");
 var encode = (text) => Buffer.from(text.normalize("NFC"), "utf8").toString("latin1");
@@ -962,7 +972,7 @@ function writeNotes(file, notes) {
 }
 function setNote(root, sessionId, kind, text) {
   const file = notesPath(root, sessionId);
-  if (text === null && !existsSync3(file)) return;
+  if (text === null && !existsSync4(file)) return;
   const notes = readNotes(file);
   if (notes[kind]?.text === (text ?? void 0)) return;
   if (text === null) delete notes[kind];
@@ -971,7 +981,7 @@ function setNote(root, sessionId, kind, text) {
 }
 function takeNotes(root, sessionId) {
   const file = notesPath(root, sessionId);
-  if (!existsSync3(file)) return null;
+  if (!existsSync4(file)) return null;
   const notes = readNotes(file);
   const fresh = Object.values(notes).filter((n) => !n.told);
   if (fresh.length === 0) return null;
@@ -1047,7 +1057,7 @@ function stageSweep(root, sessionId) {
   const entries = readStatus(root);
   if (entries === null) return null;
   if (entries.length === 0) {
-    if (!existsSync3(recordPath(root, sessionId))) snapshot(root, sessionId, "unsure");
+    if (!existsSync4(recordPath(root, sessionId))) snapshot(root, sessionId, "unsure");
     setNote(root, sessionId, "stage", null);
     setNote(root, sessionId, "commit", null);
     return null;
@@ -1073,7 +1083,7 @@ function stageEdit(root, sessionId, relPaths) {
   const isTheirs = otherSide(root);
   const added = [];
   const leaveOut = (file) => !named2.has(file) && (looksSecret(file) || isOwnState(file) || wasHere(load(root, sessionId), file)) && !isTheirs(file);
-  const noRecord = !existsSync3(recordPath(root, sessionId));
+  const noRecord = !existsSync4(recordPath(root, sessionId));
   const mayConflict = isMidway(root) || relPaths.some((p) => hasMarkers(path5.join(root, p)));
   if (noRecord || mayConflict) {
     if (noRecord) snapshot(root, sessionId, "unsure", named2);
@@ -1116,7 +1126,7 @@ function commitWithout(root, message, held) {
   const copy = `${index}.switchboard-${process.pid}`;
   const env = { GIT_INDEX_FILE: copy };
   try {
-    copyFileSync(index, copy);
+    copyFileSync2(index, copy);
     const input = held.map((f) => `${f}\0`).join("");
     const removed = gitRaw(root, ["update-index", "--force-remove", "-z", "--stdin"], { input, env });
     return removed.ok ? gitRaw(root, commit, { env }) : removed;
@@ -1217,7 +1227,7 @@ function projectMcpDeclaresHub(root, hubUrl) {
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync4, readFileSync as readFileSync5, rmSync as rmSync4, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { accessSync, constants as constants2, existsSync as existsSync5, readFileSync as readFileSync5, rmSync as rmSync4, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import os2 from "node:os";
 import path7 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1279,7 +1289,7 @@ function excerpt(text, cap = DETAIL_CAP) {
 function isExecutableFile(file) {
   try {
     if (!statSync3(file).isFile()) return false;
-    accessSync(file, constants.X_OK);
+    accessSync(file, constants2.X_OK);
     return true;
   } catch {
     return false;
@@ -1322,7 +1332,7 @@ function gitOperationInProgress(gitDir2) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync4(path7.join(gitDir2, name))) return operation;
+    if (existsSync5(path7.join(gitDir2, name))) return operation;
   }
   return null;
 }
@@ -1377,8 +1387,8 @@ function locateSessionTranscript(args) {
   const existing = [];
   for (const dir of dirs) {
     const file = path7.join(dir, `${args.sessionId}.jsonl`);
-    if (existsSync4(file)) return { state: "found", file };
-    if (existsSync4(dir)) existing.push(dir);
+    if (existsSync5(file)) return { state: "found", file };
+    if (existsSync5(dir)) existing.push(dir);
   }
   return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
 }
@@ -1835,7 +1845,7 @@ async function runServe(args) {
 }
 
 // src/targets.ts
-import { existsSync as existsSync5, lstatSync as lstatSync2, readFileSync as readFileSync6, readlinkSync, realpathSync } from "node:fs";
+import { existsSync as existsSync6, lstatSync as lstatSync2, readFileSync as readFileSync6, readlinkSync, realpathSync } from "node:fs";
 import path8 from "node:path";
 var MAX_LINKS = 40;
 function realTarget(file, links = 0) {
@@ -1855,8 +1865,8 @@ function realTarget(file, links = 0) {
 }
 function findInstallRoot(dir) {
   for (let at = path8.resolve(dir); ; at = path8.dirname(at)) {
-    if (existsSync5(configPath(at))) return at;
-    if (existsSync5(path8.join(at, ".git")) || path8.dirname(at) === at) return null;
+    if (existsSync6(configPath(at))) return at;
+    if (existsSync6(path8.join(at, ".git")) || path8.dirname(at) === at) return null;
   }
 }
 function targetsOf(root, file, leased = () => []) {
@@ -1885,7 +1895,7 @@ function named(root, realRoot, real, leased) {
   const rel = path8.relative(realRoot, real);
   if (rel === "" || rel === ".." || rel.startsWith(`..${path8.sep}`) || path8.isAbsolute(rel)) return null;
   const relPath = rel.split(path8.sep).join("/");
-  if (!existsSync5(path8.join(realRoot, ".git")) || !existsSync5(path8.join(realRoot, ".GIT"))) return { root, relPath };
+  if (!existsSync6(path8.join(realRoot, ".git")) || !existsSync6(path8.join(realRoot, ".GIT"))) return { root, relPath };
   const tracked = trackedName(realRoot, relPath);
   if (tracked !== null) return { root, relPath: tracked };
   const held = leased(root).find((p) => fold(p) === fold(relPath));
@@ -2298,7 +2308,7 @@ function hookCommon(sessionId, local, now) {
 }
 function spawnDetachedHook(root, args) {
   const hookPath = path10.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync6(hookPath)) return null;
+  if (!existsSync7(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -2526,7 +2536,7 @@ function installPreCommitGuard(root) {
   const gitDir2 = git(root, "rev-parse", "--git-dir");
   if (!gitDir2.ok) return;
   const hookFile = path10.resolve(root, gitDir2.out, "hooks", "pre-commit");
-  if (existsSync6(hookFile)) {
+  if (existsSync7(hookFile)) {
     const current = readFileSync7(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
@@ -2786,7 +2796,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync5(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync6(rerunFile)) break;
+      if (!existsSync7(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {

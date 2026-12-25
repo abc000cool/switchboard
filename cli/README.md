@@ -91,8 +91,8 @@ switchboard uninstall                             # remove Switchboard from this
 - `reset` goes back to the base branch and deletes this clone's `switchboard/...` branches. It keeps the
   clone's token, so there is no need to join again. It refuses if you have uncommitted changes, other than
   files that Switchboard [leaves out of commits](#what-gets-committed).
-- `uninstall` removes the hooks, the settings and the token. It leaves the lines in `.gitignore`, and any
-  `switchboard/...` branches.
+- `uninstall` removes the hooks, the settings and the token. It leaves the lines in `.gitignore`, any
+  `switchboard/...` branches, and any `*.switchboard-backup` file, which can hold a token.
 
 [Environment variables](https://github.com/abc000cool/switchboard/blob/main/docs/OPERATIONS.md#agent-side-environment-variables) are listed in the operations guide.
 
@@ -209,9 +209,10 @@ command as having been there before.
 | `.switchboard/config.json` | yes | The hub's address, the branches, and [options](https://github.com/abc000cool/switchboard/blob/main/docs/OPERATIONS.md#switchboardconfigjson) |
 | `.switchboard/hook.mjs` | yes | The program that every hook runs. One file, no dependencies |
 | `CLAUDE.md` | yes | A marked section that tells agents how to work with the others |
-| `.gitignore` | yes | Five lines, for the files below |
+| `.gitignore` | yes | Six lines, for the files below |
 | `.switchboard/local.json` | **never** | **This clone's token**, and its session data. Readable only by you |
 | `.claude/settings.local.json` | **never** | **The same token**, so that Claude Code can fill in the header above. Readable only by you |
+| `*.switchboard-backup` | **never** | The original of a config file that was not valid JSON. It can hold the token |
 | `.switchboard/cache.json` | no | Which files others hold, for when the hub is down |
 | `.switchboard/untracked-*.pid` | no | The names of the files that a session [leaves out of commits](#what-gets-committed) |
 | `.switchboard/*.pid`, `.switchboard/transcript.lock` | no | Background processes |
@@ -220,8 +221,10 @@ Running `init` again updates these files. In `.switchboard/config.json` it chang
 for, and keeps every other setting. A `SWITCHBOARD_HUB` variable counts as `--hub`. Files for other agents
 are updated only if you name them in `--for`.
 
-If `.gitignore` already hides `.mcp.json`, `init` says so. Add it with `git add -f .mcp.json`. If
-`.claude/settings.json` is not valid JSON, it is copied to `.claude/settings.json.switchboard-backup` first.
+If `.gitignore` already hides `.mcp.json`, `init` says so. Add it with `git add -f .mcp.json`. If an
+agent's config file is not valid JSON, for example because it has a comment, `init` and `join` copy it to
+`<file>.switchboard-backup` before they write it again. Git ignores the copy. Your settings are not carried
+over: copy them back by hand.
 
 It also installs a git pre-commit hook, which refuses a commit to a file that someone else holds. It does not
 replace a pre-commit hook of your own.

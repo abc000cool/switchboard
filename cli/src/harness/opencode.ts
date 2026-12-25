@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { readJsonFile, writeJsonFile } from '../files.ts'
+import { readJsonFile, readJsonToMerge, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, MCP_SERVER_NAME, mcpEndpoint } from '../mcpjson.ts'
 
@@ -261,7 +261,7 @@ export function writeOpencode(root: string, config: SwitchboardConfig): { writte
   const notes: string[] = []
 
   const jsonFile = opencodeJsonPath(root)
-  writeJsonFile(jsonFile, mergeOpencodeJson(readJsonFile<OpencodeJson>(jsonFile), config.hubUrl))
+  writeJsonFile(jsonFile, mergeOpencodeJson(readJsonToMerge<OpencodeJson>(jsonFile), config.hubUrl))
   written.push('opencode.json')
 
   const pluginFile = opencodePluginPath(root)

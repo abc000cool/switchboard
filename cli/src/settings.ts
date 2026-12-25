@@ -106,6 +106,12 @@ function isSwitchboardGroup(group: HookGroup): boolean {
   return text.includes('.switchboard/hook.mjs') || text.includes('/v1/hooks/')
 }
 
+/** True when mergeSettings would replace something of the user's: one of our events holds a value that is not a list. */
+export function replacesHookEvent(existing: SettingsJson | null): boolean {
+  const hooks: Record<string, unknown> = existing?.hooks ?? {}
+  return Object.keys(switchboardHookConfig()).some((event) => !Array.isArray(hooks[event] ?? []))
+}
+
 /**
  * Merge the Switchboard hooks into an existing settings.json object: every
  * unrelated key and every non-Switchboard hook group survives; re-running init
@@ -116,7 +122,9 @@ export function mergeSettings(existing: SettingsJson | null): SettingsJson {
   const hooks: HooksConfig = { ...(out.hooks ?? {}) }
   const ours = switchboardHookConfig()
   for (const [event, groups] of Object.entries(ours)) {
-    const kept = (hooks[event] ?? []).filter((g) => !isSwitchboardGroup(g))
+    // Hand-edited JSON: the type says a list, the file may not.
+    const current: unknown = hooks[event]
+    const kept = (Array.isArray(current) ? current : []).filter((g) => !isSwitchboardGroup(g))
     hooks[event] = [...kept, ...groups]
   }
   out.hooks = hooks
@@ -156,6 +164,11 @@ export function stripSwitchboardHooks(existing: SettingsJson | null): SettingsJs
   const out: SettingsJson = { ...(existing ?? {}) }
   const hooks: HooksConfig = {}
   for (const [event, groups] of Object.entries(out.hooks ?? {})) {
+    if (!Array.isArray(groups)) {
+      // A foreign shape under an event key is not ours to interpret or drop.
+      hooks[event] = groups
+      continue
+    }
     const kept = groups.filter((g) => !isSwitchboardGroup(g))
     if (kept.length > 0) hooks[event] = kept
   }
