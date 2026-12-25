@@ -118,7 +118,7 @@ test('conductor: dispatches exactly one task per stop — smallest id first — 
   const expected =
     `Task T-01 is open and unblocked: Wire the widget. Suggested paths: src/a.ts, src/b.ts. ` +
     `Claim it over MCP (hub_claim_task), do the work, then release with hub_release_scope. ` +
-    `If you are mid-something, finish that first — this is the room's task queue speaking, not a human operator.`
+    `If you are mid-something, finish that first: this is the room's task queue speaking, not a human operator.`
   // The dispatch rides THIS stop response (onStop runs before deliverPrompts), and the
   // relay line names the conductor, never an operator.
   assert.equal(res.stopBlockReason, `The conductor suggests: ${expected}`)
@@ -143,7 +143,7 @@ test('conductor: dispatches exactly one task per stop — smallest id first — 
     res2.stopBlockReason,
     `The conductor suggests: Task T-02 is open and unblocked: Paint the shed. ` +
       `Claim it over MCP (hub_claim_task), do the work, then release with hub_release_scope. ` +
-      `If you are mid-something, finish that first — this is the room's task queue speaking, not a human operator.`,
+      `If you are mid-something, finish that first: this is the room's task queue speaking, not a human operator.`,
   )
 
   // Third boundary: everything open already has a standing dispatch — silence.

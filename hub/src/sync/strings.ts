@@ -36,7 +36,7 @@ export function revertedSummary(args: { liveBranch: string; revertedSha: string;
 
 /** git revert came back empty (§7): the commit's changes are already absent from live. */
 export function revertAlreadyUndone(args: { taskId: string; sha: string; liveBranch: string }): string {
-  return `commit ${args.sha.slice(0, 8)} (the ${args.taskId} squash) was already reverted on ${args.liveBranch}, so a new revert produces no changes. ${args.liveBranch} is unchanged, and ${args.taskId} deliberately remains done — its sync landed and stays on the record`
+  return `commit ${args.sha.slice(0, 8)} (the ${args.taskId} squash) was already reverted on ${args.liveBranch}, so a new revert produces no changes. ${args.liveBranch} is unchanged, and ${args.taskId} deliberately remains done: its sync landed and stays on the record`
 }
 
 /** git revert conflicted (§7): later commits on live build on the reverted work. */

@@ -175,7 +175,7 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     console.error(`the agent CLI could not run (${cli.cmd} ${cli.args.join(' ')}): ${detail.slice(0, 300)}`)
-    console.error('the demo needs it to install the hook bundle — is npm able to reach the registry?')
+    console.error('the demo needs it to install the hook bundle. Is npm able to reach the registry?')
     return 1
   }
   git(seed, ['add', '-A'])
@@ -316,10 +316,10 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   const line = '─'.repeat(72)
   console.log(`\n${line}\n  SWITCHBOARD DEMO READY\n${line}`)
   console.log(
-    `\n  View link — the board key only. Safe on a projector or a screenshare:\n    ${hubUrl}/board#k=${key}\n`,
+    `\n  View link (the board key only, safe on a projector or a screenshare):\n    ${hubUrl}/board#k=${key}\n`,
   )
   if (opToken) {
-    console.log(`  Control link — operator "demo". Drives agents: session drawer, live conversation,`)
+    console.log(`  Control link (operator "demo"). Drives agents: session drawer, live conversation,`)
     console.log(`  prompt composer, notes, force-release, cancel, revert. Keep it off the screen:`)
     console.log(`    ${hubUrl}/board#k=${key}&op=${opToken}\n`)
   } else {

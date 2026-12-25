@@ -13,7 +13,7 @@ export type CompactPayload = { sessionId: string }
 
 const COMPACT_SYSTEM =
   'Notices queued for one coding agent follow. Collapse them into one paragraph under 800 characters. ' +
-  'Factual statements of state only — no imperatives, no second person. Every file path, task id, and ' +
+  'Factual statements of state only: no imperatives, no second person. Every file path, task id, and ' +
   'contract name that affects current work is retained.'
 
 const SEVERITY_RANK: Record<NoticeSeverity, number> = { block: 0, warn: 1, info: 2 }

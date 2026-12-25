@@ -40,7 +40,7 @@ function dispatchText(task: Task): string {
   // verbatim (sanitize.ts oneLine).
   return oneLine(
     `Task ${task.id} is open and unblocked: ${task.title}.${suggested} Claim it over MCP (hub_claim_task), ` +
-      `do the work, then release with hub_release_scope. If you are mid-something, finish that first — ` +
+      `do the work, then release with hub_release_scope. If you are mid-something, finish that first: ` +
       `this is the room's task queue speaking, not a human operator.`,
   )
 }
@@ -142,7 +142,7 @@ export function createConductor(deps: ConductorDeps): Conductor {
       } catch (err) {
         if (!faultLogged) {
           faultLogged = true
-          console.error('[hub] conductor: dispatch failed (advisory only — hooks are unaffected):', err)
+          console.error('[hub] conductor: dispatch failed (advisory only; hooks are unaffected):', err)
         }
       }
     },

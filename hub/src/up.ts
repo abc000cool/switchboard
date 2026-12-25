@@ -40,7 +40,7 @@ export function resolveUpTarget(cwd: string, homeDir: string = os.homedir()): Up
   if (!fs.existsSync(path.join(cwd, '.git'))) {
     return {
       ok: false,
-      refusal: `${cwd} is not a git repository root. \`up\` runs at the root of the repo the hub should coordinate — the directory that holds .git.`,
+      refusal: `${cwd} is not a git repository root. \`up\` runs at the root of the repo the hub should coordinate, the directory that holds .git.`,
     }
   }
   let remote = ''
@@ -53,7 +53,7 @@ export function resolveUpTarget(cwd: string, homeDir: string = os.homedir()): Up
     return {
       ok: false,
       refusal:
-        'this repo has no origin remote. Switchboard syncs every clone through origin, and the hub cannot point at this working clone itself — git refuses pushes to a checked-out branch. Create a host repo and `git remote add origin <url>`, then re-run `up`; or run the demo, which builds its own fixture origin.',
+        'this repo has no origin remote. Switchboard syncs every clone through origin, and the hub cannot point at this working clone itself: git refuses pushes to a checked-out branch. Create a host repo and `git remote add origin <url>`, then re-run `up`; or run the demo, which builds its own fixture origin.',
     }
   }
   // No --data-dir anywhere in `up`: the default derivation from the remote is the
@@ -200,7 +200,7 @@ export function upReport(args: {
 }): string {
   const line = '─'.repeat(72)
   const [reach, ...others] = args.teammates
-  const out = [`\n${line}\n  SWITCHBOARD IS UP — ${args.remote}\n${line}`]
+  const out = [`\n${line}\n  SWITCHBOARD IS UP: ${args.remote}\n${line}`]
   out.push(`\n  Board (view link):\n    ${args.base}/board#k=${args.boardKey}`)
   if (reach !== undefined && reach !== args.base)
     out.push(`  From another machine:\n    ${reach}/board#k=${args.boardKey}`)
@@ -314,7 +314,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
     .catch(() => false)
   if (answering) {
     console.error(
-      `something already answers on :${port} — if it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`,
+      `something already answers on :${port}. If it is this repo's hub, its banner (or \`${selfName} join-key --repo ${remote}\`) has the links; a different --port starts a second hub.`,
     )
     return 1
   }
@@ -404,7 +404,7 @@ export async function upCommand(argv: string[], selfName: string): Promise<numbe
       `  ! the hub is up regardless; enrol by hand with: switchboard ${hasConfig ? 'join' : 'init'} --hub ${localUrl}${joinKey ? ` --key ${joinKey}` : ''}`,
     )
   } else if (!hasConfig) {
-    console.log(`  The hook config was written into this clone — commit .claude/settings.json, .mcp.json,`)
+    console.log(`  The hook config was written into this clone. Commit .claude/settings.json, .mcp.json,`)
     console.log(`  .switchboard/config.json, .switchboard/hook.mjs, CLAUDE.md and .gitignore so teammates inherit it.`)
     if (teammates.length === 0) {
       console.log(`  Before committing: .switchboard/config.json names ${base}, which is only this machine.`)

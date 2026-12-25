@@ -16,7 +16,7 @@ export type IntegrationConflict = { sessionId: string; reason: string }
 
 const INTEGRATION_SYSTEM =
   'A merged code change and the still-in-flight workstreams follow. Identify sessions whose in-flight work ' +
-  'will not compose with the merged change — "both technically fine, jointly wrong" cases. Respond with JSON ' +
+  'will not compose with the merged change ("both technically fine, jointly wrong" cases). Respond with JSON ' +
   'only: {"conflicts":[{"sessionId":"<id>","reason":"one factual sentence"}]}. The array is empty when the work composes.'
 
 export async function runIntegrationCheck(deps: SlowPathDeps, payload: IntegrationPayload): Promise<void> {

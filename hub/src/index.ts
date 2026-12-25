@@ -119,7 +119,7 @@ async function start(): Promise<void> {
     }
     if (storage.legacyIgnored) {
       console.log(
-        `[hub] a wal.jsonl sits next to a non-empty ${config.dbPath} and was ignored — its entries are already rows`,
+        `[hub] a wal.jsonl sits next to a non-empty ${config.dbPath} and was ignored: its entries are already rows`,
       )
     }
     if (replayed > 0 || sinceRev > 0) {
@@ -138,7 +138,7 @@ async function start(): Promise<void> {
     })
   } else {
     console.log(
-      '[hub] node:sqlite is unavailable in this runtime (engines say >=22.13) — falling back to the JSONL WAL; snapshots and the queryable audit log are off',
+      '[hub] node:sqlite is unavailable in this runtime (engines say >=22.13); falling back to the JSONL WAL, so snapshots and the queryable audit log are off',
     )
     const jsonlWal = new Wal(config.walPath)
     wal = jsonlWal
@@ -704,23 +704,23 @@ async function start(): Promise<void> {
     // first merge lands is here.
     console.log(
       gate.length > 0
-        ? `[hub] build gate: ${gate.join(' && ')} — run in the hub clone at every sync point; a merge that fails it is held with its author`
-        : `[hub] build gate: none — neither --build nor --test was given, so every merge lands on ${config.liveBranch} unverified and the build status reads unknown rather than passing`,
+        ? `[hub] build gate: ${gate.join(' && ')}. Runs in the hub clone at every sync point; a merge that fails it is held with its author`
+        : `[hub] build gate: none. Neither --build nor --test was given, so every merge lands on ${config.liveBranch} unverified and the build status reads unknown rather than passing`,
     )
     // Same honesty discipline as the gate line: a guarantee that can silently evaporate
     // must be stated, so the active lease mode is one factual line at every start.
     console.log(
       config.leases === 'strict'
-        ? '[hub] leases: strict — a cross-clone edit to a leased path is denied pre-emptively while the lease is held'
-        : '[hub] leases: advisory — a cross-clone overlap is allowed and adjudicated; an edit is denied only on recorded evidence (an incompatible verdict, or a merge conflict on the path within the last 30 minutes)',
+        ? '[hub] leases: strict. A cross-clone edit to a leased path is denied pre-emptively while the lease is held'
+        : '[hub] leases: advisory. A cross-clone overlap is allowed and adjudicated; an edit is denied only on recorded evidence (an incompatible verdict, or a merge conflict on the path within the last 30 minutes)',
     )
     const joinBase = config.publicUrl ?? `http://${lanAddresses()[0] ?? '<this-host>'}:${config.port}`
     console.log(`[hub] agents join with: switchboard init --hub ${joinBase}`)
     if (conductor) {
       console.log(
         conductor.status() === 'paused'
-          ? '[hub] conductor: PAUSED — open tasks are not being dispatched; POST /v1/control/conductor {enabled:true} resumes'
-          : '[hub] conductor: on — open, unblocked tasks are dispatched to idle sessions at turn boundaries (control tier can pause)',
+          ? '[hub] conductor: PAUSED. Open tasks are not being dispatched; POST /v1/control/conductor {enabled:true} resumes'
+          : '[hub] conductor: on. Open, unblocked tasks are dispatched to idle sessions at turn boundaries (control tier can pause)',
       )
     }
     if (config.webhookUrl) {
@@ -739,11 +739,11 @@ async function start(): Promise<void> {
     const operatorCount = operators.list().length
     console.log(
       operatorCount === 0
-        ? `[hub] operators: none registered — \`${hubCommand('operator add <name>')}\` mints a control token (drives sessions from the board)`
+        ? `[hub] operators: none registered. \`${hubCommand('operator add <name>')}\` mints a control token (drives sessions from the board)`
         : `[hub] operators: ${operators
             .list()
             .map((o) => o.name)
-            .join(', ')} — control links add \`&op=<token>\` to the board URL`,
+            .join(', ')}. Control links add \`&op=<token>\` to the board URL`,
     )
     console.log(`[hub] ${modelBanner(process.env, envFile)}`)
     // The line above is what the CONFIG says; this asks the API whether the key works. In
@@ -756,7 +756,7 @@ async function start(): Promise<void> {
       modelKeyOk = v === null ? null : v.ok
       if (v !== null && !v.ok) {
         console.log(
-          `[hub] model: ${v.detail} — adjudication, semantic conflicts and packets are running their deterministic fallbacks`,
+          `[hub] model: ${v.detail}. Adjudication, semantic conflicts and packets are running their deterministic fallbacks`,
         )
       }
     })
