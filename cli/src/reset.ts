@@ -180,7 +180,7 @@ export async function runReset(args: {
   const { root } = args
   const config = readConfig(root)
   if (config === null) {
-    console.error('no .switchboard/config.json here — this repo is not initialized')
+    console.error('no .switchboard/config.json here. This repo is not initialized.')
     return 1
   }
   if (!existsSync(path.join(root, '.git'))) {
@@ -327,10 +327,10 @@ export async function runReset(args: {
 
   console.log('')
   console.log('Left in place on purpose:')
-  console.log('  .switchboard/config.json + hook.mjs + .claude/settings.json — the committed install')
-  console.log("  this clone's enrolment (clone id + token) — `switchboard uninstall` removes it with the directory")
-  console.log(`  origin's switchboard/* branches — shared; \`git push origin --delete <branch>\` removes one`)
-  console.log("  the hub's own state — it lives on the hub machine. A full hub reset there:")
+  console.log('  .switchboard/config.json + hook.mjs + .claude/settings.json: the committed install')
+  console.log("  this clone's enrolment (clone id + token): `switchboard uninstall` removes it with the directory")
+  console.log(`  origin's switchboard/* branches (shared): \`git push origin --delete <branch>\` removes one`)
+  console.log("  the hub's own state: it lives on the hub machine. A full hub reset there:")
   console.log('    1. stop switchboard-hub')
   console.log('    2. rm -rf <the --data-dir it was started with, default ~/.switchboard-hub/<repoKey>-<hash>>')
   console.log('    3. start switchboard-hub again (it re-clones and prints a fresh board key)')

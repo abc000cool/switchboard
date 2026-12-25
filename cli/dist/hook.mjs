@@ -619,7 +619,7 @@ function mcpToolsFromNextSession() {
   return 'The switchboard MCP server was registered in this clone during this session start, so the hub_* tools load from the next Claude Code session in this clone and are absent from this one. The switchboard CLI reaches the same hub from the shell in the meantime: `switchboard status --sessions` reports board state, `switchboard task "<title>"` puts a task on the board.';
 }
 function cloneNotEnrolled(hubUrl) {
-  return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected \u2014 every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
+  return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
 }
 function resumeNoClaudeBinary() {
   return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
@@ -1776,7 +1776,7 @@ async function runServe(args) {
   const pidFile = servePidPath(root);
   const config = readConfig(root);
   if (config === null) {
-    console.error("no .switchboard/config.json here \u2014 this repo is not initialized");
+    console.error("no .switchboard/config.json here. This repo is not initialized.");
     return 1;
   }
   if (argv.includes("--stop")) return stopServe(pidFile);
@@ -1822,7 +1822,7 @@ async function runServe(args) {
     console.log("`switchboard serve --stop` stops it.");
     return 0;
   }
-  console.log(`switchboard serve \u2014 clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`);
+  console.log(`switchboard serve: clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`);
   return serveLoop({
     root,
     hubUrl,

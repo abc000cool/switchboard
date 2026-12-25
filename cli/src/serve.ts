@@ -935,7 +935,7 @@ export async function runServe(args: {
 
   const config = readConfig(root)
   if (config === null) {
-    console.error('no .switchboard/config.json here — this repo is not initialized')
+    console.error('no .switchboard/config.json here. This repo is not initialized.')
     return 1
   }
   if (argv.includes('--stop')) return stopServe(pidFile)
@@ -990,7 +990,7 @@ export async function runServe(args: {
     return 0
   }
 
-  console.log(`switchboard serve — clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`)
+  console.log(`switchboard serve: clone ${credential.cloneId}, hub ${hubUrl}, polling every ${SERVE_POLL_MS}ms`)
   return serveLoop({
     root,
     hubUrl,
