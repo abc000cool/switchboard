@@ -307,7 +307,6 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
         count: z.number(),
         notices: z.array(z.object({ kind: z.string(), severity: z.string(), message: z.string(), at: z.number() })),
       },
-      annotations: { readOnlyHint: true },
     },
     async ({ sessionId: from, sessionKey }) => {
       const now = deps.now()
@@ -355,7 +354,10 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
     {
       title: 'Contract detail',
       description: 'Returns a registered contract: shape, lifecycle state, version, definer, and consumers.',
-      inputSchema: { name: z.string(), ...identityArgs },
+      inputSchema: {
+        name: z.string().describe('Registered contract name.'),
+        ...identityArgs,
+      },
       outputSchema: {
         found: z.boolean(),
         name: z.string(),
@@ -438,7 +440,10 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Claim a task',
       description:
         'Claims an open task for this session. Suggested paths are pre-leased; any stored handoff packet from completed dependencies is included.',
-      inputSchema: { taskId: z.string(), ...identityArgs },
+      inputSchema: {
+        taskId: z.string().describe('Open task id such as T-01.'),
+        ...identityArgs,
+      },
       outputSchema: {
         claimed: z.boolean(),
         detail: z.string().optional(),
@@ -546,7 +551,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Release held scope',
       description:
         "Releases this session's lease; edits deferred behind it receive sequencing notices. With taskDone, the task summary is recorded and a task-boundary sync runs; the build-gate outcome is reported.",
-      inputSchema: { taskDone: z.boolean().optional(), summary: z.string().optional(), ...identityArgs },
+      inputSchema: {
+        taskDone: z.boolean().optional().describe('Marks the current task complete and runs the boundary sync.'),
+        summary: z.string().optional().describe('Short summary of the completed task; only used with taskDone.'),
+        ...identityArgs,
+      },
       outputSchema: {
         released: z.boolean(),
         freedPaths: z.array(z.string()),
@@ -685,11 +694,10 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       description:
         'Relays a free-form note as a factual statement. Target precedence: toSessionId, then path (every session touching it), then contractName (every party), then the room.',
       inputSchema: {
-        text: z.string(),
-        toSessionId: z.string().optional(),
-        path: z.string().optional(),
-        contractName: z.string().optional(),
-        room: z.boolean().optional(),
+        text: z.string().describe('Non-empty note text relayed to recipients.'),
+        toSessionId: z.string().optional().describe('Target session id for a direct note.'),
+        path: z.string().optional().describe('File path relative to the repo root; targets sessions touching it.'),
+        contractName: z.string().optional().describe('Registered contract name; targets all parties on it.'),
         ...identityArgs,
       },
       outputSchema: {
@@ -703,6 +711,10 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const now = deps.now()
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
+      if (text.trim().length === 0) {
+        const detail = 'Note text cannot be empty.'
+        return ok(detail, { queued: false, recipientSessionIds: [], room: false, detail })
+      }
       const sess = who.session
       const sessionId = sess.id
       const state = deps.store.state
@@ -761,9 +773,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       description:
         'Opens a contract proposal (or a change proposal, with a version bump) with the declared shape. Notices route to every definer and consumer session; the settling window applies.',
       inputSchema: {
-        kind: z.enum(['http_route', 'type', 'component_prop', 'env_var']),
-        name: z.string(),
-        shape: z.string(),
+        kind: z
+          .enum(['http_route', 'type', 'component_prop', 'env_var'])
+          .describe('Contract category: http_route, type, component_prop, or env_var.'),
+        name: z.string().describe('Non-empty contract name.'),
+        shape: z.string().describe('Non-empty declared contract shape or signature.'),
         ...identityArgs,
       },
       outputSchema: {
@@ -779,12 +793,22 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const now = deps.now()
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
+      const trimmedName = name.trim()
+      const trimmedShape = shape.trim()
+      if (trimmedName.length === 0) {
+        const detail = 'Contract name cannot be empty.'
+        return ok(detail, { ok: false, detail })
+      }
+      if (trimmedShape.length === 0) {
+        const detail = 'Contract shape cannot be empty.'
+        return ok(detail, { ok: false, detail })
+      }
       const sess = who.session
       const contract = proposeContract(deps.store, {
         sessionId: sess.id,
         kind,
-        name,
-        shape,
+        name: trimmedName,
+        shape: trimmedShape,
         now,
         newId: deps.newId,
         options: deps.contractOptions,
@@ -808,9 +832,9 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       description:
         'Records acceptance of, or a pushback amendment to, an open contract proposal inside its settling window. Pushback re-broadcasts to all parties.',
       inputSchema: {
-        contractName: z.string(),
-        response: z.enum(['accept', 'amend']),
-        detail: z.string().optional(),
+        contractName: z.string().describe('Name of the contract with an open proposal.'),
+        response: z.enum(['accept', 'amend']).describe('Either accept the proposal or amend it with pushback.'),
+        detail: z.string().optional().describe('Amendment or comment details sent to all parties.'),
         ...identityArgs,
       },
       outputSchema: {
@@ -852,9 +876,12 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       description:
         'Queues a structured finding — a bug in shared code, a build gotcha, a needed env var. Routed to sessions touching the related path or contract, else the room.',
       inputSchema: {
-        text: z.string(),
-        relatedPath: z.string().optional(),
-        contractName: z.string().optional(),
+        text: z.string().describe('Non-empty finding description.'),
+        relatedPath: z
+          .string()
+          .optional()
+          .describe('File path relative to the repo root; targets sessions touching it.'),
+        contractName: z.string().optional().describe('Registered contract name; targets all parties on it.'),
         ...identityArgs,
       },
       outputSchema: {
@@ -868,6 +895,10 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       const now = deps.now()
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
+      if (text.trim().length === 0) {
+        const detail = 'Finding text cannot be empty.'
+        return ok(detail, { queued: false, recipientSessionIds: [], room: false, detail })
+      }
       const sess = who.session
       const sessionId = sess.id
       const state = deps.store.state
@@ -912,13 +943,20 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Request help',
       description:
         'Declares this session blocked. Routed to the holder of the lease its recorded edits are deferred behind, else the owning human of the touched area, else the room.',
-      inputSchema: { text: z.string(), ...identityArgs },
+      inputSchema: {
+        text: z.string().describe('Non-empty description of what is blocked and what help is needed.'),
+        ...identityArgs,
+      },
       outputSchema: { queued: z.boolean(), routedTo: z.string(), detail: z.string() },
     },
     async ({ text, sessionId: from, sessionKey }) => {
       const now = deps.now()
       const who = caller({ sessionId: from, sessionKey })
       if (!who.ok) return fail(who.text)
+      if (text.trim().length === 0) {
+        const detail = 'Help request text cannot be empty.'
+        return ok(detail, { queued: false, routedTo: 'none', detail })
+      }
       const sess = who.session
       const sessionId = sess.id
       const state = deps.store.state
@@ -1000,7 +1038,11 @@ function buildServer(deps: McpDeps, identity: Identity): McpServer {
       title: 'Revert a session task',
       description:
         'Reverts every micro-commit for a (session, task) through the same build gate as any sync. The task returns to open, its lease frees, and a finding notice reports the revert and reason.',
-      inputSchema: { taskId: z.string(), reason: z.string().min(1), ...identityArgs },
+      inputSchema: {
+        taskId: z.string().describe('Task id such as T-01 whose commits are reverted.'),
+        reason: z.string().min(1).describe('Non-empty audit reason recorded in the revert finding.'),
+        ...identityArgs,
+      },
       outputSchema: { result: z.string() },
     },
     async ({ taskId, reason, sessionId: from, sessionKey }) => {

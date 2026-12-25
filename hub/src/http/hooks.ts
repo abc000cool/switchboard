@@ -740,15 +740,19 @@ export function createHookHandlers(deps: HookDeps) {
       if (title.length < 3 || title.length > 200) {
         return { ok: false, detail: 'A task title is 3-200 characters.' }
       }
-      const { suggestedPaths = [], dependsOn = [] } = body
+      const { suggestedPaths = [], dependsOn = [], area: requestedArea = 'backend' } = body
       if (!isStringList(suggestedPaths)) {
         return { ok: false, detail: 'suggestedPaths is a list of repo-relative path strings.' }
       }
       if (!isStringList(dependsOn)) return { ok: false, detail: 'dependsOn is a list of task id strings.' }
+      for (const dependency of dependsOn) {
+        if (!store.state.tasks[dependency]) {
+          return { ok: false, detail: `No task ${oneLine(dependency) || '(empty)'} is on the board.` }
+        }
+      }
       const areas = ['frontend', 'backend', 'infra', 'tests'] as const
-      const area = areas.includes(body.area as (typeof areas)[number])
-        ? (body.area as (typeof areas)[number])
-        : 'backend'
+      const area = areas.find((candidate) => candidate === requestedArea)
+      if (!area) return { ok: false, detail: `Valid task areas are ${areas.join(', ')}.` }
       const id = `T-${String(Object.keys(store.state.tasks).length + 1).padStart(2, '0')}`
       const task = createTask(
         store,

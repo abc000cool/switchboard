@@ -98,6 +98,36 @@ function queued(store: Store, toSessionId: string, over: Partial<Notice>): void 
   )
 }
 
+test('taskCreate refuses the whole task if any dependency is unknown', () => {
+  const { handlers, store } = makeHarness()
+  handlers.taskCreate({ title: 'Cart API' })
+  assert.deepEqual(handlers.taskCreate({ title: 'Cart UI', dependsOn: ['T-01', 'T-99'] }), {
+    ok: false,
+    detail: 'No task T-99 is on the board.',
+  })
+  assert.deepEqual(Object.keys(store.state.tasks), ['T-01'])
+})
+
+test('taskCreate refuses an unknown area and lists the allowed areas', () => {
+  const { handlers, store } = makeHarness()
+  for (const area of ['docs', null]) {
+    assert.deepEqual(handlers.taskCreate({ title: 'Cart API', area }), {
+      ok: false,
+      detail: 'Valid task areas are frontend, backend, infra, tests.',
+    })
+  }
+  assert.deepEqual(Object.keys(store.state.tasks), [])
+})
+
+test('taskCreate defaults an omitted area to backend and keeps valid dependencies', () => {
+  const { handlers, store } = makeHarness()
+  handlers.taskCreate({ title: 'Cart API' })
+  assert.equal(store.state.tasks['T-01']?.area, 'backend')
+  handlers.taskCreate({ title: 'Cart UI', area: 'frontend', dependsOn: ['T-01'] })
+  assert.equal(store.state.tasks['T-02']?.area, 'frontend')
+  assert.deepEqual(store.state.tasks['T-02']?.dependsOn, ['T-01'])
+})
+
 // ---- adjudication enqueue on a blocked edit (§2 slow path) ----
 
 test('a denied edit enqueues exactly one adjudication job carrying both session ids and the path', () => {
