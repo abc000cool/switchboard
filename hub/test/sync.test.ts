@@ -298,12 +298,14 @@ test("conflictFilesOf reads the file names out of git's own conflict lines", () 
       'Auto-merging a.ts',
       'CONFLICT (content): Merge conflict in a.ts',
       'CONFLICT (modify/delete): b.ts deleted in side and modified in HEAD.  Version HEAD of b.ts left in tree.',
+      'CONFLICT (rename/rename): big.txt renamed to one.txt in HEAD and to two.txt in origin/switchboard/b.',
+      'CONFLICT (rename/delete): old.ts renamed to new.ts in HEAD, but deleted in origin/switchboard/b.',
       'Squash commit -- not updating HEAD',
       'Automatic merge failed; fix conflicts and then commit the result.',
     ].join('\n'),
     stderr: '',
   })
-  assert.deepEqual(files, ['a.ts', 'b.ts'])
+  assert.deepEqual(files, ['a.ts', 'b.ts', 'big.txt', 'old.ts'])
 })
 
 test('red path: failing gate holds the merge, task stays in progress, lease retained', async () => {
