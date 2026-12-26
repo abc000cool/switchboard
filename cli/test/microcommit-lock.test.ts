@@ -104,13 +104,15 @@ test('a dead owner is reclaimed before the next edit', async () => {
   }
 })
 
-test('a live owner is not broken, timeout fails open, and a later hook commits', async () => {
+test('a recent live owner is not broken, timeout fails open, and a later hook commits', async () => {
   const repo = fixture()
   try {
     const owner = path.join(lockPath(repo), ownerName(process.pid))
     mkdirSync(lockPath(repo))
     writeFileSync(owner, '')
-    // Even an old lock whose PID could have been reused is not safe to break.
+    // The marker identifies the current owner; a directory timestamp alone
+    // cannot prove that the enumerated owner is stale.
+    utimesSync(owner, new Date(), new Date())
     utimesSync(lockPath(repo), new Date(0), new Date(0))
     writeFileSync(path.join(repo, 'file-1.txt'), 'after\n')
     const start = performance.now()
@@ -121,6 +123,25 @@ test('a live owner is not broken, timeout fails open, and a later hook commits',
     rmSync(lockPath(repo), { recursive: true })
     assert.equal(await hook(repo, 1), 0)
     assert.equal(git(repo, 'show', 'HEAD:file-1.txt'), 'after')
+    assert.equal(existsSync(lockPath(repo)), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('an old owner with a reused live PID is reclaimed by concurrent hooks', async () => {
+  const repo = fixture()
+  try {
+    const owner = path.join(lockPath(repo), ownerName(process.pid))
+    mkdirSync(lockPath(repo))
+    writeFileSync(owner, '')
+    const old = new Date(Date.now() - 180_000)
+    utimesSync(owner, old, old)
+    for (let i = 0; i < 8; i++) writeFileSync(path.join(repo, `file-${i}.txt`), 'after\n')
+    const before = git(repo, 'rev-parse', 'HEAD')
+    assert.deepEqual(await Promise.all(Array.from({ length: 8 }, (_, i) => hook(repo, i))), Array(8).fill(0))
+    for (let i = 0; i < 8; i++) assert.equal(git(repo, 'show', `HEAD:file-${i}.txt`), 'after')
+    assert.equal(git(repo, 'rev-list', '--count', `${before}..HEAD`), '8')
     assert.equal(existsSync(lockPath(repo)), false)
   } finally {
     rmSync(repo, { recursive: true, force: true })

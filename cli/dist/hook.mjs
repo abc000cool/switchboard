@@ -1201,6 +1201,7 @@ import { lstatSync as lstatSync2, mkdirSync as mkdirSync3, readdirSync as readdi
 import path6 from "node:path";
 var WAIT_MS = 2e3;
 var POLL_MS = 20;
+var STALE_MS = 12e4;
 var sleeper = new Int32Array(new SharedArrayBuffer(4));
 function dead(pid) {
   try {
@@ -1217,13 +1218,17 @@ function release(dir, owner) {
   } catch {
   }
 }
-function clearDeadOwner(dir) {
+function clearStaleOwner(dir) {
   try {
     if (!lstatSync2(dir).isDirectory()) return;
     const entries = readdirSync2(dir);
     const owner = entries.length === 1 ? entries[0] : void 0;
     const match = owner?.match(/^(\d+)-[0-9a-f-]{36}$/);
-    if (owner && match && Number(match[1]) > 0 && dead(Number(match[1]))) release(dir, owner);
+    if (!owner || !match || Number(match[1]) <= 0) return;
+    const marker = lstatSync2(path6.join(dir, owner));
+    if (!marker.isFile()) return;
+    const age = Date.now() - marker.mtimeMs;
+    if (age >= STALE_MS || dead(Number(match[1]))) release(dir, owner);
   } catch {
   }
 }
@@ -1243,7 +1248,7 @@ function withMicroCommitLock(root, fallback, run) {
         const code = error.code;
         if (code !== "EEXIST" && code !== "ENOTEMPTY") return fallback;
       }
-      clearDeadOwner(dir);
+      clearStaleOwner(dir);
       const remaining = deadline - performance.now();
       if (remaining <= 0) return fallback;
       Atomics.wait(sleeper, 0, 0, Math.min(POLL_MS, remaining));

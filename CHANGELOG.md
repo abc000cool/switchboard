@@ -26,7 +26,8 @@ The two packages have separate version numbers. The format follows
 ### Agent
 
 - Concurrent edit hooks in a checkout take turns staging and committing, so overlapping edits no
-  longer lose micro-commits to each other.
+  longer lose micro-commits to each other. Stale locks are recovered after two minutes, even
+  if another process has reused the owner’s process id.
 
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
