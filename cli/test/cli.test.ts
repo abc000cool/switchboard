@@ -302,6 +302,7 @@ describe('settings.json generation', () => {
     assert.deepEqual(switchboardHookConfig(), {
       PreToolUse: [{ matcher, hooks: [{ type: 'command', command: cmd('pre-tool-use'), timeout: 5 }] }],
       PostToolUse: [{ matcher, hooks: [{ type: 'command', command: cmd('post-tool-use'), timeout: 8 }] }],
+      PostToolUseFailure: [{ matcher, hooks: [{ type: 'command', command: cmd('post-tool-use-failure'), timeout: 8 }] }],
       UserPromptSubmit: [{ hooks: [{ type: 'command', command: cmd('user-prompt-submit'), timeout: 5 }] }],
       SessionStart: [{ hooks: [{ type: 'command', command: cmd('session-start'), timeout: 10 }] }],
       Stop: [{ hooks: [{ type: 'command', command: cmd('stop'), timeout: 8 }] }],

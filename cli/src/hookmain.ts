@@ -139,6 +139,7 @@ const STDIN_MODES = new Set([
   'user-prompt-submit',
   'session-start',
   'post-tool-use',
+  'post-tool-use-failure',
   'stop',
   'session-end',
   'cursor-session-start',
@@ -488,14 +489,18 @@ function renderSessionStartContext(agent: CliAgent, context: string): unknown {
 }
 
 /** Context injection after a tool, per dialect (null = no channel: stay silent). */
-function renderPostToolContext(agent: CliAgent, context: string): unknown | null {
+function renderPostToolContext(
+  agent: CliAgent,
+  context: string,
+  hookEventName: 'PostToolUse' | 'PostToolUseFailure' = 'PostToolUse',
+): unknown | null {
   if (agent === 'cursor') {
     // Only the postToolUse event can carry context back into a Cursor agent;
     // afterFileEdit has no output channel, and cursor-edit passes emit=false.
     return { additional_context: context }
   }
   // Claude Code, Codex (same contract) and Gemini (AfterTool) all inject this shape.
-  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: context } }
+  return { hookSpecificOutput: { hookEventName, additionalContext: context } }
 }
 
 /** A delivered prompt at the turn boundary, per dialect (null = undeliverable). */
@@ -1072,7 +1077,7 @@ export function microCommitSweep(root: string, sessionId: string): ReturnType<ty
 async function modePostToolUse(
   input: HookStdin,
   agent: CliAgent = 'claude-code',
-  opts: { emit?: boolean; edit?: CanonicalEdit | null } = {},
+  opts: { emit?: boolean; edit?: CanonicalEdit | null; failed?: boolean } = {},
 ): Promise<void> {
   const root = resolveRoot(input)
   const config = readConfig(root)
@@ -1098,7 +1103,11 @@ async function modePostToolUse(
 
   const command =
     toolName === 'Bash' && typeof input.tool_input?.command === 'string' ? input.tool_input.command : undefined
-  const exitCode = toolName === 'Bash' ? bashExitCode(input.tool_response) : undefined
+  const exitCode =
+    toolName === 'Bash'
+      ? bashExitCode(input.tool_response) ??
+        (opts.failed ? 1 : agent === 'claude-code' ? 0 : undefined)
+      : undefined
 
   const now = Date.now()
   const body: PostToolUseBody = {
@@ -1134,7 +1143,11 @@ async function modePostToolUse(
       ? ''
       : [res?.context, takeNotice(root, sessionId, agent === 'cursor')].filter(Boolean).join('\n\n')
   if (context !== '') {
-    const rendered = renderPostToolContext(agent, context)
+    const rendered = renderPostToolContext(
+      agent,
+      context,
+      opts.failed ? 'PostToolUseFailure' : 'PostToolUse',
+    )
     if (rendered !== null) {
       emitAndExit(rendered)
       return
@@ -1687,6 +1700,8 @@ async function main(): Promise<void> {
       return modeSessionStart(input, agent)
     case 'post-tool-use':
       return modePostToolUse(input, agent, { edit })
+    case 'post-tool-use-failure':
+      return modePostToolUse(input, agent, { edit, failed: true })
     case 'stop':
       return modeStop(input, agent)
     case 'session-end':

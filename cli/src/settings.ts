@@ -72,6 +72,12 @@ export function switchboardHookConfig(): HooksConfig {
         hooks: [command('post-tool-use', 8)],
       },
     ],
+    PostToolUseFailure: [
+      {
+        matcher: HOOK_MATCHER,
+        hooks: [command('post-tool-use-failure', 8)],
+      },
+    ],
     UserPromptSubmit: [
       {
         hooks: [command('user-prompt-submit', 5)],
