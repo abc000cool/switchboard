@@ -105,11 +105,11 @@ export function conflictFilesOf(r: { stdout: string; stderr: string }): string[]
   for (const line of lines(r.stdout + '\n' + r.stderr)) {
     if (!line.startsWith('CONFLICT (')) continue
     // Two phrasings cover git's conflict families: "Merge conflict in <path>" for
-    // content/add-add, and "<path> deleted|modified|renamed in <ref>…" for the
-    // modify/delete and rename shapes, where the path leads.
+    // content/add-add, and "<path> deleted|modified|renamed[ to <new>]|added in <ref>…" for the
+    // modify/delete and rename shapes (including rename/rename), where the path leads.
     const m =
       /Merge conflict in (.+)$/.exec(line) ??
-      /^CONFLICT \([^)]+\): (.+?) (?:deleted|modified|renamed|added) in /.exec(line)
+      /^CONFLICT \([^)]+\): (.+?) (?:deleted|modified|renamed(?: to .+?)?|added) in /.exec(line)
     if (m?.[1] && !out.includes(m[1])) out.push(m[1])
   }
   return out
