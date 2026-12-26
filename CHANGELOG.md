@@ -23,6 +23,11 @@ The two packages have separate version numbers. The format follows
   `hub_get_notices` is no longer marked read-only, because it marks notices as delivered.
 - On the board, the ring around a running task no longer orbits when reduced motion is on.
 
+### Agent
+
+- Concurrent edit hooks in a checkout take turns staging and committing, so overlapping edits no
+  longer lose micro-commits to each other.
+
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
 ### Hub 2.3.2
