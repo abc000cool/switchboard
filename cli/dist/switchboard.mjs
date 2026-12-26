@@ -26,7 +26,17 @@ var init_wire = __esm({
 });
 
 // src/files.ts
-import { chmodSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync as existsSync2,
+  mkdirSync,
+  readFileSync as readFileSync2,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import path3 from "node:path";
 function switchboardDir(root) {
   return path3.join(root, ".switchboard");
@@ -37,6 +47,28 @@ function readJsonFile(file) {
   } catch {
     return null;
   }
+}
+function backUp(file, why) {
+  let backupFile = `${file}.switchboard-backup`;
+  for (let n = 2; ; n++) {
+    try {
+      copyFileSync(file, backupFile, constants.COPYFILE_EXCL);
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      backupFile = `${file}.${n}.switchboard-backup`;
+    }
+  }
+  try {
+    chmodSync(backupFile, 384);
+  } catch {
+  }
+  console.log(`${file} ${why}; the original was saved to ${backupFile} before it was rewritten.`);
+}
+function readJsonToMerge(file) {
+  const existing = readJsonFile(file);
+  if (existing === null && existsSync2(file)) backUp(file, "is not parseable JSON");
+  return existing;
 }
 function writeJsonFile(file, value) {
   mkdirSync(path3.dirname(file), { recursive: true });
@@ -656,7 +688,7 @@ var init_pid = __esm({
 });
 
 // src/heldindex.ts
-import { existsSync as existsSync7, readFileSync as readFileSync9, rmSync as rmSync8, statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync9, rmSync as rmSync8, statSync as statSync2 } from "node:fs";
 import path15 from "node:path";
 function journalPath(root) {
   return path15.join(switchboardDir(root), "held-index.pid");
@@ -674,11 +706,11 @@ function gitDir(root) {
   }
 }
 function isRebasing(root) {
-  return ["rebase-merge", "rebase-apply"].some((name) => existsSync7(path15.join(gitDir(root), name)));
+  return ["rebase-merge", "rebase-apply"].some((name) => existsSync8(path15.join(gitDir(root), name)));
 }
 function isMidway(root) {
   const traces = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
-  return isRebasing(root) || traces.some((name) => existsSync7(path15.join(gitDir(root), name)));
+  return isRebasing(root) || traces.some((name) => existsSync8(path15.join(gitDir(root), name)));
 }
 function stagedLines(root) {
   const r = gitRaw(root, ["ls-files", "--stage", "-z"]);
@@ -708,7 +740,7 @@ function setAside(root, files) {
 }
 function restoreIndex(root) {
   const file = journalPath(root);
-  if (!existsSync7(file)) return true;
+  if (!existsSync8(file)) return true;
   let journal;
   try {
     journal = JSON.parse(readFileSync9(file, "utf8"));
@@ -902,7 +934,7 @@ var init_strings = __esm({
 });
 
 // src/leftout.ts
-import { copyFileSync as copyFileSync2, existsSync as existsSync8, lstatSync, mkdirSync as mkdirSync5, readdirSync as readdirSync2, readFileSync as readFileSync10, rmSync as rmSync9, statSync as statSync3 } from "node:fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync9, lstatSync, mkdirSync as mkdirSync5, readdirSync as readdirSync2, readFileSync as readFileSync10, rmSync as rmSync9, statSync as statSync3 } from "node:fs";
 import path16 from "node:path";
 function looksSecret(file) {
   const lower = file.toLowerCase();
@@ -911,7 +943,7 @@ function looksSecret(file) {
   return SECRET_NAMES.has(name) || SECRET_EXTENSIONS.test(name) || SECRET_PATHS.test(lower);
 }
 function isOwnState(file) {
-  return file === ".claude/settings.local.json" || file.startsWith(".switchboard/") && file !== ".switchboard/config.json" && file !== ".switchboard/hook.mjs";
+  return file === ".claude/settings.local.json" || file.endsWith(".switchboard-backup") || file.startsWith(".switchboard/") && file !== ".switchboard/config.json" && file !== ".switchboard/hook.mjs";
 }
 function readStatus(root, untracked = "all", ignored = "no") {
   const which = [`--untracked-files=${untracked}`, `--ignored=${ignored}`];
@@ -1122,7 +1154,7 @@ function writeNotes(file, notes) {
 }
 function setNote(root, sessionId, kind, text) {
   const file = notesPath(root, sessionId);
-  if (text === null && !existsSync8(file)) return;
+  if (text === null && !existsSync9(file)) return;
   const notes = readNotes(file);
   if (notes[kind]?.text === (text ?? void 0)) return;
   if (text === null) delete notes[kind];
@@ -1131,7 +1163,7 @@ function setNote(root, sessionId, kind, text) {
 }
 function takeNotes(root, sessionId) {
   const file = notesPath(root, sessionId);
-  if (!existsSync8(file)) return null;
+  if (!existsSync9(file)) return null;
   const notes = readNotes(file);
   const fresh = Object.values(notes).filter((n) => !n.told);
   if (fresh.length === 0) return null;
@@ -1205,7 +1237,7 @@ function stageSweep(root, sessionId) {
   const entries = readStatus(root);
   if (entries === null) return null;
   if (entries.length === 0) {
-    if (!existsSync8(recordPath(root, sessionId))) snapshot(root, sessionId, "unsure");
+    if (!existsSync9(recordPath(root, sessionId))) snapshot(root, sessionId, "unsure");
     setNote(root, sessionId, "stage", null);
     setNote(root, sessionId, "commit", null);
     return null;
@@ -1231,7 +1263,7 @@ function stageEdit(root, sessionId, relPaths) {
   const isTheirs = otherSide(root);
   const added = [];
   const leaveOut = (file) => !named2.has(file) && (looksSecret(file) || isOwnState(file) || wasHere(load(root, sessionId), file)) && !isTheirs(file);
-  const noRecord = !existsSync8(recordPath(root, sessionId));
+  const noRecord = !existsSync9(recordPath(root, sessionId));
   const mayConflict = isMidway(root) || relPaths.some((p) => hasMarkers(path16.join(root, p)));
   if (noRecord || mayConflict) {
     if (noRecord) snapshot(root, sessionId, "unsure", named2);
@@ -1274,7 +1306,7 @@ function commitWithout(root, message, held) {
   const copy = `${index}.switchboard-${process.pid}`;
   const env = { GIT_INDEX_FILE: copy };
   try {
-    copyFileSync2(index, copy);
+    copyFileSync3(index, copy);
     const input = held.map((f) => `${f}\0`).join("");
     const removed = gitRaw(root, ["update-index", "--force-remove", "-z", "--stdin"], { input, env });
     return removed.ok ? gitRaw(root, commit, { env }) : removed;
@@ -1354,7 +1386,7 @@ function forgetLeftOut(root, maxAgeMs = 0) {
 }
 function leftOutBySomeSession(root) {
   const dir = switchboardDir(root);
-  const names = existsSync8(dir) ? readdirSync2(dir).filter((n) => RECORD_FILE.test(n)) : [];
+  const names = existsSync9(dir) ? readdirSync2(dir).filter((n) => RECORD_FILE.test(n)) : [];
   const records = names.map((n) => parseRecord(path16.join(dir, n)));
   const isTheirs = otherSide(root);
   return (relPath) => {
@@ -1404,7 +1436,7 @@ var init_leftout = __esm({
 });
 
 // src/harness/tooluse.ts
-import { existsSync as existsSync10 } from "node:fs";
+import { existsSync as existsSync11 } from "node:fs";
 import os2 from "node:os";
 import path18 from "node:path";
 function rustTrim(line, start) {
@@ -1503,17 +1535,17 @@ var init_tooluse = __esm({
     };
     geminiPath = ({ cwd, file, toolName, input }) => {
       let name = file.replaceAll("\0", "");
-      if (/^@./s.test(name) && !existsSync10(path18.resolve(cwd, name))) {
+      if (/^@./s.test(name) && !existsSync11(path18.resolve(cwd, name))) {
         const bare = name.slice(1).replace(/^[\\/]+/, "");
         const first = bare.split(/[\\/]/)[0];
-        if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync10(path18.resolve(cwd, `@${first}`)))) name = bare;
+        if (bare !== "" && (/^@[\\/]/.test(name) || !existsSync11(path18.resolve(cwd, `@${first}`)))) name = bare;
       }
       let direct = path18.resolve(cwd, name);
       try {
         direct = path18.resolve(decodeURIComponent(direct));
       } catch {
       }
-      if (toolName !== "replace" || input.old_string === "" || existsSync10(direct)) return direct;
+      if (toolName !== "replace" || input.old_string === "" || existsSync11(direct)) return direct;
       const wanted = name.replaceAll("\\", "/");
       const base = path18.basename(name);
       const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
@@ -1570,7 +1602,7 @@ var init_l1 = __esm({
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync4 } from "node:child_process";
-import { accessSync, constants, existsSync as existsSync11, readFileSync as readFileSync12, rmSync as rmSync11, statSync as statSync4, writeFileSync as writeFileSync7 } from "node:fs";
+import { accessSync, constants as constants2, existsSync as existsSync12, readFileSync as readFileSync12, rmSync as rmSync11, statSync as statSync4, writeFileSync as writeFileSync7 } from "node:fs";
 import os3 from "node:os";
 import path19 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -1622,7 +1654,7 @@ function excerpt(text, cap = DETAIL_CAP) {
 function isExecutableFile(file) {
   try {
     if (!statSync4(file).isFile()) return false;
-    accessSync(file, constants.X_OK);
+    accessSync(file, constants2.X_OK);
     return true;
   } catch {
     return false;
@@ -1664,7 +1696,7 @@ function gitOperationInProgress(gitDir2) {
     ["BISECT_LOG", "a bisect"]
   ];
   for (const [name, operation] of markers) {
-    if (existsSync11(path19.join(gitDir2, name))) return operation;
+    if (existsSync12(path19.join(gitDir2, name))) return operation;
   }
   return null;
 }
@@ -1719,8 +1751,8 @@ function locateSessionTranscript(args) {
   const existing = [];
   for (const dir of dirs) {
     const file = path19.join(dir, `${args.sessionId}.jsonl`);
-    if (existsSync11(file)) return { state: "found", file };
-    if (existsSync11(dir)) existing.push(dir);
+    if (existsSync12(file)) return { state: "found", file };
+    if (existsSync12(dir)) existing.push(dir);
   }
   return existing.length > 0 ? { state: "missing", searched: existing } : { state: "unlocatable", searched: dirs };
 }
@@ -2198,7 +2230,7 @@ var init_serve = __esm({
 });
 
 // src/targets.ts
-import { existsSync as existsSync12, lstatSync as lstatSync2, readFileSync as readFileSync13, readlinkSync, realpathSync } from "node:fs";
+import { existsSync as existsSync13, lstatSync as lstatSync2, readFileSync as readFileSync13, readlinkSync, realpathSync } from "node:fs";
 import path20 from "node:path";
 function realTarget(file, links = 0) {
   try {
@@ -2217,8 +2249,8 @@ function realTarget(file, links = 0) {
 }
 function findInstallRoot(dir) {
   for (let at = path20.resolve(dir); ; at = path20.dirname(at)) {
-    if (existsSync12(configPath(at))) return at;
-    if (existsSync12(path20.join(at, ".git")) || path20.dirname(at) === at) return null;
+    if (existsSync13(configPath(at))) return at;
+    if (existsSync13(path20.join(at, ".git")) || path20.dirname(at) === at) return null;
   }
 }
 function targetsOf(root, file, leased = () => []) {
@@ -2247,7 +2279,7 @@ function named(root, realRoot, real, leased) {
   const rel = path20.relative(realRoot, real);
   if (rel === "" || rel === ".." || rel.startsWith(`..${path20.sep}`) || path20.isAbsolute(rel)) return null;
   const relPath = rel.split(path20.sep).join("/");
-  if (!existsSync12(path20.join(realRoot, ".git")) || !existsSync12(path20.join(realRoot, ".GIT"))) return { root, relPath };
+  if (!existsSync13(path20.join(realRoot, ".git")) || !existsSync13(path20.join(realRoot, ".GIT"))) return { root, relPath };
   const tracked = trackedName(realRoot, relPath);
   if (tracked !== null) return { root, relPath: tracked };
   const held = leased(root).find((p) => fold(p) === fold(relPath));
@@ -2330,7 +2362,7 @@ __export(hookmain_exports, {
 });
 import { spawn as spawn2, spawnSync as spawnSync5 } from "node:child_process";
 import { randomBytes as randomBytes2, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync as existsSync13, readFileSync as readFileSync14, rmSync as rmSync12, statSync as statSync5, writeFileSync as writeFileSync8 } from "node:fs";
+import { existsSync as existsSync14, readFileSync as readFileSync14, rmSync as rmSync12, statSync as statSync5, writeFileSync as writeFileSync8 } from "node:fs";
 import os4 from "node:os";
 import path21 from "node:path";
 function agentFromArgv(argv) {
@@ -2449,7 +2481,7 @@ function hookCommon(sessionId, local, now) {
 }
 function spawnDetachedHook(root, args) {
   const hookPath = path21.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync13(hookPath)) return null;
+  if (!existsSync14(hookPath)) return null;
   try {
     const child = spawn2(process.execPath, [hookPath, ...args], {
       cwd: root,
@@ -2676,7 +2708,7 @@ function installPreCommitGuard(root) {
   const gitDir2 = git(root, "rev-parse", "--git-dir");
   if (!gitDir2.ok) return;
   const hookFile = path21.resolve(root, gitDir2.out, "hooks", "pre-commit");
-  if (existsSync13(hookFile)) {
+  if (existsSync14(hookFile)) {
     const current = readFileSync14(hookFile, "utf8");
     if (!current.includes(PRE_COMMIT_MARKER)) return;
   }
@@ -2935,7 +2967,7 @@ async function modeBgSync() {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
       rmSync12(rerunFile, { force: true });
       bgSyncPass(root, config);
-      if (!existsSync13(rerunFile)) break;
+      if (!existsSync14(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
@@ -3516,12 +3548,12 @@ import os from "node:os";
 import path14 from "node:path";
 
 // src/init.ts
-import { copyFileSync, existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync7, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync7, writeFileSync as writeFileSync6 } from "node:fs";
 import path13 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/claudemd.ts
-import { existsSync as existsSync2, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import path5 from "node:path";
 var CLAUDE_MD_START = "<!-- switchboard:start -->";
 var CLAUDE_MD_END = "<!-- switchboard:end -->";
@@ -3589,7 +3621,7 @@ ${after}`;
 }
 function removeClaudeMd(root) {
   const file = claudeMdPath(root);
-  if (!existsSync2(file)) return false;
+  if (!existsSync3(file)) return false;
   const current = readFileSync3(file, "utf8");
   const stripped = stripClaudeMdText(current);
   if (stripped === current) return false;
@@ -3598,14 +3630,14 @@ function removeClaudeMd(root) {
 }
 function writeClaudeMd(root, args) {
   const file = claudeMdPath(root);
-  const existed = existsSync2(file);
+  const existed = existsSync3(file);
   const current = existed ? readFileSync3(file, "utf8") : "";
   writeFileSync2(file, upsertClaudeMdText(current, switchboardClaudeMdSection(args)));
   return existed ? "updated" : "created";
 }
 
 // src/harness/agentsmd.ts
-import { existsSync as existsSync3, readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
 import path6 from "node:path";
 function agentsMdPath(root) {
   return path6.join(root, "AGENTS.md");
@@ -3615,14 +3647,14 @@ function switchboardAgentsMdSection(args) {
 }
 function writeAgentsMd(root, args) {
   const file = agentsMdPath(root);
-  const existed = existsSync3(file);
+  const existed = existsSync4(file);
   const current = existed ? readFileSync4(file, "utf8") : "";
   writeFileSync3(file, upsertClaudeMdText(current, switchboardAgentsMdSection(args)));
   return existed ? "updated" : "created";
 }
 function removeAgentsMd(root) {
   const file = agentsMdPath(root);
-  if (!existsSync3(file)) return false;
+  if (!existsSync4(file)) return false;
   const current = readFileSync4(file, "utf8");
   const stripped = stripClaudeMdText(current);
   if (stripped === current) return false;
@@ -3634,7 +3666,7 @@ function removeAgentsMd(root) {
 // src/harness/codex.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync3, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync3, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
 import path8 from "node:path";
 
 // src/harness/owned.ts
@@ -3733,16 +3765,16 @@ function stripCodexHooksJson(existing) {
 function writeCodex(root, config) {
   const tomlFile = codexConfigTomlPath(root);
   mkdirSync2(path8.dirname(tomlFile), { recursive: true });
-  const current = existsSync4(tomlFile) ? readFileSync5(tomlFile, "utf8") : "";
+  const current = existsSync5(tomlFile) ? readFileSync5(tomlFile, "utf8") : "";
   writeFileSync4(tomlFile, upsertCodexToml(current, config.hubUrl));
   const hooksFile = codexHooksJsonPath(root);
-  writeJsonFile(hooksFile, mergeCodexHooksJson(readJsonFile(hooksFile)));
+  writeJsonFile(hooksFile, mergeCodexHooksJson(readJsonToMerge(hooksFile)));
   return [".codex/config.toml", ".codex/hooks.json"];
 }
 function stripCodex(root) {
   const touched = [];
   const tomlFile = codexConfigTomlPath(root);
-  if (existsSync4(tomlFile)) {
+  if (existsSync5(tomlFile)) {
     const current = readFileSync5(tomlFile, "utf8");
     const stripped = stripCodexToml(current);
     if (stripped !== current) {
@@ -3858,9 +3890,9 @@ function stripCursorHooksJson(existing) {
 }
 function writeCursor(root, config) {
   const mcpFile = cursorMcpJsonPath(root);
-  writeJsonFile(mcpFile, mergeCursorMcpJson(readJsonFile(mcpFile), config.hubUrl));
+  writeJsonFile(mcpFile, mergeCursorMcpJson(readJsonToMerge(mcpFile), config.hubUrl));
   const hooksFile = cursorHooksJsonPath(root);
-  writeJsonFile(hooksFile, mergeCursorHooksJson(readJsonFile(hooksFile)));
+  writeJsonFile(hooksFile, mergeCursorHooksJson(readJsonToMerge(hooksFile)));
   return [".cursor/mcp.json", ".cursor/hooks.json"];
 }
 function stripCursor(root) {
@@ -3991,7 +4023,7 @@ function stripGeminiSettings(existing) {
 }
 function writeGemini(root, config) {
   const file = geminiSettingsPath(root);
-  writeJsonFile(file, mergeGeminiSettings(readJsonFile(file), config.hubUrl));
+  writeJsonFile(file, mergeGeminiSettings(readJsonToMerge(file), config.hubUrl));
   return [".gemini/settings.json"];
 }
 function stripGemini(root) {
@@ -4024,7 +4056,7 @@ function geminiNotes(_config) {
 // src/harness/opencode.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync6, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync6, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import path11 from "node:path";
 var OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json";
 var OPENCODE_PLUGIN_MARKER = "// switchboard:plugin";
@@ -4218,10 +4250,10 @@ function writeOpencode(root, config) {
   const written = [];
   const notes = [];
   const jsonFile = opencodeJsonPath(root);
-  writeJsonFile(jsonFile, mergeOpencodeJson(readJsonFile(jsonFile), config.hubUrl));
+  writeJsonFile(jsonFile, mergeOpencodeJson(readJsonToMerge(jsonFile), config.hubUrl));
   written.push("opencode.json");
   const pluginFile = opencodePluginPath(root);
-  if (existsSync5(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync6(pluginFile) && !readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     notes.push(
       `.opencode/plugins/switchboard.js already exists without the "${OPENCODE_PLUGIN_MARKER}" marker; it was left untouched and the switchboard plugin (session registration, the gate, the sweep) is NOT installed.`
     );
@@ -4247,7 +4279,7 @@ function stripOpencode(root) {
     }
   }
   const pluginFile = opencodePluginPath(root);
-  if (existsSync5(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
+  if (existsSync6(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
     rmSync6(pluginFile, { force: true });
     touched.push(".opencode/plugins/switchboard.js");
   }
@@ -4382,12 +4414,17 @@ function isSwitchboardGroup(group) {
   const text = JSON.stringify(group);
   return text.includes(".switchboard/hook.mjs") || text.includes("/v1/hooks/");
 }
+function replacesHookEvent(existing) {
+  const hooks = existing?.hooks ?? {};
+  return Object.keys(switchboardHookConfig()).some((event) => !Array.isArray(hooks[event] ?? []));
+}
 function mergeSettings(existing) {
   const out = { ...existing ?? {} };
   const hooks = { ...out.hooks ?? {} };
   const ours = switchboardHookConfig();
   for (const [event, groups] of Object.entries(ours)) {
-    const kept = (hooks[event] ?? []).filter((g) => !isSwitchboardGroup(g));
+    const current = hooks[event];
+    const kept = (Array.isArray(current) ? current : []).filter((g) => !isSwitchboardGroup(g));
     hooks[event] = [...kept, ...groups];
   }
   out.hooks = hooks;
@@ -4413,6 +4450,10 @@ function stripSwitchboardHooks(existing) {
   const out = { ...existing ?? {} };
   const hooks = {};
   for (const [event, groups] of Object.entries(out.hooks ?? {})) {
+    if (!Array.isArray(groups)) {
+      hooks[event] = groups;
+      continue;
+    }
     const kept = groups.filter((g) => !isSwitchboardGroup(g));
     if (kept.length > 0) hooks[event] = kept;
   }
@@ -4439,7 +4480,8 @@ var GITIGNORE_LINES = [
   ".switchboard/*.pid",
   ".switchboard/cache.json",
   ".switchboard/transcript.lock",
-  ".claude/settings.local.json"
+  ".claude/settings.local.json",
+  "*.switchboard-backup"
 ];
 function settingsPath(root) {
   return path13.join(root, ".claude", "settings.json");
@@ -4455,12 +4497,12 @@ function findBundledHook() {
     fileURLToPath(new URL("./hook.mjs", import.meta.url)),
     fileURLToPath(new URL("../dist/hook.mjs", import.meta.url))
   ];
-  for (const c of candidates) if (existsSync6(c)) return c;
+  for (const c of candidates) if (existsSync7(c)) return c;
   return null;
 }
 function appendGitignore(root) {
   const file = path13.join(root, ".gitignore");
-  const current = existsSync6(file) ? readFileSync7(file, "utf8") : "";
+  const current = existsSync7(file) ? readFileSync7(file, "utf8") : "";
   const have = new Set(current.split("\n").map((l) => l.trim()));
   const missing = GITIGNORE_LINES.filter((l) => !have.has(l));
   if (missing.length === 0) return;
@@ -4485,7 +4527,7 @@ function isSetUp(root, name) {
 function runInit(args) {
   const { root } = args;
   const harnesses = args.harnesses ?? [];
-  if (!existsSync6(path13.join(root, ".git"))) {
+  if (!existsSync7(path13.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard init runs at the target repo root.`);
     return 1;
   }
@@ -4497,7 +4539,7 @@ function runInit(args) {
     return 1;
   }
   const before = readCommittedConfig(root);
-  if (existsSync6(configPath(root)) && (typeof before !== "object" || before === null || Array.isArray(before))) {
+  if (existsSync7(configPath(root)) && (typeof before !== "object" || before === null || Array.isArray(before))) {
     console.error(
       `${configPath(root)} is not a valid JSON object, so its settings cannot be kept. Nothing was changed.
 Fix the file, or delete it to start with the defaults, and run init again.`
@@ -4523,20 +4565,14 @@ Fix the file, or delete it to start with the defaults, and run init again.`
   const earlier = HARNESS_NAMES.filter((name) => !harnesses.includes(name) && isSetUp(root, name));
   writeJsonFile(configPath(root), config);
   mkdirSync4(switchboardDir(root), { recursive: true });
-  copyFileSync(hookBundle, path13.join(switchboardDir(root), "hook.mjs"));
+  copyFileSync2(hookBundle, path13.join(switchboardDir(root), "hook.mjs"));
+  appendGitignore(root);
   const settingsFile = settingsPath(root);
-  const existing = readJsonFile(settingsFile);
-  if (existing === null && existsSync6(settingsFile)) {
-    const backupFile = `${settingsFile}.switchboard-backup`;
-    copyFileSync(settingsFile, backupFile);
-    console.log(
-      `${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`
-    );
-  }
+  const existing = readJsonToMerge(settingsFile);
+  if (replacesHookEvent(existing)) backUp(settingsFile, "has a hook event that is not a list");
   writeJsonFile(settingsFile, mergeSettings(existing));
   const mcpFile = mcpJsonPath(root);
-  writeJsonFile(mcpFile, mergeMcpJson(readJsonFile(mcpFile), config.hubUrl));
-  appendGitignore(root);
+  writeJsonFile(mcpFile, mergeMcpJson(readJsonToMerge(mcpFile), config.hubUrl));
   const ignoredMcp = git(root, "check-ignore", "-q", ".mcp.json").ok;
   const claudeMd = writeClaudeMd(root, { hubUrl: config.hubUrl, baseBranch: config.baseBranch });
   let agentsMd = null;
@@ -4761,7 +4797,7 @@ function storeEnrolment(root, enrolled) {
   };
   writeLocal(root, local);
   const settingsFile = localSettingsPath(root);
-  writeLocalSettings(root, mergeLocalSettings(readJsonFile(settingsFile), enrolled.cloneToken));
+  writeLocalSettings(root, mergeLocalSettings(readJsonToMerge(settingsFile), enrolled.cloneToken));
   return local;
 }
 function joinKeyMissingLines(hubUrl) {
@@ -4877,7 +4913,7 @@ init_hub();
 // src/reset.ts
 init_files();
 init_git();
-import { existsSync as existsSync9, readFileSync as readFileSync11, rmSync as rmSync10 } from "node:fs";
+import { existsSync as existsSync10, readFileSync as readFileSync11, rmSync as rmSync10 } from "node:fs";
 import { spawnSync as spawnSync3 } from "node:child_process";
 import path17 from "node:path";
 import readline from "node:readline/promises";
@@ -4979,7 +5015,7 @@ async function runReset(args) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
     return 1;
   }
-  if (!existsSync9(path17.join(root, ".git"))) {
+  if (!existsSync10(path17.join(root, ".git"))) {
     console.error(`${root} is not a git repository root. switchboard reset runs at the target repo root.`);
     return 1;
   }
@@ -5039,7 +5075,7 @@ async function runReset(args) {
   forgetLeftOut(root);
   const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
-    const existed = existsSync9(file);
+    const existed = existsSync10(file);
     rmSync10(file, { force: true });
     console.log(`${existed ? "deleted" : "absent"}  ${path17.relative(root, file)}`);
   }

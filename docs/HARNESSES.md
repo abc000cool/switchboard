@@ -87,7 +87,7 @@ This is a complete one, for an agent that keeps everything in `.acme/settings.js
 import { rmSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
 
-import { readJsonFile, writeJsonFile } from '../files.ts'
+import { readJsonFile, readJsonToMerge, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, MCP_SERVER_NAME, mcpEndpoint } from '../mcpjson.ts'
 import { ownedBySwitchboard } from './owned.ts'
@@ -110,7 +110,7 @@ const HOOKS: Record<string, { mode: string; timeout: number }> = {
 
 export function writeAcme(root: string, config: SwitchboardConfig): string[] {
   const file = path.join(root, REL)
-  const out: AcmeSettings = { ...(readJsonFile<AcmeSettings>(file) ?? {}) }
+  const out: AcmeSettings = { ...(readJsonToMerge<AcmeSettings>(file) ?? {}) }
   out.mcpServers = {
     ...(out.mcpServers ?? {}),
     [MCP_SERVER_NAME]: {

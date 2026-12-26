@@ -420,6 +420,19 @@ describe('settings.json generation', () => {
   })
 })
 
+describe('a hook event that is not a list', () => {
+  const settings = () => ({ hooks: { PreToolUse: {}, Notification: { mine: true } } }) as any
+
+  test('merge installs our hooks and leaves events that are not ours alone', () => {
+    const hooks = mergeSettings(settings()).hooks as any
+    assert.deepEqual(hooks, { ...switchboardHookConfig(), Notification: { mine: true } })
+  })
+
+  test('strip leaves it as it is', () => {
+    assert.deepEqual(stripSwitchboardHooks(settings()), settings())
+  })
+})
+
 /* ----------------------- .claude/settings.local.json ----------------------- */
 
 describe('local settings clone-token env var', () => {
@@ -3362,6 +3375,104 @@ describe('init in a repo that is already set up', () => {
     assert.match(r.stdout, /codex, gemini/)
     assert.match(r.stdout, /--for codex,gemini/)
     assert.doesNotMatch(init(repo, '--hub', HUB, '--for', 'codex,gemini').stdout, /set up earlier/)
+    rmSync(repo, { recursive: true, force: true })
+  })
+})
+
+describe('config files that do not parse', () => {
+  // A comment, a trailing comma and a byte that is not UTF-8: a copy made through a string would change it.
+  const original = Buffer.concat([
+    Buffer.from('{\n  // mine\n  "mine": "keep",\n  "name": "'),
+    Buffer.from([0xe9]),
+    Buffer.from('",\n}\n'),
+  ])
+  const HUB = 'http://10.0.0.5:7420'
+  const files = [
+    '.claude/settings.json',
+    '.mcp.json',
+    '.cursor/mcp.json',
+    '.cursor/hooks.json',
+    '.gemini/settings.json',
+    '.codex/hooks.json',
+    'opencode.json',
+  ]
+  const put = (repo: string, file: string, bytes: Buffer | string = original) => {
+    mkdirSync(path.dirname(path.join(repo, file)), { recursive: true })
+    writeFileSync(path.join(repo, file), bytes)
+  }
+  const assertBackedUp = (repo: string, file: string, stdout: string) => {
+    const backup = `${file}.switchboard-backup`
+    assert.deepEqual(readFileSync(path.join(repo, backup)), original, `${backup} has the original bytes`)
+    assert.equal(statSync(path.join(repo, backup)).mode & 0o777, 0o600, `${backup} is readable only by its owner`)
+    assert.equal(sh(repo, 'git', ['check-ignore', '-q', backup]).status, 0, `${backup} is ignored by git`)
+    const lines = stdout.split('\n').filter((line) => line.includes(`${path.sep}${backup} `))
+    assert.equal(lines.length, 1, `one line names ${backup}`)
+    assert.doesNotThrow(() => readJson(path.join(repo, file)), `${file} was written again`)
+  }
+
+  for (const file of files) {
+    test(`init saves the original of ${file}`, () => {
+      const repo = makeRepo()
+      put(repo, file)
+      const r = runCli(repo, 'init', '--no-join', '--hub', HUB, '--for', 'all')
+      assert.equal(r.status, 0, r.stderr)
+      assertBackedUp(repo, file, r.stdout)
+      const again = runCli(repo, 'init', '--no-join', '--hub', HUB, '--for', 'all')
+      assert.equal(again.status, 0, again.stderr)
+      assert.doesNotMatch(again.stdout, /switchboard-backup/, 'the file parses now, so nothing is saved again')
+      assert.deepEqual(readFileSync(path.join(repo, `${file}.switchboard-backup`)), original)
+      rmSync(repo, { recursive: true, force: true })
+    })
+  }
+
+  test('join saves the original of .claude/settings.local.json', async () => {
+    const hub = await startAuthHub()
+    const repo = installedRepo(hub.url)
+    try {
+      hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-abc', cloneToken: 'tok-1' } })
+      put(repo, '.claude/settings.local.json')
+      const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY')
+      assert.equal(r.status, 0, r.stderr)
+      assertBackedUp(repo, '.claude/settings.local.json', r.stdout)
+    } finally {
+      await hub.close()
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('init saves a hook event that is not a list before it replaces it', () => {
+    const repo = makeRepo()
+    const mine = '{"hooks":{"PreToolUse":{"matcher":"Bash","hooks":[{"type":"command","command":"./mine.sh"}]}}}'
+    put(repo, '.claude/settings.json', mine)
+    const r = runCli(repo, 'init', '--no-join', '--hub', HUB)
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(readFileSync(path.join(repo, '.claude', 'settings.json.switchboard-backup'), 'utf8'), mine)
+    assert.match(r.stdout, /hook event that is not a list/)
+    assert.deepEqual(readJson(path.join(repo, '.claude', 'settings.json')).hooks, switchboardHookConfig())
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('a second backup never replaces the first', () => {
+    const repo = makeRepo()
+    put(repo, '.mcp.json')
+    assert.equal(runCli(repo, 'init', '--no-join', '--hub', HUB).status, 0)
+    put(repo, '.mcp.json', '{"mcpServers": {"sw') // as a write that was cut off leaves it
+    assert.equal(runCli(repo, 'init', '--no-join', '--hub', HUB).status, 0)
+    assert.deepEqual(readFileSync(path.join(repo, '.mcp.json.switchboard-backup')), original)
+    assert.equal(readFileSync(path.join(repo, '.mcp.json.2.switchboard-backup'), 'utf8'), '{"mcpServers": {"sw')
+    assert.equal(sh(repo, 'git', ['check-ignore', '-q', '.mcp.json.2.switchboard-backup']).status, 0)
+    rmSync(repo, { recursive: true, force: true })
+  })
+
+  test('.gitignore covers a backup even when init stops right after making it', () => {
+    const repo = makeRepo()
+    put(repo, '.claude/settings.json')
+    mkdirSync(path.join(repo, '.mcp.json')) // a folder: init cannot read or write it, and stops here
+    const r = runCli(repo, 'init', '--no-join', '--hub', HUB)
+    assert.notEqual(r.status, 0)
+    assert.ok(existsSync(path.join(repo, '.claude', 'settings.json.switchboard-backup')))
+    const ignored = sh(repo, 'git', ['check-ignore', '-q', '.claude/settings.json.switchboard-backup'])
+    assert.equal(ignored.status, 0)
     rmSync(repo, { recursive: true, force: true })
   })
 })

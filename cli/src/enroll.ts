@@ -15,7 +15,7 @@ import {
   localSettingsPath,
   readCommittedConfig,
   readConfig,
-  readJsonFile,
+  readJsonToMerge,
   readLocal,
   writeLocal,
   writeLocalSettings,
@@ -139,7 +139,7 @@ export function storeEnrolment(
   }
   writeLocal(root, local)
   const settingsFile = localSettingsPath(root)
-  writeLocalSettings(root, mergeLocalSettings(readJsonFile<SettingsJson>(settingsFile), enrolled.cloneToken))
+  writeLocalSettings(root, mergeLocalSettings(readJsonToMerge<SettingsJson>(settingsFile), enrolled.cloneToken))
   return local
 }
 

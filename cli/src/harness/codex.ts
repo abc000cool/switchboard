@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { readJsonFile, writeJsonFile } from '../files.ts'
+import { readJsonFile, readJsonToMerge, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, mcpEndpoint } from '../mcpjson.ts'
 import { ownedBySwitchboard } from './owned.ts'
@@ -165,7 +165,7 @@ export function writeCodex(root: string, config: SwitchboardConfig): string[] {
   writeFileSync(tomlFile, upsertCodexToml(current, config.hubUrl))
 
   const hooksFile = codexHooksJsonPath(root)
-  writeJsonFile(hooksFile, mergeCodexHooksJson(readJsonFile<CodexHooksJson>(hooksFile)))
+  writeJsonFile(hooksFile, mergeCodexHooksJson(readJsonToMerge<CodexHooksJson>(hooksFile)))
   return ['.codex/config.toml', '.codex/hooks.json']
 }
 

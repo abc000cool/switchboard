@@ -10,11 +10,13 @@ import { removeAgentsMd, writeAgentsMd } from './harness/agentsmd.ts'
 import { HARNESS_NAMES, HARNESSES } from './harness/index.ts'
 import type { HarnessName } from './harness/index.ts'
 import {
+  backUp,
   configPath,
   heartbeatPidPath,
   localSettingsPath,
   PRE_COMMIT_MARKER,
   readJsonFile,
+  readJsonToMerge,
   servePidPath,
   switchboardDir,
   writeJsonFile,
@@ -24,7 +26,7 @@ import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
 import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
 import type { McpJson } from './mcpjson.ts'
-import { mergeSettings, stripLocalSettings, stripSwitchboardHooks } from './settings.ts'
+import { mergeSettings, replacesHookEvent, stripLocalSettings, stripSwitchboardHooks } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
 import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 
@@ -33,12 +35,14 @@ import { readTranscriptDetail, transcriptsEnabled } from './transcript.ts'
 // its first session). Only per-clone state is ignored. .claude/settings.local.json
 // is per-clone state of ours since join started writing the clone token into its
 // env map (enroll.ts): committed, it would hand every teammate the same identity.
+// A *.switchboard-backup (files.ts readJsonToMerge) can be a copy of that file.
 export const GITIGNORE_LINES = [
   '.switchboard/local.json',
   '.switchboard/*.pid',
   '.switchboard/cache.json',
   '.switchboard/transcript.lock',
   '.claude/settings.local.json',
+  '*.switchboard-backup',
 ]
 
 function settingsPath(root: string): string {
@@ -156,18 +160,12 @@ export function runInit(args: {
   mkdirSync(switchboardDir(root), { recursive: true })
   copyFileSync(hookBundle, path.join(switchboardDir(root), 'hook.mjs'))
 
+  // Before the first merge: a backup has to be ignored by the time it exists.
+  appendGitignore(root)
+
   const settingsFile = settingsPath(root)
-  const existing = readJsonFile<SettingsJson>(settingsFile)
-  if (existing === null && existsSync(settingsFile)) {
-    // The file exists but does not parse (trailing comma, comment): mergeSettings(null)
-    // would replace the user's config wholesale. The original bytes are preserved
-    // next to it before proceeding — user config is never silently discarded.
-    const backupFile = `${settingsFile}.switchboard-backup`
-    copyFileSync(settingsFile, backupFile)
-    console.log(
-      `${settingsFile} is not parseable JSON; the original was saved to ${backupFile} before the switchboard hook config was written.`,
-    )
-  }
+  const existing = readJsonToMerge<SettingsJson>(settingsFile)
+  if (replacesHookEvent(existing)) backUp(settingsFile, 'has a hook event that is not a list')
   // Also the migration point for a settings.json written before the L0/L1 merge:
   // mergeSettings recognises the old `http` + `pre-l1` PreToolUse groups as ours
   // and replaces them with the single authenticated command hook (settings.ts).
@@ -176,9 +174,7 @@ export function runInit(args: {
   // Project-scope MCP: the only registration that reaches the FIRST session in a
   // fresh clone (mcpjson.ts). Merged, so a repo's own committed MCP servers survive.
   const mcpFile = mcpJsonPath(root)
-  writeJsonFile(mcpFile, mergeMcpJson(readJsonFile<McpJson>(mcpFile), config.hubUrl))
-
-  appendGitignore(root)
+  writeJsonFile(mcpFile, mergeMcpJson(readJsonToMerge<McpJson>(mcpFile), config.hubUrl))
 
   // A repo that ignores .mcp.json (a common default) would commit everything else
   // and still leave teammates without the tools — silently. Stated, not fixed:

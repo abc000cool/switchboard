@@ -63,6 +63,7 @@ export function looksSecret(file: string): boolean {
 function isOwnState(file: string): boolean {
   return (
     file === '.claude/settings.local.json' ||
+    file.endsWith('.switchboard-backup') ||
     (file.startsWith('.switchboard/') && file !== '.switchboard/config.json' && file !== '.switchboard/hook.mjs')
   )
 }

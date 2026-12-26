@@ -23,6 +23,13 @@ The two packages have separate version numbers. The format follows
   `hub_get_notices` is no longer marked read-only, because it marks notices as delivered.
 - On the board, the ring around a running task no longer orbits when reduced motion is on.
 
+### Agent
+
+- `init` and `join` save a copy of an agent's config file that is not valid JSON, for example because it
+  has a comment, before they write it again. The copy is `<file>.switchboard-backup`, and git ignores
+  it. Only `.claude/settings.json` was saved before; the others were overwritten without a message.
+- `init` and `uninstall` no longer stop halfway when a hook event in `.claude/settings.json` is not a list.
+
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)
 
 ### Hub 2.3.2

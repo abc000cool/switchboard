@@ -453,8 +453,9 @@ When a session starts, its hook creates the branch `switchboard/<first 8 charact
 id>`, installs the pre-commit guard, starts a small background process that reports the session is
 alive, and registers it.
 
-`.gitignore` gets five entries: `.switchboard/local.json`, `.switchboard/*.pid`,
-`.switchboard/cache.json`, `.switchboard/transcript.lock` and `.claude/settings.local.json`.
+`.gitignore` gets six entries: `.switchboard/local.json`, `.switchboard/*.pid`,
+`.switchboard/cache.json`, `.switchboard/transcript.lock`, `.claude/settings.local.json` and
+`*.switchboard-backup`.
 
 The `CLAUDE.md` section tells agents to claim a task before editing and to release it when done.
 Do not delete it: releasing is what merges their work. It sits between

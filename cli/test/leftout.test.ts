@@ -591,11 +591,13 @@ describe('files that look like secrets', () => {
     g(repo, 'commit', '-qm', 'no ignore')
     await start(repo)
     put(repo, 'made.ts')
+    put(repo, '.claude/settings.local.json.switchboard-backup')
     await bash(repo)
     assert.deepEqual(
       committed(repo).filter((f) => f.startsWith('.switchboard/')),
       ['.switchboard/config.json', '.switchboard/hook.mjs'],
     )
+    assert.ok(!has(repo, '.claude/settings.local.json.switchboard-backup'))
     assert.ok(has(repo, 'made.ts'))
   })
 })

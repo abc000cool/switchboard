@@ -14,7 +14,7 @@
 import { rmSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
 
-import { readJsonFile, writeJsonFile } from '../files.ts'
+import { readJsonFile, readJsonToMerge, writeJsonFile } from '../files.ts'
 import type { SwitchboardConfig } from '../files.ts'
 import { CLONE_TOKEN_ENV, MCP_SERVER_NAME, mcpEndpoint } from '../mcpjson.ts'
 import { ownedBySwitchboard } from './owned.ts'
@@ -159,7 +159,7 @@ export function stripGeminiSettings(existing: GeminiSettingsJson | null): Gemini
 
 export function writeGemini(root: string, config: SwitchboardConfig): string[] {
   const file = geminiSettingsPath(root)
-  writeJsonFile(file, mergeGeminiSettings(readJsonFile<GeminiSettingsJson>(file), config.hubUrl))
+  writeJsonFile(file, mergeGeminiSettings(readJsonToMerge<GeminiSettingsJson>(file), config.hubUrl))
   return ['.gemini/settings.json']
 }
 
