@@ -51,6 +51,7 @@ import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import type { HubHttpReply } from './hub.ts'
 import { decidePreL1, stagedLeaseViolations } from './l1.ts'
 import { commitIndex, recordUntracked, setNote, stageEdit, stageSweep, startPull, takeNotice } from './leftout.ts'
+import { withMicroCommitLock } from './microcommit-lock.ts'
 import { mcpEndpoint, MCP_SERVER_NAME, projectMcpDeclaresHub } from './mcpjson.ts'
 import { pidAlive, readPid } from './pid.ts'
 import { runServe } from './serve.ts'
@@ -1019,21 +1020,23 @@ function microCommit(
   toolName: string,
   relPaths: string[],
 ): { commit?: PostToolUseBody['commit']; renames?: PostToolUseBody['renames'] } {
-  const { added, leaveOut } = stageEdit(root, sessionId, relPaths)
-  if (added.length === 0) return {}
-  const { files, renames, held } = stagedChanges(root, leaveOut)
-  if (files.length === 0) return {}
-  const what = added.length === 1 ? added[0] : `${added.length} files`
-  const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`
-  // --no-verify: the edit was already gated by L0/L1 before it landed; the L2
-  // guard exists for human `git commit`, not for recording what already happened.
-  if (!commitIndex(root, sessionId, message, held)) return {}
-  const head = headShaAndBranch(root)
-  if (head === null) return {}
-  return {
-    commit: { sha: head.sha, files, branch: head.branch },
-    ...(renames.length > 0 ? { renames } : {}),
-  }
+  return withMicroCommitLock(root, {}, () => {
+    const { added, leaveOut } = stageEdit(root, sessionId, relPaths)
+    if (added.length === 0) return {}
+    const { files, renames, held } = stagedChanges(root, leaveOut)
+    if (files.length === 0) return {}
+    const what = added.length === 1 ? added[0] : `${added.length} files`
+    const message = `[switchboard] session=${sessionId} ${toolName}: ${what}`
+    // --no-verify: the edit was already gated by L0/L1 before it landed; the L2
+    // guard exists for human `git commit`, not for recording what already happened.
+    if (!commitIndex(root, sessionId, message, held)) return {}
+    const head = headShaAndBranch(root)
+    if (head === null) return {}
+    return {
+      commit: { sha: head.sha, files, branch: head.branch },
+      ...(renames.length > 0 ? { renames } : {}),
+    }
+  })
 }
 
 /** All paths a sweep commit touched: staged names plus the from-side of renames. */
@@ -1055,18 +1058,20 @@ export function sweptPaths(files: string[], renames: { from: string; to: string 
  * (leftout.ts). When there is nothing to commit this exits after one fork.
  */
 export function microCommitSweep(root: string, sessionId: string): ReturnType<typeof microCommit> {
-  const leaveOut = stageSweep(root, sessionId)
-  if (leaveOut === null) return {}
-  const { files, renames, held } = stagedChanges(root, leaveOut)
-  if (files.length === 0) return {}
-  const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`
-  if (!commitIndex(root, sessionId, message, held)) return {}
-  const head = headShaAndBranch(root)
-  if (head === null) return {}
-  return {
-    commit: { sha: head.sha, files, branch: head.branch },
-    ...(renames.length > 0 ? { renames } : {}),
-  }
+  return withMicroCommitLock(root, {}, () => {
+    const leaveOut = stageSweep(root, sessionId)
+    if (leaveOut === null) return {}
+    const { files, renames, held } = stagedChanges(root, leaveOut)
+    if (files.length === 0) return {}
+    const message = `[switchboard] session=${sessionId} Bash: ${sweptPaths(files, renames).length} files`
+    if (!commitIndex(root, sessionId, message, held)) return {}
+    const head = headShaAndBranch(root)
+    if (head === null) return {}
+    return {
+      commit: { sha: head.sha, files, branch: head.branch },
+      ...(renames.length > 0 ? { renames } : {}),
+    }
+  })
 }
 
 async function modePostToolUse(
