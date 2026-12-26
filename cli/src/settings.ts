@@ -101,9 +101,18 @@ export function switchboardHookConfig(): HooksConfig {
  * command hook — is recognised, so re-running init MIGRATES it (the old groups
  * are replaced, not appended to) and uninstall removes it.
  */
-function isSwitchboardGroup(group: HookGroup): boolean {
-  const text = JSON.stringify(group)
+function isSwitchboardHook(hook: unknown): boolean {
+  const text = JSON.stringify(hook)
   return text.includes('.switchboard/hook.mjs') || text.includes('/v1/hooks/')
+}
+
+function stripGroup(group: HookGroup): HookGroup | null {
+  if (!Array.isArray(group.hooks)) {
+    return isSwitchboardHook(group) ? null : group
+  }
+  const keptHooks = group.hooks.filter((h) => !isSwitchboardHook(h))
+  if (keptHooks.length === 0) return null
+  return keptHooks.length === group.hooks.length ? group : { ...group, hooks: keptHooks }
 }
 
 /**
@@ -116,7 +125,7 @@ export function mergeSettings(existing: SettingsJson | null): SettingsJson {
   const hooks: HooksConfig = { ...(out.hooks ?? {}) }
   const ours = switchboardHookConfig()
   for (const [event, groups] of Object.entries(ours)) {
-    const kept = (hooks[event] ?? []).filter((g) => !isSwitchboardGroup(g))
+    const kept = (hooks[event] ?? []).map(stripGroup).filter((g): g is HookGroup => g !== null)
     hooks[event] = [...kept, ...groups]
   }
   out.hooks = hooks
@@ -156,7 +165,7 @@ export function stripSwitchboardHooks(existing: SettingsJson | null): SettingsJs
   const out: SettingsJson = { ...(existing ?? {}) }
   const hooks: HooksConfig = {}
   for (const [event, groups] of Object.entries(out.hooks ?? {})) {
-    const kept = groups.filter((g) => !isSwitchboardGroup(g))
+    const kept = groups.map(stripGroup).filter((g): g is HookGroup => g !== null)
     if (kept.length > 0) hooks[event] = kept
   }
   if (Object.keys(hooks).length > 0) out.hooks = hooks

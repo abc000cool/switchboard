@@ -418,6 +418,33 @@ describe('settings.json generation', () => {
     assert.deepEqual(stripped.enabledMcpjsonServers, ['linear'])
     assert.deepEqual(stripped.permissions, { allow: ['Bash(ls:*)'], deny: ['Read(./.env)'] })
   })
+
+  test('stripSwitchboardHooks preserves user hooks sharing a group with a Switchboard hook', () => {
+    const mixed = {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [
+              { type: 'command', command: 'node "$CLAUDE_PROJECT_DIR"/.switchboard/hook.mjs pre-tool-use', timeout: 5 },
+              { type: 'command', command: 'my-guard', timeout: 5 },
+            ],
+          },
+        ],
+      },
+    } as any
+    const stripped = stripSwitchboardHooks(mixed)
+    assert.deepEqual(stripped, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [{ type: 'command', command: 'my-guard', timeout: 5 }],
+          },
+        ],
+      },
+    })
+  })
 })
 
 /* ----------------------- .claude/settings.local.json ----------------------- */
