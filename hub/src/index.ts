@@ -42,7 +42,7 @@ import { queueNotice } from './notices.ts'
 import { statement } from './sanitize.ts'
 import { createGuard } from './timers.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
-import { createOperatorRegistry, resolveOperatorDataDir } from './operators.ts'
+import { createOperatorRegistry, resolveJoinKeyDataDir, resolveOperatorDataDir } from './operators.ts'
 import { queuePrompt, requestResumeCancel, sweepResumeCancels } from './prompts.ts'
 import {
   createTranscriptBudget,
@@ -826,7 +826,7 @@ function operatorCommand(argv: string[]): number {
  * minted keeps working, because a clone token is not derived from it.
  */
 export function joinKeyCommand(argv: string[]): number {
-  const resolved = resolveOperatorDataDir(argv)
+  const resolved = resolveJoinKeyDataDir(argv)
   if (!resolved.ok) {
     console.error(`[hub] ${resolved.error}`)
     return 1
