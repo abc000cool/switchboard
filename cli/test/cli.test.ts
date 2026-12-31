@@ -1052,6 +1052,37 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     assert.equal(post.body.title, 'Add variants')
   })
 
+  test('a mistyped option stops the command before it does anything', async () => {
+    const fresh = makeRepo()
+    try {
+      const before = gitOut(fresh, 'status', '--porcelain', '--ignored')
+      const mark = hub.requests.length
+      for (const [args, expected] of [
+        [
+          ['init', '--hub', hub.url, '--biuld', 'x'],
+          /unknown option --biuld\. init takes --hub, .*--build, --test and --no-join\./,
+        ],
+        [['init', '--hub', hub.url, '--build=x'], /unknown option --build=x\./],
+        [['join', '--hub', hub.url, '--forse'], /unknown option --forse\. join takes --hub, --key and --force\./],
+        [['status', '--session'], /unknown option --session\. status takes --sessions and --key\./],
+        [['serve', '--detatch'], /unknown option --detatch\. serve takes --hub, --detach and --stop\./],
+        [['watch', '--intervall', '50'], /unknown option --intervall\. watch takes --name and --interval\./],
+        [['run', '--nmae', 'x', '--', process.execPath, '-v'], /unknown option --nmae\. run takes --name\./],
+        [['reset', '--yse'], /unknown option --yse\. reset takes --yes\./],
+        [['uninstall', '--dry-run'], /unknown option --dry-run\. uninstall takes no options\./],
+      ] as [string[], RegExp][]) {
+        const r = await runCliAsync(fresh, ...args)
+        assert.equal(r.status, 1, args.join(' '))
+        assert.match(r.stderr, expected)
+        assert.equal(r.stdout, '', args.join(' '))
+      }
+      assert.equal(gitOut(fresh, 'status', '--porcelain', '--ignored'), before)
+      assert.deepEqual(hub.requests.slice(mark), [])
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
   test('profile without --hub posts the full text via the configured hub', async () => {
     responses.set('/v1/profile', { ok: true })
     const mark = hub.requests.length

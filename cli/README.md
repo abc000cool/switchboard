@@ -89,6 +89,9 @@ switchboard uninstall                             # remove Switchboard from this
   `--depends T-01`. The area defaults to `backend`. An unknown option starting with `--` is
   refused and named before contacting the hub. An unknown area or a dependency missing from the
   board prevents the task from being created.
+- Every command except `profile` refuses an unknown option starting with `--`, such as `--biuld`. It
+  prints the options the command takes and changes nothing. With `run`, this is only for options before
+  the `--`.
 - `reset` goes back to the base branch and deletes this clone's `switchboard/...` branches. It keeps the
   clone's token, so there is no need to join again. It refuses if you have uncommitted changes, other than
   files that Switchboard [leaves out of commits](#what-gets-committed).

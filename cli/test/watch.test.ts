@@ -296,7 +296,9 @@ describe('files that were here before', () => {
 
       const make = "const fs=require('fs');fs.writeFileSync('ran.txt','x');fs.writeFileSync('.env','KEY=1')"
       const ran = await new Promise<string>((resolve) => {
-        const child = spawn(process.execPath, [cliBin, 'run', '--', process.execPath, '-e', make], { cwd: repo })
+        // `--its-own-option` belongs to the wrapped command.
+        const args = ['run', '--', process.execPath, '-e', make, '--', '--its-own-option']
+        const child = spawn(process.execPath, [cliBin, ...args], { cwd: repo })
         let out = ''
         child.stdout.on('data', (d: Buffer) => (out += d.toString()))
         child.on('close', () => resolve(out))

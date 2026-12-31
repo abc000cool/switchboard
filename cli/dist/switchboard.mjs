@@ -208,8 +208,8 @@ function pushSessionBranch(root, branch) {
     return classifyPush(git(root, "push", ...upstream), false);
   }
   const guarded = git(root, "push", "--force-with-lease", "--force-if-includes", ...upstream);
-  const unknownOption = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
-  if (!guarded.ok && unknownOption) {
+  const unknownOption2 = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
+  if (!guarded.ok && unknownOption2) {
     return classifyPush(git(root, "push", "--force-with-lease", ...upstream), false);
   }
   return classifyPush(guarded, true);
@@ -1549,8 +1549,8 @@ var init_tooluse = __esm({
       const wanted = name.replaceAll("\\", "/");
       const base = path18.basename(name);
       const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
-      const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
-      const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
+      const listed2 = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+      const found = listed2.ok ? [...new Set(listed2.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
       const matches = found.filter((f) => path18.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
       return matches.length === 1 ? matches[0] : direct;
     };
@@ -5024,6 +5024,45 @@ init_git();
 init_auth();
 init_hub();
 
+// src/options.ts
+var COMMAND_OPTIONS = {
+  init: {
+    "--hub": "value",
+    "--key": "value",
+    "--for": "value",
+    "--base": "value",
+    "--build": "value",
+    "--test": "value",
+    "--no-join": "flag"
+  },
+  join: { "--hub": "value", "--key": "value", "--force": "flag" },
+  status: { "--sessions": "flag", "--key": "value" },
+  serve: { "--hub": "value", "--detach": "flag", "--stop": "flag" },
+  watch: { "--name": "value", "--interval": "value" },
+  run: { "--name": "value" },
+  reset: { "--yes": "flag" },
+  uninstall: {}
+};
+function listed(names) {
+  if (names.length === 0) return "no options";
+  if (names.length === 1) return String(names[0]);
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+function unknownOption(cmd, argv) {
+  if (!Object.hasOwn(COMMAND_OPTIONS, cmd)) return null;
+  const options = COMMAND_OPTIONS[cmd] ?? {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0 || !arg.startsWith("--")) continue;
+    if (cmd === "run" && arg === "--") return null;
+    if (!Object.hasOwn(options, arg)) {
+      return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`;
+    }
+    if (options[arg] === "value") i++;
+  }
+  return null;
+}
+
 // src/reset.ts
 init_files();
 init_git();
@@ -5880,6 +5919,11 @@ async function main2() {
   if (cmd === "--help" || cmd === "-h" || cmd === "help" || ownArgs.includes("--help") || ownArgs.includes("-h")) {
     console.log(USAGE);
     process.exit(0);
+  }
+  const refusal = cmd === void 0 ? null : unknownOption(cmd, rest);
+  if (refusal !== null) {
+    console.error(refusal);
+    process.exit(1);
   }
   switch (cmd) {
     case "init":
