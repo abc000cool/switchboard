@@ -187,11 +187,11 @@ export function resolveJoinKeyDataDir(
   if (!resolved.ok) return resolved
   const dataDir = resolved.dir
   if (!fs.existsSync(path.join(dataDir, 'board.key'))) {
-    return { ok: false, error:
+    const error =
       `no hub found on this machine at ${dataDir} (no board.key there) — start the hub first ` +
         `(switchboard-hub up), or point --repo/--data-dir at a hub that has run here; ` +
-        `join-key never creates a key for a hub that has not run`,
-           }
+        `join-key never creates a key for a hub that has not run`
+           return { ok: false, error }
   }
   return resolved
 }
