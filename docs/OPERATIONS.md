@@ -118,7 +118,7 @@ npx switchboard-hub join-key
 
 | Command | What it does |
 | --- | --- |
-| `join-key [--rotate]` | Prints the key a new clone joins with. `--rotate` replaces it. No restart is needed, and clones that already joined keep working. |
+| `join-key [--rotate]` | Prints the key a new clone joins with, for a hub that has run on this machine. It fails if there is no such hub and never creates a key. `--rotate` replaces it. No restart is needed, and clones that already joined keep working. |
 | `operator add <name>` | Creates an operator token and prints it once. Names use letters, digits, dots, dashes and underscores, up to 40 characters. |
 | `operator list` / `operator revoke <name>` | Lists operators, or stops a token working at once. |
 | `report [--since 24h\|7d\|<ISO date>] [--json]` | A summary of what the room did. See [The digest](#the-digest-report-and-the-webhook). |
