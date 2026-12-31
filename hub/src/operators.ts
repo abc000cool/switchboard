@@ -180,18 +180,18 @@ export function resolveOperatorDataDir(
 // created. This creates nothing on failure.
 export function resolveJoinKeyDataDir(
   argv: string[],
-  env: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
-): string {
+): { ok: true; dir: string } | { ok: false; error: string } {
   const resolved = resolveOperatorDataDir(argv, env, homeDir)
-  if (!resolved.ok) throw new Error(resolved.error)
+  if (!resolved.ok) return resolved
   const dataDir = resolved.dir
   if (!fs.existsSync(path.join(dataDir, 'board.key'))) {
-    throw new Error(
+    return { ok: false, error:
       `no hub found on this machine at ${dataDir} (no board.key there) — start the hub first ` +
         `(switchboard-hub up), or point --repo/--data-dir at a hub that has run here; ` +
         `join-key never creates a key for a hub that has not run`,
-    )
+           }
   }
-  return dataDir
+  return resolved
 }
