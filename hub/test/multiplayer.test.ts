@@ -2361,7 +2361,6 @@ test('agentKind is normalized at registration and promptChannel is a declared ca
 })
 test('join-key resolution refuses a hub that never ran, and creates nothing (#165)', () => {
 
-  
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-joinkey-home-'))
   try {
     // A named repo with no hub on this machine: the derived folder does not
