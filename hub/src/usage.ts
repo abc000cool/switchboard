@@ -42,7 +42,7 @@ const COMMANDS: Record<string, Help> = {
   },
   'join-key': {
     lines: ['join-key [--rotate] [options]'],
-    about: 'Prints the key a new clone joins with.',
+    about: 'Prints the key a new clone joins with, for a hub that has run on this machine. Fails if there is no such hub; it never creates a key.',
     flags: [['--rotate', 'replace the key; clones that already joined keep working'], ...WHICH_HUB],
   },
   demo: {
