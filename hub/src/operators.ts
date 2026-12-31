@@ -169,3 +169,29 @@ export function resolveOperatorDataDir(
     error: `${candidates.length} hub data dirs exist under ${root} (${candidates.map((c) => path.basename(c)).join(', ')}). --repo <url> or --data-dir <dir> picks one.`,
   }
 }
+
+// `join-key` must only ever print the key of a hub that has actually run on
+// this machine. resolveOperatorDataDir happily derives a folder for a --repo
+// (or accepts a --data-dir / SWITCHBOARD_DATA_DIR) that no hub has ever used,
+// and the caller would then mint a fresh join.key there — a key no running
+// hub will ever accept, printed as if it were real (#165). A hub that has run
+// leaves board.key in its data dir (the same marker the no-flag candidate
+// scan above looks for), so require it before any key is read, rotated, or
+// created. This creates nothing on failure.
+export function resolveJoinKeyDataDir(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  homeDir: string = os.homedir(),
+): string {
+  const resolved = resolveOperatorDataDir(argv, env, homeDir)
+  if (!resolved.ok) throw new Error(resolved.error)
+  const dataDir = resolved.dir
+  if (!fs.existsSync(path.join(dataDir, 'board.key'))) {
+    throw new Error(
+      `no hub found on this machine at ${dataDir} (no board.key there) — start the hub first ` +
+        `(switchboard-hub up), or point --repo/--data-dir at a hub that has run here; ` +
+        `join-key never creates a key for a hub that has not run`,
+    )
+  }
+  return dataDir
+}
