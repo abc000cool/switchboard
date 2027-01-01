@@ -14,6 +14,12 @@ The two packages have separate version numbers. The format follows
 - `up` and `up --stop` check that the process they recorded is still this repo's hub. After a reboot
   or a crash another program could have its process id: `up` then said the hub was running, and
   `up --stop` stopped that program.
+- Every command refuses an option it does not know and names the closest one. `start --biuld "npm test"`
+  used to start a hub with no gate. `up` also refuses the options it does not pass on, such as
+  `--conductor`. `--name=value` now works like `--name value`.
+- A port or a `-ms` limit that is not a whole number is refused before the hub does anything, from a flag
+  or an environment variable. `--gate-timeout-ms 5m` used to stop every gate after about 1 ms.
+- A port that is already in use is reported in one line that names it, not as a stack trace.
 - When `origin` has no commits yet, the hub says so and says what to do, instead of `origin/main not found`.
 - On the board, a prompt you have not sent yet is still there after the session panel closes or shows
   someone else.

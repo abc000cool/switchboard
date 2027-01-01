@@ -133,7 +133,8 @@ key.
 ## Hub settings
 
 A flag wins over its environment variable, which wins over the default. These are all the flags
-`start` takes (`hub/src/config.ts`).
+`start` takes (`hub/src/config.ts`). `--name value` and `--name=value` are the same. An option the
+hub does not know stops it, and so does a port or a `-ms` value that is not a whole number.
 
 | Flag | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
@@ -723,6 +724,7 @@ See [RELEASING.md](RELEASING.md).
 | The build says `unknown` | The hub has no `--build` or `--test` | Restart it with a gate |
 | The gate is red but tests pass for you | The gate runs the hub's commands, in the hub's clone | Compare them, and check the hub machine has what the tests need |
 | A git step fails with a timeout | A slow network, a huge repo, or missing credentials | Fix the credentials, or raise the matching `--git-*-timeout-ms` |
+| The hub stops with `port 7420 is already in use` | Another hub or another program has the port | Stop that one, or start this hub with a different `--port` |
 | `--public-url` or `--webhook` stops the hub from starting | The value is not a full `http://` or `https://` address | Correct it |
 | Everything is gone after a restart | A different `--repo` spelling or `--data-dir` | Use the same value as before. The data folder depends on it |
 | Old sessions left the board | They ended more than 30 minutes ago | Expected |

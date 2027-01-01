@@ -76,6 +76,14 @@ const COMMANDS: Record<string, Help> = {
   },
 }
 
+export const COMMAND_NAMES: readonly string[] = Object.keys(COMMANDS)
+
+/** The options `cmd` takes, each with whether a value follows it. Empty for no such command. */
+export function commandOptions(cmd: string): Map<string, boolean> {
+  const flags = Object.hasOwn(COMMANDS, cmd) ? (COMMANDS[cmd]?.flags ?? []) : []
+  return new Map(flags.map(([flag]) => [flag.split(' ')[0] ?? flag, flag.includes(' ')]))
+}
+
 /** Every command, one line each. */
 export function usage(self: string): string {
   const lines = Object.values(COMMANDS).flatMap((c) => c.lines)
