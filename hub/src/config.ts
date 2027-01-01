@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_GIT_MERGE_TIMEOUT_MS, DEFAULT_GIT_NETWORK_TIMEOUT_MS, DEFAULT_GIT_TIMEOUT_MS } from './sync/git.ts'
+import { numberProblem } from './options.ts'
 import { HUB_DB_FILE } from './storage.ts'
 import { ensurePrivateDir } from './private-files.ts'
 import type { LeaseMode } from './types.ts'
@@ -266,11 +267,24 @@ export function loadOrCreateSecret(dataDir: string, file: string): string {
   return key
 }
 
-/** Positive integer from a flag, then an env var, else the default. */
-function msValue(argv: string[], flag: string, envName: string, fallback: number): number {
-  const raw = flagValue(argv, flag) ?? process.env[envName]
-  const parsed = Number(raw)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+/**
+ * A port or a limit from a flag, then an env var, else the default. A value that is not a
+ * number is refused: `--gate-timeout-ms 5m` used to stop every gate after about 1 ms.
+ */
+function numberValue(argv: string[], flag: string, envName: string | null, fallback: number): number {
+  const fromFlag = flagValue(argv, flag)
+  const raw = fromFlag ?? (envName === null ? undefined : process.env[envName])
+  if (raw === undefined || raw.trim() === '') return fallback
+  const problem = numberProblem(flag, raw, fromFlag === undefined ? (envName ?? flag) : flag)
+  if (problem) throw new Error(problem)
+  return Number(raw)
+}
+
+/** Why the hub could not listen, in one line: a port somebody else has is the common case. */
+export function listenProblem(err: NodeJS.ErrnoException, port: number): string {
+  if (err.code === 'EADDRINUSE') return `port ${port} is already in use. --port <n> picks another one.`
+  if (err.code === 'EACCES') return `this user is not allowed to open port ${port}. --port <n> picks another one.`
+  return `cannot listen on port ${port}: ${err.message}`
 }
 
 /**
@@ -313,6 +327,28 @@ export function loadConfig(argv: string[]): HubConfig {
       `A repo is required: ${selfInvocation()} start --repo <git-url-or-path> [--base main] [--port 7420] [--build "npm run build"] [--test "npm test"]`,
     )
   }
+  // Read first: a bad number stops the start before it has made a folder or a key.
+  const numbers = {
+    port: numberValue(argv, '--port', 'SWITCHBOARD_PORT', 7420),
+    gateTimeoutMs: numberValue(argv, '--gate-timeout-ms', null, 5 * 60_000),
+    // The git ceilings are configuration, not constants: a 20s cap that covers the
+    // clone makes a large monorepo or a cold uplink a fatal startup, and a 20s cap
+    // over the live-branch push turns every task-boundary sync into an error that
+    // retains the lease. Both are tunable, and the network verbs default high.
+    gitTimeoutMs: numberValue(argv, '--git-timeout-ms', 'SWITCHBOARD_GIT_TIMEOUT_MS', DEFAULT_GIT_TIMEOUT_MS),
+    gitNetworkTimeoutMs: numberValue(
+      argv,
+      '--git-network-timeout-ms',
+      'SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS',
+      DEFAULT_GIT_NETWORK_TIMEOUT_MS,
+    ),
+    gitMergeTimeoutMs: numberValue(
+      argv,
+      '--git-merge-timeout-ms',
+      'SWITCHBOARD_GIT_MERGE_TIMEOUT_MS',
+      DEFAULT_GIT_MERGE_TIMEOUT_MS,
+    ),
+  }
   const repoKey = repoKeyFrom(remote)
   const dataDir =
     flagValue(argv, '--data-dir') ??
@@ -320,30 +356,12 @@ export function loadConfig(argv: string[]): HubConfig {
     path.join(os.homedir(), '.switchboard-hub', repoKey)
   ensurePrivateDir(dataDir)
   return {
-    port: Number(flagValue(argv, '--port') ?? process.env.SWITCHBOARD_PORT ?? 7420),
+    ...numbers,
     remote,
     baseBranch: flagValue(argv, '--base') ?? 'main',
     liveBranch: flagValue(argv, '--live') ?? 'switchboard/live',
     buildCmd: flagValue(argv, '--build') ?? process.env.SWITCHBOARD_BUILD_CMD,
     testCmd: flagValue(argv, '--test') ?? process.env.SWITCHBOARD_TEST_CMD,
-    gateTimeoutMs: Number(flagValue(argv, '--gate-timeout-ms') ?? 5 * 60_000),
-    // The git ceilings are configuration, not constants: a 20s cap that covers the
-    // clone makes a large monorepo or a cold uplink a fatal startup, and a 20s cap
-    // over the live-branch push turns every task-boundary sync into an error that
-    // retains the lease. Both are tunable, and the network verbs default high.
-    gitTimeoutMs: msValue(argv, '--git-timeout-ms', 'SWITCHBOARD_GIT_TIMEOUT_MS', DEFAULT_GIT_TIMEOUT_MS),
-    gitNetworkTimeoutMs: msValue(
-      argv,
-      '--git-network-timeout-ms',
-      'SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS',
-      DEFAULT_GIT_NETWORK_TIMEOUT_MS,
-    ),
-    gitMergeTimeoutMs: msValue(
-      argv,
-      '--git-merge-timeout-ms',
-      'SWITCHBOARD_GIT_MERGE_TIMEOUT_MS',
-      DEFAULT_GIT_MERGE_TIMEOUT_MS,
-    ),
     repoKey,
     dataDir,
     publicUrl: normalizePublicUrl(flagValue(argv, '--public-url') ?? process.env.SWITCHBOARD_PUBLIC_URL),

@@ -1643,10 +1643,13 @@ test('the git ceilings are real configuration: flag, env, and a network default 
     assert.equal(fromEnv.gitTimeoutMs, 25_000)
     // Flags outrank env, as everywhere else in this config.
     assert.equal(loadConfig([...base, '--git-network-timeout-ms', '120000']).gitNetworkTimeoutMs, 120_000)
-    // Junk falls back rather than producing a 0ms ceiling that kills every git call.
-    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = 'soon'
-    assert.equal(loadConfig(base).gitNetworkTimeoutMs, DEFAULT_GIT_NETWORK_TIMEOUT_MS)
-    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = '0'
+    // Junk is refused rather than producing a 0ms ceiling that kills every git call.
+    for (const junk of ['soon', '0']) {
+      process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = junk
+      assert.throws(() => loadConfig(base), /^Error: SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS takes/)
+    }
+    // A blank env var is unset.
+    process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS = ' '
     assert.equal(loadConfig(base).gitNetworkTimeoutMs, DEFAULT_GIT_NETWORK_TIMEOUT_MS)
   } finally {
     delete process.env.SWITCHBOARD_GIT_NETWORK_TIMEOUT_MS
