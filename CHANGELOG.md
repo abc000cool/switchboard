@@ -9,6 +9,8 @@ The two packages have separate version numbers. The format follows
 
 ### Hub
 
+- A task's paths are tidied, so `./api/cart.ts` reserves `api/cart.ts` when the task is claimed. A path
+  that is absolute, leaves the repository or is the whole repository is refused, and the message names it.
 - `hub_get_board` includes session IDs so agents can identify task and file owners and send them notes.
   Gone sessions are left out unless a returned task or held scope still refers to them.
 - `up` and `up --stop` check that the process they recorded is still this repo's hub. After a reboot

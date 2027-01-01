@@ -744,6 +744,20 @@ export function createHookHandlers(deps: HookDeps) {
       if (!isStringList(suggestedPaths)) {
         return { ok: false, detail: 'suggestedPaths is a list of repo-relative path strings.' }
       }
+      const tidyPaths: string[] = []
+      for (const raw of suggestedPaths) {
+        const tidy = path.posix.normalize(raw.trim())
+        if (path.posix.isAbsolute(raw.trim())) {
+          return { ok: false, detail: `${oneLine(raw)} is absolute; give a repo-relative path.` }
+        }
+        if (tidy === '.' || tidy === './') {
+          return { ok: false, detail: `${oneLine(raw) || 'An empty path'} is the whole repository; name the files.` }
+        }
+        if (tidy === '..' || tidy.startsWith('../')) {
+          return { ok: false, detail: `${oneLine(raw)} leaves the repository; give a repo-relative path.` }
+        }
+        tidyPaths.push(tidy)
+      }
       if (!isStringList(dependsOn)) return { ok: false, detail: 'dependsOn is a list of task id strings.' }
       for (const dependency of dependsOn) {
         if (!store.state.tasks[dependency]) {
@@ -760,7 +774,7 @@ export function createHookHandlers(deps: HookDeps) {
           id,
           title,
           area,
-          suggestedPaths: suggestedPaths.slice(0, 40),
+          suggestedPaths: [...new Set(tidyPaths)].slice(0, 40),
           dependsOn,
         },
         at,
