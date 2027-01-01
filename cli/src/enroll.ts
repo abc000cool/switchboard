@@ -12,9 +12,11 @@ import path from 'node:path'
 
 import type { LocalState } from './files.ts'
 import {
+  invalidConfigMessage,
   localSettingsPath,
   readCommittedConfig,
   readConfig,
+  readConfigState,
   readJsonToMerge,
   readLocal,
   writeLocal,
@@ -177,6 +179,10 @@ export async function runJoin(args: {
   homeDir?: string
 }): Promise<JoinResult> {
   const { root } = args
+  if (args.hubUrl === undefined && readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return { code: 1, enrolled: false }
+  }
   const config = readConfig(root)
   const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, '')
   if (!hubUrl) {

@@ -161,6 +161,21 @@ test('taskCreate refuses a path that leaves the repository and names it', () => 
   })
 })
 
+test('taskCreate refuses a path that is the whole repository', () => {
+  const { handlers } = makeHarness()
+  for (const [raw, shown] of [
+    ['.', '.'],
+    ['./', './'],
+    ['api/..', 'api/..'],
+    [' ', 'An empty path'],
+  ] as const) {
+    assert.deepEqual(handlers.taskCreate({ title: 'Add variants', suggestedPaths: [raw] }), {
+      ok: false,
+      detail: `${shown} is the whole repository; name the files.`,
+    })
+  }
+})
+
 // ---- adjudication enqueue on a blocked edit (§2 slow path) ----
 
 test('a denied edit enqueues exactly one adjudication job carrying both session ids and the path', () => {

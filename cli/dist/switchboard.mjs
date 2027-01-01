@@ -98,6 +98,25 @@ function servePidPath(root) {
 function transcriptLockPath(root) {
   return path3.join(switchboardDir(root), "transcript.lock");
 }
+function readConfigState(root) {
+  const file = configPath(root);
+  let text;
+  try {
+    text = readFileSync2(file, "utf8");
+  } catch {
+    return { kind: "missing" };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { kind: "invalid", path: file };
+    return { kind: "ok", config: parsed };
+  } catch {
+    return { kind: "invalid", path: file };
+  }
+}
+function invalidConfigMessage() {
+  return `${CONFIG_DISPLAY_PATH} is not valid JSON. Fix the file and try again.`;
+}
 function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
 }
@@ -142,11 +161,12 @@ function readCache(root) {
 function writeCache(root, cache) {
   writeJsonFile(cachePath(root), cache);
 }
-var PRE_COMMIT_MARKER;
+var PRE_COMMIT_MARKER, CONFIG_DISPLAY_PATH;
 var init_files = __esm({
   "src/files.ts"() {
     "use strict";
     PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
+    CONFIG_DISPLAY_PATH = ".switchboard/config.json";
   }
 });
 
@@ -208,8 +228,8 @@ function pushSessionBranch(root, branch) {
     return classifyPush(git(root, "push", ...upstream), false);
   }
   const guarded = git(root, "push", "--force-with-lease", "--force-if-includes", ...upstream);
-  const unknownOption = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
-  if (!guarded.ok && unknownOption) {
+  const unknownOption2 = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
+  if (!guarded.ok && unknownOption2) {
     return classifyPush(git(root, "push", "--force-with-lease", ...upstream), false);
   }
   return classifyPush(guarded, true);
@@ -868,6 +888,9 @@ function mcpToolsFromNextSession() {
 }
 function cloneNotEnrolled(hubUrl) {
   return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
+}
+function configNotValidJson() {
+  return "Switchboard is off in this repo: .switchboard/config.json is not valid JSON.";
 }
 function resumeNoClaudeBinary() {
   return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
@@ -1549,8 +1572,8 @@ var init_tooluse = __esm({
       const wanted = name.replaceAll("\\", "/");
       const base = path18.basename(name);
       const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
-      const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
-      const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
+      const listed2 = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+      const found = listed2.ok ? [...new Set(listed2.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
       const matches = found.filter((f) => path18.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
       return matches.length === 1 ? matches[0] : direct;
     };
@@ -2049,7 +2072,9 @@ async function serveLoop(ctx) {
     }
     const config = readConfig(ctx.root);
     if (config === null) {
-      ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
+      ctx.log(
+        readConfigState(ctx.root).kind === "invalid" ? ".switchboard/config.json is not valid JSON in this clone; this daemon stopped" : ".switchboard/config.json is gone from this clone; this daemon stopped"
+      );
       rmSync12(ctx.pidFile, { force: true });
       return 0;
     }
@@ -2224,6 +2249,10 @@ async function runServe(args) {
   const env = args.env ?? process.env;
   const homeDir = args.homeDir ?? os3.homedir();
   const pidFile = servePidPath(root);
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
@@ -2838,8 +2867,12 @@ function ensureMcpRegistered(root, config, local) {
 }
 async function modeSessionStart(input, agent = "claude-code") {
   const root = resolveRoot(input);
-  const config = readConfig(root);
   const sessionId = input.session_id;
+  if (readConfigState(root).kind === "invalid") {
+    if (sessionId) emitAndExit(renderSessionStartContext(agent, configNotValidJson()));
+    process.exit(0);
+  }
+  const config = readConfig(root);
   if (config === null || !sessionId) process.exit(0);
   abortOwnRebase(root);
   const local = ensureLocal(root, sessionId);
@@ -4924,6 +4957,10 @@ function joinKeyMissingLines(hubUrl) {
 }
 async function runJoin(args) {
   const { root } = args;
+  if (args.hubUrl === void 0 && readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return { code: 1, enrolled: false };
+  }
   const config = readConfig(root);
   const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, "");
   if (!hubUrl) {
@@ -5023,6 +5060,45 @@ init_files();
 init_git();
 init_auth();
 init_hub();
+
+// src/options.ts
+var COMMAND_OPTIONS = {
+  init: {
+    "--hub": "value",
+    "--key": "value",
+    "--for": "value",
+    "--base": "value",
+    "--build": "value",
+    "--test": "value",
+    "--no-join": "flag"
+  },
+  join: { "--hub": "value", "--key": "value", "--force": "flag" },
+  status: { "--sessions": "flag", "--key": "value" },
+  serve: { "--hub": "value", "--detach": "flag", "--stop": "flag" },
+  watch: { "--name": "value", "--interval": "value" },
+  run: { "--name": "value" },
+  reset: { "--yes": "flag" },
+  uninstall: {}
+};
+function listed(names) {
+  if (names.length === 0) return "no options";
+  if (names.length === 1) return String(names[0]);
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+function unknownOption(cmd, argv) {
+  if (!Object.hasOwn(COMMAND_OPTIONS, cmd)) return null;
+  const options = COMMAND_OPTIONS[cmd] ?? {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0 || !arg.startsWith("--")) continue;
+    if (cmd === "run" && arg === "--") return null;
+    if (!Object.hasOwn(options, arg)) {
+      return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`;
+    }
+    if (options[arg] === "value") i++;
+  }
+  return null;
+}
 
 // src/reset.ts
 init_files();
@@ -5124,6 +5200,10 @@ function localSwitchboardBranches(root) {
 }
 async function runReset(args) {
   const { root } = args;
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
@@ -5358,6 +5438,10 @@ async function sweepOnce(session) {
 }
 async function openWatchSession(args) {
   const root = process.cwd();
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. Run switchboard init first.");
@@ -5724,6 +5808,10 @@ async function cmdProfile(argv) {
     return 1;
   }
   const root = process.cwd();
+  if (flagValue3(argv, "hub") === void 0 && readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(root)?.hubUrl;
   if (!hubUrl) {
     console.error("no hub configured here. Run switchboard init first, or pass --hub <url>");
@@ -5751,20 +5839,31 @@ async function cmdProfile(argv) {
   console.log(`profile stored for ${humanName}`);
   return 0;
 }
+var TASK_OPTIONS = /* @__PURE__ */ new Set(["--hub", "--area", "--paths", "--depends"]);
 async function cmdTask(argv) {
-  const flagIndexes = /* @__PURE__ */ new Set();
-  for (const name of ["hub", "area", "paths", "depends"]) {
-    const i = argv.indexOf(`--${name}`);
-    if (i >= 0) {
-      flagIndexes.add(i);
-      flagIndexes.add(i + 1);
+  const titleParts = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0) continue;
+    if (TASK_OPTIONS.has(arg)) {
+      i++;
+      continue;
     }
+    if (arg.startsWith("--")) {
+      console.error(`unknown option ${arg}. task takes --hub, --area, --paths and --depends.`);
+      return 1;
+    }
+    titleParts.push(arg);
   }
-  const title = argv.filter((_, i) => !flagIndexes.has(i)).join(" ").trim();
+  const title = titleParts.join(" ").trim();
   if (title.length === 0) {
     console.error(
       'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]'
     );
+    return 1;
+  }
+  if (flagValue3(argv, "hub") === void 0 && readConfigState(process.cwd()).kind === "invalid") {
+    console.error(invalidConfigMessage());
     return 1;
   }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
@@ -5829,6 +5928,10 @@ async function printSessions(hubUrl, repoKey, explicitKey) {
 }
 async function cmdStatus(argv) {
   const root = process.cwd();
+  if (readConfigState(root).kind === "invalid") {
+    console.log(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.log("no .switchboard/config.json here. This repo is not initialized.");
@@ -5873,6 +5976,11 @@ async function main2() {
   if (cmd === "--help" || cmd === "-h" || cmd === "help" || ownArgs.includes("--help") || ownArgs.includes("-h")) {
     console.log(USAGE);
     process.exit(0);
+  }
+  const refusal = cmd === void 0 ? null : unknownOption(cmd, rest);
+  if (refusal !== null) {
+    console.error(refusal);
+    process.exit(1);
   }
   switch (cmd) {
     case "init":

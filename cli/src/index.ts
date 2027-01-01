@@ -7,12 +7,13 @@ import os from 'node:os'
 
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
 import { runJoin } from './enroll.ts'
-import { readCommittedConfig, readConfig, readLocal } from './files.ts'
+import { invalidConfigMessage, readCommittedConfig, readConfig, readConfigState, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { HARNESS_NAMES, parseForFlag } from './harness/index.ts'
 import { runInit, runUninstall } from './init.ts'
+import { unknownOption } from './options.ts'
 import { runReset } from './reset.ts'
 import { runCommand } from './run.ts'
 import { watchCommand } from './watch.ts'
@@ -167,6 +168,10 @@ async function cmdProfile(argv: string[]): Promise<number> {
     return 1
   }
   const root = process.cwd()
+  if (flagValue(argv, 'hub') === undefined && readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return 1
+  }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(root)?.hubUrl
   if (!hubUrl) {
     console.error('no hub configured here. Run switchboard init first, or pass --hub <url>')
@@ -199,23 +204,32 @@ async function cmdProfile(argv: string[]): Promise<number> {
   return 0
 }
 
+const TASK_OPTIONS = new Set(['--hub', '--area', '--paths', '--depends'])
+
 async function cmdTask(argv: string[]): Promise<number> {
-  const flagIndexes = new Set<number>()
-  for (const name of ['hub', 'area', 'paths', 'depends']) {
-    const i = argv.indexOf(`--${name}`)
-    if (i >= 0) {
-      flagIndexes.add(i)
-      flagIndexes.add(i + 1)
+  const titleParts: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === undefined) continue
+    if (TASK_OPTIONS.has(arg)) {
+      i++
+      continue
     }
+    if (arg.startsWith('--')) {
+      console.error(`unknown option ${arg}. task takes --hub, --area, --paths and --depends.`)
+      return 1
+    }
+    titleParts.push(arg)
   }
-  const title = argv
-    .filter((_, i) => !flagIndexes.has(i))
-    .join(' ')
-    .trim()
+  const title = titleParts.join(' ').trim()
   if (title.length === 0) {
     console.error(
       'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]',
     )
+    return 1
+  }
+  if (flagValue(argv, 'hub') === undefined && readConfigState(process.cwd()).kind === 'invalid') {
+    console.error(invalidConfigMessage())
     return 1
   }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
@@ -299,6 +313,10 @@ async function printSessions(hubUrl: string, repoKey: string, explicitKey?: stri
 
 async function cmdStatus(argv: string[]): Promise<number> {
   const root = process.cwd()
+  if (readConfigState(root).kind === 'invalid') {
+    console.log(invalidConfigMessage())
+    return 1
+  }
   const config = readConfig(root)
   if (config === null) {
     console.log('no .switchboard/config.json here. This repo is not initialized.')
@@ -350,14 +368,18 @@ async function cmdReset(argv: string[]): Promise<number> {
 
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
-  // Answered before dispatch: most subcommands act on flags they do not know, and
-  // `uninstall --help` must not uninstall. Arguments after `--` belong to the
-  // command `run` wraps.
+  // Answered before dispatch: `uninstall --help` must not uninstall. Arguments after
+  // `--` belong to the command `run` wraps.
   const sep = rest.indexOf('--')
   const ownArgs = sep < 0 ? rest : rest.slice(0, sep)
   if (cmd === '--help' || cmd === '-h' || cmd === 'help' || ownArgs.includes('--help') || ownArgs.includes('-h')) {
     console.log(USAGE)
     process.exit(0)
+  }
+  const refusal = cmd === undefined ? null : unknownOption(cmd, rest)
+  if (refusal !== null) {
+    console.error(refusal)
+    process.exit(1)
   }
   switch (cmd) {
     case 'init':

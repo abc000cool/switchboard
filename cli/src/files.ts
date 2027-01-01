@@ -192,6 +192,45 @@ export function transcriptLockPath(root: string): string {
   return path.join(switchboardDir(root), 'transcript.lock')
 }
 
+/** How config.json is named in messages: the path a person in the repo root can act on. */
+export const CONFIG_DISPLAY_PATH = '.switchboard/config.json'
+
+/**
+ * What is in the committed config.json, told apart. readConfig returns null
+ * for both a missing file and a broken one, which is what the hooks want
+ * (fail open, say nothing) and what the commands must not do: a repo whose
+ * committed config.json does not parse is initialized, and saying otherwise
+ * sends the operator to `init`, which would not fix the file either. A
+ * parsed value that is not an object counts as invalid, matching what
+ * runInit already refuses ("is not a valid JSON object"). Callers that
+ * need the config itself still use readConfig: it applies this clone's
+ * hub override from local.json, which this state deliberately does not.
+ */
+export type ConfigState =
+  { kind: 'missing' } | { kind: 'ok'; config: SwitchboardConfig } | { kind: 'invalid'; path: string }
+
+export function readConfigState(root: string): ConfigState {
+  const file = configPath(root)
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return { kind: 'missing' }
+  }
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'invalid', path: file }
+    return { kind: 'ok', config: parsed as SwitchboardConfig }
+  } catch {
+    return { kind: 'invalid', path: file }
+  }
+}
+
+/** The one line every command prints for a broken config.json before exiting 1. */
+export function invalidConfigMessage(): string {
+  return `${CONFIG_DISPLAY_PATH} is not valid JSON. Fix the file and try again.`
+}
+
 /** config.json exactly as committed, without this clone's hub override. */
 export function readCommittedConfig(root: string): SwitchboardConfig | null {
   return readJsonFile<SwitchboardConfig>(configPath(root))

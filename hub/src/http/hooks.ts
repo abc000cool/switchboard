@@ -750,7 +750,10 @@ export function createHookHandlers(deps: HookDeps) {
         if (path.posix.isAbsolute(raw.trim())) {
           return { ok: false, detail: `${oneLine(raw)} is absolute; give a repo-relative path.` }
         }
-        if (tidy === '..' || tidy.startsWith('../') || tidy === '.') {
+        if (tidy === '.' || tidy === './') {
+          return { ok: false, detail: `${oneLine(raw) || 'An empty path'} is the whole repository; name the files.` }
+        }
+        if (tidy === '..' || tidy.startsWith('../')) {
           return { ok: false, detail: `${oneLine(raw)} leaves the repository; give a repo-relative path.` }
         }
         tidyPaths.push(tidy)

@@ -29,7 +29,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { readConfig, readLocal, servePidPath } from './files.ts'
+import { invalidConfigMessage, readConfig, readConfigState, readLocal, servePidPath } from './files.ts'
 import { HUB_TIMEOUT_MS, hubPostRaw } from './hub.ts'
 import { pidAlive, readPid } from './pid.ts'
 import {
@@ -709,7 +709,11 @@ async function serveLoop(ctx: ServeContext): Promise<number> {
     }
     const config = readConfig(ctx.root)
     if (config === null) {
-      ctx.log('.switchboard/config.json is gone from this clone; this daemon stopped')
+      ctx.log(
+        readConfigState(ctx.root).kind === 'invalid'
+          ? '.switchboard/config.json is not valid JSON in this clone; this daemon stopped'
+          : '.switchboard/config.json is gone from this clone; this daemon stopped',
+      )
       rmSync(ctx.pidFile, { force: true })
       return 0
     }
@@ -933,6 +937,10 @@ export async function runServe(args: {
   const homeDir = args.homeDir ?? os.homedir()
   const pidFile = servePidPath(root)
 
+  if (readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return 1
+  }
   const config = readConfig(root)
   if (config === null) {
     console.error('no .switchboard/config.json here. This repo is not initialized.')

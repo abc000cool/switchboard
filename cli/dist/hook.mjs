@@ -57,6 +57,26 @@ function servePidPath(root) {
 function transcriptLockPath(root) {
   return path.join(switchboardDir(root), "transcript.lock");
 }
+var CONFIG_DISPLAY_PATH = ".switchboard/config.json";
+function readConfigState(root) {
+  const file = configPath(root);
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return { kind: "missing" };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { kind: "invalid", path: file };
+    return { kind: "ok", config: parsed };
+  } catch {
+    return { kind: "invalid", path: file };
+  }
+}
+function invalidConfigMessage() {
+  return `${CONFIG_DISPLAY_PATH} is not valid JSON. Fix the file and try again.`;
+}
 function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
 }
@@ -630,6 +650,9 @@ function mcpToolsFromNextSession() {
 }
 function cloneNotEnrolled(hubUrl) {
   return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
+}
+function configNotValidJson() {
+  return "Switchboard is off in this repo: .switchboard/config.json is not valid JSON.";
 }
 function resumeNoClaudeBinary() {
   return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
@@ -1679,7 +1702,9 @@ async function serveLoop(ctx) {
     }
     const config = readConfig(ctx.root);
     if (config === null) {
-      ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
+      ctx.log(
+        readConfigState(ctx.root).kind === "invalid" ? ".switchboard/config.json is not valid JSON in this clone; this daemon stopped" : ".switchboard/config.json is gone from this clone; this daemon stopped"
+      );
       rmSync4(ctx.pidFile, { force: true });
       return 0;
     }
@@ -1854,6 +1879,10 @@ async function runServe(args) {
   const env = args.env ?? process.env;
   const homeDir = args.homeDir ?? os2.homedir();
   const pidFile = servePidPath(root);
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
@@ -2660,8 +2689,12 @@ function ensureMcpRegistered(root, config, local) {
 }
 async function modeSessionStart(input, agent = "claude-code") {
   const root = resolveRoot(input);
-  const config = readConfig(root);
   const sessionId = input.session_id;
+  if (readConfigState(root).kind === "invalid") {
+    if (sessionId) emitAndExit(renderSessionStartContext(agent, configNotValidJson()));
+    process.exit(0);
+  }
+  const config = readConfig(root);
   if (config === null || !sessionId) process.exit(0);
   abortOwnRebase(root);
   const local = ensureLocal(root, sessionId);

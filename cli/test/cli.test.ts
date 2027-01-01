@@ -1013,6 +1013,76 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     }
   })
 
+  test('task refuses an unknown option without contacting the hub', async () => {
+    const mark = hub.requests.length
+    const r = await runCliAsync(repo, 'task', 'Add variants', '--path', 'api/cart.ts', '--hub', hub.url)
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /unknown option --path\./)
+    assert.match(r.stderr, /--hub, --area, --paths and --depends/)
+    assert.deepEqual(hub.requests.slice(mark), [])
+  })
+
+  test('task refuses --area=infra without contacting the hub', async () => {
+    const mark = hub.requests.length
+    const r = await runCliAsync(repo, 'task', 'Add variants', '--area=infra', '--hub', hub.url)
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /unknown option --area=infra\./)
+    assert.match(r.stderr, /--hub, --area, --paths and --depends/)
+    assert.deepEqual(hub.requests.slice(mark), [])
+  })
+
+  test('task accepts a quoted title containing --', async () => {
+    responses.set('/v1/tasks', { ok: true, taskId: 'T-01' })
+    const mark = hub.requests.length
+    const title = 'Support the --json option'
+    const r = await runCliAsync(repo, 'task', title, '--hub', hub.url)
+    assert.equal(r.status, 0, r.stderr)
+    const post = hub.requests.slice(mark).find((q) => q.path === '/v1/tasks')
+    assert.ok(post, 'expected a POST to /v1/tasks')
+    assert.equal(post.body.title, title)
+  })
+
+  test('task joins an unquoted multi-word title', async () => {
+    responses.set('/v1/tasks', { ok: true, taskId: 'T-02' })
+    const mark = hub.requests.length
+    const r = await runCliAsync(repo, 'task', 'Add', 'variants', '--hub', hub.url)
+    assert.equal(r.status, 0, r.stderr)
+    const post = hub.requests.slice(mark).find((q) => q.path === '/v1/tasks')
+    assert.ok(post, 'expected a POST to /v1/tasks')
+    assert.equal(post.body.title, 'Add variants')
+  })
+
+  test('a mistyped option stops the command before it does anything', async () => {
+    const fresh = makeRepo()
+    try {
+      const before = gitOut(fresh, 'status', '--porcelain', '--ignored')
+      const mark = hub.requests.length
+      for (const [args, expected] of [
+        [
+          ['init', '--hub', hub.url, '--biuld', 'x'],
+          /unknown option --biuld\. init takes --hub, .*--build, --test and --no-join\./,
+        ],
+        [['init', '--hub', hub.url, '--build=x'], /unknown option --build=x\./],
+        [['join', '--hub', hub.url, '--forse'], /unknown option --forse\. join takes --hub, --key and --force\./],
+        [['status', '--session'], /unknown option --session\. status takes --sessions and --key\./],
+        [['serve', '--detatch'], /unknown option --detatch\. serve takes --hub, --detach and --stop\./],
+        [['watch', '--intervall', '50'], /unknown option --intervall\. watch takes --name and --interval\./],
+        [['run', '--nmae', 'x', '--', process.execPath, '-v'], /unknown option --nmae\. run takes --name\./],
+        [['reset', '--yse'], /unknown option --yse\. reset takes --yes\./],
+        [['uninstall', '--dry-run'], /unknown option --dry-run\. uninstall takes no options\./],
+      ] as [string[], RegExp][]) {
+        const r = await runCliAsync(fresh, ...args)
+        assert.equal(r.status, 1, args.join(' '))
+        assert.match(r.stderr, expected)
+        assert.equal(r.stdout, '', args.join(' '))
+      }
+      assert.equal(gitOut(fresh, 'status', '--porcelain', '--ignored'), before)
+      assert.deepEqual(hub.requests.slice(mark), [])
+    } finally {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  })
+
   test('profile without --hub posts the full text via the configured hub', async () => {
     responses.set('/v1/profile', { ok: true })
     const mark = hub.requests.length
@@ -2092,6 +2162,107 @@ describe('switchboard reset', () => {
   })
 })
 
+describe('a broken .switchboard/config.json', () => {
+  const putConfig = (repo: string, text: string) => {
+    mkdirSync(path.join(repo, '.switchboard'), { recursive: true })
+    writeFileSync(path.join(repo, '.switchboard', 'config.json'), text)
+  }
+
+  test('status and task name the broken file and exit 1', () => {
+    const repo = makeRepo()
+    try {
+      putConfig(repo, '{ broken')
+      const status = runCli(repo, 'status')
+      assert.equal(status.status, 1)
+      assert.match(status.stdout + status.stderr, /\.switchboard\/config\.json is not valid JSON/)
+      assert.doesNotMatch(status.stdout + status.stderr, /not initialized/)
+
+      const task = runCli(repo, 'task', 'hello')
+      assert.equal(task.status, 1)
+      assert.match(task.stderr, /\.switchboard\/config\.json is not valid JSON/)
+      assert.doesNotMatch(task.stderr, /no hub configured/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('a repo without the file keeps the messages it has today', () => {
+    const repo = makeRepo()
+    try {
+      const status = runCli(repo, 'status')
+      assert.equal(status.status, 1)
+      assert.match(status.stdout, /not initialized/)
+
+      const task = runCli(repo, 'task', 'hello')
+      assert.equal(task.status, 1)
+      assert.match(task.stderr, /no hub configured/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("status still applies this clone's hub override from local.json", () => {
+    const repo = makeRepo()
+    try {
+      putConfig(
+        repo,
+        JSON.stringify({
+          hubUrl: 'http://127.0.0.1:1111',
+          repoKey: 'demo',
+          baseBranch: 'main',
+          liveBranch: 'switchboard/live',
+          buildCmd: 'true',
+          testCmd: 'true',
+        }),
+      )
+      writeFileSync(
+        path.join(repo, '.switchboard', 'local.json'),
+        JSON.stringify({ cloneId: 'clone-1', machineToken: 'tok', hubUrl: 'http://127.0.0.1:2222' }),
+      )
+      const r = runCli(repo, 'status')
+      // Exit 1 is the unreachable hub at the override address, nothing else:
+      // status exits 1 whenever /healthz does not answer.
+      assert.equal(r.status, 1, r.stderr)
+      assert.match(r.stdout, /hub: {4}http:\/\/127\.0\.0\.1:2222/)
+      assert.match(r.stdout, /this clone only; the committed config\.json names http:\/\/127\.0\.0\.1:1111/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('session-start prints one line and exits 0; a missing config stays silent', async () => {
+    const repo = makeRepo()
+    try {
+      putConfig(repo, '{ broken')
+      // What init installs: the built hook bundle next to the config.
+      copyFileSync(path.join(pkgRoot, 'dist', 'hook.mjs'), path.join(repo, '.switchboard', 'hook.mjs'))
+      const r = await runHook(repo, 'session-start', {
+        session_id: 'sess-broken-config',
+        cwd: repo,
+        hook_event_name: 'SessionStart',
+      })
+      assert.equal(r.status, 0, r.stderr)
+      assert.deepEqual(JSON.parse(r.stdout), {
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: 'Switchboard is off in this repo: .switchboard/config.json is not valid JSON.',
+        },
+      })
+
+      rmSync(path.join(repo, '.switchboard', 'config.json'))
+      const silent = await runHook(repo, 'session-start', {
+        session_id: 'sess-no-config',
+        cwd: repo,
+        hook_event_name: 'SessionStart',
+      })
+      assert.equal(silent.status, 0, silent.stderr)
+      assert.equal(silent.stdout, '')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})
+
 /* --------------------- transcript projection + streaming ------------------- */
 
 /**
@@ -2955,9 +3126,23 @@ describe('transcript-pump one-shot mode and its prompt-time spawns', () => {
     appendUserTurn('pump me promptly')
     appendUserTurn('and me')
     const mark = hub.requests.length
-    const r = await runHook(repo, 'transcript-pump')
-    assert.equal(r.status, 0, r.stderr)
-    assert.equal(r.stdout, '') // never a hook payload — nothing waits on this process
+    // A detached pump from session-start can acquire the lock after the previous
+    // test sees it free. A pump that finds a live holder exits successfully without
+    // sending anything. Retry for a few seconds without weakening the checks.
+    const retryUntil = Date.now() + 5_000
+    do {
+      const r = await runHook(repo, 'transcript-pump')
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(r.stdout, '') // never a hook payload — nothing waits on this process
+      const seqs = postedSeqs(mark)
+      // Only an empty result or the valid prefix [5] warrants another pass.
+      // If a detached holder sent the turns, let it finish persisting the tail.
+      if (seqs.length >= 2 || (seqs.length === 1 && seqs[0] !== 5)) {
+        await waitFor(() => !existsSync(lockFile()), 5_000)
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    } while (Date.now() < retryUntil)
     assert.deepEqual(postedSeqs(mark), [5, 6])
     const body = transcriptPosts(mark)[0]!.body
     const local = readJson(localFile())
