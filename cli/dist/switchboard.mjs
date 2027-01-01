@@ -77,6 +77,9 @@ function writeJsonFile(file, value) {
 function configPath(root) {
   return path3.join(switchboardDir(root), "config.json");
 }
+function hookPath(root) {
+  return path3.join(switchboardDir(root), "hook.mjs");
+}
 function localSettingsPath(root) {
   return path3.join(root, ".claude", "settings.local.json");
 }
@@ -97,6 +100,31 @@ function servePidPath(root) {
 }
 function transcriptLockPath(root) {
   return path3.join(switchboardDir(root), "transcript.lock");
+}
+function missingSetupFiles(root) {
+  const missing = [];
+  if (!existsSync2(configPath(root))) missing.push(CONFIG_DISPLAY_PATH);
+  if (!existsSync2(hookPath(root))) missing.push(HOOK_DISPLAY_PATH);
+  return missing;
+}
+function readConfigState(root) {
+  const file = configPath(root);
+  let text;
+  try {
+    text = readFileSync2(file, "utf8");
+  } catch {
+    return { kind: "missing" };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { kind: "invalid", path: file };
+    return { kind: "ok", config: parsed };
+  } catch {
+    return { kind: "invalid", path: file };
+  }
+}
+function invalidConfigMessage() {
+  return `${CONFIG_DISPLAY_PATH} is not valid JSON. Fix the file and try again.`;
 }
 function readCommittedConfig(root) {
   return readJsonFile(configPath(root));
@@ -142,11 +170,13 @@ function readCache(root) {
 function writeCache(root, cache) {
   writeJsonFile(cachePath(root), cache);
 }
-var PRE_COMMIT_MARKER;
+var PRE_COMMIT_MARKER, CONFIG_DISPLAY_PATH, HOOK_DISPLAY_PATH;
 var init_files = __esm({
   "src/files.ts"() {
     "use strict";
     PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
+    CONFIG_DISPLAY_PATH = ".switchboard/config.json";
+    HOOK_DISPLAY_PATH = ".switchboard/hook.mjs";
   }
 });
 
@@ -868,6 +898,9 @@ function mcpToolsFromNextSession() {
 }
 function cloneNotEnrolled(hubUrl) {
   return `The hub at ${hubUrl} answered 401 to this session's registration: this clone holds no clone token the hub recognises, so this session is not on the board, holds no leases, and receives no hub notices or peer findings. Edits are ungated and unaffected. Every hook call fails open, exactly as it does when the hub is unreachable. \`switchboard join --hub <url> --key <join-key>\` enrols this clone; the join key is printed by \`switchboard-hub join-key\` on the hub machine.`;
+}
+function configNotValidJson() {
+  return "Switchboard is off in this repo: .switchboard/config.json is not valid JSON.";
 }
 function resumeNoClaudeBinary() {
   return "No `claude` executable resolved on the PATH of the switchboard serve daemon in this clone, so the resume did not start and the session is unchanged.";
@@ -2049,7 +2082,9 @@ async function serveLoop(ctx) {
     }
     const config = readConfig(ctx.root);
     if (config === null) {
-      ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
+      ctx.log(
+        readConfigState(ctx.root).kind === "invalid" ? ".switchboard/config.json is not valid JSON in this clone; this daemon stopped" : ".switchboard/config.json is gone from this clone; this daemon stopped"
+      );
       rmSync12(ctx.pidFile, { force: true });
       return 0;
     }
@@ -2224,6 +2259,10 @@ async function runServe(args) {
   const env = args.env ?? process.env;
   const homeDir = args.homeDir ?? os3.homedir();
   const pidFile = servePidPath(root);
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
@@ -2557,10 +2596,10 @@ function hookCommon(sessionId, local, now) {
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path22.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync14(hookPath)) return null;
+  const hookPath2 = path22.join(root, ".switchboard", "hook.mjs");
+  if (!existsSync14(hookPath2)) return null;
   try {
-    const child = spawn2(process.execPath, [hookPath, ...args], {
+    const child = spawn2(process.execPath, [hookPath2, ...args], {
       cwd: root,
       detached: true,
       stdio: "ignore",
@@ -2838,8 +2877,12 @@ function ensureMcpRegistered(root, config, local) {
 }
 async function modeSessionStart(input, agent = "claude-code") {
   const root = resolveRoot(input);
-  const config = readConfig(root);
   const sessionId = input.session_id;
+  if (readConfigState(root).kind === "invalid") {
+    if (sessionId) emitAndExit(renderSessionStartContext(agent, configNotValidJson()));
+    process.exit(0);
+  }
+  const config = readConfig(root);
   if (config === null || !sessionId) process.exit(0);
   abortOwnRebase(root);
   const local = ensureLocal(root, sessionId);
@@ -4924,6 +4967,20 @@ function joinKeyMissingLines(hubUrl) {
 }
 async function runJoin(args) {
   const { root } = args;
+  const missing = missingSetupFiles(root);
+  if (missing.length > 0) {
+    console.error(`switchboard is not set up in this repo yet: ${missing.join(" and ")} missing.`);
+    console.error("Without the hook files no session here presents a clone token, so joining would enrol");
+    console.error("a clone that never appears on the board.");
+    console.error("Pull the commit that adds Switchboard to this repo first, then join again.");
+    console.error("If nobody has set Switchboard up here yet, `switchboard init` writes those files.");
+    console.error("Nothing was sent and nothing was written.");
+    return { code: 1, enrolled: false };
+  }
+  if (args.hubUrl === void 0 && readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return { code: 1, enrolled: false };
+  }
   const config = readConfig(root);
   const hubUrl = (args.hubUrl ?? config?.hubUrl)?.replace(/\/$/, "");
   if (!hubUrl) {
@@ -5163,6 +5220,10 @@ function localSwitchboardBranches(root) {
 }
 async function runReset(args) {
   const { root } = args;
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. This repo is not initialized.");
@@ -5397,6 +5458,10 @@ async function sweepOnce(session) {
 }
 async function openWatchSession(args) {
   const root = process.cwd();
+  if (readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.error("no .switchboard/config.json here. Run switchboard init first.");
@@ -5763,6 +5828,10 @@ async function cmdProfile(argv) {
     return 1;
   }
   const root = process.cwd();
+  if (flagValue3(argv, "hub") === void 0 && readConfigState(root).kind === "invalid") {
+    console.error(invalidConfigMessage());
+    return 1;
+  }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(root)?.hubUrl;
   if (!hubUrl) {
     console.error("no hub configured here. Run switchboard init first, or pass --hub <url>");
@@ -5811,6 +5880,10 @@ async function cmdTask(argv) {
     console.error(
       'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]'
     );
+    return 1;
+  }
+  if (flagValue3(argv, "hub") === void 0 && readConfigState(process.cwd()).kind === "invalid") {
+    console.error(invalidConfigMessage());
     return 1;
   }
   const hubUrl = flagValue3(argv, "hub") ?? readConfig(process.cwd())?.hubUrl;
@@ -5875,6 +5948,10 @@ async function printSessions(hubUrl, repoKey, explicitKey) {
 }
 async function cmdStatus(argv) {
   const root = process.cwd();
+  if (readConfigState(root).kind === "invalid") {
+    console.log(invalidConfigMessage());
+    return 1;
+  }
   const config = readConfig(root);
   if (config === null) {
     console.log("no .switchboard/config.json here. This repo is not initialized.");

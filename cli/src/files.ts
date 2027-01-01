@@ -156,6 +156,10 @@ export function configPath(root: string): string {
   return path.join(switchboardDir(root), 'config.json')
 }
 
+export function hookPath(root: string): string {
+  return path.join(switchboardDir(root), 'hook.mjs')
+}
+
 /** Machine-local Claude Code settings — where join records the clone-token env var
  *  the committed .mcp.json header template expands (settings.ts mergeLocalSettings).
  *  Gitignored by init alongside .switchboard/local.json: it carries the same secret. */
@@ -190,6 +194,63 @@ export function servePidPath(root: string): string {
 /** Serializes transcript pump passes; holds the running pump's pid (hookmain.ts). */
 export function transcriptLockPath(root: string): string {
   return path.join(switchboardDir(root), 'transcript.lock')
+}
+
+/** How config.json is named in messages: the path a person in the repo root can act on. */
+export const CONFIG_DISPLAY_PATH = '.switchboard/config.json'
+
+/** How hook.mjs is named in messages, like CONFIG_DISPLAY_PATH. */
+export const HOOK_DISPLAY_PATH = '.switchboard/hook.mjs'
+
+/**
+ * The committed setup files a clone joins WITH, named for messages, or [] when
+ * both are there. config.json says where the hub is; hook.mjs is what a session
+ * actually runs. Either one missing means the setup commit has not reached this
+ * clone (never pushed, or not pulled yet), and enrolment would mint a token no
+ * session ever presents: join checks this before anything is sent or written.
+ * init writes both before it joins, so the first clone is unaffected.
+ */
+export function missingSetupFiles(root: string): string[] {
+  const missing: string[] = []
+  if (!existsSync(configPath(root))) missing.push(CONFIG_DISPLAY_PATH)
+  if (!existsSync(hookPath(root))) missing.push(HOOK_DISPLAY_PATH)
+  return missing
+}
+
+/**
+ * What is in the committed config.json, told apart. readConfig returns null
+ * for both a missing file and a broken one, which is what the hooks want
+ * (fail open, say nothing) and what the commands must not do: a repo whose
+ * committed config.json does not parse is initialized, and saying otherwise
+ * sends the operator to `init`, which would not fix the file either. A
+ * parsed value that is not an object counts as invalid, matching what
+ * runInit already refuses ("is not a valid JSON object"). Callers that
+ * need the config itself still use readConfig: it applies this clone's
+ * hub override from local.json, which this state deliberately does not.
+ */
+export type ConfigState =
+  { kind: 'missing' } | { kind: 'ok'; config: SwitchboardConfig } | { kind: 'invalid'; path: string }
+
+export function readConfigState(root: string): ConfigState {
+  const file = configPath(root)
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return { kind: 'missing' }
+  }
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'invalid', path: file }
+    return { kind: 'ok', config: parsed as SwitchboardConfig }
+  } catch {
+    return { kind: 'invalid', path: file }
+  }
+}
+
+/** The one line every command prints for a broken config.json before exiting 1. */
+export function invalidConfigMessage(): string {
+  return `${CONFIG_DISPLAY_PATH} is not valid JSON. Fix the file and try again.`
 }
 
 /** config.json exactly as committed, without this clone's hub override. */

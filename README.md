@@ -45,8 +45,10 @@ npx switchboard-hub up
 ```
 
 This starts the hub, connects this clone, and prints the board link and the command
-your teammates need. Commit the files it adds, so every clone gets the hooks. They
-contain no secrets.
+your teammates need. Commit the files it adds and push them, so every clone gets
+the hooks. They contain no secrets. A clone made before the push has no hook
+files, and `join` there refuses instead of enrolling a clone nothing would call
+from.
 
 **2. Each teammate**, in their own clone:
 

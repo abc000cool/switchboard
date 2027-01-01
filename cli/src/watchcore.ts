@@ -10,7 +10,15 @@ import { rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 
 import { bearerToken } from './auth.ts'
-import { heartbeatPidPath, readConfig, readLocal, writeCache, writeLocal } from './files.ts'
+import {
+  heartbeatPidPath,
+  invalidConfigMessage,
+  readConfig,
+  readConfigState,
+  readLocal,
+  writeCache,
+  writeLocal,
+} from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { currentBranch, git, gitUserName, headSha, mergeBaseWithLive } from './git.ts'
 import { recordUntracked, takeNotice } from './leftout.ts'
@@ -226,6 +234,10 @@ export async function openWatchSession(args: {
   namePrefix: string
 }): Promise<WatchSession | number> {
   const root = process.cwd()
+  if (readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return 1
+  }
   const config = readConfig(root)
   if (config === null) {
     console.error('no .switchboard/config.json here. Run switchboard init first.')

@@ -7,7 +7,7 @@ import os from 'node:os'
 
 import { fetchBoardSnapshot, formatSessionsTable, resolveBoardKey } from './board.ts'
 import { runJoin } from './enroll.ts'
-import { readCommittedConfig, readConfig, readLocal } from './files.ts'
+import { invalidConfigMessage, readCommittedConfig, readConfig, readConfigState, readLocal } from './files.ts'
 import { gitUserName } from './git.ts'
 import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
@@ -168,6 +168,10 @@ async function cmdProfile(argv: string[]): Promise<number> {
     return 1
   }
   const root = process.cwd()
+  if (flagValue(argv, 'hub') === undefined && readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return 1
+  }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(root)?.hubUrl
   if (!hubUrl) {
     console.error('no hub configured here. Run switchboard init first, or pass --hub <url>')
@@ -222,6 +226,10 @@ async function cmdTask(argv: string[]): Promise<number> {
     console.error(
       'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]',
     )
+    return 1
+  }
+  if (flagValue(argv, 'hub') === undefined && readConfigState(process.cwd()).kind === 'invalid') {
+    console.error(invalidConfigMessage())
     return 1
   }
   const hubUrl = flagValue(argv, 'hub') ?? readConfig(process.cwd())?.hubUrl
@@ -305,6 +313,10 @@ async function printSessions(hubUrl: string, repoKey: string, explicitKey?: stri
 
 async function cmdStatus(argv: string[]): Promise<number> {
   const root = process.cwd()
+  if (readConfigState(root).kind === 'invalid') {
+    console.log(invalidConfigMessage())
+    return 1
+  }
   const config = readConfig(root)
   if (config === null) {
     console.log('no .switchboard/config.json here. This repo is not initialized.')

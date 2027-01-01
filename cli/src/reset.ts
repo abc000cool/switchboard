@@ -15,8 +15,10 @@ import {
   bgSyncPidPath,
   cachePath,
   heartbeatPidPath,
+  invalidConfigMessage,
   localPath,
   readConfig,
+  readConfigState,
   readLocal,
   servePidPath,
   transcriptLockPath,
@@ -178,6 +180,10 @@ export async function runReset(args: {
   confirm?: () => Promise<boolean>
 }): Promise<number> {
   const { root } = args
+  if (readConfigState(root).kind === 'invalid') {
+    console.error(invalidConfigMessage())
+    return 1
+  }
   const config = readConfig(root)
   if (config === null) {
     console.error('no .switchboard/config.json here. This repo is not initialized.')

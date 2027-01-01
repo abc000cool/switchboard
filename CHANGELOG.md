@@ -11,11 +11,19 @@ The two packages have separate version numbers. The format follows
 
 - `join-key` and `operator` refuse a folder where no hub has run, and list the hubs that do exist.
   A different spelling of `--repo` used to create a new folder and print a key that no hub accepts.
+- A task's paths are tidied, so `./api/cart.ts` reserves `api/cart.ts` when the task is claimed. A path
+  that is absolute, leaves the repository or is the whole repository is refused, and the message names it.
 - `hub_get_board` includes session IDs so agents can identify task and file owners and send them notes.
   Gone sessions are left out unless a returned task or held scope still refers to them.
 - `up` and `up --stop` check that the process they recorded is still this repo's hub. After a reboot
   or a crash another program could have its process id: `up` then said the hub was running, and
   `up --stop` stopped that program.
+- Every command refuses an option it does not know and names the closest one. `start --biuld "npm test"`
+  used to start a hub with no gate. `up` also refuses the options it does not pass on, such as
+  `--conductor`. `--name=value` now works like `--name value`.
+- A port or a `-ms` limit that is not a whole number is refused before the hub does anything, from a flag
+  or an environment variable. `--gate-timeout-ms 5m` used to stop every gate after about 1 ms.
+- A port that is already in use is reported in one line that names it, not as a stack trace.
 - When `origin` has no commits yet, the hub says so and says what to do, instead of `origin/main not found`.
 - On the board, a prompt you have not sent yet is still there after the session panel closes or shows
   someone else.
@@ -32,6 +40,17 @@ The two packages have separate version numbers. The format follows
 
 ### Agent
 
+- `join` refuses in a repo whose setup files have not arrived: when `.switchboard/config.json` or
+  `.switchboard/hook.mjs` is missing it exits 1, sends nothing and writes nothing, and says to pull
+  the commit that adds Switchboard first, or run `init` if nobody has set it up. It used to enrol
+  the clone, say its sessions would appear on the board, and leave a `.gitignore` behind that could
+  block the pull that fixes it. The README and the website now say to commit and push the setup
+  files, not just commit them.
+- A `.switchboard/config.json` that is not valid JSON is reported as exactly that. `status`, `task`,
+  `profile`, `join`, `serve`, `watch`, `run` and `reset` name the file, say it is not valid JSON and
+  exit 1; they used to say the repo is not initialized, or that no hub is configured. At session
+  start the agent sees one line saying Switchboard is off in the repo and why; the hook still
+  exits 0, and the other hooks stay silent.
 - `task` refuses an unknown option starting with `--`, names it, lists `--hub`, `--area`, `--paths`
   and `--depends`, and sends nothing to the hub instead of putting it in the title.
 - `init`, `join`, `status`, `serve`, `watch`, `run`, `reset` and `uninstall` refuse an unknown option

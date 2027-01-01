@@ -24,6 +24,7 @@ import {
   PRE_COMMIT_MARKER,
   readCache,
   readConfig,
+  readConfigState,
   readLocal,
   servePidPath,
   transcriptLockPath,
@@ -60,6 +61,7 @@ import type { Target } from './targets.ts'
 import {
   cloneNotEnrolled,
   commitBlockedByLeases,
+  configNotValidJson,
   editNotChecked,
   mcpRegistrationIncomplete,
   mcpToolsFromNextSession,
@@ -885,8 +887,15 @@ function ensureMcpRegistered(root: string, config: SwitchboardConfig, local: Loc
 
 async function modeSessionStart(input: HookStdin, agent: CliAgent = 'claude-code'): Promise<void> {
   const root = resolveRoot(input)
-  const config = readConfig(root)
   const sessionId = input.session_id
+  // A config.json that does not parse gets one line, here and nowhere else:
+  // every other hook treats it exactly like a missing file (silent, exit 0),
+  // so without this the session would simply never reach the board.
+  if (readConfigState(root).kind === 'invalid') {
+    if (sessionId) emitAndExit(renderSessionStartContext(agent, configNotValidJson()))
+    process.exit(0)
+  }
+  const config = readConfig(root)
   if (config === null || !sessionId) process.exit(0)
 
   // Before the branch is looked at: during a rebase there is none.

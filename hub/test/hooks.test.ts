@@ -128,6 +128,54 @@ test('taskCreate defaults an omitted area to backend and keeps valid dependencie
   assert.deepEqual(store.state.tasks['T-02']?.dependsOn, ['T-01'])
 })
 
+test('taskCreate tidies a path so a claimed task reserves it', () => {
+  const h = makeHarness()
+  const session = addSession(h.store, 'sess-a', 'Maya')
+  const created = h.handlers.taskCreate({ title: 'Add variants', suggestedPaths: ['./api/cart.ts'] })
+  assert.equal(created.ok, true)
+
+  const claim = claimTask(h.store, session.id, created.taskId ?? '', T0, newId)
+  assert.equal(claim.ok, true)
+  assert.deepEqual(claim.ok ? claim.preLeasedPaths : [], ['api/cart.ts'])
+})
+
+test('taskCreate drops duplicate spellings of one path', () => {
+  const { handlers, store } = makeHarness()
+  handlers.taskCreate({ title: 'Add variants', suggestedPaths: ['api/cart.ts', './api/cart.ts', 'api//cart.ts'] })
+  assert.deepEqual(store.state.tasks['T-01']?.suggestedPaths, ['api/cart.ts'])
+})
+
+test('taskCreate refuses an absolute path and names it', () => {
+  const { handlers } = makeHarness()
+  assert.deepEqual(handlers.taskCreate({ title: 'Add variants', suggestedPaths: ['/home/me/shop/api/cart.ts'] }), {
+    ok: false,
+    detail: '/home/me/shop/api/cart.ts is absolute; give a repo-relative path.',
+  })
+})
+
+test('taskCreate refuses a path that leaves the repository and names it', () => {
+  const { handlers } = makeHarness()
+  assert.deepEqual(handlers.taskCreate({ title: 'Add variants', suggestedPaths: ['../x.ts'] }), {
+    ok: false,
+    detail: '../x.ts leaves the repository; give a repo-relative path.',
+  })
+})
+
+test('taskCreate refuses a path that is the whole repository', () => {
+  const { handlers } = makeHarness()
+  for (const [raw, shown] of [
+    ['.', '.'],
+    ['./', './'],
+    ['api/..', 'api/..'],
+    [' ', 'An empty path'],
+  ] as const) {
+    assert.deepEqual(handlers.taskCreate({ title: 'Add variants', suggestedPaths: [raw] }), {
+      ok: false,
+      detail: `${shown} is the whole repository; name the files.`,
+    })
+  }
+})
+
 // ---- adjudication enqueue on a blocked edit (§2 slow path) ----
 
 test('a denied edit enqueues exactly one adjudication job carrying both session ids and the path', () => {

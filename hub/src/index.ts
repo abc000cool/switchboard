@@ -10,6 +10,7 @@ import {
   boardLinkLines,
   INSTANCE_ENV,
   lanAddresses,
+  listenProblem,
   SAVED_LOG_ENV,
   loadConfig,
   loadEnvFile,
@@ -17,6 +18,7 @@ import {
   selfInvocation,
   shellArg,
 } from './config.ts'
+import type { HubConfig } from './config.ts'
 import { emptyState, Store } from './state.ts'
 import { Wal, replayWal } from './wal.ts'
 import type { EventSink } from './wal.ts'
@@ -64,6 +66,7 @@ import { onDefinerLeaseGranted, settleSweep, markImplemented } from './contracts
 import { createSlowPath } from './slowpath/queue.ts'
 import { runStaleCheck } from './slowpath/stale.ts'
 import { ask, askJson } from './model/ask.ts'
+import { readOptions } from './options.ts'
 import { commandHelp, usage } from './usage.ts'
 import { modelBanner, providerLabel, verifyProvider } from './model/provider.ts'
 import { boardSnapshot } from './mcp-board.ts'
@@ -75,7 +78,7 @@ import { createCloneGate } from './http/clone-gate.ts'
 import { createCloneRegistry, createEnrolLimiter, handleEnrol, JOIN_KEY_FILE } from './clones.ts'
 import { upgradeLegacyClone } from './upgrade.ts'
 
-async function start(): Promise<void> {
+async function start(argv: string[]): Promise<void> {
   // Before anything reads process.env: model keys live in a gitignored .env so a
   // public checkout can never carry them. Exported variables still win.
   //
@@ -86,7 +89,15 @@ async function start(): Promise<void> {
   // key was configured. The package dir is where the docs point, so it is looked at.
   const packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
   const envFile = loadEnvFile() ?? loadEnvFile(process.env, packageDir)
-  const config = loadConfig(process.argv.slice(2))
+  let config: HubConfig
+  try {
+    config = loadConfig(argv)
+  } catch (err) {
+    // A setting, not a bug in here: the sentence says it all, a stack trace would bury it.
+    // `up` waits for the word "fatal" in the log of the hub it started (demolib.ts).
+    console.error(`[hub] fatal: ${err instanceof Error ? err.message : String(err)}`)
+    process.exit(1)
+  }
   const newId = () => crypto.randomUUID()
   const now = () => Date.now()
 
@@ -662,6 +673,10 @@ async function start(): Promise<void> {
   ]
   for (const t of timers) t.unref()
 
+  server.on('error', (err) => {
+    console.error(`[hub] fatal: ${listenProblem(err, config.port)}`)
+    process.exit(1)
+  })
   server.listen(config.port, () => {
     console.log(`[hub] switchboard-hub listening on :${config.port}`)
     console.log(`[hub] repo: ${withoutUrlPassword(config.remote)} (base ${config.baseBranch} → ${config.liveBranch})`)
@@ -864,31 +879,38 @@ const help = commandHelp(process.argv.slice(2), selfInvocation())
 if (help !== null) {
   console.log(help)
   process.exit(0)
-} else if (cmd === 'start') {
-  start().catch((err) => {
+}
+const options = readOptions(cmd ?? '', process.argv.slice(3))
+if (!options.ok) {
+  console.error(`[hub] ${options.error}`)
+  process.exit(1)
+}
+const { argv } = options
+if (cmd === 'start') {
+  start(argv).catch((err) => {
     console.error('[hub] fatal:', err)
     process.exit(1)
   })
 } else if (cmd === 'operator') {
-  process.exit(operatorCommand(process.argv.slice(3)))
+  process.exit(operatorCommand(argv))
 } else if (cmd === 'join-key') {
-  process.exit(joinKeyCommand(process.argv.slice(3)))
+  process.exit(joinKeyCommand(argv))
 } else if (cmd === 'demo') {
-  demoCommand(process.argv.slice(3), selfInvocation())
+  demoCommand(argv, selfInvocation())
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error('[hub] demo failed:', err)
       process.exit(1)
     })
 } else if (cmd === 'up') {
-  upCommand(process.argv.slice(3), selfInvocation())
+  upCommand(argv, selfInvocation())
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error('[hub] up failed:', err)
       process.exit(1)
     })
 } else if (cmd === 'report') {
-  reportCommand(process.argv.slice(3))
+  reportCommand(argv)
     .then((code) => process.exit(code))
     .catch((err) => {
       console.error('[hub] report failed:', err)

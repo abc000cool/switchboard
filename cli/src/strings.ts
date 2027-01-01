@@ -166,6 +166,17 @@ export function cloneNotEnrolled(hubUrl: string): string {
   )
 }
 
+/**
+ * The committed config.json does not parse, so no session in this repo reaches
+ * the board. Stated once at session start, like the 401 above: every other
+ * hook stays silent about it, so without this line the repo looks merely
+ * quiet. A fact, not an order (CONTRIBUTING rule 4), and the hook still
+ * exits 0 — a broken committed file never blocks anyone's work.
+ */
+export function configNotValidJson(): string {
+  return 'Switchboard is off in this repo: .switchboard/config.json is not valid JSON.'
+}
+
 /* ------------------- the resident resumer (`switchboard serve`) ------------------ */
 
 /**
