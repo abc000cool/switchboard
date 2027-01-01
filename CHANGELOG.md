@@ -9,6 +9,8 @@ The two packages have separate version numbers. The format follows
 
 ### Hub
 
+- `join-key` and `operator` refuse a folder where no hub has run, and list the hubs that do exist.
+  A different spelling of `--repo` used to create a new folder and print a key that no hub accepts.
 - `hub_get_board` includes session IDs so agents can identify task and file owners and send them notes.
   Gone sessions are left out unless a returned task or held scope still refers to them.
 - `up` and `up --stop` check that the process they recorded is still this repo's hub. After a reboot
@@ -30,6 +32,11 @@ The two packages have separate version numbers. The format follows
 
 ### Agent
 
+- `task` refuses an unknown option starting with `--`, names it, lists `--hub`, `--area`, `--paths`
+  and `--depends`, and sends nothing to the hub instead of putting it in the title.
+- `init`, `join`, `status`, `serve`, `watch`, `run`, `reset` and `uninstall` refuse an unknown option
+  starting with `--` before they do anything, name it and list the options they take. They used to
+  ignore it, so `init --biuld x` set the repo up with the default build command.
 - Concurrent edit hooks in a checkout take turns staging and committing, so overlapping edits no
   longer lose micro-commits to each other. Stale locks are recovered after two minutes, even
   if another process has reused the owner's process id.
@@ -42,6 +49,8 @@ The two packages have separate version numbers. The format follows
 - Failed commands in Claude Code reach the hub with their exit code, and a success resets the count, so
   a session that keeps failing is marked as erroring. Run `switchboard init` again in repos that are
   already set up, and commit the result.
+- `uninstall` deletes `CLAUDE.md` and `.claude/settings.json` when nothing else is left in them, and removes
+  the MCP server entry that a session start added with `claude mcp add`.
 - Messages from the CLI use plain punctuation instead of long dashes.
 
 ## Hub 2.3.2 and Agent 2.2.2 (2026-12-22)

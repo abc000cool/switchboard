@@ -7,7 +7,7 @@
 // {taskDone} or hub_claim_task, and a model that was never told that will hold
 // finished work forever.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 export const CLAUDE_MD_START = '<!-- switchboard:start -->'
@@ -91,7 +91,8 @@ export function removeClaudeMd(root: string): boolean {
   const current = readFileSync(file, 'utf8')
   const stripped = stripClaudeMdText(current)
   if (stripped === current) return false
-  writeFileSync(file, stripped)
+  if (stripped.trim().length === 0) rmSync(file, { force: true })
+  else writeFileSync(file, stripped)
   return true
 }
 

@@ -21,7 +21,13 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { emptyState, Store } from '../src/state.ts'
 import { Wal, replayWal } from '../src/wal.ts'
-import { createOperatorRegistry, hashOperatorToken, resolveOperatorDataDir, startedHubError, OPERATORS_FILE } from '../src/operators.ts'
+import {
+  createOperatorRegistry,
+  hashOperatorToken,
+  resolveOperatorDataDir,
+  startedHubError,
+  OPERATORS_FILE,
+} from '../src/operators.ts'
 import { repoKeyFrom } from '../src/config.ts'
 import { secretMatches } from '../src/http/capability.ts'
 import { operatorTokenFrom, resolveTiers } from '../src/http/tiers.ts'

@@ -208,8 +208,8 @@ function pushSessionBranch(root, branch) {
     return classifyPush(git(root, "push", ...upstream), false);
   }
   const guarded = git(root, "push", "--force-with-lease", "--force-if-includes", ...upstream);
-  const unknownOption = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
-  if (!guarded.ok && unknownOption) {
+  const unknownOption2 = /unknown option|unrecognized option/i.test(guarded.out) && guarded.out.includes("force-if-includes");
+  if (!guarded.ok && unknownOption2) {
     return classifyPush(git(root, "push", "--force-with-lease", ...upstream), false);
   }
   return classifyPush(guarded, true);
@@ -688,7 +688,7 @@ var init_pid = __esm({
 });
 
 // src/heldindex.ts
-import { existsSync as existsSync8, readFileSync as readFileSync9, rmSync as rmSync8, statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync9, rmSync as rmSync9, statSync as statSync2 } from "node:fs";
 import path15 from "node:path";
 function journalPath(root) {
   return path15.join(switchboardDir(root), "held-index.pid");
@@ -735,7 +735,7 @@ function setAside(root, files) {
   }
   const input = files.map((f) => `${f.file}\0`).join("");
   if (gitRaw(root, ["update-index", "--force-remove", "-z", "--stdin"], { input }).ok) return true;
-  rmSync8(journalPath(root), { force: true });
+  rmSync9(journalPath(root), { force: true });
   return false;
 }
 function restoreIndex(root) {
@@ -761,7 +761,7 @@ function restoreIndex(root) {
   for (const f of intent) {
     gitRaw(root, ["--literal-pathspecs", "add", "-f", "-N", "--", Buffer.from(f, "latin1").toString("utf8")]);
   }
-  rmSync8(file, { force: true });
+  rmSync9(file, { force: true });
   return true;
 }
 function ownRebase(pid = process.pid) {
@@ -934,7 +934,7 @@ var init_strings = __esm({
 });
 
 // src/leftout.ts
-import { copyFileSync as copyFileSync3, existsSync as existsSync9, lstatSync, mkdirSync as mkdirSync5, readdirSync as readdirSync2, readFileSync as readFileSync10, rmSync as rmSync9, statSync as statSync3 } from "node:fs";
+import { copyFileSync as copyFileSync3, existsSync as existsSync9, lstatSync, mkdirSync as mkdirSync5, readdirSync as readdirSync2, readFileSync as readFileSync10, rmSync as rmSync10, statSync as statSync3 } from "node:fs";
 import path16 from "node:path";
 function looksSecret(file) {
   const lower = file.toLowerCase();
@@ -1095,7 +1095,7 @@ function ignoredAtStart(record, file) {
 function snapshot(root, sessionId, reason, except = /* @__PURE__ */ new Set()) {
   const entries = readStatus(root, "all", "matching");
   if (entries === null) {
-    rmSync9(recordPath(root, sessionId), { force: true });
+    rmSync10(recordPath(root, sessionId), { force: true });
     loaded = null;
     return null;
   }
@@ -1313,7 +1313,7 @@ function commitWithout(root, message, held) {
   } catch (err) {
     return { ok: false, out: String(err) };
   } finally {
-    rmSync9(copy, { force: true });
+    rmSync10(copy, { force: true });
   }
 }
 function startPull(root, sessionId, upstream) {
@@ -1379,7 +1379,7 @@ function forgetLeftOut(root, maxAgeMs = 0) {
   try {
     for (const name of readdirSync2(dir)) {
       const file = path16.join(dir, name);
-      if (RECORD_FILE.test(name) && Date.now() - statSync3(file).mtimeMs >= maxAgeMs) rmSync9(file, { force: true });
+      if (RECORD_FILE.test(name) && Date.now() - statSync3(file).mtimeMs >= maxAgeMs) rmSync10(file, { force: true });
     }
   } catch {
   }
@@ -1549,8 +1549,8 @@ var init_tooluse = __esm({
       const wanted = name.replaceAll("\\", "/");
       const base = path18.basename(name);
       const pattern = `:(glob)**/${base.replace(/[*?[\]\\]/g, "\\$&")}`;
-      const listed = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
-      const found = listed.ok ? [...new Set(listed.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
+      const listed2 = git(cwd, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pattern);
+      const found = listed2.ok ? [...new Set(listed2.out.split("\0"))].map((f) => path18.join(cwd, f)) : [];
       const matches = found.filter((f) => path18.basename(f) === base && f.replaceAll("\\", "/").endsWith(wanted));
       return matches.length === 1 ? matches[0] : direct;
     };
@@ -1679,7 +1679,7 @@ var init_microcommit_lock = __esm({
 
 // src/serve.ts
 import { spawn, spawnSync as spawnSync4 } from "node:child_process";
-import { accessSync, constants as constants2, existsSync as existsSync12, readFileSync as readFileSync12, rmSync as rmSync11, statSync as statSync4, writeFileSync as writeFileSync8 } from "node:fs";
+import { accessSync, constants as constants2, existsSync as existsSync12, readFileSync as readFileSync12, rmSync as rmSync12, statSync as statSync4, writeFileSync as writeFileSync8 } from "node:fs";
 import os3 from "node:os";
 import path20 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -2023,7 +2023,7 @@ async function serveLoop(ctx) {
       } catch {
       }
     }
-    if (readPid(ctx.pidFile) === process.pid) rmSync11(ctx.pidFile, { force: true });
+    if (readPid(ctx.pidFile) === process.pid) rmSync12(ctx.pidFile, { force: true });
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);
@@ -2050,7 +2050,7 @@ async function serveLoop(ctx) {
     const config = readConfig(ctx.root);
     if (config === null) {
       ctx.log(".switchboard/config.json is gone from this clone; this daemon stopped");
-      rmSync11(ctx.pidFile, { force: true });
+      rmSync12(ctx.pidFile, { force: true });
       return 0;
     }
     if (ctx.followConfig) ctx.hubUrl = config.hubUrl.replace(/\/$/, "");
@@ -2110,7 +2110,7 @@ async function serveLoop(ctx) {
           ctx.log(`the resume of ${busy ?? "this clone"} was stopped with it`);
           stopChild(child, RESUME_KILL_GRACE_MS);
         }
-        if (readPid(ctx.pidFile) === process.pid) rmSync11(ctx.pidFile, { force: true });
+        if (readPid(ctx.pidFile) === process.pid) rmSync12(ctx.pidFile, { force: true });
         return 0;
       }
       const cancel = reply.body?.cancel;
@@ -2203,19 +2203,19 @@ function stopServe(pidFile) {
   const pid = readPid(pidFile);
   if (pid === null) {
     console.log("no switchboard serve daemon is recorded for this clone; nothing was stopped");
-    rmSync11(pidFile, { force: true });
+    rmSync12(pidFile, { force: true });
     return 0;
   }
   if (!pidAlive(pid)) {
     console.log(`the recorded serve daemon (pid ${pid}) is not running; its pidfile was removed`);
-    rmSync11(pidFile, { force: true });
+    rmSync12(pidFile, { force: true });
     return 0;
   }
   try {
     process.kill(pid, "SIGTERM");
   } catch {
   }
-  rmSync11(pidFile, { force: true });
+  rmSync12(pidFile, { force: true });
   console.log(`stopped the switchboard serve daemon (pid ${pid})`);
   return 0;
 }
@@ -2238,7 +2238,7 @@ async function runServe(args) {
     console.error("`switchboard serve --stop` stops it.");
     return 1;
   }
-  rmSync11(pidFile, { force: true });
+  rmSync12(pidFile, { force: true });
   const hubFlag = flagValue(argv, "hub");
   const hubUrl = (hubFlag ?? config.hubUrl).replace(/\/$/, "");
   const credential = cloneCredential(root);
@@ -2439,7 +2439,7 @@ __export(hookmain_exports, {
 });
 import { spawn as spawn2, spawnSync as spawnSync5 } from "node:child_process";
 import { randomBytes as randomBytes2, randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync14, readFileSync as readFileSync14, rmSync as rmSync12, statSync as statSync5, writeFileSync as writeFileSync9 } from "node:fs";
+import { existsSync as existsSync14, readFileSync as readFileSync14, rmSync as rmSync13, statSync as statSync5, writeFileSync as writeFileSync9 } from "node:fs";
 import os4 from "node:os";
 import path22 from "node:path";
 function agentFromArgv(argv) {
@@ -2806,7 +2806,7 @@ function startHeartbeat(root, sessionId) {
     } catch {
     }
   }
-  rmSync12(pidFile, { force: true });
+  rmSync13(pidFile, { force: true });
   const pid = spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.ppid)]);
   if (pid !== null) writeFileSync9(pidFile, String(pid) + "\n");
 }
@@ -2816,7 +2816,7 @@ function startResumer(root, config, local) {
   const pidFile = servePidPath(root);
   const running = readPid(pidFile);
   if (running !== null && pidAlive(running)) return;
-  rmSync12(pidFile, { force: true });
+  rmSync13(pidFile, { force: true });
   spawnDetachedHook(root, ["serve"]);
 }
 function ensureMcpRegistered(root, config, local) {
@@ -3053,13 +3053,13 @@ async function modeBgSync() {
   let handoff = false;
   try {
     for (let pass = 0; pass < BG_SYNC_MAX_PASSES; pass += 1) {
-      rmSync12(rerunFile, { force: true });
+      rmSync13(rerunFile, { force: true });
       bgSyncPass(root, config);
       if (!existsSync14(rerunFile)) break;
       handoff = pass === BG_SYNC_MAX_PASSES - 1;
     }
   } finally {
-    rmSync12(pidFile, { force: true });
+    rmSync13(pidFile, { force: true });
   }
   if (handoff) spawnDetachedHook(root, ["bg-sync"]);
   process.exit(0);
@@ -3164,7 +3164,7 @@ async function modeSessionEnd(input) {
     } catch {
     }
   }
-  rmSync12(pidFile, { force: true });
+  rmSync13(pidFile, { force: true });
   process.exit(0);
 }
 function acquireTranscriptLock(root) {
@@ -3183,13 +3183,13 @@ function acquireTranscriptLock(root) {
       continue;
     }
     if (holder !== null && pidAlive(holder) && age < TRANSCRIPT_LOCK_STALE_MS) return false;
-    rmSync12(file, { force: true });
+    rmSync13(file, { force: true });
   }
   return false;
 }
 function releaseTranscriptLock(root) {
   const file = transcriptLockPath(root);
-  if (readPid(file) === process.pid) rmSync12(file, { force: true });
+  if (readPid(file) === process.pid) rmSync13(file, { force: true });
 }
 function persistTranscriptTail(root, sessionId, tail2) {
   const fresh = readLocal(root);
@@ -3267,7 +3267,7 @@ async function modeHeartbeat(argv) {
     await sleep2(HEARTBEAT_INTERVAL_MS);
     if (readPid(pidFile) !== process.pid) process.exit(0);
     if (Number.isInteger(claudePid) && claudePid > 0 && !pidAlive(claudePid)) {
-      rmSync12(pidFile, { force: true });
+      rmSync13(pidFile, { force: true });
       process.exit(0);
     }
     const local = readLocal(root);
@@ -3282,7 +3282,7 @@ async function modeHeartbeat(argv) {
     consecutiveFailures = res === null ? consecutiveFailures + 1 : 0;
     if (res?.unknownSession) await reRegisterSession(root, config, sessionId);
     if (consecutiveFailures >= 20) {
-      rmSync12(pidFile, { force: true });
+      rmSync13(pidFile, { force: true });
       process.exit(0);
     }
     await pump(config);
@@ -3640,12 +3640,12 @@ import os from "node:os";
 import path14 from "node:path";
 
 // src/init.ts
-import { copyFileSync as copyFileSync2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync7, writeFileSync as writeFileSync6 } from "node:fs";
+import { copyFileSync as copyFileSync2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, rmSync as rmSync8, writeFileSync as writeFileSync6 } from "node:fs";
 import path13 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/claudemd.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync3, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import path5 from "node:path";
 var CLAUDE_MD_START = "<!-- switchboard:start -->";
 var CLAUDE_MD_END = "<!-- switchboard:end -->";
@@ -3717,7 +3717,8 @@ function removeClaudeMd(root) {
   const current = readFileSync3(file, "utf8");
   const stripped = stripClaudeMdText(current);
   if (stripped === current) return false;
-  writeFileSync2(file, stripped);
+  if (stripped.trim().length === 0) rmSync2(file, { force: true });
+  else writeFileSync2(file, stripped);
   return true;
 }
 function writeClaudeMd(root, args) {
@@ -3729,7 +3730,7 @@ function writeClaudeMd(root, args) {
 }
 
 // src/harness/agentsmd.ts
-import { existsSync as existsSync4, readFileSync as readFileSync4, rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync4, rmSync as rmSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import path6 from "node:path";
 function agentsMdPath(root) {
   return path6.join(root, "AGENTS.md");
@@ -3750,7 +3751,7 @@ function removeAgentsMd(root) {
   const current = readFileSync4(file, "utf8");
   const stripped = stripClaudeMdText(current);
   if (stripped === current) return false;
-  if (stripped.trim().length === 0) rmSync2(file, { force: true });
+  if (stripped.trim().length === 0) rmSync3(file, { force: true });
   else writeFileSync3(file, stripped);
   return true;
 }
@@ -3758,7 +3759,7 @@ function removeAgentsMd(root) {
 // src/harness/codex.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync3, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, rmSync as rmSync4, rmdirSync, writeFileSync as writeFileSync4 } from "node:fs";
 import path8 from "node:path";
 
 // src/harness/owned.ts
@@ -3871,7 +3872,7 @@ function stripCodex(root) {
     const stripped = stripCodexToml(current);
     if (stripped !== current) {
       if (stripped.trim().length === 0 && current.trimStart().startsWith(CODEX_TOML_START)) {
-        rmSync3(tomlFile, { force: true });
+        rmSync4(tomlFile, { force: true });
       } else {
         writeFileSync4(tomlFile, stripped);
       }
@@ -3883,7 +3884,7 @@ function stripCodex(root) {
   if (existing !== null) {
     const stripped = stripCodexHooksJson(existing);
     if (stripped === null) {
-      rmSync3(hooksFile, { force: true });
+      rmSync4(hooksFile, { force: true });
       touched.push(".codex/hooks.json");
     } else if (JSON.stringify(stripped) !== JSON.stringify(existing)) {
       writeJsonFile(hooksFile, stripped);
@@ -3907,7 +3908,7 @@ function codexNotes(_config) {
 // src/harness/cursor.ts
 init_files();
 init_mcpjson();
-import { rmSync as rmSync4, rmdirSync as rmdirSync2 } from "node:fs";
+import { rmSync as rmSync5, rmdirSync as rmdirSync2 } from "node:fs";
 import path9 from "node:path";
 function cursorMcpJsonPath(root) {
   return path9.join(root, ".cursor", "mcp.json");
@@ -3994,7 +3995,7 @@ function stripCursor(root) {
   if (mcpExisting !== null) {
     const stripped = stripCursorMcpJson(mcpExisting);
     if (stripped === null) {
-      rmSync4(mcpFile, { force: true });
+      rmSync5(mcpFile, { force: true });
       touched.push(".cursor/mcp.json");
     } else if (JSON.stringify(stripped) !== JSON.stringify(mcpExisting)) {
       writeJsonFile(mcpFile, stripped);
@@ -4006,7 +4007,7 @@ function stripCursor(root) {
   if (hooksExisting !== null) {
     const stripped = stripCursorHooksJson(hooksExisting);
     if (stripped === null) {
-      rmSync4(hooksFile, { force: true });
+      rmSync5(hooksFile, { force: true });
       touched.push(".cursor/hooks.json");
     } else if (JSON.stringify(stripped) !== JSON.stringify(hooksExisting)) {
       writeJsonFile(hooksFile, stripped);
@@ -4029,7 +4030,7 @@ function cursorNotes(_config) {
 // src/harness/gemini.ts
 init_files();
 init_mcpjson();
-import { rmSync as rmSync5, rmdirSync as rmdirSync3 } from "node:fs";
+import { rmSync as rmSync6, rmdirSync as rmdirSync3 } from "node:fs";
 import path10 from "node:path";
 function geminiSettingsPath(root) {
   return path10.join(root, ".gemini", "settings.json");
@@ -4125,7 +4126,7 @@ function stripGemini(root) {
   if (existing !== null) {
     const stripped = stripGeminiSettings(existing);
     if (stripped === null) {
-      rmSync5(file, { force: true });
+      rmSync6(file, { force: true });
       touched.push(".gemini/settings.json");
     } else if (JSON.stringify(stripped) !== JSON.stringify(existing)) {
       writeJsonFile(file, stripped);
@@ -4148,7 +4149,7 @@ function geminiNotes(_config) {
 // src/harness/opencode.ts
 init_files();
 init_mcpjson();
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync6, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, rmSync as rmSync7, rmdirSync as rmdirSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import path11 from "node:path";
 var OPENCODE_SCHEMA_URL = "https://opencode.ai/config.json";
 var OPENCODE_PLUGIN_MARKER = "// switchboard:plugin";
@@ -4363,7 +4364,7 @@ function stripOpencode(root) {
   if (existing !== null) {
     const stripped = stripOpencodeJson(existing);
     if (stripped === null) {
-      rmSync6(jsonFile, { force: true });
+      rmSync7(jsonFile, { force: true });
       touched.push("opencode.json");
     } else if (JSON.stringify(stripped) !== JSON.stringify(existing)) {
       writeJsonFile(jsonFile, stripped);
@@ -4372,7 +4373,7 @@ function stripOpencode(root) {
   }
   const pluginFile = opencodePluginPath(root);
   if (existsSync6(pluginFile) && readFileSync6(pluginFile, "utf8").includes(OPENCODE_PLUGIN_MARKER)) {
-    rmSync6(pluginFile, { force: true });
+    rmSync7(pluginFile, { force: true });
     touched.push(".opencode/plugins/switchboard.js");
   }
   for (const dir of [path11.join(root, ".opencode", "plugins"), path11.join(root, ".opencode")]) {
@@ -4781,12 +4782,16 @@ Fix the file, or delete it to start with the defaults, and run init again.`
 function runUninstall(root) {
   const file = settingsPath(root);
   const existing = readJsonFile(file);
-  if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing));
+  if (existing !== null) {
+    const stripped = stripSwitchboardHooks(existing);
+    if (Object.keys(stripped).length === 0) rmSync8(file, { force: true });
+    else writeJsonFile(file, stripped);
+  }
   const localFile = localSettingsPath(root);
   const localExisting = readJsonFile(localFile);
   if (localExisting !== null) {
     const stripped = stripLocalSettings(localExisting);
-    if (stripped === null) rmSync7(localFile, { force: true });
+    if (stripped === null) rmSync8(localFile, { force: true });
     else writeJsonFile(localFile, stripped);
   }
   const mcpFile = mcpJsonPath(root);
@@ -4794,7 +4799,7 @@ function runUninstall(root) {
   let mcpRemoved = false;
   if (mcpExisting !== null) {
     const stripped = stripMcpJson(mcpExisting);
-    if (stripped === null) rmSync7(mcpFile, { force: true });
+    if (stripped === null) rmSync8(mcpFile, { force: true });
     else writeJsonFile(mcpFile, stripped);
     mcpRemoved = true;
   }
@@ -4807,14 +4812,16 @@ function runUninstall(root) {
       }
     }
   }
-  rmSync7(switchboardDir(root), { recursive: true, force: true });
+  const localState = readLocal(root);
+  const localMcpRemoved = localState?.mcpRegistered && process.env.SWITCHBOARD_SKIP_MCP !== "1" ? removeLocalMcpRegistration(root) : false;
+  rmSync8(switchboardDir(root), { recursive: true, force: true });
   let guardRemoved = false;
   const gitDir2 = git(root, "rev-parse", "--git-dir");
   if (gitDir2.ok) {
     const hookFile = path13.resolve(root, gitDir2.out, "hooks", "pre-commit");
     try {
       if (readFileSync7(hookFile, "utf8").includes(PRE_COMMIT_MARKER)) {
-        rmSync7(hookFile, { force: true });
+        rmSync8(hookFile, { force: true });
         guardRemoved = true;
       }
     } catch {
@@ -4826,6 +4833,7 @@ function runUninstall(root) {
   const agentsRemoved = removeAgentsMd(root);
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`);
   if (mcpRemoved) console.log(`The switchboard MCP server was removed from ${mcpFile}.`);
+  if (localMcpRemoved) console.log("The local-scope switchboard MCP registration was removed.");
   if (guardRemoved) console.log("The switchboard pre-commit guard was removed from .git/hooks/.");
   if (sectionRemoved) console.log("The switchboard section was removed from CLAUDE.md.");
   if (agentsRemoved) console.log("The switchboard section was removed from AGENTS.md.");
@@ -5016,10 +5024,49 @@ init_git();
 init_auth();
 init_hub();
 
+// src/options.ts
+var COMMAND_OPTIONS = {
+  init: {
+    "--hub": "value",
+    "--key": "value",
+    "--for": "value",
+    "--base": "value",
+    "--build": "value",
+    "--test": "value",
+    "--no-join": "flag"
+  },
+  join: { "--hub": "value", "--key": "value", "--force": "flag" },
+  status: { "--sessions": "flag", "--key": "value" },
+  serve: { "--hub": "value", "--detach": "flag", "--stop": "flag" },
+  watch: { "--name": "value", "--interval": "value" },
+  run: { "--name": "value" },
+  reset: { "--yes": "flag" },
+  uninstall: {}
+};
+function listed(names) {
+  if (names.length === 0) return "no options";
+  if (names.length === 1) return String(names[0]);
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+function unknownOption(cmd, argv) {
+  if (!Object.hasOwn(COMMAND_OPTIONS, cmd)) return null;
+  const options = COMMAND_OPTIONS[cmd] ?? {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0 || !arg.startsWith("--")) continue;
+    if (cmd === "run" && arg === "--") return null;
+    if (!Object.hasOwn(options, arg)) {
+      return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`;
+    }
+    if (options[arg] === "value") i++;
+  }
+  return null;
+}
+
 // src/reset.ts
 init_files();
 init_git();
-import { existsSync as existsSync10, readFileSync as readFileSync11, rmSync as rmSync10 } from "node:fs";
+import { existsSync as existsSync10, readFileSync as readFileSync11, rmSync as rmSync11 } from "node:fs";
 import { spawnSync as spawnSync3 } from "node:child_process";
 import path17 from "node:path";
 import readline from "node:readline/promises";
@@ -5099,14 +5146,14 @@ function killPidFile(file) {
     return null;
   }
   if (!Number.isInteger(pid) || pid <= 0) {
-    rmSync10(file, { force: true });
+    rmSync11(file, { force: true });
     return null;
   }
   try {
     process.kill(pid, "SIGTERM");
   } catch {
   }
-  rmSync10(file, { force: true });
+  rmSync11(file, { force: true });
   return pid;
 }
 function localSwitchboardBranches(root) {
@@ -5177,12 +5224,12 @@ async function runReset(args) {
   if (bgSyncPid !== null) console.log(`stopped bg-sync process (pid ${bgSyncPid})`);
   const servePid = killPidFile(servePidPath(root));
   console.log(servePid !== null ? `stopped serve daemon (pid ${servePid})` : "no serve pidfile");
-  rmSync10(transcriptLockPath(root), { force: true });
+  rmSync11(transcriptLockPath(root), { force: true });
   forgetLeftOut(root);
   const priorLocal = readLocal(root);
   for (const file of [localPath(root), cachePath(root)]) {
     const existed = existsSync10(file);
-    rmSync10(file, { force: true });
+    rmSync11(file, { force: true });
     console.log(`${existed ? "deleted" : "absent"}  ${path17.relative(root, file)}`);
   }
   if (priorLocal?.cloneToken) {
@@ -5241,7 +5288,7 @@ init_git();
 init_leftout();
 init_pid();
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { rmSync as rmSync13, writeFileSync as writeFileSync10 } from "node:fs";
+import { rmSync as rmSync14, writeFileSync as writeFileSync10 } from "node:fs";
 import os5 from "node:os";
 async function loadHookmain() {
   ;
@@ -5270,7 +5317,7 @@ function startWatchHeartbeat(hm, root, sessionId) {
     } catch {
     }
   }
-  rmSync13(pidFile, { force: true });
+  rmSync14(pidFile, { force: true });
   const pid = hm.spawnDetachedHook(root, ["heartbeat", "--session", sessionId, "--claude-pid", String(process.pid)]);
   if (pid !== null) writeFileSync10(pidFile, String(pid) + "\n");
 }
@@ -5429,7 +5476,7 @@ async function openWatchSession(args) {
         } catch {
         }
       }
-      rmSync13(pidFile, { force: true });
+      rmSync14(pidFile, { force: true });
       await hm.hubCall({
         root,
         hubUrl: config.hubUrl,
@@ -5743,16 +5790,23 @@ async function cmdProfile(argv) {
   console.log(`profile stored for ${humanName}`);
   return 0;
 }
+var TASK_OPTIONS = /* @__PURE__ */ new Set(["--hub", "--area", "--paths", "--depends"]);
 async function cmdTask(argv) {
-  const flagIndexes = /* @__PURE__ */ new Set();
-  for (const name of ["hub", "area", "paths", "depends"]) {
-    const i = argv.indexOf(`--${name}`);
-    if (i >= 0) {
-      flagIndexes.add(i);
-      flagIndexes.add(i + 1);
+  const titleParts = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0) continue;
+    if (TASK_OPTIONS.has(arg)) {
+      i++;
+      continue;
     }
+    if (arg.startsWith("--")) {
+      console.error(`unknown option ${arg}. task takes --hub, --area, --paths and --depends.`);
+      return 1;
+    }
+    titleParts.push(arg);
   }
-  const title = argv.filter((_, i) => !flagIndexes.has(i)).join(" ").trim();
+  const title = titleParts.join(" ").trim();
   if (title.length === 0) {
     console.error(
       'task needs a title: switchboard task "Add variantId to the cart API" [--area backend] [--paths api/cart.ts,api/types.ts] [--depends T-01]'
@@ -5865,6 +5919,11 @@ async function main2() {
   if (cmd === "--help" || cmd === "-h" || cmd === "help" || ownArgs.includes("--help") || ownArgs.includes("-h")) {
     console.log(USAGE);
     process.exit(0);
+  }
+  const refusal = cmd === void 0 ? null : unknownOption(cmd, rest);
+  if (refusal !== null) {
+    console.error(refusal);
+    process.exit(1);
   }
   switch (cmd) {
     case "init":

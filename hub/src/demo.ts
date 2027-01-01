@@ -186,18 +186,6 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   // ---------------------------------------------------------------------- hub
   const dataDir = path.join(dir, 'hub-data')
 
-  // The board key alone is the view tier. The session drawer, live conversation,
-  // prompt composer, force-release, cancel and revert are control tier and verify
-  // an operator token, so the demo mints one for whoever drives it.
-  let opToken = ''
-  try {
-    const out = sh(dir, self, ['operator', 'add', 'demo', '--repo', bare, '--data-dir', dataDir])
-    opToken = /token, shown once:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
-  } catch {
-    opToken = ''
-  }
-  if (!opToken) console.error('  ! could not mint an operator token; the board will open view-only')
-
   const hubLog = fs.openSync(path.join(dir, 'hub.log'), 'a')
   const stdio: Array<'ignore' | number> = ['ignore', hubLog, hubLog]
   const hub = spawn(
@@ -238,6 +226,19 @@ export async function demoCommand(argv: string[], selfName: string): Promise<num
   }
   const key = waited.key
   record(key)
+
+  // The board key alone is the view tier. The session drawer, live conversation,
+  // prompt composer, force-release, cancel and revert are control tier and verify
+  // an operator token, so the demo mints one for whoever drives it. `operator`
+  // refuses a folder no hub has started in, so this waits for the hub.
+  let opToken = ''
+  try {
+    const out = sh(dir, self, ['operator', 'add', 'demo', '--repo', bare, '--data-dir', dataDir])
+    opToken = /token, shown once:\s*([A-Za-z0-9_-]{16,})/.exec(out)?.[1] ?? ''
+  } catch {
+    opToken = ''
+  }
+  if (!opToken) console.error('  ! could not mint an operator token; the board will open view-only')
 
   // The join key exists only once the hub has started; every clone enrols with it.
   let joinKey = ''

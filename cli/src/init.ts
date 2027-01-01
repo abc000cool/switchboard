@@ -17,6 +17,7 @@ import {
   PRE_COMMIT_MARKER,
   readJsonFile,
   readJsonToMerge,
+  readLocal,
   servePidPath,
   switchboardDir,
   writeJsonFile,
@@ -24,7 +25,7 @@ import {
 } from './files.ts'
 import type { SwitchboardConfig } from './files.ts'
 import { git } from './git.ts'
-import { mcpJsonPath, mergeMcpJson, stripMcpJson } from './mcpjson.ts'
+import { mcpJsonPath, mergeMcpJson, removeLocalMcpRegistration, stripMcpJson } from './mcpjson.ts'
 import type { McpJson } from './mcpjson.ts'
 import { mergeSettings, replacesHookEvent, stripLocalSettings, stripSwitchboardHooks } from './settings.ts'
 import type { SettingsJson } from './settings.ts'
@@ -299,7 +300,11 @@ export function runInit(args: {
 export function runUninstall(root: string): number {
   const file = settingsPath(root)
   const existing = readJsonFile<SettingsJson>(file)
-  if (existing !== null) writeJsonFile(file, stripSwitchboardHooks(existing))
+  if (existing !== null) {
+    const stripped = stripSwitchboardHooks(existing)
+    if (Object.keys(stripped).length === 0) rmSync(file, { force: true })
+    else writeJsonFile(file, stripped)
+  }
 
   // The clone-token env var goes with the install; the rest of the teammate's
   // local settings file is not ours to remove.
@@ -336,6 +341,12 @@ export function runUninstall(root: string): number {
       }
     }
   }
+  // Remove the local-scope MCP registration before deleting .switchboard/local.json,
+  // which records whether session start added it. Best-effort when claude is absent.
+  const localState = readLocal(root)
+  const localMcpRemoved =
+    localState?.mcpRegistered && process.env.SWITCHBOARD_SKIP_MCP !== '1' ? removeLocalMcpRegistration(root) : false
+
   rmSync(switchboardDir(root), { recursive: true, force: true })
 
   // The session-start hook installs an L2 pre-commit guard that exec's
@@ -368,6 +379,7 @@ export function runUninstall(root: string): number {
 
   console.log(`switchboard hooks removed from ${file}; ${switchboardDir(root)} deleted.`)
   if (mcpRemoved) console.log(`The switchboard MCP server was removed from ${mcpFile}.`)
+  if (localMcpRemoved) console.log('The local-scope switchboard MCP registration was removed.')
   if (guardRemoved) console.log('The switchboard pre-commit guard was removed from .git/hooks/.')
   if (sectionRemoved) console.log('The switchboard section was removed from CLAUDE.md.')
   if (agentsRemoved) console.log('The switchboard section was removed from AGENTS.md.')
