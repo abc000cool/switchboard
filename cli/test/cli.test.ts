@@ -3620,6 +3620,83 @@ describe('switchboard join (clone enrolment)', () => {
   })
 })
 
+describe('join in a repo whose setup files have not arrived', () => {
+  let hub: Awaited<ReturnType<typeof startAuthHub>>
+
+  before(async () => {
+    hub = await startAuthHub()
+    hub.routes.set('/v1/enroll', { status: 200, body: { cloneId: 'clone-x', cloneToken: 'tok-x' } })
+  })
+
+  after(async () => {
+    await hub.close()
+  })
+
+  test('a plain git repo: exits 1, the working tree is clean, and the hub got no request', async () => {
+    const repo = makeRepo()
+    try {
+      const mark = hub.requests.length
+      const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY')
+      assert.equal(r.status, 1)
+      assert.match(
+        r.stderr,
+        /not set up in this repo yet: \.switchboard\/config\.json and \.switchboard\/hook\.mjs missing/,
+      )
+      assert.match(r.stderr, /Pull the commit that adds Switchboard to this repo first/)
+      assert.match(r.stderr, /Nothing was sent and nothing was written/)
+      assert.equal(r.stdout, '')
+      assert.equal(hub.requests.length, mark, 'the hub got no request')
+      // Nothing written at all: no .gitignore to block the pull that brings
+      // the setup files, no local.json, no .switchboard directory.
+      assert.equal(gitOut(repo, 'status', '--porcelain'), '')
+      assert.equal(existsSync(path.join(repo, '.switchboard')), false)
+      assert.equal(existsSync(path.join(repo, '.gitignore')), false)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('config.json without hook.mjs is refused and names the missing file', async () => {
+    const repo = makeRepo()
+    try {
+      mkdirSync(path.join(repo, '.switchboard'), { recursive: true })
+      writeFileSync(
+        path.join(repo, '.switchboard', 'config.json'),
+        JSON.stringify({ hubUrl: hub.url, repoKey: 'demo-repo', baseBranch: 'main', liveBranch: 'switchboard/live' }),
+      )
+      gitOut(repo, 'add', '.')
+      gitOut(repo, 'commit', '-m', 'config only')
+      const mark = hub.requests.length
+      const r = await runCliAsync(repo, 'join', '--key', 'JOINKEY')
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /not set up in this repo yet: \.switchboard\/hook\.mjs missing/)
+      assert.doesNotMatch(r.stderr, /config\.json and/)
+      assert.equal(hub.requests.length, mark)
+      assert.equal(gitOut(repo, 'status', '--porcelain'), '')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('hook.mjs without config.json is refused and names the missing file', async () => {
+    const repo = makeRepo()
+    try {
+      mkdirSync(path.join(repo, '.switchboard'), { recursive: true })
+      copyFileSync(path.join(pkgRoot, 'dist', 'hook.mjs'), path.join(repo, '.switchboard', 'hook.mjs'))
+      gitOut(repo, 'add', '.')
+      gitOut(repo, 'commit', '-m', 'hook only')
+      const mark = hub.requests.length
+      const r = await runCliAsync(repo, 'join', '--hub', hub.url, '--key', 'JOINKEY')
+      assert.equal(r.status, 1)
+      assert.match(r.stderr, /not set up in this repo yet: \.switchboard\/config\.json missing/)
+      assert.equal(hub.requests.length, mark)
+      assert.equal(gitOut(repo, 'status', '--porcelain'), '')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('init in a repo that is already set up', () => {
   const HUB = 'http://10.0.0.5:7420'
   const team = {

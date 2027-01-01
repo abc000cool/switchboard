@@ -40,6 +40,10 @@ The first time, Claude Code asks whether you trust the folder. Say yes, or the h
 `--force` to get a new token. The hub then retires the old one, and the clone keeps its branches. Start a new
 session in your agent afterwards: one that was already open is no longer recorded or checked.
 
+`join` needs the committed hook files (`.switchboard/config.json` and `.switchboard/hook.mjs`) in the clone.
+If the commit that adds Switchboard has not been pushed, or you have not pulled it yet, `join` refuses,
+sends nothing and writes nothing, and says to pull that commit first.
+
 **A clone that has not joined is never blocked.** Its agent works as usual, but it is not on the board, holds
 no files, and hears nothing. The agent is told this once, when its session starts.
 
@@ -53,7 +57,7 @@ cd your-repo
 switchboard init --hub http://<hub-host>:7420 --key <join-key>
 ```
 
-Then commit the files it lists. Teammates get them with their next pull, and only need to join.
+Then commit the files it lists and push them. Teammates get them with their next pull, and only need to join.
 
 Use an address that everyone can reach. It is committed in `.switchboard/config.json`, and that is where
 each clone's hooks look for the hub. On the hub's own computer you can leave out `--key`.

@@ -38,6 +38,12 @@ The two packages have separate version numbers. The format follows
 
 ### Agent
 
+- `join` refuses in a repo whose setup files have not arrived: when `.switchboard/config.json` or
+  `.switchboard/hook.mjs` is missing it exits 1, sends nothing and writes nothing, and says to pull
+  the commit that adds Switchboard first, or run `init` if nobody has set it up. It used to enrol
+  the clone, say its sessions would appear on the board, and leave a `.gitignore` behind that could
+  block the pull that fixes it. The README and the website now say to commit and push the setup
+  files, not just commit them.
 - A `.switchboard/config.json` that is not valid JSON is reported as exactly that. `status`, `task`,
   `profile`, `join`, `serve`, `watch`, `run` and `reset` name the file, say it is not valid JSON and
   exit 1; they used to say the repo is not initialized, or that no hub is configured. At session

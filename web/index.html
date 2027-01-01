@@ -434,8 +434,9 @@
           <h3>Run it for a real team</h3>
           <div class="steps">
             <div class="step"><div class="k">1 · on the machine that hosts the hub</div><div class="code"><span class="c"># at your repo's root:</span><br><span class="g">npx switchboard-hub up</span></div><p>Starts the hub against your <code>origin</code>, enrols this clone, and prints the board link and the join line for teammates.</p></div>
-            <div class="step"><div class="k">2 · every teammate, in their own clone</div><div class="code">npm install -g switchboard-agent<br><span class="g">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span></div><p>Exchanges the join key for this clone's own token, stored locally and never committed.</p></div>
-            <div class="step"><div class="k">3 · work as usual</div><div class="code"><span class="c"># open your agent like any other day:</span><br>claude</div><p>Sessions register on their own through the committed hook config. Open the board link to watch the room.</p></div>
+            <div class="step"><div class="k">2 · on the hub machine, once</div><div class="code"><span class="c"># commit the files up added, then push:</span><br><span class="g">git push</span></div><p>Teammates clone from <code>origin</code>: until the push lands, their clones have no hook files, and <code>join</code> there refuses instead of enrolling a clone nothing would ever call from.</p></div>
+            <div class="step"><div class="k">3 · every teammate, in their own clone</div><div class="code">npm install -g switchboard-agent<br><span class="g">switchboard join --hub http://&lt;hub&gt;:7420 --key &lt;join-key&gt;</span></div><p>Exchanges the join key for this clone's own token, stored locally and never committed.</p></div>
+            <div class="step"><div class="k">4 · work as usual</div><div class="code"><span class="c"># open your agent like any other day:</span><br>claude</div><p>Sessions register on their own through the committed hook config. Open the board link to watch the room.</p></div>
           </div>
           <p class="fine" style="margin-top:18px"><code>npx switchboard-hub join-key</code> reprints the key whenever a new teammate needs one. Beyond the LAN, put the hub behind a tunnel or a public URL; the manual covers both.</p>
         </div>

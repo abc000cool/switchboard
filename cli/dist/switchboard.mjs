@@ -77,6 +77,9 @@ function writeJsonFile(file, value) {
 function configPath(root) {
   return path3.join(switchboardDir(root), "config.json");
 }
+function hookPath(root) {
+  return path3.join(switchboardDir(root), "hook.mjs");
+}
 function localSettingsPath(root) {
   return path3.join(root, ".claude", "settings.local.json");
 }
@@ -97,6 +100,12 @@ function servePidPath(root) {
 }
 function transcriptLockPath(root) {
   return path3.join(switchboardDir(root), "transcript.lock");
+}
+function missingSetupFiles(root) {
+  const missing = [];
+  if (!existsSync2(configPath(root))) missing.push(CONFIG_DISPLAY_PATH);
+  if (!existsSync2(hookPath(root))) missing.push(HOOK_DISPLAY_PATH);
+  return missing;
 }
 function readConfigState(root) {
   const file = configPath(root);
@@ -161,12 +170,13 @@ function readCache(root) {
 function writeCache(root, cache) {
   writeJsonFile(cachePath(root), cache);
 }
-var PRE_COMMIT_MARKER, CONFIG_DISPLAY_PATH;
+var PRE_COMMIT_MARKER, CONFIG_DISPLAY_PATH, HOOK_DISPLAY_PATH;
 var init_files = __esm({
   "src/files.ts"() {
     "use strict";
     PRE_COMMIT_MARKER = "# installed by switchboard (L2 lease guard)";
     CONFIG_DISPLAY_PATH = ".switchboard/config.json";
+    HOOK_DISPLAY_PATH = ".switchboard/hook.mjs";
   }
 });
 
@@ -2586,10 +2596,10 @@ function hookCommon(sessionId, local, now) {
   };
 }
 function spawnDetachedHook(root, args) {
-  const hookPath = path22.join(root, ".switchboard", "hook.mjs");
-  if (!existsSync14(hookPath)) return null;
+  const hookPath2 = path22.join(root, ".switchboard", "hook.mjs");
+  if (!existsSync14(hookPath2)) return null;
   try {
-    const child = spawn2(process.execPath, [hookPath, ...args], {
+    const child = spawn2(process.execPath, [hookPath2, ...args], {
       cwd: root,
       detached: true,
       stdio: "ignore",
@@ -4957,6 +4967,16 @@ function joinKeyMissingLines(hubUrl) {
 }
 async function runJoin(args) {
   const { root } = args;
+  const missing = missingSetupFiles(root);
+  if (missing.length > 0) {
+    console.error(`switchboard is not set up in this repo yet: ${missing.join(" and ")} missing.`);
+    console.error("Without the hook files no session here presents a clone token, so joining would enrol");
+    console.error("a clone that never appears on the board.");
+    console.error("Pull the commit that adds Switchboard to this repo first, then join again.");
+    console.error("If nobody has set Switchboard up here yet, `switchboard init` writes those files.");
+    console.error("Nothing was sent and nothing was written.");
+    return { code: 1, enrolled: false };
+  }
   if (args.hubUrl === void 0 && readConfigState(root).kind === "invalid") {
     console.error(invalidConfigMessage());
     return { code: 1, enrolled: false };

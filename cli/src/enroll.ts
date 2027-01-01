@@ -14,6 +14,7 @@ import type { LocalState } from './files.ts'
 import {
   invalidConfigMessage,
   localSettingsPath,
+  missingSetupFiles,
   readCommittedConfig,
   readConfig,
   readConfigState,
@@ -159,7 +160,11 @@ export type JoinResult = { code: number; enrolled: boolean }
 
 /**
  * The body of `switchboard join`, also used by `init --key` so both paths report
- * identically. Idempotent: a clone that already holds a token is told so and
+ * identically. A repo whose committed setup files (config.json, hook.mjs) have
+ * not reached this clone is refused before anything is sent or written: there
+ * are no hooks here to present the token it would mint.
+ *
+ * Idempotent: a clone that already holds a token is told so and
  * nothing is sent — re-running never mints a second clone identity for the same
  * checkout. `force` is the deliberate re-enrolment (a revoked clone, a rotated
  * join key), and it is the only way past that.
@@ -179,6 +184,22 @@ export async function runJoin(args: {
   homeDir?: string
 }): Promise<JoinResult> {
   const { root } = args
+  // The setup files come first, before anything is sent or written: without
+  // them this clone has no hooks, so enrolment would mint a token no session
+  // ever presents while telling the user the opposite, and the .gitignore
+  // written below would sit untracked in the way of the pull that brings the
+  // files. A --hub or --key from the flags does not stand in for them. init
+  // calls this after writing both files, so the first clone still enrols.
+  const missing = missingSetupFiles(root)
+  if (missing.length > 0) {
+    console.error(`switchboard is not set up in this repo yet: ${missing.join(' and ')} missing.`)
+    console.error('Without the hook files no session here presents a clone token, so joining would enrol')
+    console.error('a clone that never appears on the board.')
+    console.error('Pull the commit that adds Switchboard to this repo first, then join again.')
+    console.error('If nobody has set Switchboard up here yet, `switchboard init` writes those files.')
+    console.error('Nothing was sent and nothing was written.')
+    return { code: 1, enrolled: false }
+  }
   if (args.hubUrl === undefined && readConfigState(root).kind === 'invalid') {
     console.error(invalidConfigMessage())
     return { code: 1, enrolled: false }

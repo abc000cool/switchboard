@@ -156,6 +156,10 @@ export function configPath(root: string): string {
   return path.join(switchboardDir(root), 'config.json')
 }
 
+export function hookPath(root: string): string {
+  return path.join(switchboardDir(root), 'hook.mjs')
+}
+
 /** Machine-local Claude Code settings — where join records the clone-token env var
  *  the committed .mcp.json header template expands (settings.ts mergeLocalSettings).
  *  Gitignored by init alongside .switchboard/local.json: it carries the same secret. */
@@ -194,6 +198,24 @@ export function transcriptLockPath(root: string): string {
 
 /** How config.json is named in messages: the path a person in the repo root can act on. */
 export const CONFIG_DISPLAY_PATH = '.switchboard/config.json'
+
+/** How hook.mjs is named in messages, like CONFIG_DISPLAY_PATH. */
+export const HOOK_DISPLAY_PATH = '.switchboard/hook.mjs'
+
+/**
+ * The committed setup files a clone joins WITH, named for messages, or [] when
+ * both are there. config.json says where the hub is; hook.mjs is what a session
+ * actually runs. Either one missing means the setup commit has not reached this
+ * clone (never pushed, or not pulled yet), and enrolment would mint a token no
+ * session ever presents: join checks this before anything is sent or written.
+ * init writes both before it joins, so the first clone is unaffected.
+ */
+export function missingSetupFiles(root: string): string[] {
+  const missing: string[] = []
+  if (!existsSync(configPath(root))) missing.push(CONFIG_DISPLAY_PATH)
+  if (!existsSync(hookPath(root))) missing.push(HOOK_DISPLAY_PATH)
+  return missing
+}
 
 /**
  * What is in the committed config.json, told apart. readConfig returns null
