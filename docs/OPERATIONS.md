@@ -128,7 +128,9 @@ Add `--help` to any command to list its options. Nothing else happens.
 `join-key`, `operator` and `report` need to know which hub you mean. Pass `--repo` with the same
 value the hub was started with, or `--data-dir`. With neither, `join-key` and `operator` look in
 `~/.switchboard-hub` and refuse if they find more than one hub, rather than print the wrong team's
-key.
+key. The hub must have been started once: if the folder a flag names has no `board.key`, `join-key`
+and `operator` print an error naming that folder and the hubs that do exist, create nothing, and
+exit 1, instead of making up a key no hub accepts.
 
 ## Hub settings
 

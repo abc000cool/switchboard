@@ -170,28 +170,28 @@ export function resolveOperatorDataDir(
   }
 }
 
-// `join-key` must only ever print the key of a hub that has actually run on
-// this machine. resolveOperatorDataDir happily derives a folder for a --repo
-// (or accepts a --data-dir / SWITCHBOARD_DATA_DIR) that no hub has ever used,
-// and the caller would then mint a fresh join.key there — a key no running
-// hub will ever accept, printed as if it were real (#165). A hub that has run
-// leaves board.key in its data dir (the same marker the no-flag candidate
-// scan above looks for), so require it before any key is read, rotated, or
-// created. This creates nothing on failure.
-export function resolveJoinKeyDataDir(
-  argv: string[],
-  env: NodeJS.ProcessEnv = process.env,
-  homeDir: string = os.homedir(),
-): { ok: true; dir: string } | { ok: false; error: string } {
-  const resolved = resolveOperatorDataDir(argv, env, homeDir)
-  if (!resolved.ok) return resolved
-  const dataDir = resolved.dir
-  if (!fs.existsSync(path.join(dataDir, 'board.key'))) {
-    const error =
-      `no hub found on this machine at ${dataDir} (no board.key there) — start the hub first ` +
-        `(switchboard-hub up), or point --repo/--data-dir at a hub that has run here; ` +
-        `join-key never creates a key for a hub that has not run`
-           return { ok: false, error }
+/**
+ * A folder a flag names is only a hub once a hub has started there, which writes
+ * board.key. Without that check `join-key --repo <a different spelling>` creates a
+ * fresh folder and prints a key no hub accepts, and `operator list` reports no
+ * operators for a hub that does not exist. Returns the error to print, or null when
+ * the folder is a started hub.
+ */
+export function startedHubError(dir: string, homeDir: string = os.homedir()): string | null {
+  if (fs.existsSync(path.join(dir, 'board.key'))) return null
+  const root = path.join(homeDir, '.switchboard-hub')
+  let existing: string[] = []
+  try {
+    existing = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && fs.existsSync(path.join(root, e.name, 'board.key')))
+      .map((e) => e.name)
+  } catch {
+    existing = []
   }
-  return resolved
+  const known =
+    existing.length > 0
+      ? ` Hubs that do exist under ${root}: ${existing.join(', ')}.`
+      : ` No hub exists under ${root} yet.`
+  return `No hub has been started in ${dir} (there is no board.key there), so nothing was created.${known} --repo must be the same text the hub was started with, or pass --data-dir for a hub started elsewhere. Start the hub once first.`
 }

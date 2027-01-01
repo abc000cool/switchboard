@@ -42,7 +42,7 @@ import { queueNotice } from './notices.ts'
 import { statement } from './sanitize.ts'
 import { createGuard } from './timers.ts'
 import { cancelTask, forceReleaseSession } from './ops.ts'
-import { createOperatorRegistry, resolveJoinKeyDataDir, resolveOperatorDataDir } from './operators.ts'
+import { createOperatorRegistry, resolveOperatorDataDir, startedHubError } from './operators.ts'
 import { queuePrompt, requestResumeCancel, sweepResumeCancels } from './prompts.ts'
 import {
   createTranscriptBudget,
@@ -766,6 +766,11 @@ function operatorCommand(argv: string[]): number {
     console.error(`[hub] ${resolved.error}`)
     return 1
   }
+  const notStarted = startedHubError(resolved.dir)
+  if (notStarted) {
+    console.error(`[hub] ${notStarted}`)
+    return 1
+  }
   const registry = createOperatorRegistry(resolved.dir)
   const sub = argv[0]
   const name = argv[1] && !argv[1].startsWith('--') ? argv[1] : undefined
@@ -826,9 +831,14 @@ function operatorCommand(argv: string[]): number {
  * minted keeps working, because a clone token is not derived from it.
  */
 export function joinKeyCommand(argv: string[]): number {
-  const resolved = resolveJoinKeyDataDir(argv)
+  const resolved = resolveOperatorDataDir(argv)
   if (!resolved.ok) {
     console.error(`[hub] ${resolved.error}`)
+    return 1
+  }
+  const notStarted = startedHubError(resolved.dir)
+  if (notStarted) {
+    console.error(`[hub] ${notStarted}`)
     return 1
   }
   const file = path.join(resolved.dir, JOIN_KEY_FILE)
