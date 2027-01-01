@@ -5119,6 +5119,33 @@ function unknownOption(cmd, argv) {
   }
   return null;
 }
+function unexpectedArgument(cmd, argv) {
+  if (!Object.hasOwn(COMMAND_OPTIONS, cmd)) return null;
+  const options = COMMAND_OPTIONS[cmd] ?? {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === void 0) continue;
+    if (cmd === "run" && arg === "--") return null;
+    if (arg.startsWith("--")) {
+      if (options[arg] === "value") i++;
+      continue;
+    }
+    if (cmd === "reset" && arg === "-y") continue;
+    const shown = arg === "" ? '""' : arg;
+    if ((arg.startsWith("http://") || arg.startsWith("https://")) && Object.hasOwn(options, "--hub")) {
+      return `unexpected argument ${shown}. Did you mean --hub ${arg}?`;
+    }
+    if (Object.hasOwn(options, `--${arg}`)) {
+      return `unexpected argument ${shown}. Did you mean --${arg}?`;
+    }
+    if (cmd === "run") {
+      return `unexpected argument ${shown}. Put -- before the command: switchboard run [--name <label>] -- <command> [args...].`;
+    }
+    const names = Object.keys(options);
+    return `unexpected argument ${shown}. ${cmd} takes ${names.length === 0 ? "no arguments" : listed(names)}.`;
+  }
+  return null;
+}
 
 // src/reset.ts
 init_files();
@@ -5997,7 +6024,7 @@ async function main2() {
     console.log(USAGE);
     process.exit(0);
   }
-  const refusal = cmd === void 0 ? null : unknownOption(cmd, rest);
+  const refusal = cmd === void 0 ? null : unknownOption(cmd, rest) ?? unexpectedArgument(cmd, rest);
   if (refusal !== null) {
     console.error(refusal);
     process.exit(1);

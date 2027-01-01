@@ -4,7 +4,7 @@ import path from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { COMMAND_OPTIONS, unknownOption } from '../src/options.ts'
+import { COMMAND_OPTIONS, unexpectedArgument, unknownOption } from '../src/options.ts'
 
 const cliBin = path.join(fileURLToPath(new URL('.', import.meta.url)), '..', 'dist', 'switchboard.mjs')
 
@@ -72,5 +72,62 @@ describe('options of each command', () => {
     assert.equal(unknownOption('reset', ['-y']), null)
     assert.equal(unknownOption('status', ['extra']), null)
     for (const cmd of ['task', 'profile', 'nope', 'constructor']) assert.equal(unknownOption(cmd, ['--x']), null, cmd)
+  })
+})
+
+describe('unexpected arguments of each command', () => {
+  test('a URL on a command with --hub suggests --hub', () => {
+    assert.equal(
+      unexpectedArgument('join', ['http://10.0.0.5:7420', '--key', 'x']),
+      'unexpected argument http://10.0.0.5:7420. Did you mean --hub http://10.0.0.5:7420?',
+    )
+    assert.equal(
+      unexpectedArgument('join', ['--key', 'x', 'https://hub.example.test']),
+      'unexpected argument https://hub.example.test. Did you mean --hub https://hub.example.test?',
+    )
+    assert.equal(
+      unexpectedArgument('init', ['http://10.0.0.5:7420']),
+      'unexpected argument http://10.0.0.5:7420. Did you mean --hub http://10.0.0.5:7420?',
+    )
+    assert.equal(
+      unexpectedArgument('serve', ['http://10.0.0.5:7420']),
+      'unexpected argument http://10.0.0.5:7420. Did you mean --hub http://10.0.0.5:7420?',
+    )
+    assert.doesNotMatch(unexpectedArgument('status', ['http://10.0.0.5:7420']) ?? '', /--hub/)
+  })
+
+  test('a bare option name suggests the -- form', () => {
+    assert.equal(unexpectedArgument('status', ['sessions']), 'unexpected argument sessions. Did you mean --sessions?')
+    assert.equal(unexpectedArgument('join', ['force']), 'unexpected argument force. Did you mean --force?')
+    assert.equal(unexpectedArgument('join', ['hub', '--key', 'x']), 'unexpected argument hub. Did you mean --hub?')
+  })
+
+  test('other unused words are named and refused', () => {
+    assert.equal(
+      unexpectedArgument('status', ['--sessions', 'extra']),
+      'unexpected argument extra. status takes --sessions and --key.',
+    )
+    assert.equal(unexpectedArgument('uninstall', ['foo']), 'unexpected argument foo. uninstall takes no arguments.')
+    assert.equal(unexpectedArgument('join', ['']), 'unexpected argument "". join takes --hub, --key and --force.')
+    assert.equal(
+      unexpectedArgument('status', ['toString']),
+      'unexpected argument toString. status takes --sessions and --key.',
+    )
+    assert.equal(
+      unexpectedArgument('run', ['somecommand']),
+      'unexpected argument somecommand. Put -- before the command: switchboard run [--name <label>] -- <command> [args...].',
+    )
+  })
+
+  test('option values, reset -y, run after --, task, profile and unknown commands pass', () => {
+    assert.equal(unexpectedArgument('init', ['--hub', 'http://10.0.0.5:7420', '--base', 'main']), null)
+    assert.equal(unexpectedArgument('join', ['--key', 'sessions']), null)
+    assert.equal(unexpectedArgument('watch', ['--name', 'http://10.0.0.5:7420']), null)
+    assert.equal(unexpectedArgument('reset', ['-y']), null)
+    assert.equal(unexpectedArgument('run', ['--', 'somecommand', 'a', 'b']), null)
+    assert.equal(unexpectedArgument('run', ['--name', 'tool', '--', 'somecommand', '--flag']), null)
+    for (const cmd of ['task', 'profile', 'nope', 'constructor']) {
+      assert.equal(unexpectedArgument(cmd, ['extra', 'http://10.0.0.5:7420']), null, cmd)
+    }
   })
 })
