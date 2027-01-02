@@ -5115,7 +5115,7 @@ function unknownOption(cmd, argv) {
     if (!Object.hasOwn(options, arg)) {
       return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`;
     }
-    if (options[arg] === "value") i++;
+    if (options[arg] === "value" && !(cmd === "run" && argv[i + 1] === "--")) i++;
   }
   return null;
 }
@@ -5127,7 +5127,7 @@ function unexpectedArgument(cmd, argv) {
     if (arg === void 0) continue;
     if (cmd === "run" && arg === "--") return null;
     if (arg.startsWith("--")) {
-      if (options[arg] === "value") i++;
+      if (options[arg] === "value" && !(cmd === "run" && argv[i + 1] === "--")) i++;
       continue;
     }
     if (cmd === "reset" && arg === "-y") continue;

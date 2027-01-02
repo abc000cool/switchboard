@@ -47,7 +47,7 @@ export function unknownOption(cmd: string, argv: readonly string[]): string | nu
     if (!Object.hasOwn(options, arg)) {
       return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`
     }
-    if (options[arg] === 'value') i++
+    if (options[arg] === 'value' && !(cmd === 'run' && argv[i + 1] === '--')) i++
   }
   return null
 }
@@ -66,7 +66,7 @@ export function unexpectedArgument(cmd: string, argv: readonly string[]): string
     if (arg === undefined) continue
     if (cmd === 'run' && arg === '--') return null
     if (arg.startsWith('--')) {
-      if (options[arg] === 'value') i++
+      if (options[arg] === 'value' && !(cmd === 'run' && argv[i + 1] === '--')) i++
       continue
     }
     if (cmd === 'reset' && arg === '-y') continue

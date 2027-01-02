@@ -62,6 +62,8 @@ describe('options of each command', () => {
   test('run stops at -- and reads nothing after it', () => {
     assert.equal(unknownOption('run', ['--', 'aider', '--model', 'sonnet']), null)
     assert.equal(unknownOption('run', ['--name', 'a', '--', 'x', '--its-own-option']), null)
+    assert.equal(unknownOption('run', ['--name', '--', 'node', 'script.js']), null)
+    assert.equal(unknownOption('run', ['--name', '--', 'node', '--its-own-option']), null)
     assert.match(
       unknownOption('run', ['--model', 'x', '--', 'aider']) ?? '',
       /^unknown option --model\. run takes --name\./,
@@ -126,6 +128,8 @@ describe('unexpected arguments of each command', () => {
     assert.equal(unexpectedArgument('reset', ['-y']), null)
     assert.equal(unexpectedArgument('run', ['--', 'somecommand', 'a', 'b']), null)
     assert.equal(unexpectedArgument('run', ['--name', 'tool', '--', 'somecommand', '--flag']), null)
+    assert.equal(unexpectedArgument('run', ['--name', '--', 'node', 'script.js']), null)
+    assert.equal(unexpectedArgument('run', ['--name', '--', 'node', '--its-own-option']), null)
     for (const cmd of ['task', 'profile', 'nope', 'constructor']) {
       assert.equal(unexpectedArgument(cmd, ['extra', 'http://10.0.0.5:7420']), null, cmd)
     }
