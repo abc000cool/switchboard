@@ -169,3 +169,29 @@ export function resolveOperatorDataDir(
     error: `${candidates.length} hub data dirs exist under ${root} (${candidates.map((c) => path.basename(c)).join(', ')}). --repo <url> or --data-dir <dir> picks one.`,
   }
 }
+
+/**
+ * A folder a flag names is only a hub once a hub has started there, which writes
+ * board.key. Without that check `join-key --repo <a different spelling>` creates a
+ * fresh folder and prints a key no hub accepts, and `operator list` reports no
+ * operators for a hub that does not exist. Returns the error to print, or null when
+ * the folder is a started hub.
+ */
+export function startedHubError(dir: string, homeDir: string = os.homedir()): string | null {
+  if (fs.existsSync(path.join(dir, 'board.key'))) return null
+  const root = path.join(homeDir, '.switchboard-hub')
+  let existing: string[] = []
+  try {
+    existing = fs
+      .readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && fs.existsSync(path.join(root, e.name, 'board.key')))
+      .map((e) => e.name)
+  } catch {
+    existing = []
+  }
+  const known =
+    existing.length > 0
+      ? ` Hubs that do exist under ${root}: ${existing.join(', ')}.`
+      : ` No hub exists under ${root} yet.`
+  return `No hub has been started in ${dir} (there is no board.key there), so nothing was created.${known} --repo must be the same text the hub was started with, or pass --data-dir for a hub started elsewhere. Start the hub once first.`
+}

@@ -18,9 +18,16 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { emptyState, Store } from '../src/state.ts'
 import { Wal, replayWal } from '../src/wal.ts'
-import { createOperatorRegistry, hashOperatorToken, resolveOperatorDataDir, OPERATORS_FILE } from '../src/operators.ts'
+import {
+  createOperatorRegistry,
+  hashOperatorToken,
+  resolveOperatorDataDir,
+  startedHubError,
+  OPERATORS_FILE,
+} from '../src/operators.ts'
 import { repoKeyFrom } from '../src/config.ts'
 import { secretMatches } from '../src/http/capability.ts'
 import { operatorTokenFrom, resolveTiers } from '../src/http/tiers.ts'
@@ -231,6 +238,40 @@ test('resolveOperatorDataDir: --data-dir wins, --repo derives the standard path,
   const ambiguous = resolveOperatorDataDir([], {}, home)
   assert.equal(ambiguous.ok, false)
   assert.match((ambiguous as { error: string }).error, /cart-12345678/)
+})
+
+test('join-key with a wrong --repo spelling exits 1 and creates nothing; a started hub prints its key', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-joinhome-'))
+  const startedName = repoKeyFrom('https://github.com/acme/shop.git')
+  const started = path.join(home, '.switchboard-hub', startedName)
+  fs.mkdirSync(started, { recursive: true })
+  fs.writeFileSync(path.join(started, 'board.key'), 'board\n')
+  fs.writeFileSync(path.join(started, 'join.key'), 'the-real-join-key\n')
+  const entry = path.resolve(import.meta.dirname, '..', 'src', 'index.ts')
+  const run = (args: string[]) =>
+    spawnSync(process.execPath, ['--import', 'tsx', entry, ...args], {
+      encoding: 'utf8',
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, HOME: home, SWITCHBOARD_ENV_FILE: '/dev/null' },
+      timeout: 20_000,
+    })
+
+  const wrong = run(['join-key', '--repo', 'https://github.com/acme/shop'])
+  assert.equal(wrong.status, 1, wrong.stdout)
+  assert.match(wrong.stderr, /No hub has been started in/)
+  assert.match(wrong.stderr, new RegExp(startedName), 'the error lists the hubs that do exist')
+  assert.match(wrong.stderr, /same text the hub was started with/)
+  assert.deepEqual(fs.readdirSync(path.join(home, '.switchboard-hub')), [startedName])
+
+  const missing = run(['operator', 'list', '--data-dir', path.join(home, 'nope')])
+  assert.equal(missing.status, 1, missing.stdout)
+  assert.equal(fs.existsSync(path.join(home, 'nope')), false)
+
+  const right = run(['join-key', '--data-dir', started])
+  assert.equal(right.status, 0, right.stderr)
+  assert.match(right.stdout, /join key: the-real-join-key/)
+  assert.equal(startedHubError(started, home), null)
+  fs.rmSync(home, { recursive: true, force: true })
 })
 
 // ---- §5 tier resolution ----

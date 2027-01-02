@@ -9,6 +9,8 @@ The two packages have separate version numbers. The format follows
 
 ### Hub
 
+- `join-key` and `operator` refuse a folder where no hub has run, and list the hubs that do exist.
+  A different spelling of `--repo` used to create a new folder and print a key that no hub accepts.
 - A task's paths are tidied, so `./api/cart.ts` reserves `api/cart.ts` when the task is claimed. A path
   that is absolute, leaves the repository or is the whole repository is refused, and the message names it.
 - `hub_get_board` includes session IDs so agents can identify task and file owners and send them notes.

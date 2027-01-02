@@ -118,7 +118,7 @@ npx switchboard-hub join-key
 
 | Command | What it does |
 | --- | --- |
-| `join-key [--rotate]` | Prints the key a new clone joins with. `--rotate` replaces it. No restart is needed, and clones that already joined keep working. |
+| `join-key [--rotate]` | Prints the key a new clone joins with, for a hub that has run on this machine. It fails if there is no such hub and never creates a key. `--rotate` replaces it. No restart is needed, and clones that already joined keep working. |
 | `operator add <name>` | Creates an operator token and prints it once. Names use letters, digits, dots, dashes and underscores, up to 40 characters. |
 | `operator list` / `operator revoke <name>` | Lists operators, or stops a token working at once. |
 | `report [--since 24h\|7d\|<ISO date>] [--json]` | A summary of what the room did. See [The digest](#the-digest-report-and-the-webhook). |
@@ -128,7 +128,9 @@ Add `--help` to any command to list its options. Nothing else happens.
 `join-key`, `operator` and `report` need to know which hub you mean. Pass `--repo` with the same
 value the hub was started with, or `--data-dir`. With neither, `join-key` and `operator` look in
 `~/.switchboard-hub` and refuse if they find more than one hub, rather than print the wrong team's
-key.
+key. The hub must have been started once: if the folder a flag names has no `board.key`, `join-key`
+and `operator` print an error naming that folder and the hubs that do exist, create nothing, and
+exit 1, instead of making up a key no hub accepts.
 
 ## Hub settings
 
