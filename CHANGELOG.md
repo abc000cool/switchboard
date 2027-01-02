@@ -53,6 +53,10 @@ The two packages have separate version numbers. The format follows
   exits 0, and the other hooks stay silent.
 - `task` refuses an unknown option starting with `--`, names it, lists `--hub`, `--area`, `--paths`
   and `--depends`, and sends nothing to the hub instead of putting it in the title.
+- `init`, `join`, `status`, `serve`, `watch`, `run`, `reset` and `uninstall` refuse an unexpected
+  argument before they do anything, name it and exit 1. An `http://` or `https://` address on a
+  command that takes `--hub` suggests `--hub <address>`, and a bare option name such as `sessions`
+  suggests `--sessions`. `task`, `profile` and arguments after `--` in `run` are unchanged.
 - `init`, `join`, `status`, `serve`, `watch`, `run`, `reset` and `uninstall` refuse an unknown option
   starting with `--` before they do anything, name it and list the options they take. They used to
   ignore it, so `init --biuld x` set the repo up with the default build command.

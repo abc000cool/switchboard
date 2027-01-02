@@ -47,7 +47,41 @@ export function unknownOption(cmd: string, argv: readonly string[]): string | nu
     if (!Object.hasOwn(options, arg)) {
       return `unknown option ${arg}. ${cmd} takes ${listed(Object.keys(options))}.`
     }
-    if (options[arg] === 'value') i++
+    if (options[arg] === 'value' && !(cmd === 'run' && argv[i + 1] === '--')) i++
+  }
+  return null
+}
+
+/**
+ * What to print when `argv` has a word that `cmd` does not use, or null when it
+ * has none. Leaves `task` and `profile` alone (their words are free text), skips
+ * the value after a `value` option, allows `-y` on `reset`, and stops at `--`
+ * for `run`.
+ */
+export function unexpectedArgument(cmd: string, argv: readonly string[]): string | null {
+  if (!Object.hasOwn(COMMAND_OPTIONS, cmd)) return null
+  const options = COMMAND_OPTIONS[cmd] ?? {}
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === undefined) continue
+    if (cmd === 'run' && arg === '--') return null
+    if (arg.startsWith('--')) {
+      if (options[arg] === 'value' && !(cmd === 'run' && argv[i + 1] === '--')) i++
+      continue
+    }
+    if (cmd === 'reset' && arg === '-y') continue
+    const shown = arg === '' ? '""' : arg
+    if ((arg.startsWith('http://') || arg.startsWith('https://')) && Object.hasOwn(options, '--hub')) {
+      return `unexpected argument ${shown}. Did you mean --hub ${arg}?`
+    }
+    if (Object.hasOwn(options, `--${arg}`)) {
+      return `unexpected argument ${shown}. Did you mean --${arg}?`
+    }
+    if (cmd === 'run') {
+      return `unexpected argument ${shown}. Put -- before the command: switchboard run [--name <label>] -- <command> [args...].`
+    }
+    const names = Object.keys(options)
+    return `unexpected argument ${shown}. ${cmd} takes ${names.length === 0 ? 'no arguments' : listed(names)}.`
   }
   return null
 }

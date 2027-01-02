@@ -13,7 +13,7 @@ import { bearerToken } from './auth.ts'
 import { hubGet, hubPostRaw } from './hub.ts'
 import { HARNESS_NAMES, parseForFlag } from './harness/index.ts'
 import { runInit, runUninstall } from './init.ts'
-import { unknownOption } from './options.ts'
+import { unexpectedArgument, unknownOption } from './options.ts'
 import { runReset } from './reset.ts'
 import { runCommand } from './run.ts'
 import { watchCommand } from './watch.ts'
@@ -376,7 +376,7 @@ async function main(): Promise<void> {
     console.log(USAGE)
     process.exit(0)
   }
-  const refusal = cmd === undefined ? null : unknownOption(cmd, rest)
+  const refusal = cmd === undefined ? null : (unknownOption(cmd, rest) ?? unexpectedArgument(cmd, rest))
   if (refusal !== null) {
     console.error(refusal)
     process.exit(1)

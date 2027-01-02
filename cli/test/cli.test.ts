@@ -1083,6 +1083,64 @@ describe('init + hook bundle against a real repo and mock hub', () => {
     }
   })
 
+  test('an unused word stops join and status before contacting any hub, while run -- passes', async () => {
+    const mark = hub.requests.length
+    const localFile = path.join(repo, '.switchboard', 'local.json')
+    const hadLocal = existsSync(localFile)
+    const localBefore = hadLocal ? readFileSync(localFile, 'utf8') : null
+
+    const joined = await runCliAsync(repo, 'join', 'http://10.0.0.5:7420', '--key', 'x')
+    assert.equal(joined.status, 1)
+    assert.equal(joined.stdout, '')
+    assert.equal(
+      joined.stderr.trim(),
+      'unexpected argument http://10.0.0.5:7420. Did you mean --hub http://10.0.0.5:7420?',
+    )
+    assert.equal(existsSync(localFile), hadLocal)
+    if (localBefore !== null) assert.equal(readFileSync(localFile, 'utf8'), localBefore)
+
+    const status = await runCliAsync(repo, 'status', 'sessions')
+    assert.equal(status.status, 1)
+    assert.equal(status.stdout, '')
+    assert.equal(status.stderr.trim(), 'unexpected argument sessions. Did you mean --sessions?')
+
+    assert.deepEqual(hub.requests.slice(mark), [])
+
+    const enrolled = makeRepo()
+    const ownHub = await startMockHub(new Map())
+    try {
+      mkdirSync(path.join(enrolled, '.switchboard'), { recursive: true })
+      writeFileSync(
+        path.join(enrolled, '.switchboard', 'config.json'),
+        JSON.stringify({
+          hubUrl: ownHub.url,
+          repoKey: 'run-args-test',
+          baseBranch: 'main',
+          liveBranch: 'switchboard/live',
+          buildCmd: 'true',
+          testCmd: 'true',
+        }),
+      )
+      copyFileSync(path.join(pkgRoot, 'dist', 'hook.mjs'), path.join(enrolled, '.switchboard', 'hook.mjs'))
+      writeFileSync(
+        path.join(enrolled, '.switchboard', 'local.json'),
+        JSON.stringify({ cloneId: 'clone-run', machineToken: 'bb'.repeat(16), cloneToken: 'tok-run' }),
+        { mode: 0o600 },
+      )
+      writeFileSync(path.join(enrolled, '.gitignore'), '.switchboard/\n')
+      gitOut(enrolled, 'add', '.gitignore')
+      gitOut(enrolled, 'commit', '-m', 'ignore switchboard state')
+
+      const ran = await runCliAsync(enrolled, 'run', '--', process.execPath, '-e', 'process.exit(0)', 'a', 'b')
+      assert.equal(ran.status, 0, ran.stderr)
+      assert.doesNotMatch(ran.stderr, /unexpected argument/)
+    } finally {
+      killHeartbeat(enrolled)
+      await ownHub.close()
+      rmSync(enrolled, { recursive: true, force: true })
+    }
+  })
+
   test('profile without --hub posts the full text via the configured hub', async () => {
     responses.set('/v1/profile', { ok: true })
     const mark = hub.requests.length
