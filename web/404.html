@@ -9,32 +9,78 @@
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@400;500;600&family=Unbounded:wght@600;800&display=swap" rel="stylesheet" />
 <style>
-  :root{--bg:#0c0d10;--panel:#13151a;--line:rgba(255,255,255,.08);--ink:#e8e9ec;--muted:#a7abb6;--accent:#6d5bff}
-  *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font-family:Inter,system-ui,sans-serif;padding:24px}
-  main{max-width:560px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:40px 32px;text-align:center}
-  .code{font-family:"JetBrains Mono",monospace;color:var(--accent);font-weight:600;letter-spacing:.12em}
-  h1{font-size:32px;line-height:1.15;margin:12px 0}
-  p{color:var(--muted);line-height:1.6;margin:0 0 28px}
-  nav{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
-  a{color:var(--ink);text-decoration:none;border:1px solid var(--line);border-radius:999px;padding:10px 18px;font-weight:600}
-  a:hover,a:focus-visible{border-color:var(--accent);outline:none}
-  a.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  :root {
+    --bg:#0A0B0C; --panel:#111214; --card:#141619;
+    --line:rgba(255,255,255,.08); --line-2:rgba(255,255,255,.14);
+    --hi:#F2F3F0; --mid:#A8ABA5; --dim:#6E716B;
+    --g:#6EE7B7; --g-dim:rgba(110,231,183,.12);
+    --sans:'Inter',system-ui,-apple-system,sans-serif;
+    --disp:'Unbounded',var(--sans);
+    --mono:'JetBrains Mono',ui-monospace,monospace;
+    --radius:20px;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body {
+    background:var(--bg); color:var(--hi); font-family:var(--sans);
+    min-height:100vh; display:grid; place-items:center; padding:96px 24px 48px;
+    -webkit-font-smoothing:antialiased;
+  }
+  a { color:inherit; text-decoration:none; }
+  .nav {
+    position:fixed; top:16px; left:50%; transform:translateX(-50%); z-index:50;
+    display:flex; align-items:center; gap:4px; max-width:calc(100vw - 24px);
+    background:rgba(17,18,20,.78); backdrop-filter:blur(16px) saturate(1.4);
+    -webkit-backdrop-filter:blur(16px) saturate(1.4);
+    border:1px solid var(--line); border-radius:999px; padding:6px 8px 6px 16px;
+    box-shadow:0 12px 40px rgba(0,0,0,.45);
+  }
+  .nav-logo { display:flex; align-items:center; gap:10px; color:var(--hi); font-weight:800; font-size:12.5px; letter-spacing:.16em; padding-right:14px; }
+  .nav-logo img { width:22px; height:22px; border-radius:6px; display:block; }
+  .nav-links { display:flex; align-items:center; gap:2px; margin-left:auto; margin-right:6px; }
+  .nav-links a { white-space:nowrap; color:var(--mid); font-size:14px; font-weight:500; padding:8px 12px; border-radius:999px; transition:color .2s, background .2s; }
+  .nav-links a:hover { color:var(--hi); background:rgba(255,255,255,.06); }
+  .btn { display:inline-flex; align-items:center; gap:8px; height:40px; padding:0 18px; border-radius:999px; font:600 14px/1 var(--sans); letter-spacing:-.01em; white-space:nowrap; transition:background .2s, color .2s, transform .2s, border-color .2s; box-sizing:border-box; }
+  .btn:active { transform:translateY(1px); }
+  .btn-primary { background:var(--g); color:#062012; }
+  .btn-primary:hover { background:#8CF7C4; color:#062012; }
+  .btn-ghost { color:var(--hi); border:1px solid var(--line-2); background:rgba(255,255,255,.03); }
+  .btn-ghost:hover { background:rgba(255,255,255,.07); color:var(--hi); border-color:rgba(255,255,255,.22); }
+  .btn-lg { height:48px; padding:0 24px; font-size:15px; }
+  .card { position:relative; background:var(--card); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; width:min(560px,100%); text-align:center; }
+  .card-body { padding:clamp(28px,4vw,48px); }
+  .eyebrow { display:inline-flex; align-items:center; gap:10px; font:500 11px/1 var(--mono); letter-spacing:.14em; text-transform:uppercase; color:var(--dim); }
+  .eyebrow b { color:var(--g); font-weight:500; }
+  h1 { font-family:var(--disp); font-size:clamp(28px,5vw,40px); line-height:1.15; margin:18px 0 12px; }
+  p { color:var(--mid); line-height:1.6; margin:0 auto 28px; max-width:42ch; }
+  .actions { display:flex; flex-wrap:wrap; gap:12px; justify-content:center; }
+  .card-foot { display:flex; justify-content:space-between; gap:12px; padding:12px 20px; border-top:1px solid var(--line); font-family:var(--mono); font-size:10.5px; letter-spacing:.1em; color:var(--dim); }
+  .card-foot .g { color:var(--g); }
+  @media (max-width:560px) { .nav-links { display:none; } }
 </style>
 </head>
 <body>
-<main>
-  <div class="code">404</div>
-  <h1>Page not found</h1>
-  <p>The page you are looking for could not be found — it may have moved, or the address may have a typo.</p>
-  <nav aria-label="Helpful links">
-    <a class="primary" href="/">Home</a>
-    <a href="/docs">Manual</a>
+<header class="nav">
+  <a class="nav-logo" href="/"><img src="/assets/favicon.svg" alt="" />SWITCHBOARD</a>
+  <nav class="nav-links" aria-label="Site">
+    <a href="/docs">Docs</a>
     <a href="/board">Demo board</a>
-    <a href="https://github.com/abc000cool/switchboard">GitHub repo</a>
   </nav>
+  <a class="btn btn-primary" href="/">Home</a>
+</header>
+<main class="card">
+  <div class="card-body">
+    <span class="eyebrow"><b>404</b> Page not found</span>
+    <h1>This page isn't on the board.</h1>
+    <p>The page you are looking for could not be found — it may have moved, or the address may have a typo.</p>
+    <nav class="actions" aria-label="Helpful links">
+      <a class="btn btn-primary btn-lg" href="/">Home</a>
+      <a class="btn btn-ghost btn-lg" href="/docs">Manual</a>
+      <a class="btn btn-ghost btn-lg" href="/board">Demo board</a>
+    </nav>
+  </div>
+  <div class="card-foot"><span>SWITCHBOARD</span><span class="g">404</span></div>
 </main>
 </body>
 </html>
